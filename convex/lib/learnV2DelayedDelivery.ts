@@ -141,7 +141,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   if (!dependencies && await usesTodayAdmission(ctx, row, assignment)) {
     const { entry, reason } = await readTodayAdmission(ctx, assignment.userId, row)
     if (entry) return { kind: 'ready', sessionId: entry.studySessionId, scheduledStartAt: entry.openAt }
-    if (row.todayAdmission !== 'queued' || Date.now() >= row.openAt) return blocked(reason ?? 'assessment_unavailable')
+    if (row.todayAdmission !== 'scheduled' || Date.now() >= row.openAt) return blocked(reason ?? 'assessment_unavailable')
   }
   const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, dependencies)
   if (reason) return blocked(reason)

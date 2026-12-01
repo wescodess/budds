@@ -311,17 +311,19 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
   return { kind: 'rows', open, future }
 }
 
-async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null): Promise<OpenChecks> {
+async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null,
+  includeInWindowPending = false): Promise<OpenChecks> {
   const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent)
   const live = await readLiveTodayAdmissions(ctx, userId)
   const open = [...live.map(({ row }) => row), ...other.open]
   if (other.kind === 'limit' || open.length > LEARN_HELP_LIMITS.openOpportunities) return { ...other, open, kind: 'limit' }
   const future = other.future
   if (todayAdmissionEnabled()) {
-    const rows = await readTodayPreparationRows(ctx, ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_openAt', q =>
-      q.eq('userId', userId).eq('todayAdmission', 'scheduled').gt('openAt', now)), FUTURE_OPPORTUNITY_LIMIT - future.length + 1)
-    if (!rows || rows.length + future.length > FUTURE_OPPORTUNITY_LIMIT) return { kind: 'limit', open, future }
-    future.push(...rows)
+    const rows = await readTodayPreparationRows(ctx, ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
+      q.eq('userId', userId).eq('todayAdmission', 'scheduled').gt('closeAt', now)), FUTURE_OPPORTUNITY_LIMIT - future.length + 1)
+    if (!rows || rows.length + future.length > FUTURE_OPPORTUNITY_LIMIT
+      || rows.some(row => !Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt))) return { kind: 'limit', open, future }
+    future.push(...rows.filter(row => includeInWindowPending || row.openAt > now))
   }
   return { kind: 'rows', open, future }
 }
@@ -388,14 +390,12 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
-  const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent)
+  const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent, delivery)
   if (collected.kind === 'limit') return deny('disclosure_unknown')
   const { open, future } = collected
-  if (todayAdmissionEnabled() && delivery) for (const state of ['scheduled', 'queued', 'waiting', 'deferred'] as const) {
-    const candidates = state === 'scheduled' ? ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_openAt', q =>
-      q.eq('userId', userId).eq('todayAdmission', state).lte('openAt', now))
-      : ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
-        q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now))
+  if (todayAdmissionEnabled() && delivery) for (const state of ['queued', 'waiting', 'deferred'] as const) {
+    const candidates = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
+      q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now))
     const rows = await readTodayPreparationRows(ctx, candidates, FUTURE_OPPORTUNITY_LIMIT - future.length + 1)
     if (!rows || future.length + rows.length > FUTURE_OPPORTUNITY_LIMIT
       || rows.some(row => !Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt))) return deny('disclosure_unknown')

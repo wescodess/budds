@@ -57,6 +57,8 @@ const userId = canvasIdentity.tokenIdentifier
 const due = makeFunctionReference<'mutation', { userId: string, through: number }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
 const enrollProspect = makeFunctionReference<'mutation', { studySessionId: Id<'studySessions'>, familyId: Id<'learnMeasurementFamilies'>,
   entryPoint: 'today' }>('learnV2Measurement:enrollProspect')
+const invalidateFamily = makeFunctionReference<'mutation', { tokenIdentifier: string, familyId: Id<'learnMeasurementFamilies'>,
+  expectedRecordRevision: number, reasonCode: 'retired' | 'wrong_key' }>('learnV2MeasurementItems:invalidateFamily')
 const NOW = Date.parse('2027-03-07T15:00:00Z')
 
 function setUpPointerTest() {
@@ -2345,17 +2347,20 @@ test.each(SWEEP_TARGETS.flatMap(target => SWEEP_CONDITIONS.map(condition => [tar
     if (reason) expect(cancelled.map(row => row.fact.kind === 'opportunity' ? row.fact.reasonCode : null)).toContain(reason)
   }, 60_000)
 
-async function todayAdmissionFixture(count: number) {
+async function todayAdmissionFixture(count: number, beforeOpen?: (family: Awaited<ReturnType<typeof timingFixture>>,
+  checks: Doc<'learnAssessmentOpportunities'>[]) => Promise<void>) {
   const families: Awaited<ReturnType<typeof timingFixture>>[] = []
   for (let index = 0; index < count; index++) {
     families.push(await timingFixture({ test: families[0]?.t, fixtureKey: `admission-${index}`, teach: false }))
   }
   const f = families[0]!
+  const checks = families.map(family => family.delayed).sort((a, b) =>
+    a.closeAt - b.closeAt || a.delayedCheckId.localeCompare(b.delayedCheckId) || a._id.localeCompare(b._id))
+  await beforeOpen?.(f, checks)
   vi.setSystemTime(f.delayed.openAt)
   await f.t.mutation(due, { userId, through: Date.now() })
   await f.t.finishAllScheduledFunctions(vi.runAllTimers)
-  return { f, families, checks: families.map(family => family.delayed).sort((a, b) =>
-    a.closeAt - b.closeAt || a.delayedCheckId.localeCompare(b.delayedCheckId) || a._id.localeCompare(b._id)) }
+  return { f, families, checks }
 }
 
 test.each(['retired', 'wrong_key', 'source'] as const)('Today admission presents every tied deadline and retries after %s revocation', async revocation => {
@@ -2376,8 +2381,7 @@ test.each(['retired', 'wrong_key', 'source'] as const)('Today admission presents
     await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
       idempotencyKey: 'today_revoke_source_1234567890', reason: 'access_lost' })
   } else {
-    await f.t.mutation(makeFunctionReference<'mutation', { tokenIdentifier: string, familyId: Id<'learnMeasurementFamilies'>, expectedRecordRevision: number,
-      reasonCode: 'retired' | 'wrong_key' }>('learnV2MeasurementItems:invalidateFamily'), {
+    await f.t.mutation(invalidateFamily, {
       tokenIdentifier: userId, familyId: family._id, expectedRecordRevision: family.recordRevision, reasonCode: revocation,
     })
   }
@@ -2400,6 +2404,18 @@ test('Today admission ranks all due contenders across bounded promotion batches'
   const today = await f.owner.query(api.learnV2Today.getToday, {})
   expect('admittedChecks' in today && today.admittedChecks?.map(row => row.reference)).toEqual(checks.slice(0, 8).map(row => row.delayedCheckId))
   for (const check of checks.slice(8)) expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ todayAdmission: 'waiting' })
+}, 30_000)
+
+test('Today admission skips the first deadline contender when its family was already retired', async () => {
+  const { f, checks } = await todayAdmissionFixture(9, async (fixture, [first]) => {
+    if (first?.assessmentPins.kind !== 'measurement') throw new Error('Expected a measurement item')
+    const familyId = first.assessmentPins.itemPins.familyId
+    const family = (await fixture.t.run(ctx => ctx.db.get(familyId)))!
+    await fixture.t.mutation(invalidateFamily, { tokenIdentifier: userId, familyId,
+      expectedRecordRevision: family.recordRevision, reasonCode: 'retired' })
+  })
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  expect('admittedChecks' in today && today.admittedChecks?.map(row => row.reference)).toEqual(checks.slice(1).map(row => row.delayedCheckId))
 }, 30_000)
 
 test('Today admission requires an owner presentation and a full playable interval at scheduling expiry', async () => {

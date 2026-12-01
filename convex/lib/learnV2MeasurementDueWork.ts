@@ -146,19 +146,30 @@ async function readTodayQueueHead(ctx: MutationCtx, userId: string, now: number)
     await wakeTodayAdmission(ctx, userId)
     return { head: null, complete: false }
   }
-  const heads = await Promise.all((['queued', 'waiting'] as const).map(state =>
+  const heads = (await Promise.all((['queued', 'waiting'] as const).map(state =>
     ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
-      q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now)).first()))
-  return { head: heads.filter(row => row !== null).sort(todayAdmissionOrder)[0] ?? null, complete: true }
+      q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now)).first()))).filter(row => row !== null)
+  const closed = heads.filter(row => row.phase !== 'preparing' || row.submissionId !== undefined)
+  if (closed.length) {
+    for (const row of closed) await ctx.db.patch(row._id, { todayAdmission: 'closed' })
+    await wakeTodayAdmission(ctx, userId)
+    return { head: null, complete: false }
+  }
+  return { head: heads.sort(todayAdmissionOrder)[0] ?? null, complete: true }
 }
 
 export async function retryTodayAdmissionForOwner(ctx: MutationCtx, userId: string) {
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!todayAdmissionEnabled() || !protocol || await hasAccountDeletionTombstone(ctx, userId)) return
   const { head } = await readTodayQueueHead(ctx, userId, Date.now())
-  const assignment = head?.assignmentId ? await ctx.db.get(head.assignmentId) : null
-  if (head && assignment?.userId === userId && assignment.status === 'admitted')
-    await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, head, Date.now())
+  if (!head) return
+  const assignment = head.assignmentId ? await ctx.db.get(head.assignmentId) : null
+  if (assignment?.userId !== userId || assignment.status !== 'admitted' || !isTodayDelayedAssignment(assignment, head)) {
+    await ctx.db.patch(head._id, { todayAdmission: 'deferred' })
+    await wakeTodayAdmission(ctx, userId)
+    return
+  }
+  await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, head, Date.now())
 }
 
 export async function reconcileTodayAdmissions(ctx: MutationCtx, userId: string, live?: Awaited<ReturnType<typeof readLiveTodayAdmissions>>) {
@@ -195,6 +206,7 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
     await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode,
       todayAdmission: waiting ? 'waiting' : reasonCode === 'today_admission_pending' ? 'queued' : 'deferred',
       ...(waiting && reasonCode === LEARN_TODAY_SYSTEM_MISSING.capacity ? { todayCapacityWaited: true as const } : {}) })
+    if (!waiting && reasonCode !== 'today_admission_pending') await wakeTodayAdmission(ctx, row.userId)
   }
   if (live.length >= MAX_TODAY_ADMISSIONS || others.kind === 'limit' || live.length + others.open.length >= LEARN_HELP_LIMITS.openOpportunities) {
     await block(LEARN_TODAY_SYSTEM_MISSING.capacity, true)
@@ -218,6 +230,7 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
     && instruction.blueprintRevisionId === row.blueprintRevisionId && Number.isFinite(instruction.serverTime)
     || help && help.serverTime >= row.openAt && help.serverTime <= observedAt) {
     await closeUnplayableLearnCheck(ctx, assignment, row, 'contaminated')
+    await wakeTodayAdmission(ctx, row.userId)
     return
   }
   const dependencies = new Set<string>([assignment._id])
@@ -225,9 +238,8 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
   if (!teachingScope) { await block('disclosure_unknown'); return }
   const binding = await bindLearnDelayedCheck(ctx, assignment, row, undefined, undefined, dependencies)
   if (binding.kind === 'blocked') {
-    if (binding.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) return
-    await block(binding.reasonCode)
-    if (binding.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY && binding.reasonCode !== 'today_preparation_budget') await wakeTodayAdmission(ctx, row.userId)
+    if (binding.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) await wakeTodayAdmission(ctx, row.userId)
+    else await block(binding.reasonCode)
     return
   }
   row = (await ctx.db.get(row._id))!
