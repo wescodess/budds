@@ -226,6 +226,10 @@ export type LearnAssistanceSnapshot = z.infer<typeof learnAssistanceSnapshotSche
 export type LearnValiditySnapshot = z.infer<typeof learnValiditySnapshotSchema>
 export type LearnResponseReceipt = z.infer<typeof learnResponseReceiptSchema>
 
+export function isExpiredLearnRejectionReceipt(receipt: { result: { kind: string }, expiresAt?: number }, now: number) {
+  return receipt.result.kind === 'rejected' && receipt.expiresAt !== undefined && receipt.expiresAt <= now
+}
+
 export function resolveLearnResponseConfidenceRequested(target: {
   confidenceRequested?: boolean, deliveryPins?: z.infer<typeof learnResponseDeliveryPinsSchema>,
 }) {

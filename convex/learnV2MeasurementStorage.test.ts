@@ -37,7 +37,11 @@ async function readAll(t: ReturnType<typeof convexTest>, identity: typeof owner,
   const authorizationId = await authorizeExport(t.withIdentity(identity))
   let cursor: string | null = null
   for (let page = 0; page < 20; page++) {
-    const result: Page = await t.withIdentity(identity).query(api.dataExport.getUserDataPage, { authorizationId, collection, paginationOpts: { cursor, numItems: 1 } })
+    const viewer = t.withIdentity(identity)
+    const args = { authorizationId, paginationOpts: { cursor, numItems: 1 } }
+    const result: Page = collection === 'learnResponseCommandReceipts'
+      ? await viewer.mutation(api.dataExport.getResponseReceiptPage, args)
+      : await viewer.query(api.dataExport.getUserDataPage, { ...args, collection })
     expect(result.page.length).toBeLessThanOrEqual(1)
     rows.push(...result.page)
     if (result.isDone) return rows
@@ -224,7 +228,10 @@ describe('inactive Phase C storage boundaries', () => {
       for (const key of [...Object.values(a.reportKeys), ...Object.values(b.reportKeys)]) expect(JSON.stringify(rows)).not.toContain(key)
       const otherRows = await readAll(t, foreign, entry.table)
       expect(JSON.stringify(otherRows)).not.toContain(a.rows[entry.table])
-      await expect(t.query(api.dataExport.getUserDataPage, { collection: entry.table, paginationOpts: { cursor: null, numItems: 8 } })).rejects.toThrow('Unauthenticated')
+      const paginationOpts = { cursor: null, numItems: 8 }
+      await expect(entry.table === 'learnResponseCommandReceipts'
+        ? t.mutation(api.dataExport.getResponseReceiptPage, { paginationOpts })
+        : t.query(api.dataExport.getUserDataPage, { collection: entry.table, paginationOpts })).rejects.toThrow('Unauthenticated')
     }
     vi.unstubAllEnvs()
   })
@@ -238,7 +245,7 @@ describe('inactive Phase C storage boundaries', () => {
       const { _id: _id, _creationTime: _creationTime, ...fields } = original
       for (let index = 0; index < 9; index++) await ctx.db.insert('learnResponseCommandReceipts', { ...fields, idempotencyKeyHash: `rejection-${index}`, result: { kind: 'rejected', reasonCode: 'oversized' }, expiresAt: fixture.base.createdAt + 90 * 86_400_000 })
     })
-    const result: Page = await t.withIdentity(owner).query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(t.withIdentity(owner)), collection: 'learnResponseCommandReceipts', paginationOpts: { cursor: null, numItems: 10_000 } })
+    const result: Page = await t.withIdentity(owner).mutation(api.dataExport.getResponseReceiptPage, { authorizationId: await authorizeExport(t.withIdentity(owner)), paginationOpts: { cursor: null, numItems: 10_000 } })
     expect(result.page).toHaveLength(8)
     expect(result.isDone).toBe(false)
     expect(await readAll(t, owner, 'learnResponseCommandReceipts')).toHaveLength(10)

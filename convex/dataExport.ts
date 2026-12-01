@@ -1,7 +1,7 @@
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection } from '../shared/learn-v2-measurement-storage-manifest'
-import { exportMeasurementPage } from './lib/learnV2MeasurementExport'
+import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { mutation, query } from './_generated/server'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
@@ -62,6 +62,19 @@ export const authorizePersonalExport = mutation({
   handler: async (ctx, args) => await authorizePersonalExportPage(ctx, await requireAuth(ctx), args),
 })
 
+export const getResponseReceiptPage = mutation({
+  args: {
+    paginationOpts: paginationOptsValidator,
+    authorizationId: v.optional(v.id('learnAssessmentExposures')),
+  },
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx)
+    const readCtx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
+    await requirePersonalExportAuthorization(readCtx, userId, args.authorizationId)
+    return await exportResponseReceiptPage(readCtx, userId, boundedPaginationOpts(args.paginationOpts), Date.now())
+  },
+})
+
 export const getUserDataPage = query({
   args: {
     collection: exportCollectionValidator,
@@ -78,6 +91,8 @@ export const getUserDataPage = query({
     if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row))
     if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
     if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row))
+    // Keep older ZIP handlers working during rollout without caching expiring rejections.
+    if (args.collection === 'learnResponseCommandReceipts') return await exportResponseReceiptPage(ctx, userId, paginationOpts)
     if (isLearnMeasurementCollection(args.collection)) {
       const result = await exportMeasurementPage(ctx, userId, args.collection, paginationOpts)
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')

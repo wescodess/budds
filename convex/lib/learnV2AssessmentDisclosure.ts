@@ -594,7 +594,7 @@ export const ASSESSMENT_DISCLOSURE_OTHER_OWNERS = {
   'C5.3 #434': ['learnV2Mastery.recordAssistanceUse', 'learnV2Mastery.submitMasteryAttempt', 'learnV2Mastery.submitMasteryAttemptForOwner', 'learnV2Mastery.feedback'],
   'C2.1 #424': ['learnV2Responses.getResponseState', 'learnV2MapCalibration.submitCalibrationAttempt', 'learnV2MapCalibration.replaceDraftMap', 'learnV2MapCalibration.acceptBlueprintMap', 'learnV2MapCalibration.completeCalibration'],
   'C5.1 #432 / C5.4 #435': ['learnV2Assessments.getAssessment', 'learnV2Assessments.getAssessmentState', 'learnV2Assessments.grantAssessmentDelivery'],
-  'C2.2 #425': ['dataExport.getUserDataPage', 'dataExport.getExportMetadata', 'dataExport.getAttemptAnswersPage', 'dataExport.getCourseSourceDocsPage', 'dataExport.getDocumentDownloadUrl', 'server/api/export/me.get.ts'],
+  'C2.2 #425': ['dataExport.getUserDataPage', 'dataExport.getResponseReceiptPage', 'dataExport.getExportMetadata', 'dataExport.getAttemptAnswersPage', 'dataExport.getCourseSourceDocsPage', 'dataExport.getDocumentDownloadUrl', 'server/api/export/me.get.ts'],
   'C4.2 #430': ['learnV2SearchActions.searchPublicWeb', 'learnV2SourceActions.fetchSource', 'learnV2SourceActions.fetchAndPrepareSourceForReview',
     'messages.listByConversation', 'conversations.getConversation', 'conversations.listRecentForUser', 'conversations.getMostRecentForFolder',
     'server/api/chat/general.post.ts', 'server/api/rag/chat.post.ts', 'server/api/rag/search.post.ts'],
