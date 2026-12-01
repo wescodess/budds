@@ -1922,6 +1922,7 @@ export default defineSchema({
     .index('by_userId_and_familyId_and_familyRevision_and_formLabel', ['userId', 'familyId', 'familyRevision', 'formLabel'])
     .index('by_userId_and_itemKey_and_revision', ['userId', 'itemKey', 'revision'])
     .index('by_userId_and_caseId', ['userId', 'caseId'])
+    .index('by_userId_and_caseId_and_status', ['userId', 'caseId', 'status'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementFamilies: defineTable(measurementStorage.measurementFamilyValidator)
     .index('by_userId', ['userId'])

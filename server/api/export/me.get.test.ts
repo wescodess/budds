@@ -535,7 +535,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(131)
+    expect(EXPORT_COLLECTIONS).toHaveLength(132)
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
     expect(new Set(PERSONAL_EXPORT_CONTENT_CASES.map(([collection]) => collection))).toEqual(new Set(PERSONAL_EXPORT_CONTENT_COLLECTIONS))
     vi.stubEnv('LEARN_V2_ENABLED', 'false')
@@ -648,6 +648,10 @@ describe('GET /api/export/me', () => {
       const serialized = JSON.stringify(rows)
       for (const key of [...Object.values(f.reportKeys), ...Object.values(other.reportKeys)]) expect(serialized).not.toContain(key)
       expect(serialized).not.toContain(other.rows[entry.table])
+      if (entry.table === 'learnSeparationProofs') {
+        expect(rows).toEqual([{ _id: f.rows.learnSeparationProofs, _creationTime: expect.any(Number),
+          createdAt: f.base.createdAt, decision: 'pass', coverage: 'complete' }])
+      }
       if (entry.table.startsWith('learnArtifact')) {
         const collection = entry.table as keyof typeof LINEAGE_EXPORT_FIELDS
         const allowed = ['_id', '_creationTime', 'createdAt', ...LINEAGE_EXPORT_FIELDS[collection]]

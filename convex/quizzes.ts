@@ -1,7 +1,7 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead, defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, teachingDocuments, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
+import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, teachingDocuments, teachingUnavailable, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { mutation, query, internalMutation } from './_generated/server'
 import { internal } from './_generated/api'
@@ -54,6 +54,20 @@ async function requireQuiz(ctx: QueryCtx | MutationCtx, quizId: Id<'quizzes'>, u
   const quiz = await requireOwnedQuiz(ctx, quizId, userId)
   await assertQuizTeaching(ctx, userId, quizId)
   return quiz
+}
+
+async function publishQuizQuestions(ctx: MutationCtx, userId: string, quizId: Id<'quizzes'>, sources: Awaited<ReturnType<typeof admitTeachingSourcePins>> = []) {
+  const questions = await ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).take(MAX_QUIZ_QUESTIONS + 1)
+  if (questions.length > MAX_QUIZ_QUESTIONS || questions.some(question => question.userId !== userId)) teachingUnavailable()
+  if (!questions.length) {
+    const reservation = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_usageClass', q =>
+      q.eq('userId', userId).eq('usageClass', 'measurement_reserved')).first()
+      ?? await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_reservedAt', q =>
+        q.eq('userId', userId).gt('reservedAt', undefined)).first()
+    if (reservation) throw new Error('Instructional reservation check unknown')
+    return
+  }
+  await publishTeaching(ctx, userId, questions.map(question => ({ artifact: { kind: 'quiz_question', id: question._id }, key: 'whole', sources })))
 }
 
 async function requireQuizForSubmission(ctx: MutationCtx, quizId: Id<'quizzes'>, userId: string, attemptId?: Id<'quizAttempts'>, questionId?: Id<'quizQuestions'>) {
@@ -253,10 +267,7 @@ export const createWithQuestions = mutation({
       })
     }
 
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
-      const published = await ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).take(201)
-      await publishTeaching(ctx, userId, published.map(question => ({ artifact: { kind: 'quiz_question' as const, id: question._id }, key: 'whole', sources })))
-    }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) await publishQuizQuestions(ctx, userId, quizId, sources)
     return { quizId }
   },
 })
@@ -395,7 +406,7 @@ const updateQuizTeaching = defineTeachingMutation({name:'quizzes.updateQuiz',sco
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    await requireOwnedQuiz(ctx, args.quizId, userId)
+    const quiz = await requireOwnedQuiz(ctx, args.quizId, userId)
 
     const patch: Record<string, unknown> = {}
     if (args.title !== undefined) {
@@ -408,11 +419,15 @@ const updateQuizTeaching = defineTeachingMutation({name:'quizzes.updateQuiz',sco
 
     if (Object.keys(patch).length > 0) {
       await ctx.db.patch(args.quizId, patch)
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && (['title', 'description', 'difficulty', 'language'] as const)
+        .some(field => patch[field] !== undefined && patch[field] !== quiz[field])) {
+        await publishQuizQuestions(ctx, userId, args.quizId)
+      }
     }
 
     return await ctx.db.get(args.quizId)
   },
-}, {hasContent:value=>Boolean(value?.description)})
+})
 export const updateQuiz = mutation(updateQuizTeaching)
 
 export const addQuestion = mutation({

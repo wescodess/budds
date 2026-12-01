@@ -97,25 +97,25 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false) {
     itemDigest: pins.itemDigest, scoringDigest: pins.scoringDigest, sourceKeyDigest: pins.sourceKeyDigest,
     checks: { sourceKeyProof: true, wrong: true, partial: true, injection: true, scorer: true },
   }))
-  const stage = async () => {
-    const staged = await t.mutation(commands.generateFamilyCandidates, args)
+  const stage = async (lease = args) => {
+    const staged = await t.mutation(commands.generateFamilyCandidates, lease)
     if (!('revision' in staged)) throw new Error(JSON.stringify(staged))
-    return { ...args, expectedRevision: staged.revision }
+    return { ...lease, expectedRevision: staged.revision }
   }
-  const validate = async () => t.mutation(commands.validateFamily, await stage())
-  const reserve = async () => {
-    const validated = await validate()
+  const validate = async (lease = args) => t.mutation(commands.validateFamily, await stage(lease))
+  const reserve = async (lease = args) => {
+    const validated = await validate(lease)
     if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
-    expect(await t.mutation(commands.publishFamily, { ...args, expectedRevision: validated.revision })).toMatchObject({ status: 'published' })
+    expect(await t.mutation(commands.publishFamily, { ...lease, expectedRevision: validated.revision })).toMatchObject({ status: 'published' })
   }
   const proofs = () => t.run(ctx => ctx.db.query('learnSeparationProofs').withIndex('by_userId', q => q.eq('userId', userId)).take(129))
   const practiceBindings = () => t.run(ctx => ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', userId)).take(3))
   const quiz = async () => {
     const folderId = (await t.run(ctx => ctx.db.get(graph.learningVoidId)))!.folderId
     const { title, ...question } = renderEqualGroupsQuiz()
-    await owner.mutation(api.quizzes.createWithQuestions, { folderId, title, creationMethod: 'manual', questions: [question] })
+    return owner.mutation(api.quizzes.createWithQuestions, { folderId, title, creationMethod: 'manual', questions: [question] })
   }
-  return { ...f, begun, args, candidate, members, validate, reserve, publish, proofs, practiceBindings, quiz }
+  return { ...f, begun, args, candidate, members, stage, validate, reserve, publish, proofs, practiceBindings, quiz }
 }
 
 type Pilot = Awaited<ReturnType<typeof pilot>>
@@ -268,17 +268,67 @@ test('a rendered sample with fixture source acceptance cannot reserve outside th
   expect(await f.proofs()).toEqual([])
 })
 
-test('a teaching commit between family validation and reservation makes the captured comparison stale', async () => {
+test.each(['Quiz', 'lesson'] as const)('a fresh family revision reserves the same cases after a %s publication race', async side => {
   const f = await pilot()
-  const validated = await f.validate()
-  if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
-  await f.quiz()
-  expect(await f.t.mutation(commands.publishFamily, { ...f.args, expectedRevision: validated.revision })).toMatchObject({
-    status: 'quarantined', reasonCode: 'catalog_revision_conflict',
-  })
+  const staged = await f.stage()
+  if (side === 'Quiz') {
+    const validated = await f.t.mutation(commands.validateFamily, staged)
+    if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
+    await f.quiz()
+    expect(await f.t.mutation(commands.publishFamily, { ...staged, expectedRevision: validated.revision })).toMatchObject({
+      status: 'quarantined', reasonCode: 'catalog_revision_conflict',
+    })
+  } else {
+    await f.publish()
+    await expect(f.t.mutation(commands.validateFamily, staged)).rejects.toThrow('pins_mismatch')
+  }
   expect(await f.proofs()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_usageClass', q =>
     q.eq('userId', userId).eq('usageClass', 'measurement_reserved')).take(1))).toEqual([])
+
+  const retry = await f.begin(side === 'lesson' ? 2 : 1, 2)
+  await f.reserve(retry.args)
+  const manifest = await f.t.query(commands.getValidatedFamily, { tokenIdentifier: userId, familyId: retry.begun.familyId })
+  const previousItems = await f.t.run(ctx => ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+    q.eq('userId', userId).eq('familyId', f.begun.familyId).eq('familyRevision', 1)).take(4))
+  expect(manifest.members.map(member => member.pins.caseId)).toEqual(previousItems.map(item => item.caseId))
+  expect(previousItems.every(item => item.status !== 'published')).toBe(true)
+  expect(await f.proofs()).toHaveLength(side === 'Quiz' ? 3 : 30)
+
+  if (side === 'Quiz') await f.publish()
+  else await f.quiz()
+  const proofs = await f.proofs()
+  expect(proofs).toHaveLength(33)
+  expect(proofs.every(proof => proof.check.familyId === retry.begun.familyId && proof.check.familyRevision === 2)).toBe(true)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('oversized stored items quarantine the family when the typed comparison exhausts its read budget', async () => {
+  const f = await pilot(false, 'ABCD')
+  const staged = await f.stage()
+  await f.t.run(async ctx => {
+    const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId', q => q.eq('userId', userId)).take(4)
+    expect(items).toHaveLength(4)
+    for (const item of items) await ctx.db.patch(item._id, { inputDigest: 'x'.repeat(800 * 1024) })
+  })
+  expect(await f.t.mutation(commands.validateFamily, staged)).toEqual({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
+  const job = await f.t.run(ctx => ctx.db.get(f.begun.jobId))
+  expect(job).toMatchObject({ status: 'blocked', terminalReason: 'comparison_coverage_unknown' })
+  expect(job).not.toHaveProperty('checkpoint')
+  expect(job).not.toHaveProperty('leaseToken')
+  expect(await f.proofs()).toEqual([])
+  expect(await f.t.run(ctx => ctx.db.query('learnMeasurementValidations').take(1))).toEqual([])
+})
+
+test('a staged row exceeding the write cap blocks generation before it writes any cases or items', async () => {
+  const f = await pilot(false, 'ABCD')
+  await f.t.run(ctx => ctx.db.patch(f.begun.jobId, { inputDigest: 'x'.repeat(800 * 1024) }))
+  expect(await f.t.mutation(commands.generateFamilyCandidates, f.args)).toEqual({ status: 'quarantined', reasonCode: 'item_payload_limit' })
+  await f.t.run(async ctx => {
+    expect(await ctx.db.query('learnAssessmentCases').take(1)).toEqual([])
+    expect(await ctx.db.query('learnMeasurementItems').take(1)).toEqual([])
+    expect(await ctx.db.query('learnMeasurementScoringSpecs').take(1)).toEqual([])
+  })
 })
 
 test('the artifact adapter covers Quiz headings and learner-visible citation labels', async () => {
@@ -293,6 +343,53 @@ test('the artifact adapter covers Quiz headings and learner-visible citation lab
   }
   expect(await f.t.run(ctx => ctx.db.query('quizzes').take(1))).toEqual([])
   expect(await f.proofs()).toEqual([])
+})
+
+test('Quiz metadata edits require a fresh passing comparison and roll back on rejection or abstention', async () => {
+  const f = await pilot()
+  await f.reserve()
+  const { quizId } = await f.quiz()
+  const original = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
+  expect(original?.quiz.title).toBe(renderEqualGroupsQuiz().title)
+  const proofs = await f.proofs()
+  expect(proofs).toHaveLength(3)
+  for (const field of ['title', 'description', 'language', 'difficulty'] as const) {
+    await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId, [field]: 'The answer is twenty-seven items.' }))
+      .rejects.toThrow('Instructional reservation check rejected')
+  }
+  await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId, title: 'An unreviewed heading' }))
+    .rejects.toThrow('Instructional reservation check unknown')
+  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toEqual(original)
+  expect(await f.proofs()).toEqual(proofs)
+
+  const questionId = original!.questions[0]!._id
+  await expect(f.owner.mutation(api.quizzes.updateQuestion, { questionId, explanation: 'The answer is 27 items.' }))
+    .rejects.toThrow('Instructional reservation check rejected')
+  await expect(f.owner.mutation(api.contentFlags.flagQuizQuestion, { questionId, correctedAnswer: '27 items' }))
+    .rejects.toThrow('Instructional reservation check rejected')
+  await f.owner.mutation(api.quizzes.deleteQuestion, { questionId })
+  await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId, title: 'The answer is 27 items.' }))
+    .rejects.toThrow('Instructional reservation check unknown')
+  expect(await f.t.run(ctx => ctx.db.get(quizId))).toEqual({ ...original!.quiz, questionCount: 0 })
+  expect(await f.proofs()).toEqual(proofs)
+})
+
+test('a Quiz with drifted metadata or citation text cannot use the old publication on read', async () => {
+  const f = await pilot()
+  await f.reserve()
+  const { quizId } = await f.quiz()
+  const quiz = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
+  const questionId = quiz!.questions[0]!._id
+
+  await f.t.run(ctx => ctx.db.patch(quizId, { title: 'The answer is 27 items.' }))
+  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).rejects.toThrow(/unavailable/i)
+  await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId })).rejects.toThrow(/unavailable/i)
+  await f.owner.mutation(api.quizzes.updateQuiz, { quizId, title: quiz!.quiz.title })
+  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toEqual(quiz)
+
+  await f.t.run(ctx => ctx.db.patch(questionId, { sourceFilename: 'The answer is 27 items.' }))
+  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).rejects.toThrow(/unavailable/i)
+  expect(await f.proofs()).toHaveLength(3)
 })
 
 test.each(['missing', 'superseded', 'purged', 'disabled'] as const)('first practice fails closed when its proof is %s', async failure => {

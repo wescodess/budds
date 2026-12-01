@@ -40,6 +40,9 @@ class ArtifactContentChanged extends Unavailable {}
 class RegistrationRequired extends Unavailable {}
 class ReadBudgetExceeded extends Unavailable {}
 class MeasurementReadBudgetExceeded extends Error {}
+export function isArtifactLineageReadBudgetExceeded(error: unknown): boolean {
+  return error instanceof ReadBudgetExceeded || error instanceof MeasurementReadBudgetExceeded
+}
 export class ArtifactProjectionBudgetError extends ConvexError<Extract<LearnArtifactInputAdmissionResult, { status: 'rejected' }>> {
   constructor() { super({ version: LEARN_ARTIFACT_INPUT_ADMISSION_VERSION, status: 'rejected', reasonCode: 'projection_exceeds_budget' }) }
 }
@@ -189,7 +192,7 @@ type SectionLinks = Array<
 type ArtifactContent =
   | { kind: 'session_block', block: Doc<'sessionContentBlocks'>, content: Doc<'sessionContent'>, evidence: SessionEvidence }
   | { kind: 'document' | 'document_chunk', document: Doc<'documents'> }
-  | { kind: 'quiz_question', question: Doc<'quizQuestions'> }
+  | { kind: 'quiz_question', question: Doc<'quizQuestions'>, quiz?: Doc<'quizzes'> }
   | { kind: 'section_block', section: Doc<'courseSections'>, linked: SectionLinks }
   | { kind: 'flashcard_version', version: Doc<'flashcardRoomVersions'>, cards: Doc<'flashcardVersionCards'>[] }
   | { kind: 'audio_overview', overview: Doc<'audioOverviews'>, playback: AudioPlayback | null }
@@ -207,6 +210,10 @@ function questionContent(q: Doc<'quizQuestions'>) {
   return { ...objectIdentity(q), quizId: q.quizId, order: q.order, question: q.question, type: q.type, options: q.options, correctAnswer: q.correctAnswer,
     gradingCriteria: q.gradingCriteria, explanation: q.explanation, correctedAnswer: q.correctedAnswer, correctedExplanation: q.correctedExplanation,
     sourceDocumentId: q.sourceDocumentId, sourceChunkContent: q.sourceChunkContent }
+}
+
+function quizTeachingMetadata({ title, description, language, difficulty }: Doc<'quizzes'>) {
+  return { title, description, language, difficulty }
 }
 
 function cardContent(c: Doc<'flashcardVersionCards'> | Doc<'flashcardRoomCards'>) {
@@ -283,7 +290,11 @@ export function artifactContentProjection(input: ArtifactContent) {
           fileSize: d.fileSize, sourceType: d.sourceType, sourceUrl: d.sourceUrl, mimeType: d.mimeType }
       }
       case 'quiz_question': {
-        return questionContent(input.question)
+        const { question, quiz } = input
+        const payload = questionContent(question)
+        return LEARN_MEASUREMENT_CAPABILITIES.responses && quiz && !quiz.courseScoped && !quiz.courseId
+          ? { ...payload, quiz: quizTeachingMetadata(quiz), sourceFilename: question.sourceFilename, flagged: question.flagged }
+          : payload
       }
       case 'section_block': {
         const s = input.section
@@ -620,14 +631,15 @@ async function liveDocumentChunk(scope: Invocation, userId: string, row: Artifac
 async function liveQuizQuestion(scope: Invocation, userId: string, row: ArtifactPin, id: Id<'quizQuestions'>) {
   const question = await scope.get(id)
   if (!question || question.userId !== userId) unavailable()
-  await validated(scope, ['quiz', userId, question.quizId], async () => {
+  const quiz = await validated(scope, ['quiz', userId, question.quizId], async () => {
     const quiz = await scope.get(question.quizId)
     // Mirrors learnAdaptive.loadContributionSource, including course deletion.
     if (!quiz || quiz.userId !== userId || quiz.status !== 'ready' || quiz.deletedAt !== undefined) unavailable()
     await liveFolder(scope, userId, quiz.folderId)
     if (quiz.courseId) await liveCourse(scope, userId, quiz.courseId)
+    return quiz
   })
-  await pinned(row, artifactContentProjection({ kind: 'quiz_question', question }))
+  await pinned(row, artifactContentProjection({ kind: 'quiz_question', question, quiz }))
 }
 
 async function liveSectionBlock(scope: Invocation, userId: string, row: ArtifactPin, id: Id<'courseSections'>) {
@@ -1650,7 +1662,11 @@ async function preparationContent(scope: Invocation, userId: string, artifact: P
         if (!document.sourceRevision?.trim() || !document.contentHash?.trim()) unavailable()
         return { projection: artifactContentProjection({ kind: artifact.kind, document }), revision: document.sourceRevision }
       }
-      case 'quiz_question': return { projection: artifactContentProjection({ kind: artifact.kind, question: owned(await scope.get(artifact.id)) }) }
+      case 'quiz_question': {
+        const question = owned(await scope.get(artifact.id))
+        const quiz = LEARN_MEASUREMENT_CAPABILITIES.responses ? owned(await scope.get(question.quizId)) : undefined
+        return { projection: artifactContentProjection({ kind: artifact.kind, question, quiz }) }
+      }
       case 'section_block': return { projection: await readSectionContentProjection(scope, owned(await scope.get(artifact.id))) }
       case 'flashcard_version': {
         const version = owned(await scope.get(artifact.id))
@@ -1770,15 +1786,14 @@ async function separationTeaching(scope: Invocation, userId: string, artifact: P
   if (artifact.kind !== 'quiz_question' || sources.length) return null
   const question = await scope.get(artifact.id)
   const quiz = question?.userId === userId ? await scope.get(question.quizId) : null
-  if (!question || !quiz || quiz.userId !== userId || quiz.questionCount !== 1 || quiz.status !== 'ready' || quiz.courseScoped) return null
+  if (!question || !quiz || quiz.userId !== userId || quiz.questionCount !== 1 || quiz.status !== 'ready' || quiz.courseScoped || quiz.courseId) return null
   const questions = await scope.read(() => scope.ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quiz._id)).take(2))
   if (questions.length !== 1 || questions[0]!._id !== question._id) return null
   const { order, type, question: prompt, correctAnswer, options, explanation, correctedAnswer, correctedExplanation,
     gradingCriteria, sourceDocumentId, sourceChunkContent, sourceFilename } = question
-  const { title, description, language, difficulty } = quiz
   return { kind: 'quiz', origin: 'original', sources: [], payload: Object.fromEntries(Object.entries({
     order, type, question: prompt, correctAnswer, options, explanation, correctedAnswer, correctedExplanation,
-    gradingCriteria, sourceDocumentId, sourceChunkContent, sourceFilename, title, description, language, difficulty,
+    gradingCriteria, sourceDocumentId, sourceChunkContent, sourceFilename, ...quizTeachingMetadata(quiz),
   }).filter(([, value]) => value !== undefined)) as Extract<SeparationTeaching, { kind: 'quiz' }>['payload'] }
 }
 
@@ -1925,7 +1940,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   if (reservations.some(row => row.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION)) throw new Error('Instructional reservation check unknown')
   const reservedFingerprints = new Set(reservations.flatMap(row => [row.scenarioFingerprint, row.solutionFingerprint]))
   const collides = (fingerprints: CaseFingerprints[]) => fingerprints.some(pin => reservedFingerprints.has(pin.scenarioFingerprint) || reservedFingerprints.has(pin.solutionFingerprint))
-  const separationChecks = () => validated(scope, ['separation-checks', userId], () => readSeparationChecks(ctx, userId, reservations, 'published'))
+  const separationChecks = () => validated(scope, ['separation-checks', userId], () => readSeparationChecks(ctx, userId, reservations))
   const corpusDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_RESERVATION_VERSION, catalogRevision: catalog.catalogRevision,
     instrumentationEpoch: catalog.instrumentationEpoch, historyCompleteness: catalog.historyCompleteness, historyBasisVersion: catalog.historyBasisVersion,
     coverageWatermark: catalog.historyCoverageWatermark, reservations: reservations.map(row => ({ id: row._id, scenarioFingerprint: row.scenarioFingerprint,

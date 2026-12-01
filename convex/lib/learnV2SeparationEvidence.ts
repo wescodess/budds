@@ -18,6 +18,7 @@ type Catalogue = Doc<'learnAssessmentCatalogs'>
 type Proof = Doc<'learnSeparationProofs'>
 type TeachingPins = Proof['teaching']
 type CheckPins = Proof['check']
+type StagedCheckPins = Pick<CheckPins, 'itemId' | 'itemRevision' | 'familyId' | 'familyRevision'> & { generationJobId: Id<'learnJobs'> }
 export type SeparationCheckEvidence = { caseRow: Case, pins: CheckPins, projection: SeparationCheck, familyMemberCount: number }
 export type SeparationTeachingEvidence = { pins: TeachingPins, projection: SeparationTeaching }
 export class SeparationUnavailable extends Error {
@@ -95,14 +96,20 @@ function available(row: { userId: string, evidenceStatus: string, invalidatedAt?
   return row.userId === userId && row.evidenceStatus === 'available' && row.invalidatedAt === undefined
 }
 
-export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow: Case, status: 'published' | 'staged') {
+async function publishedSeparationItem(ctx: ReadCtx, userId: string, caseId: Id<'learnAssessmentCases'>) {
+  const rows = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_caseId_and_status', q =>
+    q.eq('userId', userId).eq('caseId', caseId).eq('status', 'published')).take(2)
+  return rows.length === 1 ? rows[0]! : null
+}
+
+export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow: Case, staged?: StagedCheckPins) {
   if (caseRow.userId !== userId || caseRow.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION
-    || (status === 'published' ? caseRow.usageClass !== 'measurement_reserved' || caseRow.reservedAt === undefined
-      : caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined)) return null
-  const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_caseId', q => q.eq('userId', userId).eq('caseId', caseRow._id)).take(2)
-  const item = items[0]
-  if (items.length !== 1 || !item?.prompt || !item.scoringSpecId || !isEqualGroupsRenderer(item.generatorVersion)
-    || !available(item, userId) || (status === 'published' ? item.status !== 'published' : !['candidate', 'quarantined'].includes(item.status))) return null
+    || (staged ? caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined
+      : caseRow.usageClass !== 'measurement_reserved' || caseRow.reservedAt === undefined)) return null
+  const item = staged ? await ctx.db.get(staged.itemId) : await publishedSeparationItem(ctx, userId, caseRow._id)
+  if (!item?.prompt || !item.scoringSpecId || !isEqualGroupsRenderer(item.generatorVersion) || !available(item, userId) || item.caseId !== caseRow._id) return null
+  if (staged && (!['candidate', 'quarantined'].includes(item.status) || item.familyId !== staged.familyId
+    || item.familyRevision !== staged.familyRevision || item.revision !== staged.itemRevision || item.generationJobId !== staged.generationJobId)) return null
   const family = await ctx.db.get(item.familyId)
   const spec = await ctx.db.get(item.scoringSpecId)
   if (!family || !spec?.payload || !spec.referenceSolution || !spec.derivation || !available(family, userId) || !available(spec, userId)
@@ -111,8 +118,8 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
     || [family, spec].some(row => row.learningVoidId !== item.learningVoidId || row.blueprintRevisionId !== item.blueprintRevisionId
       || row.blueprintRecordRevision !== item.blueprintRecordRevision || row.objectiveId !== item.objectiveId
       || row.assessmentContractVersion !== item.assessmentContractVersion || row.assessmentContractDigest !== item.assessmentContractDigest)
-    || (status === 'published' ? !['provisional_equivalent', 'empirically_supported'].includes(family.status) : family.status !== 'quarantined')) return null
-  if (status === 'published') {
+    || (staged ? family.status !== 'quarantined' : !['provisional_equivalent', 'empirically_supported'].includes(family.status))) return null
+  if (!staged) {
     const familyValidation = family.validationId && await ctx.db.get(family.validationId)
     const itemValidation = item.publicationValidationId && await ctx.db.get(item.publicationValidationId)
     const caseValidation = caseRow.identityValidationId && await ctx.db.get(caseRow.identityValidationId)
@@ -176,17 +183,28 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
   return { caseRow, pins, projection, familyMemberCount: family.totalFormCount } satisfies SeparationCheckEvidence
 }
 
-export async function readSeparationChecks(ctx: ReadCtx, userId: string, rows: readonly Case[], status: 'published' | 'staged') {
+async function readSeparationInventory(ctx: ReadCtx, userId: string, rows: readonly { caseRow: Case, staged?: StagedCheckPins }[]) {
   if (rows.length > SEPARATION_LIMITS.checks) return null
   const checks: SeparationCheckEvidence[] = []
-  for (const row of rows) {
-    const check = await readSeparationCheck(ctx, userId, row, status)
+  for (const { caseRow, staged } of rows) {
+    const check = await readSeparationCheck(ctx, userId, caseRow, staged)
     if (!check) return null
     checks.push(check)
   }
   if (checks.length && (checks.some(check => check.pins.familyId !== checks[0]!.pins.familyId || check.familyMemberCount !== checks.length)
     || checks.map(check => check.projection.formLabel).sort().join('') !== 'ABCD'.slice(0, checks.length))) return null
   return checks
+}
+
+export async function readSeparationChecks(ctx: ReadCtx, userId: string, cases: readonly Case[]) {
+  return readSeparationInventory(ctx, userId, cases.map(caseRow => ({ caseRow })))
+}
+
+export async function readStagedSeparationChecks(ctx: ReadCtx, family: Doc<'learnMeasurementFamilies'>, generationJobId: Id<'learnJobs'>,
+  members: readonly { item: Doc<'learnMeasurementItems'>, caseRow: Case }[]) {
+  return readSeparationInventory(ctx, family.userId, members.map(({ item, caseRow }) => ({ caseRow, staged: {
+    familyId: family._id, familyRevision: family.revision, itemId: item._id, itemRevision: item.revision, generationJobId,
+  } })))
 }
 
 export async function separationTeachingPins(lineage: Doc<'learnArtifactLineages'>, projection: SeparationTeaching): Promise<TeachingPins> {

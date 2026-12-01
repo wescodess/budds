@@ -250,7 +250,7 @@ async function equalGroupsCaseProof(ctx: ReadCtx, userId: string, authority: Aut
   if (pins.kind !== 'measurement' || teaching.bound.originLineageIds.length) deny()
   const bounded = createArtifactLineageReadContext(ctx).ctx
   const caseRow = await bounded.db.get(teaching.checkCaseId)
-  const check = caseRow && await readSeparationCheck(bounded, userId, caseRow, 'published')
+  const check = caseRow && await readSeparationCheck(bounded, userId, caseRow)
   const session = await readSeparationSession(bounded, userId, teaching.content)
   if (!check || !session || !session.blocks.some(block => block._id === teaching.block._id)
     || check.pins.itemId !== pins.itemPins.itemId || check.pins.itemRevision !== pins.itemPins.itemRevision

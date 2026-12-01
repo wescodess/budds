@@ -135,9 +135,10 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
       : options.rubric ? privateRubric.criteria : { kind: options.keyed ? 'keyed' : options.ordered ? 'ordered' : 'numeric' }),
     thresholdVersion: options.rubric ? modelBinding.thresholdVersion : options.equalGroups ? 'equal-groups.threshold.v1' : binding.thresholdVersion,
     rationale: 'Synthetic comparability fixture only.', difficultyPrior: 'Unverified outside this fixture.' }
-  const begin = async (expectedSessionRevision = 1) => {
+  const begin = async (expectedSessionRevision = 1, revision = 1) => {
+    const idempotencyKey = `fixture-generation${options.fixtureKey ?? ''}${revision === 1 ? '' : `-r${revision}`}`
     const begun = await t.mutation(commands.beginFamilyGeneration, { tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision,
-      familyKey: `synthetic.family.v1${options.fixtureKey ?? ''}`, revision: 1, coreFormCount: core, equivalenceVersion: 'equivalence.v1', equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey: `fixture-generation${options.fixtureKey ?? ''}` })
+      familyKey: `synthetic.family.v1${options.fixtureKey ?? ''}`, revision, coreFormCount: core, equivalenceVersion: 'equivalence.v1', equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey })
     if (!begun.leaseToken) throw new Error('Expected an active lease')
     const args = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken, expectedRevision: begun.revision }
     return { begun, args }

@@ -1868,6 +1868,7 @@ async function prepareQuizBatch(t: TestStore, count: number, generated = false) 
 async function seedQuizBatch(ctx: MutationCtx, count: number, generated = false) {
   const folderId = await ctx.db.insert('folders', { userId: owner.tokenIdentifier, name: 'Quiz batch', documentCount: 0 })
   const quizId = await ctx.db.insert('quizzes', { userId: owner.tokenIdentifier, folderId, title: 'Ten questions', status: 'ready' })
+  const quiz = (await ctx.db.get(quizId))!
   const fixtures: Fixture[] = []
   for (let i = 0; i < count; i++) {
     const f = await prepare(ctx, { fingerprint: (i % 16).toString(16) })
@@ -1880,7 +1881,7 @@ async function seedQuizBatch(ctx: MutationCtx, count: number, generated = false)
     expect(candidate.usageClass).toBe('unknown')
     const questionId = await ctx.db.insert('quizQuestions', generated ? { userId: owner.tokenIdentifier, quizId, order: i, ...generatedQuestion(i), sourceDocumentId: f.documentId }
       : { userId: owner.tokenIdentifier, quizId, order: i, question: `Question ${i}?`, type: 'free-response', correctAnswer: `Answer ${i}` })
-    const payloadDigest = await artifactPayloadDigest(artifactContentProjection({ kind: 'quiz_question', question: (await ctx.db.get(questionId))! }))
+    const payloadDigest = await artifactPayloadDigest(artifactContentProjection({ kind: 'quiz_question', question: (await ctx.db.get(questionId))!, quiz }))
     const reference: LearnArtifactReference = { artifact: { kind: 'quiz_question', id: questionId }, key: 'whole', revision: `sha256:${payloadDigest}`, payloadDigest }
     await ctx.db.patch(f.lineageId, reference)
     const manifestDigest = await sealManifest(ctx, f.lineageId)

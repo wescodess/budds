@@ -2,6 +2,8 @@ import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { ZodError } from 'zod'
 import { LearnInputValidationError, LearnBlueprintAuthorityError, LearnAccessError } from '../shared/learn-v2-errors'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
+import { isArtifactLineageReadBudgetExceeded } from './lib/learnV2ArtifactLineage'
+import { SeparationUnavailable } from './lib/learnV2SeparationEvidence'
 import { MeasurementValidationError,
   beginMeasurementFamily, getValidatedMeasurementFamily, publishMeasurementFamily, quarantineMeasurementFamily,
   requireFamilyJob, selectUnusedMeasurementReserve, stageMeasurementFamily, validateMeasurementFamily } from './lib/learnV2MeasurementItems'
@@ -15,8 +17,10 @@ const reasons = new Set(['measurement_disabled', 'unknown_history', 'access_revo
   'comparison_coverage_unknown', 'form_comparability_unknown', 'source_key_coverage_unknown', 'harness_artifact_unavailable',
   'validation_pins_mismatch', 'catalog_revision_conflict', 'family_members_invalid'])
 async function rejectFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>, error: unknown) {
-  if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof LearnInputValidationError) && !(error instanceof ZodError) && !(error instanceof LearnBlueprintAuthorityError) && !(error instanceof LearnAccessError)) throw error
-  const reasonCode = error instanceof MeasurementItemBoundsError ? error.code : error instanceof Error && reasons.has(error.message) ? error.message : 'validation_unavailable'
+  const comparisonUnavailable: boolean = error instanceof SeparationUnavailable || isArtifactLineageReadBudgetExceeded(error)
+  if (!comparisonUnavailable && !(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof LearnInputValidationError) && !(error instanceof ZodError) && !(error instanceof LearnBlueprintAuthorityError) && !(error instanceof LearnAccessError)) throw error
+  const reasonCode = comparisonUnavailable ? 'comparison_coverage_unknown' : error instanceof MeasurementItemBoundsError ? error.code
+    : error instanceof Error && reasons.has(error.message) ? error.message : 'validation_unavailable'
   await quarantineMeasurementFamily(ctx, family, reasonCode)
   await ctx.db.patch(job._id, { status: 'blocked', terminalReason: reasonCode, checkpoint: undefined,
     leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: Date.now() })
