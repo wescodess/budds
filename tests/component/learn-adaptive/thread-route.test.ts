@@ -896,33 +896,37 @@ describe('adaptive thread route isolation', () => {
       wrapper.unmount()
     })
 
-    it('stays Void while the question cannot be answered or the check is not on screen', async () => {
+    it('stays Void while the question cannot be answered', async () => {
       const Page = await import(path)
       projection.value = missionThread()
       canvas.value = liveCheck('test_open', null, { prompt: null })
       const unanswerable = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(unanswerable.get('[data-testid="learn-adaptive-thread-shell"] header p').text()).toBe('Void · understand')
       unanswerable.unmount()
-
-      canvas.value = liveCheck('test_open')
-      projection.value = { ...missionThread(), thread: { ...missionThread().thread, evidenceState: 'stale' } }
-      const recovering = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
-      expect(recovering.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(true)
-      expect(recovering.get('[data-testid="learn-adaptive-thread-shell"] header p').text()).toBe('Void · understand')
-      recovering.unmount()
     })
 
-    it('keeps the activity surface when a recovery state replaces the check', async () => {
+    it.each(['stale', 'unavailable', 'invalidated'])('keeps a bound check on screen when the thread reports %s source evidence', async (evidenceState) => {
       const Page = await import(path)
-      projection.value = { ...missionThread(), thread: { ...missionThread().thread, evidenceState: 'stale' } }
-      canvas.value = liveCheck('scoring_pending', 'submission_1')
+      projection.value = { ...missionThread(), thread: { ...missionThread().thread, evidenceState } }
+      for (const value of [liveCheck('test_open'), liveCheck('scoring_pending', 'submission_1'), liveCheck('scored_pass', 'submission_1', { result: ['pass'] })]) {
+        canvas.value = value
+        const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
+        expect(wrapper.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(false)
+        expect(hiddenByShow(wrapper.get('[data-testid="learn-canvas-check"]').element)).toBe(false)
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['stale', 'unavailable'])('still replaces an ordinary activity with source recovery when its evidence is %s', async (evidenceState) => {
+      const Page = await import(path)
+      projection.value = { ...missionThread(), thread: { ...missionThread().thread, evidenceState } }
+      canvas.value = checkCanvas(null)
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(wrapper.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="learn-canvas-check"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="learn-adaptive-canvas-frame"]').classes()).toEqual(expect.arrayContaining(['mt-6', 'rounded-xl', 'p-4', 'bg-[var(--learn-activity-surface)]']))
       const shell = wrapper.get('[data-testid="learn-adaptive-thread-shell"]')
-      expect(shell.findAll('a')).toHaveLength(1)
       expect(shell.get('[data-testid="learn-current-source-recovery"] a').attributes('href')).toBe('/app/learn/void_1')
-      expect(shell.find('[data-testid="learn-thread-resume-context"]').exists()).toBe(false)
       wrapper.unmount()
     })
 

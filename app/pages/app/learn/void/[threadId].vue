@@ -437,7 +437,7 @@ const toolsHiddenForCheck = computed(() => checkBound.value || (LEARN_MEASUREMEN
 const selectedActivityId = computed(() => typeof route.query.activity === 'string' ? route.query.activity : null)
 const selectedHistory = computed(() => checkBound.value ? null : thread.value?.history.find((item: { id: string }) => item.id === selectedActivityId.value) ?? null)
 const showCurrent = computed(() => toolsHiddenForCheck.value || !selectedActivityId.value || selectedActivityId.value === thread.value?.currentActivity?.id)
-const canvasUnsafe = computed(() => Boolean(canvas.value && canvas.value.status !== 'blocked' && thread.value?.thread.evidenceState !== 'ready'))
+const canvasUnsafe = computed(() => Boolean(canvas.value && !checkBound.value && canvas.value.status !== 'blocked' && thread.value?.thread.evidenceState !== 'ready'))
 const savedReceiptBound = computed(() => Boolean(checkBinding.value?.receipt))
 const lifecycleHidesCanvas = computed(() => (rollback.value || endedReadOnly.value) && !savedReceiptBound.value)
 const currentCanvasVisible = computed(() => showCurrent.value && !canvasUnsafe.value && !lifecycleHidesCanvas.value)
