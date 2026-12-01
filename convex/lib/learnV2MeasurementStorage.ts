@@ -238,6 +238,8 @@ export const assessmentOpportunityFields = {
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),
   revision: v.number(), eligibilityPolicyVersion: v.string(), operationalEligibility: v.union(v.literal('pending'), v.literal('eligible'), v.literal('blocked')),
   dueAt: v.optional(v.number()), openAt: v.number(), closeAt: v.number(), eligibleAt: v.optional(v.number()), reasonCode: v.optional(v.string()),
+  todayAdmission: v.optional(v.union(v.literal('scheduled'), v.literal('queued'), v.literal('waiting'), v.literal('deferred'), v.literal('open'), v.literal('closed'))),
+  todayCapacityWaited: v.optional(v.literal(true)),
   deliveryGrantId: v.optional(v.id('learnAssessmentExposures')), submissionId: v.optional(v.id('learnResponses')),
   scoringJobId: v.optional(v.id('learnJobs')), authoritativeAttemptId: v.optional(v.id('masteryAttempts')),
   replacesOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), replacementReason: v.optional(v.string()),
@@ -245,6 +247,27 @@ export const assessmentOpportunityFields = {
   firstCheckClaim: v.optional(firstCheckClaim), checkSequence: v.number(), originalSlot: v.boolean(),
   firstSlotEpoch: v.optional(v.string()),
   deliveryPins: v.optional(v.object({ version: v.literal(LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION), confidenceRequested: v.boolean() })),
+}
+
+export const todayAdmissionLedgerFields = {
+  ...base, revision: v.number(),
+  entries: v.array(v.object({
+    opportunityId: v.id('learnAssessmentOpportunities'), assignmentId: v.id('learnMeasurementAssignments'),
+    authorityId: v.id('learnMeasurementTodayAuthorities'), authorityRevision: v.number(), revision: v.number(),
+    learningVoidId: v.id('learningVoids'), objectiveId: v.id('learnObjectives'),
+    studySessionId: v.id('studySessions'), sessionContentId: v.id('sessionContent'), sessionRevision: v.number(),
+    surface: v.union(v.literal('today'), v.literal('canvas')), bindingDigest: v.string(),
+    openAt: v.number(), closeAt: v.number(), admittedAt: v.number(), minimumPlayableMs: v.number(),
+    protocolDigest: v.string(), playableUntil: v.number(),
+    grantId: v.optional(v.id('learnAssessmentExposures')), presentedAt: v.optional(v.number()),
+  })),
+}
+
+export const todayAuthorityFields = {
+  ...base, learningVoidId: v.id('learningVoids'), opportunityId: v.id('learnAssessmentOpportunities'),
+  revision: v.number(), dependencyKeys: v.array(v.string()), invalidatedAt: v.optional(v.number()),
+  studyPlanId: v.id('studyPlans'), activePlanRevisionId: v.id('studyPlanRevisions'), planDistance: v.number(),
+  teachingScope: v.optional(v.object({ folders: v.array(v.string()), ancestors: v.array(v.string()), sourceDigests: v.array(v.string()) })),
 }
 export const assessmentExposureFields = {
   ...base, caseId: v.optional(v.id('learnAssessmentCases')), itemId: v.optional(v.id('learnMeasurementItems')),

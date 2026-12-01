@@ -69,7 +69,7 @@ test('#569 finding 1: a cleared access block is retried and opens before closure
   expect((await f.work()).some(row => row._id === pending._id)).toBe(false)
   vi.setSystemTime(slot.closeAt)
   await runLearnDueCron(f.t)
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
 })
 
 test('#569 finding 2: enrollment in the completed sweep millisecond retains its first work', async () => {
@@ -157,7 +157,7 @@ test('a non-returning learner is materialized, opened and closed by the register
     expect(ready.deliveryGrantId).toBeUndefined()
     vi.setSystemTime(slot.closeAt)
     await runLearnDueCron(f.t)
-    expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+    expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   }
   expect(await f.work()).toEqual([])
 })
@@ -244,7 +244,7 @@ test('an access block cleared after more than two hours still opens its check', 
 })
 
 test.each(['not_admitted', 'novel_item_unavailable', 'evidence_unavailable', 'catalogue'] as const)(
-  'a permanent %s block closes with its actual reason and retires pending work', async block => {
+  'a permanent %s block keeps its retry reason and closes without presentation', async block => {
     const f = await materialized()
     const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
     if (block === 'not_admitted') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -260,7 +260,9 @@ test.each(['not_admitted', 'novel_item_unavailable', 'evidence_unavailable', 'ca
     })
     vi.setSystemTime(slot.openAt)
     await runLearnDueCron(f.t)
-    const reasonCode = block === 'catalogue' ? 'not_admitted' : block
+    const blockReason = block === 'catalogue' ? 'not_admitted' : block
+    expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'preparing', reasonCode: blockReason })
+    const reasonCode = 'system_today_never_presented_v1'
     while (Date.now() < slot.closeAt) {
       const pending = (await f.work()).find(row => row.key === `${slot._id}:open`)!
       expect(pending).toMatchObject({ state: 'pending', attempts: 0 })
@@ -299,7 +301,7 @@ test('a poisoned recovery cannot block a healthy learner and is parked after bou
   })
   vi.setSystemTime(slot.closeAt)
   await runLearnDueCron(f.t)
-  expect(await f.t.run(ctx => ctx.db.get(healthySlot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(await f.t.run(ctx => ctx.db.get(healthySlot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   expect(await f.t.run(ctx => ctx.db.get(slot._id))).toEqual(before)
   let parked = (await f.work()).find(row => row._id === poisoned._id)!
   expect(parked).toMatchObject({ state: 'parked', recoveryAttempts: 1 })
@@ -315,7 +317,7 @@ test('a poisoned recovery cannot block a healthy learner and is parked after bou
   expect(await tick(f)).toMatchObject({ scheduledLearners: 0 })
   failure.mockRestore()
   await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   expect((await f.work()).some(row => row._id === poisoned._id)).toBe(false)
 })
 
@@ -458,8 +460,9 @@ test.each([false, true])('faults after a cleared block retry hourly in the windo
   expect((await f.work()).filter(row => row.assessmentOpportunityId === slot._id)).toEqual([])
 })
 
-test.each([['cleared', 'system_due_work_late'], ['changed', 'evidence_unavailable'], ['held', 'not_admitted']] as const)(
-  'a block %s just before close is re-evaluated at closure', async (change, reasonCode) => {
+test.each(['cleared', 'changed', 'held'] as const)(
+  'a block %s just before close still has no presentation evidence', async change => {
+    const reasonCode = 'system_today_never_presented_v1'
     const f = await materialized()
     const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
     await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -664,7 +667,7 @@ test.each(['cron', 'owner', 'fact', 'takeover'] as const)('a wrapper failure bef
   expect((await f.work()).filter(row => row.assessmentOpportunityId === slot._id)).toEqual([])
 })
 
-test('a successful wrapper job with a continuing block keeps its block reason at close', async () => {
+test('a successful wrapper job with a continuing block closes without presentation', async () => {
   const f = await materialized()
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -681,8 +684,8 @@ test('a successful wrapper job with a continuing block keeps its block reason at
   await f.t.run(ctx => ctx.db.patch(opening._id, { scheduledFunctionId: dispatched.scheduledFunctionId, nextAttemptAt: dispatched.nextAttemptAt }))
   vi.setSystemTime(slot.closeAt)
   await runLearnDueCron(f.t)
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'not_admitted' })
-  expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'not_admitted' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
+  expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
 })
 
 test.each([60_000, 0])('an unresolved opening receipt scheduled %s ms before close is attributed before retirement', async beforeClose => {
@@ -806,7 +809,7 @@ test.each(['owner', 'cron'] as const)('successful blocked processing survives re
   expect(await f.t.run(ctx => ctx.db.system.get(dispatched.scheduledFunctionId!))).toBeNull()
   if (path === 'cron') await runLearnDueCron(f.t)
   else await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'not_admitted' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
 })
 
 test('a later successful blocked dispatch cannot erase an earlier cancelled dispatch', async () => {

@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -289,6 +290,7 @@ export const prepareAudioOverviewSourceRepair = mutation({
     if (document.status !== "success")
       throw new Error("Source not found or not ready");
 
+    await invalidateTodayAuthority(ctx, userId, [document._id]);
     await ctx.db.patch(document._id, {
       status: "indexing",
       failureReason: undefined,
@@ -372,6 +374,15 @@ export const updateDocumentStatus = internalMutation({
     if (args.contentHash !== undefined) patch.contentHash = args.contentHash;
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const current = await ctx.db.get(args.id);
+      if (current?.status === "success" && (args.status !== "success"
+        || args.sourceRevision !== undefined && args.sourceRevision !== current.sourceRevision
+        || args.contentHash !== undefined && args.contentHash !== current.contentHash
+        || args.r2Key !== undefined && args.r2Key !== current.r2Key)) {
+        await invalidateTodayAuthority(ctx, current.userId, [args.id]);
+      }
+    }
     await ctx.db.patch(args.id, patch);
   },
 });
@@ -517,6 +528,7 @@ export const deleteDocument = mutation({
       throw new Error("Document not found");
     }
 
+    await invalidateTodayAuthority(ctx, userId, [doc._id]);
     const { r2Enqueued, aiSearchEnqueued } = await enqueueDocumentCleanup(ctx, {
       userId,
       documentId: String(doc._id),
@@ -585,6 +597,7 @@ export const moveDocument = mutation({
     const srcFolder = await ctx.db.get(doc.folderId);
 
     const shouldReindex = doc.status === "success" || doc.status === "indexing";
+    await invalidateTodayAuthority(ctx, userId, [doc._id]);
     await ctx.db.patch(args.id, {
       folderId: args.destinationFolderId,
       ...(shouldReindex

@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -1082,6 +1083,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
     requireSourceTransition(source.status, 'rejected')
     recordRevision = incrementRecordRevision(source.recordRevision)
     status = 'rejected'
+    await invalidateTodayAuthority(ctx, args.userId, [source._id, source.sourceIdentityId], now)
     await ctx.db.patch(source._id, {
       status,
       effectiveStatus: status,
@@ -1119,6 +1121,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
       requireSourceTransition(source.status, 'unavailable')
     }
     status = 'unavailable'
+    await invalidateTodayAuthority(ctx, args.userId, [source._id, source.sourceIdentityId], now)
     acceptedSourceSetChanged = effectiveStatus(source) === 'user_accepted'
     const unavailableReason = source.unavailableReason ?? (args.reason ?? 'source_deleted').slice(0, 96)
     terminalReason = unavailableReason

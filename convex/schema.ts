@@ -1878,6 +1878,10 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
+    .index('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
+    .index('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', ['userId', 'todayAdmission', 'closeAt', 'delayedCheckId'])
+    .index('by_userId_and_todayAdmission_and_openAt', ['userId', 'todayAdmission', 'openAt'])
+    .index('by_userId_admission_phase_purpose_closeAt', ['userId', 'todayAdmission', 'phase', 'purpose.kind', 'closeAt'])
     .index('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', ['userId', 'objectiveId', 'firstSlotEpoch', 'openAt'])
     .index('by_userId', ['userId'])
@@ -1894,6 +1898,11 @@ export default defineSchema({
     .index('by_userId_and_phase_and_openAt', ['userId', 'phase', 'openAt'])
     .index('by_userId_and_phase_and_closeAt', ['userId', 'phase', 'closeAt'])
     .index('by_userId_and_firstCheckClaim_claimKey_and_checkSequence', ['userId', 'firstCheckClaim.claimKey', 'checkSequence']),
+  learnMeasurementTodayLedgers: defineTable(measurementStorage.todayAdmissionLedgerFields)
+    .index('by_userId', ['userId']),
+  learnMeasurementTodayAuthorities: defineTable(measurementStorage.todayAuthorityFields)
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_entryPoint_and_status', ['userId', 'flow', 'entryPoint', 'status'])
@@ -1984,6 +1993,7 @@ export default defineSchema({
     .index('by_nextAttemptAt', ['nextAttemptAt'])
     .index('by_inFlight', ['inFlight']),
   learnAssessmentExposures: defineTable(measurementStorage.assessmentExposureValidator)
+    .index('by_userId_and_caseId_and_status_and_assessmentOpportunityId', ['userId', 'caseId', 'status', 'assessmentOpportunityId'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_assignmentId_and_purpose_and_status_and_serverTime', ['userId', 'assignmentId', 'purpose', 'status', 'serverTime'])
     .index('by_userId_and_practiceHelp_responseSlotId', ['userId', 'practiceHelp.responseSlotId'])

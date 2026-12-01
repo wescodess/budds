@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { makeFunctionReference } from 'convex/server'
+import { getDocumentSize } from 'convex/values'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { z } from 'zod'
 import { api, internal } from './_generated/api'
@@ -26,6 +27,7 @@ import * as dedicatedChecks from './lib/learnV2DelayedDelivery'
 import * as canvasPreparation from './learnAdaptiveCanvas'
 import { LEARN_CHECK_SURFACE_VERSION, LEARN_V2_MEASUREMENT_ADMISSION_REASONS } from '../shared/learn-v2-measurement'
 import { todayCheckLabel } from './lib/learnV2TodayCheckLabel'
+import { TODAY_ADMISSION_BYTES } from './lib/learnV2TodayAdmission'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
 
 let policy = vi.hoisted(() => ({ pointers: true, responses: true, enrollment: true, delivery: true, reports: false, evidenceRows: 64, protocol: null as unknown, scorer: null as unknown }))
@@ -233,7 +235,9 @@ async function timingFixture(options: { teach?: boolean, taughtAt?: number, rese
     if (!delivery.value) throw new Error(`Expected teaching delivery: ${JSON.stringify(delivery.admission)}`)
     expect(delivery.value?.blocks.length).toBeGreaterThan(0)
   }
-  const delayed = (await f.opportunities()).find(row => row.horizonDays === 7)!
+  const delayed = await f.t.run(async ctx => (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId',
+    q => q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(8)).find(row => row.horizonDays === 7))
+  if (!delayed) throw new Error('Expected delayed check')
   return { ...f, delayed }
 }
 
@@ -744,7 +748,7 @@ test.each(PREPARATION_REASON_SWEEP)('preparation reason %s always starts and del
 })
 
 test.each(['preparing_pending', 'preparing_blocked', 'ready_blocked', 'test_open_blocked', 'ready_eligible'] as const)(
-  'a due unanswered %s check is settled before the later lesson starts and delivers', async state => {
+  'an unavailable %s check cannot keep a later lesson locked', async state => {
     const f = await fixture()
     await f.t.run(ctx => ctx.db.patch(f.graph.studySessionId, { scheduledEndAt: NOW + 30 * 60_000 }))
     await f.start()
@@ -762,24 +766,23 @@ test.each(['preparing_pending', 'preparing_blocked', 'ready_blocked', 'test_open
     }
     await revokeCanvas('entitlement', f)
     if (state.endsWith('blocked')) await f.t.mutation(due, { userId, through: Date.now() })
-    const [phase, operationalEligibility] = state.startsWith('test_open') ? ['test_open', 'blocked'] : state.split('_')
-    expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase, operationalEligibility })
     const later = await anotherTodayLesson(f)
     await f.t.run(ctx => ctx.db.patch(later, { scheduledStartAt: Date.now() }))
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: later, assessment: { kind: 'teach' } })
     expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: later, expectedSessionRevision: 2,
       expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: `settled_start_${state}` })).toMatchObject({ status: 'in_progress' })
     await expectTeachingDelivery(f, later, state)
-    expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'canvas_not_admitted' })
+    expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject(state.startsWith('preparing')
+      ? { phase: 'preparing' }
+      : { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'system_today_authority_lost_v1' })
     expect(await f.t.run(ctx => ctx.db.get(cold._id))).toEqual(savedCold)
     const facts = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
       q.eq('userId', userId).eq('fact.assessmentOpportunityId', delayed._id)).take(16))
-    expect(facts.some(row => row.fact.kind === 'opportunity' && row.fact.status === 'blocked' && row.fact.reasonCode === 'canvas_not_admitted')).toBe(true)
-    expect(facts.some(row => row.fact.kind === 'opportunity' && row.fact.status === 'cancelled' && row.fact.reasonCode === 'canvas_not_admitted')).toBe(true)
+    expect(facts.some(row => row.fact.kind === 'opportunity' && row.fact.status === 'cancelled' && row.fact.reasonCode === 'system_today_authority_lost_v1')).toBe(!state.startsWith('preparing'))
     expect(facts.some(row => row.fact.kind === 'opportunity' && row.fact.reasonCode === 'missed_window')).toBe(false)
     expect((await f.opportunities()).filter(row => ['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(row.purpose.kind)
       && row.submissionId === undefined && row.openAt <= Date.now() && row.closeAt > Date.now()
-      && ['preparing', 'ready', 'test_open'].includes(row.phase))).toEqual([])
+      && row.todayAdmission === 'open')).toEqual([])
   })
 
 test.each(['scorer', 'evidence'] as const)('a transient %s preparation failure writes nothing and opens the Today lesson', async failure => {
@@ -861,7 +864,7 @@ test.each(['entitlement', 'pilot'] as const)('a ready cold check that loses its 
   expect(JSON.stringify(teaching)).toContain('TEACHING-CANARY')
 })
 
-test.each(['entitlement', 'pilot'] as const)('a ready day-7 check that loses its Canvas %s opens the later lesson and closes as an access block', async revocation => {
+test.each(['entitlement', 'pilot'] as const)('a ready day-7 check that loses its Canvas %s opens the later lesson and records system-missing authority loss', async revocation => {
   const f = await fixture()
   await f.t.run(ctx => ctx.db.patch(f.graph.studySessionId, { scheduledEndAt: NOW + 30 * 60_000 }))
   await f.start()
@@ -882,18 +885,17 @@ test.each(['entitlement', 'pilot'] as const)('a ready day-7 check that loses its
     assessment: { kind: 'teach' }, checkPointers: { checks: [expect.objectContaining({ reference: cold.delayedCheckId, state: 'closed' })] } })
   expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: later, expectedSessionRevision: 2,
     expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: `revoked_${revocation}_later_lesson_1234567890` })).toMatchObject({ status: 'in_progress' })
-  expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'canvas_not_admitted' })
+  expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'system_today_authority_lost_v1' })
   const teaching = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, { studySessionId: later,
     idempotencyKey: `delayed_${revocation}_revoked_lesson_1234567890` })
   expect(JSON.stringify(teaching)).toContain('TEACHING-CANARY')
   vi.setSystemTime(delayed.closeAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })
-  expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'canvas_not_admitted' })
+  expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'system_today_authority_lost_v1' })
   const facts = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
     q.eq('userId', userId).eq('fact.assessmentOpportunityId', delayed._id)).take(8))
   expect(facts.map(row => row.fact.kind === 'opportunity' ? row.fact.reasonCode ?? null : null)).not.toContain('missed_window')
-  expect(facts.findLast(row => row.fact.kind === 'opportunity' && ['eligible', 'blocked', 'pending'].includes(row.fact.status))?.fact)
-    .toMatchObject({ status: 'blocked', reasonCode: 'canvas_not_admitted' })
+  expect(facts.at(-1)?.fact).toMatchObject({ status: 'cancelled', reasonCode: 'system_today_authority_lost_v1' })
 })
 
 test('the merged due-work binder applies Canvas gates by frozen surface and admits dedicated cold rows', async () => {
@@ -2342,3 +2344,170 @@ test.each(SWEEP_TARGETS.flatMap(target => SWEEP_CONDITIONS.map(condition => [tar
     const reason = expectedCloseReason(condition)
     if (reason) expect(cancelled.map(row => row.fact.kind === 'opportunity' ? row.fact.reasonCode : null)).toContain(reason)
   }, 60_000)
+
+async function todayAdmissionFixture(count: number) {
+  const families: Awaited<ReturnType<typeof timingFixture>>[] = []
+  for (let index = 0; index < count; index++) {
+    families.push(await timingFixture({ test: families[0]?.t, fixtureKey: `admission-${index}`, teach: false }))
+  }
+  const f = families[0]!
+  vi.setSystemTime(f.delayed.openAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  return { f, families, checks: families.map(family => family.delayed).sort((a, b) =>
+    a.closeAt - b.closeAt || a.delayedCheckId.localeCompare(b.delayedCheckId) || a._id.localeCompare(b._id)) }
+}
+
+test.each(['retired', 'wrong_key', 'source'] as const)('Today admission presents every tied deadline and retries after %s revocation', async revocation => {
+  const { f, families, checks } = await todayAdmissionFixture(10)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  if (!('admittedChecks' in today) || !today.admittedChecks) throw new Error('Expected Today admissions')
+  expect(today.admittedChecks.map(row => row.assessmentOpportunityId)).toEqual(checks.slice(0, 8).map(check => check._id))
+  expect(today.admittedChecks.filter(row => row.primary)).toEqual([today.admittedChecks[0]])
+  expect((await f.owner.query(api.learnV2Today.getCheckPointers, {})).checks.map(row => row.reference)).toEqual(checks.slice(0, 8).map(check => check.delayedCheckId))
+  expect(await f.t.run(ctx => ctx.db.get(checks[8]!._id))).toMatchObject({ todayAdmission: 'waiting' })
+  const first = checks[0]!
+  if (first.assessmentPins.kind !== 'measurement') throw new Error('Expected a measurement item')
+  const familyId = first.assessmentPins.itemPins.familyId
+  const family = (await f.t.run(ctx => ctx.db.get(familyId)))!
+  if (revocation === 'source') {
+    const selected = families.find(value => value.graph.learningVoidId === first.learningVoidId)!
+    const source = (await f.t.run(ctx => ctx.db.get(selected.graph.sourceSnapshotId)))!
+    await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
+      idempotencyKey: 'today_revoke_source_1234567890', reason: 'access_lost' })
+  } else {
+    await f.t.mutation(makeFunctionReference<'mutation', { tokenIdentifier: string, familyId: Id<'learnMeasurementFamilies'>, expectedRecordRevision: number,
+      reasonCode: 'retired' | 'wrong_key' }>('learnV2MeasurementItems:invalidateFamily'), {
+      tokenIdentifier: userId, familyId: family._id, expectedRecordRevision: family.recordRevision, reasonCode: revocation,
+    })
+  }
+  expect((await f.owner.query(api.learnV2Today.getCheckPointers, {})).checks.map(row => row.reference)).not.toContain(first.delayedCheckId)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  const after = await f.owner.query(api.learnV2Today.getToday, {})
+  expect('admittedChecks' in after && after.admittedChecks?.map(row => row.reference)).toEqual(checks.slice(1, 9).map(check => check.delayedCheckId))
+  expect(await f.t.run(ctx => ctx.db.get(first._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'system_today_authority_lost_v1' })
+  vi.setSystemTime(first.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  for (const check of checks.slice(1, 9)) expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({
+    phase: 'abandoned', reasonCode: 'system_today_never_presented_v1',
+  })
+  expect(await f.t.run(ctx => ctx.db.get(checks[9]!._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_capacity_v1' })
+}, 30_000)
+
+test('Today admission ranks all due contenders across bounded promotion batches', async () => {
+  const { f, checks } = await todayAdmissionFixture(17)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  expect('admittedChecks' in today && today.admittedChecks?.map(row => row.reference)).toEqual(checks.slice(0, 8).map(row => row.delayedCheckId))
+  for (const check of checks.slice(8)) expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ todayAdmission: 'waiting' })
+}, 30_000)
+
+test('Today admission requires an owner presentation and a full playable interval at scheduling expiry', async () => {
+  const { f, checks } = await todayAdmissionFixture(3)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  if (!('admittedChecks' in today) || !today.admittedChecks) throw new Error('Expected Today admissions')
+  const [shown, late, unseen] = today.admittedChecks
+  expect(today.admittedChecks).toHaveLength(3)
+  const proof = (row: typeof shown) => ({ assessmentOpportunityId: row!.assessmentOpportunityId, ledgerRevision: row!.ledgerRevision })
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, { ...proof(shown), ledgerRevision: 100 })).toEqual({ status: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof(shown))).toEqual({ status: 'recorded' })
+  vi.setSystemTime(checks[0]!.closeAt - 60_000)
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof(shown))).toEqual({ status: 'recorded' })
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof(late))).toEqual({ status: 'recorded' })
+  vi.setSystemTime(checks[0]!.closeAt)
+  const addressed = (await f.t.run(ctx => ctx.db.get(shown!.assessmentOpportunityId)))!
+  if (addressed.contextPins.kind !== 'session') throw new Error('Expected bound session')
+  expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+    studySessionId: addressed.contextPins.studySessionId, expectedSessionRevision: addressed.contextPins.sessionRevision,
+    idempotencyKey: 'today_expiry_addressed_12345678',
+  })).toMatchObject({ status: 'missed' })
+  const expire = (check: typeof shown) => f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+    learningVoidId: checks.find(value => value._id === check!.assessmentOpportunityId)!.learningVoidId,
+    idempotencyKey: `today_expiry_${check!.ledgerRevision}_12345678`,
+  })
+  for (const row of [late, unseen]) {
+    const check = (await f.t.run(ctx => ctx.db.get(row!.assessmentOpportunityId)))!
+    if (check.contextPins.kind !== 'session') throw new Error('Expected bound session')
+    expect((await expire(row)).missedSessionIds).not.toContain(check.contextPins.studySessionId)
+  }
+  await f.t.mutation(due, { userId, through: Date.now() })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  for (const [index, reasonCode] of ['missed_window', 'system_today_presented_too_late_v1', 'system_today_never_presented_v1'].entries()) {
+    const row = today.admittedChecks[index]!
+    expect(await f.t.run(ctx => ctx.db.get(row.assessmentOpportunityId))).toMatchObject({ phase: 'abandoned', reasonCode })
+    const facts = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId',
+      q => q.eq('userId', userId).eq('fact.assessmentOpportunityId', row.assessmentOpportunityId)).order('desc').take(1))
+    expect(facts[0]?.fact).toMatchObject({ status: 'abandoned', reasonCode })
+  }
+}, 30_000)
+
+test('Today admission reads eight near-capacity measurement rows within native transaction limits', async () => {
+  const { f, checks } = await todayAdmissionFixture(8)
+  for (const check of checks) {
+    const { stage } = await attach(f, check, true)
+    expect(stage.studySessionId).toBeTruthy()
+  }
+  await f.t.run(async ctx => {
+    const ledger = (await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+    expect(ledger.entries).toHaveLength(8)
+    for (const entry of ledger.entries) {
+      const authority = (await ctx.db.get(entry.authorityId))!
+      const remaining = TODAY_ADMISSION_BYTES.authority - getDocumentSize(authority) - 256
+      await ctx.db.patch(authority._id, { dependencyKeys: [...authority.dependencyKeys, 'x'.repeat(remaining)] })
+    }
+    for (const check of checks) {
+      const current = (await ctx.db.get(check._id))!
+      const grant = (await ctx.db.get(current.deliveryGrantId!))!
+      const reasonCode = 'x'.repeat(TODAY_ADMISSION_BYTES.opportunity - getDocumentSize(current) - 256)
+      const deliveryReceiptHash = 'x'.repeat(TODAY_ADMISSION_BYTES.grant - getDocumentSize(grant) - 256)
+      await ctx.db.patch(current._id, { reasonCode })
+      await ctx.db.patch(grant._id, { deliveryReceiptHash })
+    }
+  })
+  const result = await f.owner.query(async ctx => ({
+    today: await ctx.runQuery(api.learnV2Today.getToday, { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION }),
+    metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect('admittedChecks' in result.today && result.today.admittedChecks?.map(row => row.reference)).toEqual(checks.map(check => check.delayedCheckId))
+  const { bytesRead, documentsRead, databaseQueries } = result.metrics
+  expect(bytesRead.used).toBeLessThan(2 * 1024 * 1024)
+  expect(documentsRead.used).toBeLessThan(600)
+  expect(databaseQueries.used).toBeLessThan(600)
+  console.info('today-admission-budget', { bytes: bytesRead.used, documents: documentsRead.used, ranges: databaseQueries.used })
+}, 30_000)
+
+test('responses off preserves a large ordinary folder reference scope through document deletion', async () => {
+  policy.responses = false
+  const f = await fixture()
+  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
+  const documents = await f.t.run(async ctx => {
+    const ids = []
+    for (let index = 0; index < 600; index++) ids.push(await ctx.db.insert('documents', {
+      userId, folderId, filename: `reference-${index}.txt`, fileSize: 1, status: 'processing',
+    }))
+    return ids
+  })
+  expect(await f.owner.mutation(api.folders.setReferenceScope, { folderId, scope: { fileIds: documents } })).toEqual({ cleared: false })
+  expect(getDocumentSize((await f.t.run(ctx => ctx.db.get(folderId)))!)).toBeGreaterThan(16 * 1024)
+  await f.owner.mutation(api.documents.deleteDocument, { id: documents[0]! })
+  expect(await f.t.run(ctx => ctx.db.get(documents[0]!))).toBeNull()
+  expect((await f.t.run(ctx => ctx.db.get(folderId)))?.referenceScope?.fileIds).toHaveLength(600)
+})
+
+test.each(['deleted', 'mismatched'] as const)('Today admission rejects a %s Canvas grant and expires it as authority lost', async corrupt => {
+  const { f, checks } = await todayAdmissionFixture(2)
+  const broken = checks[0]!
+  const affected = (await f.t.run(ctx => ctx.db.get(broken._id)))!
+  const attached = await attach(f, affected)
+  const opened = (await f.t.run(ctx => ctx.db.get(affected._id)))!
+  await f.t.run(ctx => corrupt === 'deleted' ? ctx.db.delete(opened.deliveryGrantId!)
+    : ctx.db.patch(opened.deliveryGrantId!, { objectiveId: checks[1]!.objectiveId }))
+  const pointers = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(pointers.checks.filter(row => row.state === 'ready').map(row => row.reference)).toEqual([checks[1]!.delayedCheckId])
+  const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.attached.threadId, checkReference: opened.delayedCheckId })
+  expect(canvas?.responsePrompt ?? null).toBeNull()
+  vi.setSystemTime(opened.closeAt + 1)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await f.t.run(ctx => ctx.db.get(opened._id))).toMatchObject({ reasonCode: 'system_today_authority_lost_v1' })
+}, 30_000)

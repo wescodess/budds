@@ -5,7 +5,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
-import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
+import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
 import { enqueueLearnOpportunityEdges, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
@@ -24,11 +24,12 @@ import {
 } from '../../shared/learn-v2-measurement'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION, LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION, learnTimezoneSchema, parseLearnContract } from '../../shared/learn-v2-responses'
-import { learnFirstCheckClaimSchema, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
+import { learnFirstCheckClaimSchema, isLearnSystemMissingReason, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2Schema, resolveLearnReportFirstSlotV2, type LearnReportIndependentClaimV2 } from '../../shared/learn-v2-measurement-report'
 import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
+import { hasTodayReadRoom, readTodayPreparationRows, usesTodayAdmission } from './learnV2TodayAdmission'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -57,7 +58,8 @@ export async function requireMeasurementSession(ctx: ReadCtx, userId: string, re
   return { session, revision, plan, learningVoid, objective, blueprint }
 }
 
-export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope) {
+export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>) {
+  if (dependencies && !await hasTodayReadRoom(ctx, 6)) return 'today_preparation_budget'
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
   ])
@@ -77,7 +79,7 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
     ? await ctx.db.get(pins.studySessionId) : null
   const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
-    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision)
+    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies)
     || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
   if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
     || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id
@@ -85,6 +87,7 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
       || !['accepted', 'active'].includes(revision.status) || revision.recordRevision !== pins.planRecordRevision) || revision.acceptedAt === undefined
     || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
     || revision.revision !== pins.planRevision) return 'pins_mismatch'
+  if (dependencies) for (const row of [learningVoid, blueprint, objective, folder, plan, revision]) dependencies.add(row._id)
   return null
 }
 
@@ -131,8 +134,9 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
 }
 
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding']) {
+  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], dependencies?: Set<string>) {
   ctx = measurementReadContext(ctx, userId)
+  if (dependencies && !await hasTodayReadRoom(ctx, 5)) return 'today_preparation_budget'
   const [item, family, spec, caseRow, validation] = await Promise.all([
     ctx.db.get(pins.itemId), ctx.db.get(pins.familyId), ctx.db.get(pins.scoringSpecId), ctx.db.get(pins.caseId), ctx.db.get(pins.publicationValidationId),
   ])
@@ -154,19 +158,27 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     || spec.digest !== pins.scoringSpecDigest || item.scoringSpecDigest !== spec.digest || item.supportManifestDigest !== pins.supportManifestDigest
     || item.publicationValidationId !== pins.publicationValidationId || family.equivalenceVersion !== pins.equivalenceVersion
     || await privacyDigest(spec.scoringBinding) !== await privacyDigest(scoringBinding) || item.responseSpec.kind !== spec.payload.kind) return 'pins_mismatch'
+  if (dependencies) for (const row of [item, family, spec, caseRow, validation]) dependencies.add(row._id)
   const claimLimit = scope.submissionId ? storageLimits.maxClaims : itemLimits.claims
   const supportLimit = scope.submissionId ? storageLimits.maxSupportsPerClaim : itemLimits.supportsPerClaim
-  const claims = await readMeasurementClaims(ctx, userId, item._id, claimLimit)
+  const claims = dependencies ? await readTodayPreparationRows(ctx, ctx.db.query('learnMeasurementClaims')
+    .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id)), claimLimit + 1)
+    : await readMeasurementClaims(ctx, userId, item._id, claimLimit)
+  if (!claims) return 'today_preparation_budget'
   if (!claims.length || claims.length > claimLimit) return 'unmeasurable_no_t0'
   let evidenceRows = 0
   const sources = new Set<string>()
   for (const claim of claims) {
     if (claim.evidenceStatus !== 'available' || claim.invalidatedAt !== undefined || claim.scoringSpecId !== spec._id) return 'evidence_unavailable'
-    const supports = await readMeasurementSupports(ctx, userId, claim._id, supportLimit)
+    const supports = dependencies ? await readTodayPreparationRows(ctx, ctx.db.query('learnMeasurementSupports')
+      .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id)), supportLimit + 1)
+      : await readMeasurementSupports(ctx, userId, claim._id, supportLimit)
+    if (!supports) return 'today_preparation_budget'
     evidenceRows += supports.length
     if (!scope.submissionId && evidenceRows > itemLimits.evidenceRows) return 'item_evidence_limit'
     if (!supports.length || supports.length > supportLimit) return 'unmeasurable_no_t0'
     for (const support of supports) {
+      if (dependencies && !await hasTodayReadRoom(ctx, 8)) return 'today_preparation_budget'
       const [source, excerpt] = await Promise.all([ctx.db.get(support.sourceSnapshotId), ctx.db.get(support.sourceExcerptId)])
       if (!source || !excerpt || source.userId !== userId || excerpt.userId !== userId || source.learningVoidId !== scope.learningVoidId
         || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
@@ -181,10 +193,13 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       if (identity.folderDocumentId) {
         const document = await ctx.db.get(identity.folderDocumentId)
         if (!document || document.userId !== userId || document.status !== 'success' || !documentMatchesSnapshot(document, source)) return 'evidence_unavailable'
+        dependencies?.add(document._id)
+        dependencies?.add(document.folderId)
       }
       if (!(source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && excerpt.excerpt?.trim())
         && !(identity.origin === 'folder_document' && identity.folderDocumentId && source.contentHash && source.sourceRevision)) return 'unmeasurable_no_t0'
       sources.add(source._id)
+      if (dependencies) for (const row of [claim, support, source, excerpt, identity]) dependencies.add(row._id)
       if (sources.size > 64) return 'evidence_unavailable'
     }
   }
@@ -197,6 +212,17 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
   if (scoringBinding.kind === 'model' && (!process.env.OPENROUTER_API_KEY?.trim() || !process.env.CF_ACCOUNT_ID?.trim()
     || !process.env.CLOUDFLARE_AI_GATEWAY_ID?.trim())) return 'provider_blocked'
   return null
+}
+
+export async function todayMeasurementCaseExposed(ctx: ReadCtx, userId: string, caseId: Id<'learnAssessmentCases'>, opportunityId: Id<'learnAssessmentOpportunities'>) {
+  for (const status of ['granted', 'acknowledged', 'known', 'possible', 'unknown'] as const) {
+    const range = ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('caseId', caseId).eq('status', status).lt('assessmentOpportunityId', opportunityId))
+    if (await range.first()) return true
+    if (await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('caseId', caseId).eq('status', status).gt('assessmentOpportunityId', opportunityId)).first()) return true
+  }
+  return false
 }
 
 export async function measurementCaseExposed(ctx: ReadCtx, userId: string, caseId: Id<'learnAssessmentCases'>, opportunityId?: Id<'learnAssessmentOpportunities'>) {
@@ -251,7 +277,7 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
   if (faulted && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
-    && (row.phase !== 'abandoned' || row.reasonCode !== LEARN_SYSTEM_DUE_WORK_LATE) && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY) {
+    && !isLearnSystemMissingReason(row.reasonCode)) {
     row = { ...row, phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
     await ctx.db.patch(row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, row)
@@ -288,8 +314,10 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
   if (work.userId !== reference.userId) throw new Error('Learn due-work retirement scope conflicts')
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
-    if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
-      && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
+    if (row?.userId === work.userId && await usesTodayAdmission(ctx, row) && Date.now() >= row.closeAt)
+      await finalizeExpiredTodayAdmission(ctx, work.userId, row)
+    else if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
+      && row.todayAdmission === undefined && !isLearnSystemMissingReason(row.reasonCode)
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {
       const closed = { ...row, phase: 'abandoned' as const, operationalEligibility: 'blocked' as const, reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
@@ -503,7 +531,8 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
     || basis.validitySnapshot?.status !== 'valid' || basis.validitySnapshot.policyVersion !== LEARN_V2_VALIDITY_POLICY_VERSION
     || !basis.validitySnapshot.masteryEligible || !basis.attemptTimezone
     || basis.attemptLocalDate !== localDateAt(acceptedAt, basis.attemptTimezone)) throw new Error('Learn first Independent basis is invalid')
-  const { sequence } = await nextLearnMeasurementSourceSequence(ctx, userId)
+  const sourceSequence = await nextLearnMeasurementSourceSequence(ctx, userId)
+  const { sequence } = sourceSequence
   const objective = await ctx.db.get(objectiveId)
   const basisResponse = basis.submissionId ? await ctx.db.get(basis.submissionId) : null
   const claim = parseLearnContract(learnReportIndependentClaimV2Schema, {
@@ -522,7 +551,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
   const first = await readEarliestLearnFirstSlot(ctx, userId, claim)
   const fact = first ? { ...claim, firstSlot: first } : claim
   await appendLearnMeasurementFact(ctx, userId, { epoch: protocol.epoch, learningVoidId: blueprint.learningVoidId,
-    occurredAt: Date.now(), expectedSequence: sequence, fact })
+    occurredAt: Date.now(), expectedSequence: sequence, fact }, sourceSequence)
   if (first) await fixFirstSlotProjection(ctx, userId, fact, first.firstCheckOpportunityId)
   return fact
 }

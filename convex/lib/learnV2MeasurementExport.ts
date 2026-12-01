@@ -1,6 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection>, _creationTime: number }
@@ -8,6 +8,8 @@ type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResp
 
 const metadataFields = {
   learnMeasurementDueWork: [],
+  learnMeasurementTodayLedgers: [],
+  learnMeasurementTodayAuthorities: [],
   learnPostSealTeachingSources: ['assessmentOpportunityId', 'submissionId', 'attemptId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealPracticeBindings: ['assessmentOpportunityId', 'submissionId', 'responseSlotId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealHelpReceipts: ['submissionId', 'responseSlotId', 'expectedRevision', 'kind', 'authorizationId', 'deliveredAt', 'assistanceSequence', 'evidenceStatus', 'invalidatedAt'],
@@ -118,9 +120,8 @@ export async function exportMeasurementPage(
   const result = await ctx.db.query(collection)
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const page: ExportRow[] = []
+  if (LEARN_MEASUREMENT_STORAGE_MANIFEST.some(entry => entry.table === collection && entry.export === 'withheld')) return { ...result, page }
   for (const row of result.page) {
-    // Grant provisioning is operational access data, not a personal report.
-    if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork') continue
     const projected: ExportRow = { _id: row._id, _creationTime: row._creationTime, createdAt: row.createdAt }
     const record = row as unknown as Record<string, unknown>
     for (const field of metadataFields[collection]) if (record[field] !== undefined) projected[field] = record[field]

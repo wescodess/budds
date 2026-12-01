@@ -1,6 +1,7 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { hasTodayReadRoom, readTodayPreparationRows } from './learnV2TodayAdmission'
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 const MAX_REFLOWS = 32
@@ -43,19 +44,22 @@ function samePlanScope(left: Plan, right: Plan, userId: string) {
     && left.blueprintRecordRevision === right.blueprintRecordRevision
 }
 
-export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number) {
+export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || plan.userId !== userId || plan.status !== 'superseded'
     || plan.acceptedAt === undefined || pinnedRecordRevision !== undefined && plan.recordRevision !== pinnedRecordRevision + 1) return false
   const root = await ctx.db.get(plan.studyPlanId)
   if (!root || root.userId !== userId || root.learningVoidId !== plan.learningVoidId || !root.activeRevisionId) return false
+  if (dependencies && !await hasTodayReadRoom(ctx, 1)) return false
   let current = await ctx.db.get(root.activeRevisionId)
   if (current?.status !== 'accepted') return false
   const seen = new Set<string>()
   for (let count = 0; count < MAX_REFLOWS; count++) {
     if (!current || current.acceptedAt === undefined || seen.has(current._id) || !samePlanScope(plan, current, userId)
       || current.changeReason !== 'future_incomplete_reflow' || !current.parentRevisionId) return false
+    dependencies?.add(current._id)
     if (current.parentRevisionId === plan._id) return current.revision === plan.revision + 1
     seen.add(current._id)
+    if (dependencies && !await hasTodayReadRoom(ctx, 1)) return false
     const parent: Plan | null = await ctx.db.get(current.parentRevisionId)
     if (parent?.status !== 'superseded' || current.revision !== parent.revision + 1) return false
     current = parent
@@ -147,11 +151,12 @@ export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, act
   return continuations.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
 }
 
-async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan) {
+async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan, bounded = false) {
   const plans = [active]
   let current = active
   const seen = new Set<string>([active._id])
   while (current.changeReason === 'future_incomplete_reflow' && current.parentRevisionId) {
+    if (bounded && !await hasTodayReadRoom(ctx, 1)) return null
     const parent: Plan | null = await ctx.db.get(current.parentRevisionId)
     if (!parent || parent.status !== 'superseded' || current.revision !== parent.revision + 1 || !samePlanScope(active, parent, userId)
       || seen.has(parent._id) || plans.length >= MAX_REFLOWS) throw new Error('Study plan reflow lineage is unavailable')
@@ -160,13 +165,17 @@ async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan) {
   return plans
 }
 
-export async function hasLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: string, source: Plan) {
+export async function hasLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: string, source: Plan, activePlan?: Plan) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
-  const active = await requireLearnActiveWorkPlan(ctx, userId, source)
+  const active = activePlan ?? await requireLearnActiveWorkPlan(ctx, userId, source)
+  const plans = await fixedPlanLineage(ctx, userId, active, activePlan !== undefined)
+  if (!plans) return null
   let remaining = MAX_LEARN_DEDICATED_CHECKS
-  for (const plan of await fixedPlanLineage(ctx, userId, active)) {
-    const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
-      q.eq('userId', userId).eq('studyPlanRevisionId', plan._id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remaining)
+  for (const plan of plans) {
+    const query = ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
+      q.eq('userId', userId).eq('studyPlanRevisionId', plan._id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+    const rows = activePlan ? await readTodayPreparationRows(ctx, query, remaining) : await query.take(remaining)
+    if (!rows) return null
     remaining -= rows.length
     if (!remaining) return false
   }
@@ -177,7 +186,7 @@ export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, act
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
   const checks: Doc<'studySessions'>[] = []
   let remaining = MAX_LEARN_DEDICATED_CHECKS
-  for (const plan of await fixedPlanLineage(ctx, userId, active)) {
+  for (const plan of (await fixedPlanLineage(ctx, userId, active))!) {
     if (!remaining) break
     const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
       q.eq('userId', userId).eq('studyPlanRevisionId', plan._id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remaining)

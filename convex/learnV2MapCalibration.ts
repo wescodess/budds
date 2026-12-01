@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { v, type Infer } from 'convex/values'
@@ -285,6 +286,7 @@ export const acceptBlueprintMap = mutation({
     if (previousActive && previousActive._id !== blueprint._id) {
       if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
       await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
+      await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
     }
     await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
     await ctx.db.patch(learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })

@@ -1452,9 +1452,9 @@ test('expiry and due-work closure never admit an unsubmitted dedicated check or 
   vi.setSystemTime(row.closeAt + 1)
   expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: pins.studySessionId,
     expectedSessionRevision: pins.sessionRevision, idempotencyKey: 'unsubmitted_check_expiry_12345' }))
-    .toMatchObject({ status: 'missed', revision: pins.sessionRevision })
+    .toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
   await f.t.mutation(materializeDue, { userId: deliveryIdentity.tokenIdentifier, through: Date.now() })
-  expect(await f.t.run(ctx => ctx.db.get(pins.studySessionId))).toMatchObject({ status: 'missed', revision: pins.sessionRevision })
+  expect(await f.t.run(ctx => ctx.db.get(pins.studySessionId))).toMatchObject({ status: 'cancelled', revision: pins.sessionRevision })
   expect((await f.t.run(ctx => ctx.db.get(row._id)))!.contextPins).toEqual(pins)
   expect(await f.read(row._id)).toMatchObject({ status: 'unavailable' })
   expect(await f.open(row._id)).toMatchObject({ status: 'unavailable' })

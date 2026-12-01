@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internalMutation, type MutationCtx } from './_generated/server'
@@ -44,7 +45,8 @@ export const purgeResponseCopies = internalMutation({
       if (response.bodyAvailability !== 'purged') {
         const previous = await ctx.db.query('learnResponseIntegrityEvents').withIndex('by_userId_and_submissionId_and_sequence', q => q.eq('userId', args.userId).eq('submissionId', response._id)).order('desc').first()
         const epoch = 'measurementContext' in response && response.measurementContext.status === 'admitted' ? response.measurementContext.baselineEpoch : null
-        const sourceFactSequence = epoch ? (await nextLearnMeasurementSourceSequence(ctx, args.userId)).sequence : 0
+        const sourceSequence = epoch ? await nextLearnMeasurementSourceSequence(ctx, args.userId) : undefined
+        const sourceFactSequence = sourceSequence?.sequence ?? 0
         const sequence = (previous?.sequence ?? 0) + 1
         if (!Number.isSafeInteger(sequence)) throw new Error('Learn integrity sequence exhausted')
         const integrityEventId = await ctx.db.insert('learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -52,7 +54,7 @@ export const purgeResponseCopies = internalMutation({
           sequence, kind: 'body_purged', reasonCode: 'evidence_unavailable', effectiveAt: now, policyVersion: 'learn-v2.response-purge.v1', sourceFactSequence })
         if (epoch) await appendLearnMeasurementFact(ctx, args.userId, { epoch, learningVoidId: response.scopeKind === 'v2' ? response.learningVoidId : undefined,
           occurredAt: now, expectedSequence: sourceFactSequence, fact: { kind: 'integrity', submissionId: response._id, integrityEventId,
-            currentEligibility: 'excluded', evidenceAvailable: false, bodyAvailability: 'purged' } })
+            currentEligibility: 'excluded', evidenceAvailable: false, bodyAvailability: 'purged' } }, sourceSequence)
       }
       await ctx.db.patch(response._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: response.invalidatedAt ?? now,
         bodyAvailability: 'purged', bodyUnavailableReason: 'evidence_unavailable', bodyPurgedAt: response.bodyPurgedAt ?? now, currentEligibility: 'excluded' })
@@ -661,6 +663,7 @@ export const purgeSourceEvidence = internalMutation({
     // already be absent (or even point at a foreign row after damaged legacy
     // state); neither condition may strand this owner's protected descendants.
     if (identity?.userId === args.userId) {
+      await invalidateTodayAuthority(ctx, args.userId, [identity._id])
       await ctx.db.patch(identity._id, {
         ...(identity.origin === 'user_url'
           ? { externalKey: await tombstonedSourceExternalKey(String(identity._id)) }

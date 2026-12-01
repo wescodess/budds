@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -155,6 +156,7 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
   if (!authoritativeThread || authoritativeThread.userId !== userId || committed.revision < input.expectedRevision || (!input.allowNoop && committed.revision === input.expectedRevision) || authoritativeThread.revision !== committed.revision) {
     throw new Error('Adaptive command reported a non-authoritative revision')
   }
+  if (thread.authorityKind === 'v2_mission' && thread.revision !== committed.revision) await invalidateTodayAuthority(ctx, userId, [thread._id])
   const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
     userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
@@ -186,7 +188,10 @@ export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: 
   const thread = await ctx.db.get(threadId)
   if (thread && thread.userId !== userId) throw new Error('Thread deletion authority mismatch')
 
-  if (thread && thread.deletionStartedAt === undefined) await ctx.db.patch(threadId, { deletionStartedAt: Date.now() })
+  if (thread && thread.deletionStartedAt === undefined) {
+    await invalidateTodayAuthority(ctx, userId, [threadId])
+    await ctx.db.patch(threadId, { deletionStartedAt: Date.now() })
+  }
   if (thread?.authorityKind === 'v2_mission' && thread.nextAction?.reasonCode !== 'canvas_history_detached') {
     const detached: boolean = await ctx.runMutation(internal.learnAdaptiveCommands.detachV2CanvasHistory, { userId, threadId, table: 'learnResponses' })
     if (!detached) return { phase: 'responses' as const, deleted: 0, done: false, waitingExternal: true, jobId: job._id }
@@ -302,6 +307,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
   const jobId = await ctx.db.insert('learnAdaptiveThreadDeletionJobs', {
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })
+  await invalidateTodayAuthority(ctx, userId, [thread._id], now)
   await ctx.db.patch(thread._id, { deletionStartedAt: now })
   await ctx.scheduler.runAfter(0, internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
   return { jobId, status: 'queued' as const }

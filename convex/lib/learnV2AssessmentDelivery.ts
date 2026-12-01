@@ -12,7 +12,7 @@ import {
 } from './learnV2PublicContract'
 import { resolveAssessmentDisclosureContext } from './learnV2AssessmentDisclosure'
 import { getValidatedMeasurementFamily, measurementCanonical, measurementDigest, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
-import { measurementCaseExposed, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
+import { measurementCaseExposed, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed, writeMeasurementOpportunityFact } from './learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
@@ -20,11 +20,13 @@ import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import {
   doesLearnAssessmentPurposeMatchPins, isLearnAssessmentTestOnly, isLearnRetainedPromotionTimeEligible,
-  learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities,
+  learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities, LEARN_V2_DELAYED_CHECK_VERSION,
 } from '../../shared/learn-v2-delayed-check'
 import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
+import { invalidateTodayAuthority, readTodayAdmission, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
+import { requireAuth } from './auth'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
@@ -34,6 +36,33 @@ const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERS
 
 async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow) {
   ctx = measurementReadContext(ctx, userId)
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const row = await ctx.db.get(id)
+    if (row?.userId === userId && !row.submissionId && await usesTodayAdmission(ctx, row)) {
+      if (await requireAuth(ctx) !== userId) throw new Error('Assessment is unavailable')
+      const { entry, reason } = await readTodayAdmission(ctx, userId, row)
+      const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
+      if (!entry) return deny(reason ?? 'assessment_unavailable')
+      if (entry.surface !== flow) return deny('flow_mismatch')
+      const scopeReason = await measurementScopeReason(ctx, userId, row, new Set())
+      if (scopeReason) return deny(scopeReason)
+      const purpose = learnAssessmentPurposeSchema.parse(row.purpose)
+      if (row.assessmentPins.kind !== 'measurement') return deny('pins_mismatch')
+      const pins = row.assessmentPins.itemPins
+      const exposure = entry.grantId ? await ctx.db.get(entry.grantId) : null
+      const grant = exposure && (exposure.status === 'granted' || exposure.status === 'acknowledged') ? {
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, deliveryGrantId: exposure._id, assessmentOpportunityId: row._id,
+        identity: { kind: 'measurement' as const, itemId: pins.itemId, itemRevision: pins.itemRevision, promptDigest: pins.promptDigest },
+        projectionDigest: exposure.projectionDigest, grantedAt: exposure.serverTime, status: exposure.status,
+      } : null
+      return { row, reasonCode: null, context: {
+        version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, owned: true, accessAvailable: true, evidenceAvailable: true, pinsMatch: true, grant,
+        lifecycle: { version: LEARN_V2_DELAYED_CHECK_VERSION, assessmentOpportunityId: row._id, revision: row.revision, purpose,
+          phase: row.phase, deliveryGrantId: row.deliveryGrantId ?? null, submissionId: null, authoritativeAttemptId: null,
+          acceptedAt: null, checkSequence: row.checkSequence },
+      } }
+    }
+  }
   const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
   if (!('assessmentPins' in target)) throw new Error('Assessment is unavailable')
   const row = target
@@ -152,7 +181,9 @@ async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'lea
   if (row.phase !== 'ready' || row.submissionId) return 'assessment_unavailable'
   if (row.revision !== expectedRevision) return 'revision_conflict'
   if (row.assessmentPins.kind === 'measurement') {
-    const reason = await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
+    const pins = learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins)
+    if (await usesTodayAdmission(ctx, row)) return await todayMeasurementCaseExposed(ctx, userId, pins.caseId, row._id) ? 'novel_item_unavailable' : null
+    const reason = await measurementItemReason(ctx, userId, pins, row, row.scoringBinding)
     if (reason) return reason
   }
   return null
@@ -210,6 +241,11 @@ export async function grantLearnAssessmentDeliveryForOwner(
   })
   await ctx.db.patch(row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
     deliveryPins: row.deliveryPins ?? { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
+  if (await usesTodayAdmission(ctx, row)) {
+    if (!await transitionTodayAdmission(ctx, userId, { kind: 'grant', id: row._id, grantId: deliveryGrantId }))
+      throw new Error('Learn Today grant authority changed')
+  }
+  if (pins.kind === 'measurement') await invalidateTodayAuthority(ctx, userId, [pins.itemPins.caseId], now, row._id)
   if (row.assignmentId) {
     const assignment = await ctx.db.get(row.assignmentId)
     if (assignment?.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)

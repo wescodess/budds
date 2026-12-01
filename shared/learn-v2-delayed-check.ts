@@ -167,6 +167,15 @@ export function evaluateLearnAssessmentEligibility(input: z.infer<typeof learnAs
 }
 export const LEARN_SYSTEM_DUE_WORK_LATE = 'system_due_work_late' as const
 export const LEARN_SYSTEM_CHECK_CAPACITY = 'system_check_capacity' as const
+export const LEARN_TODAY_PRESENTATION_POLICY = 'learn-v2.today-presentation.v1'
+export const LEARN_TODAY_MINIMUM_PLAYABLE_MS = 86_400_000
+export const LEARN_TODAY_SYSTEM_MISSING = {
+  neverPresented: 'system_today_never_presented_v1',
+  presentedTooLate: 'system_today_presented_too_late_v1',
+  authorityLost: 'system_today_authority_lost_v1',
+  capacity: 'system_today_capacity_v1',
+} as const
 export function isLearnSystemMissingReason(reason: string | null | undefined) {
   return reason === LEARN_SYSTEM_DUE_WORK_LATE || reason === LEARN_SYSTEM_CHECK_CAPACITY
+    || Object.values(LEARN_TODAY_SYSTEM_MISSING).some(value => value === reason)
 }

@@ -35,8 +35,10 @@ export async function nextLearnMeasurementSourceSequence(ctx: QueryCtx | Mutatio
 }
 
 // Source writers call this in their mutation, after their own semantic replay.
-export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: string, input: FactInput) {
-  const { watermark, sequence } = await nextLearnMeasurementSourceSequence(ctx, userId)
+export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: string, input: FactInput,
+  sourceSequence?: Awaited<ReturnType<typeof nextLearnMeasurementSourceSequence>>) {
+  const { watermark, sequence } = sourceSequence ?? await nextLearnMeasurementSourceSequence(ctx, userId)
+  if (watermark && watermark.userId !== userId) throw new Error('Learn source watermark scope mismatch')
   if (input.expectedSequence !== undefined && input.expectedSequence !== sequence) throw new Error('Learn source sequence conflict')
   const value = parseLearnContract(learnReportFactSchema, {
     factVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, sequence,

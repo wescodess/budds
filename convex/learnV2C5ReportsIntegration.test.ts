@@ -192,7 +192,7 @@ test('C6 pin-time coverage stays unknown with pending retries and becomes comple
   expect(terminalPin?.snapshot).toMatchObject({ kind: 'owner_watermark', dueWorkThrough: null })
 }, 30_000)
 
-test('system-late undelivered checks remain missing outcomes in a sealed C6 report', async () => {
+test('unpresented Today checks remain missing outcomes in a sealed C6 report', async () => {
   const cohort = await cohortJourney(false, 5)
   const f = cohort[0]!
   const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
@@ -200,12 +200,12 @@ test('system-late undelivered checks remain missing outcomes in a sealed C6 repo
   await runLearnDueCron(f.t)
   for (const learner of cohort) {
     const originals = (await learner.opportunities()).filter(row => row.horizonDays)
-    expect(originals).toEqual(expect.arrayContaining([expect.objectContaining({ phase: 'abandoned', reasonCode: 'system_due_work_late' })]))
-    expect(originals.every(row => row.reasonCode === 'system_due_work_late')).toBe(true)
+    expect(originals).toEqual(expect.arrayContaining([expect.objectContaining({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })]))
+    expect(originals.every(row => row.reasonCode === 'system_today_never_presented_v1')).toBe(true)
     expect(originals.some(row => row.contextPins.kind === 'session' && row.contextPins.generatorVersion === 'learn-v2.delayed-delivery.v1')).toBe(true)
     for (const row of originals) if (row.contextPins.kind === 'session' && row.contextPins.generatorVersion === 'learn-v2.delayed-delivery.v1') {
       const session = await f.t.run(ctx => ctx.db.get(row.contextPins.kind === 'session' ? row.contextPins.studySessionId : learner.graph.studySessionId))
-      expect(session).toMatchObject({ status: 'cancelled', auditReasonCode: 'system_due_work_late' })
+      expect(session).toMatchObject({ status: 'cancelled', auditReasonCode: 'system_today_never_presented_v1' })
       expect(session).not.toHaveProperty('missedAt')
     }
   }
@@ -213,7 +213,7 @@ test('system-late undelivered checks remain missing outcomes in a sealed C6 repo
   const input = await sealedMeasurementReportInput(f.t, reportRunId)
   const episodes = input.rows.filter(row => row.kind === 'episode')
   expect(episodes).toHaveLength(10)
-  for (const episode of episodes) expect(episode).toMatchObject({ disposition: 'missing_delayed', reasonCodes: ['system_due_work_late'], delayed: null })
+  for (const episode of episodes) expect(episode).toMatchObject({ disposition: 'missing_delayed', reasonCodes: ['system_today_never_presented_v1'], delayed: null })
   const built = await buildLearningMeasurementReport(input)
   expect(built.report.status).toBe('sealed')
   const cells = built.pages.flatMap(page => page.cells).filter(cell => cell.metric === 'verified_learning_gain.v1' && cell.stratum.startingBand === 'all')
@@ -221,11 +221,11 @@ test('system-late undelivered checks remain missing outcomes in a sealed C6 repo
   for (const cell of cells) {
     expect(cell.counts.dispositions.abandoned).toBe(0)
     expect(cell.counts.dispositions.missing_delayed).toBe(5)
-    expect(cell.reasonCodes).toContain('system_due_work_late')
+    expect(cell.reasonCodes).toContain('system_today_never_presented_v1')
   }
   const claims = input.rows.filter(row => row.kind === 'first_check_claim_v2')
   expect(claims).toHaveLength(5)
-  for (const claim of claims) expect(claim).toMatchObject({ firstSlot: { kind: 'linked', unresolvedReason: 'system_due_work_late', acceptance: null, result: null } })
+  for (const claim of claims) expect(claim).toMatchObject({ firstSlot: { kind: 'linked', unresolvedReason: 'system_today_never_presented_v1', acceptance: null, result: null } })
   const published = await buildPublishedLearningMeasurementReport(input)
   const cellSets = [built.pages.flatMap(page => page.cells), published.pages.flatMap(page => page.cells)]
   for (const set of cellSets) {
@@ -236,7 +236,7 @@ test('system-late undelivered checks remain missing outcomes in a sealed C6 repo
         reconciliation_required: 0, invalid_item_novelty: 0, abandoned: 0 } })
       expect(cell.populationState).toBe('known')
       expect(cell.missingOutcomeBounds).not.toBeNull()
-      expect(cell.reasonCodes).toContain('system_due_work_late')
+      expect(cell.reasonCodes).toContain('system_today_never_presented_v1')
       expect(cell.reasonCodes).not.toContain('reconciliation_required')
     }
   }
@@ -456,7 +456,7 @@ test.each(['parked', 'terminal'] as const)('C6 coverage resolves a %s opening fa
   expect(await f.t.run(ctx => ctx.db.get(after.reportRunId))).toMatchObject({ sourceCoverage: 'complete' })
 }, 30_000)
 
-test('C6 reports a block cleared before close as system-late and a held block as access-blocked', async () => {
+test('C6 records no presentation for cleared and persistent opening blocks', async () => {
   const cohort = await cohortJourney(false, 10)
   const f = cohort[0]!
   const cleared = cohort.slice(0, 5)
@@ -477,21 +477,20 @@ test('C6 reports a block cleared before close as system-late and a held block as
   for (const learner of cleared) await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: learner.learnerId, enabled: true })
   vi.setSystemTime(f.original.closeAt)
   await runLearnDueCron(f.t)
-  for (const learner of cleared) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_due_work_late' })
-  for (const learner of held) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'not_admitted' })
+  for (const learner of cleared) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
+  for (const learner of held) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   const report = await beginReport(f, cohort, 'cleared_block_slot_report')
   const input = await sealedMeasurementReportInput(f.t, report.reportRunId)
-  for (const [group, disposition, late] of [[cleared, 'missing_delayed', true], [held, 'access_provider_blocked', false]] as const) {
+  for (const group of [cleared, held]) {
     const ids = new Set(group.map(learner => String(learner.original._id)))
     const episodes = input.rows.filter(row => row.kind === 'episode' && ids.has(String(row.originalOpportunityId)))
     expect(episodes).toHaveLength(5)
     for (const row of episodes) {
-      expect(row).toMatchObject({ disposition })
-      if (row.kind === 'episode') expect(row.reasonCodes.includes('system_due_work_late')).toBe(late)
+      expect(row).toMatchObject({ disposition: 'missing_delayed', reasonCodes: ['system_today_never_presented_v1'] })
     }
     const claims = input.rows.filter(row => row.kind === 'first_check_claim_v2' && row.firstSlot.kind === 'linked' && ids.has(String(row.firstSlot.firstCheckOpportunityId)))
     expect(claims).toHaveLength(5)
-    for (const row of claims) expect(row).toMatchObject({ firstSlot: { unresolvedReason: late ? 'system_due_work_late' : 'access_provider_blocked' } })
+    for (const row of claims) expect(row).toMatchObject({ firstSlot: { unresolvedReason: 'system_today_never_presented_v1' } })
   }
 }, 60_000)
 

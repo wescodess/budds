@@ -2,7 +2,7 @@ import { ConvexError, v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
-import { materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity } from './lib/learnV2MeasurementDueWork'
+import { materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
 import { learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
@@ -73,6 +73,14 @@ export const continueDelayedCheckSweep = internalMutation({
   handler: async (ctx, chain): Promise<SweepResult> => {
     if (!learnDueWorkEnabled()) return idle('disabled')
     return runSweepStep(ctx, chain)
+  },
+})
+
+export const retryTodayCheckAdmission = internalMutation({
+  args: { userId: v.string() }, returns: v.null(),
+  handler: async (ctx, { userId }) => {
+    await retryTodayAdmissionForOwner(ctx, userId)
+    return null
   },
 })
 

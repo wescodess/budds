@@ -38,6 +38,8 @@ import {
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
+import { hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
+import { todayMeasurementCaseExposed } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
 import {
@@ -192,16 +194,18 @@ async function responseDependencies(ctx: ReadCtx, userId: string, authority: Awa
   const sources = new Set<Id<'learnSourceSnapshots'>>()
   const supportPins: unknown[] = []
   const item = 'assessmentPins' in row && row.assessmentPins.kind === 'measurement' ? row.assessmentPins.itemPins : null
+  const today = 'assessmentPins' in row && row.todayAdmission === 'open'
   if (item) {
-    const claims = await ctx.db.query('learnMeasurementClaims')
-      .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item.itemId)).take(itemLimits.claims + 1)
-    if (!claims.length || claims.length > itemLimits.claims) reject('evidence_unavailable')
+    const claimQuery = ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item.itemId))
+    const claims = today ? await readTodayPreparationRows(ctx, claimQuery, itemLimits.claims + 1) : await claimQuery.take(itemLimits.claims + 1)
+    if (!claims?.length || claims.length > itemLimits.claims) reject('evidence_unavailable')
     let evidenceRows = 0
     for (const claim of claims) {
       requireAvailable(claim)
       if (claim.scoringSpecId !== item.scoringSpecId) reject('pins_mismatch')
-      const supports = await ctx.db.query('learnMeasurementSupports')
-        .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id)).take(itemLimits.supportsPerClaim + 1)
+      const supportQuery = ctx.db.query('learnMeasurementSupports').withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id))
+      const supports = today ? await readTodayPreparationRows(ctx, supportQuery, itemLimits.supportsPerClaim + 1) : await supportQuery.take(itemLimits.supportsPerClaim + 1)
+      if (!supports) reject('evidence_unavailable')
       evidenceRows += supports.length
       if (evidenceRows > itemLimits.evidenceRows) reject('item_evidence_limit')
       if (!supports.length || supports.length > itemLimits.supportsPerClaim) reject('evidence_unavailable')
@@ -246,7 +250,10 @@ async function responseDependencies(ctx: ReadCtx, userId: string, authority: Awa
   const manifest = item?.supportManifestDigest ?? ('assessmentPins' in row && row.assessmentPins.kind !== 'measurement'
     ? row.assessmentPins.supportManifestDigest : await digest(supportPins))
   const result: Dependency[] = []
-  for (const id of [...sources].sort()) result.push(await snapshotDependency(ctx, userId, pins.learningVoidId, id, manifest))
+  for (const id of [...sources].sort()) {
+    if (today && !await hasTodayReadRoom(ctx, 8)) reject('evidence_unavailable')
+    result.push(await snapshotDependency(ctx, userId, pins.learningVoidId, id, manifest))
+  }
   if (pins.contextPins.kind === 'session' && pins.contextPins.canvas) {
     const thread = await ctx.db.get(pins.contextPins.canvas.threadId)
     if (!thread || !await threadSourceAvailable(ctx, userId, thread)) reject('evidence_unavailable')
@@ -318,11 +325,15 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
   const caseId = measurement ? pins.itemPins.caseId : pins.caseId
   const caseRow = await ctx.db.get(caseId)
   if (!caseRow || caseRow.userId !== userId) reject('pins_mismatch')
-  const exposures = await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_caseId_and_serverTime', q => q.eq('userId', userId).eq('caseId', caseId)).take(65)
-  if (exposures.length > 64) reject('unavailable')
-  const previous = exposures.some(exposure => exposure.status !== 'requested_denied' && exposure.serverTime <= now
-    && exposure.assessmentOpportunityId !== row._id)
+  const today = row.todayAdmission === 'open'
+  let previous: boolean
+  if (today) previous = await todayMeasurementCaseExposed(ctx, userId, caseId, row._id)
+  else {
+    const exposures = await ctx.db.query('learnAssessmentExposures')
+      .withIndex('by_userId_and_caseId_and_serverTime', q => q.eq('userId', userId).eq('caseId', caseId)).take(65)
+    if (exposures.length > 64) reject('unavailable')
+    previous = exposures.some(exposure => exposure.status !== 'requested_denied' && exposure.serverTime <= now && exposure.assessmentOpportunityId !== row._id)
+  }
   const novel = previous ? 'no' : historyKnown && caseRow.identityValidationId ? 'yes' as const : 'unknown' as const
   assistance.priorExposure = previous ? 'known' : historyKnown ? 'prospectively_unexposed' : 'unknown'
   if (measurement) {
@@ -356,7 +367,7 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
     const basis = await ctx.db.get(purpose.basisAttemptId)
     if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId) reject('pins_mismatch')
   }
-  const teachings = await ctx.db.query('learnAssessmentExposures')
+  const teachings = today ? [] : await ctx.db.query('learnAssessmentExposures')
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', row.learningVoidId)).take(65)
   const coldBeforeTeaching = teachings.length <= 64 && !teachings.some(exposure => exposure.objectiveId === row.objectiveId
     && exposure.serverTime <= now && exposure.status !== 'requested_denied' && ['teaching', 'practice', 'feedback'].includes(exposure.purpose))
@@ -403,13 +414,19 @@ async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: 
   if (row.submissionId) reject('already_accepted')
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
   if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
+  if ('assessmentPins' in row && await usesTodayAdmission(ctx, row)) {
+    const admission = await readTodayAdmission(ctx, userId, row)
+    if (!admission.entry) reject(admission.reason === 'pins_mismatch' ? 'pins_mismatch' : 'unavailable')
+  }
   const authority = await currentScope(ctx, userId, row)
   await requireDelivery(ctx, userId, row, now)
   const dependencies = await responseDependencies(ctx, userId, authority, row)
   const observation = resolveLearnInstrumentation(entry.instrumentation)
-  const exposures = 'assessmentPins' in row ? await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', userId).eq('assessmentOpportunityId', row._id)).take(65) : []
-  if (exposures.length > 64) reject('unavailable')
+  const exposureQuery = 'assessmentPins' in row ? ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', userId).eq('assessmentOpportunityId', row._id)) : null
+  const exposures = !exposureQuery ? [] : 'assessmentPins' in row && row.todayAdmission === 'open'
+    ? await readTodayPreparationRows(ctx, exposureQuery, 65) : await exposureQuery.take(65)
+  if (!exposures || exposures.length > 64) reject('unavailable')
   const priorExposures = exposures.filter(value => value._id !== ('deliveryGrantId' in row ? row.deliveryGrantId : undefined)
     && value.serverTime <= now && value.status !== 'requested_denied' && value.purpose !== 'assistance_requested_denied')
   const actualHelp = priorExposures.some(value => ['granted', 'acknowledged', 'known'].includes(value.status)
@@ -580,6 +597,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
       await ctx.db.patch(value.row._id, { phase: 'submitted_sealed', submissionId, scoringJobId: jobId, revision: value.row.revision + 1 })
       if (value.row.purpose.kind === 'measurement_delayed' || value.row.purpose.kind === 'measurement_cold')
         await finalizeLearnDelayedCheckSession(ctx, userId, (await ctx.db.get(value.row._id))!)
+      if (value.row.todayAdmission === undefined) await wakeTodayAdmission(ctx, userId, false)
     }
     await ctx.db.insert('learnResponseBodies', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       ...aggregate(value.row), submissionId, payload: value.entry.payload, payloadBytes: value.payloadBytes, payloadDigest: value.payloadDigest })
@@ -768,7 +786,8 @@ export async function recordLearnResponseIntegrityForOwner(ctx: MutationCtx, use
   const measurementEpoch = 'measurementContext' in response && response.measurementContext.status === 'admitted' ? response.measurementContext.baselineEpoch : null
   if (firstCheck && measurementEpoch && firstCheck.epoch !== measurementEpoch) throw new Error('Learn first-check epoch mismatch')
   const epoch = firstCheck?.epoch ?? measurementEpoch
-  const sourceFactSequence = epoch ? (await nextLearnMeasurementSourceSequence(ctx, userId)).sequence : 0
+  const sourceSequence = epoch ? await nextLearnMeasurementSourceSequence(ctx, userId) : undefined
+  const sourceFactSequence = sourceSequence?.sequence ?? 0
   const sequence = (previous?.sequence ?? 0) + 1
   if (!Number.isSafeInteger(sequence) || value.effectiveAt > Date.now()
     || (value.kind === 'pre_seal_contamination' && value.effectiveAt > response.acceptedAt)) throw new Error('Invalid Learn integrity fact')
@@ -785,6 +804,6 @@ export async function recordLearnResponseIntegrityForOwner(ctx: MutationCtx, use
   if (epoch) await appendLearnMeasurementFact(ctx, userId, { epoch, learningVoidId: response.scopeKind === 'v2' ? response.learningVoidId : undefined,
     occurredAt: Date.now(), expectedSequence: sourceFactSequence, fact: { kind: 'integrity', submissionId: response._id, integrityEventId: id,
       currentEligibility: 'excluded', evidenceAvailable: value.kind === 'pre_seal_contamination' && response.evidenceStatus === 'available',
-      bodyAvailability: value.kind === 'body_purged' ? 'purged' : response.bodyAvailability } })
+      bodyAvailability: value.kind === 'body_purged' ? 'purged' : response.bodyAvailability } }, sourceSequence)
   return id
 }

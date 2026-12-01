@@ -108,10 +108,18 @@ async function cohort(route: ProofRoute) {
   }
   for (const horizon of [7, 30] as const) {
     const original = (await first.opportunities()).find(row => row.horizonDays === horizon)!
-    await advanceProofClock(first.t, original.openAt + 1000)
+    await advanceProofClock(first.t, original.openAt)
     for (const f of learners) {
       const opportunity = (await f.opportunities()).find(row => row.horizonDays === horizon)!
       expect(opportunity.operationalEligibility).toBe('eligible')
+      if (route !== 'canvas' && horizon === 7 && f.scenario.name === 'missed_day7') {
+        const today = await f.owner.query(api.learnV2Today.getToday, {})
+        const row = 'admittedChecks' in today ? today.admittedChecks?.find(row => row.assessmentOpportunityId === opportunity._id) : null
+        if (!row) throw new Error('Expected an actionable day-7 row')
+        expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
+          assessmentOpportunityId: row.assessmentOpportunityId, ledgerRevision: row.ledgerRevision,
+        })).toEqual({ status: 'recorded' })
+      }
       await submitMeasurement(f, opportunity, horizon === 7 ? f.scenario.day7 : f.scenario.day30, setVerdict)
     }
     await advanceProofClock(first.t, original.closeAt + 1)
@@ -167,7 +175,9 @@ function assertArithmetic(cells: LearnPublishedReportMetric[], route: ProofRoute
       expect(cell).toBeDefined()
       expect(cell.stratum).toMatchObject({ flow: route === 'canvas' ? 'v2_canvas' : 'v2_today', checkSurface: route === 'today' ? 'today' : 'canvas' })
       expect(cell.counts).toMatchObject({ maturedEpisodes: expected.population, comparablePairs: expected.pairs,
-        considered: 30, notAdmitted: 0, acceptedColdSubmissions: 27, acceptedSubmissions: expected.accepted, dispositions: expected.dispositions })
+        considered: 30, notAdmitted: 0, acceptedColdSubmissions: 27, acceptedSubmissions: expected.accepted,
+        dispositions: route === 'canvas' ? expected.dispositions : { ...expected.dispositions,
+          abandoned: expected.dispositions.abandoned - 3, missing_delayed: 3 } })
       expect(cell.observedValue).toBeCloseTo(expected.observed, 10)
       expect(cell.allEligibleValue).toBeNull()
       expect(cell.missingOutcomeBounds).toEqual({ lower: expected.bounds[0], upper: expected.bounds[1] })

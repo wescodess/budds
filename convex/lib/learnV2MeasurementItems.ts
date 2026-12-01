@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './learnV2TodayAdmission'
 import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
@@ -444,6 +445,7 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
   return { status: 'published' as const, familyId: family._id, catalogRevision: catalog.catalogRevision + 1, evidenceStatus: validation.reasonCode }
 }
 export async function quarantineMeasurementFamily(ctx: MutationCtx, family: Doc<'learnMeasurementFamilies'>, reason: string, retire = false) {
+  await invalidateTodayAuthority(ctx, family.userId, [family._id])
   await ctx.db.patch(family._id, { status: retire ? 'retired' : 'quarantined', reasonCode: reason, recordRevision: family.recordRevision + 1 })
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', family.userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7)
   for (const item of items) await ctx.db.patch(item._id, { status: retire ? 'retired' : 'quarantined' })

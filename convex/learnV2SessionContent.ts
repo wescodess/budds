@@ -1458,7 +1458,7 @@ export const startStudySession = mutation({
     await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id);
     const lesson = LEARN_MEASUREMENT_CAPABILITIES.responses ? await resolveTodayLesson(ctx, userId, session) : null;
     const resolved = lesson?.assessment ?? null;
-    if (lesson) await closeUnplayableTodayChecks(ctx, lesson);
+    if (lesson && !isTestOnlyMeasurementSession(session)) await closeUnplayableTodayChecks(ctx, userId, lesson);
     if (resolved && resolved.kind !== 'ordinary') {
       if (!Number.isSafeInteger(args.expectedSessionRevision) || args.expectedSessionRevision < 1
         || !Number.isSafeInteger(args.expectedContentRevision) || args.expectedContentRevision < 1) throw new LearnSessionContentInputError('Expected session revision is invalid');
@@ -1487,7 +1487,8 @@ export const startStudySession = mutation({
         if (assessment.flow === 'canvas') return { ...receipt(assessment),
           sessionContentId: opportunity.contextPins.kind === 'session' ? opportunity.contextPins.sessionContentId : content._id,
           sessionContentRevision: opportunity.contextPins.kind === 'session' ? opportunity.contextPins.contentRevision : content.revision };
-        if (opportunity.submissionId) return receipt(assessment);
+        if (opportunity.submissionId || opportunity.todayAdmission === 'open'
+          && opportunity.contextPins.kind === 'session' && opportunity.contextPins.studySessionId !== session._id) return receipt(assessment);
         const grant = opportunity.deliveryGrantId && opportunity.phase === 'test_open'
           ? { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted' as const, assessmentOpportunityId: opportunity._id,
             deliveryGrantId: opportunity.deliveryGrantId, revision: opportunity.revision, phase: 'test_open' as const }
@@ -1807,7 +1808,7 @@ export const getSessionContentDelivery = mutation({
   handler: async (ctx, args) => {
     const gate = await todayContentGate(ctx, args.studySessionId, true);
     if (gate.kind === 'withheld') return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: gate.value };
-    if (gate.lesson) await closeUnplayableTodayChecks(ctx, gate.lesson);
+    if (gate.lesson) await closeUnplayableTodayChecks(ctx, await requireLearnV2MutationAccess(ctx), gate.lesson);
     if (gate.kind === 'teach') await settleMissedCold(ctx, gate.assessment);
     const result = await getSessionContentRead.delivery.handler(ctx, args);
     if (gate.kind !== 'teach') return result;

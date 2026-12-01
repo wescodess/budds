@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
@@ -386,6 +387,7 @@ export const deleteFolder = mutation({
     for (let i = descendants.length - 1; i >= 0; i--) {
       await ctx.db.delete(descendants[i]!._id)
     }
+    await invalidateTodayAuthority(ctx, userId, folderIds)
     await ctx.db.delete(args.id)
     await ctx.scheduler.runAfter(0, internal.learnAdaptiveContributionRetention.purgeUnavailableContributions, { userId })
 
