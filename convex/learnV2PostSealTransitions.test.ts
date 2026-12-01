@@ -808,7 +808,10 @@ test('retained creation at capacity records system missing and keeps Independent
   await padCheckCapacity(f, 128, f.row._id)
   const before = await f.t.run(ctx => ctx.db.query('studySessions').take(140))
   expect(await f.score(f.receipt.submissionId)).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
-  expect(await f.t.run(ctx => ctx.db.query('masteryRecords').take(4))).toEqual(expect.arrayContaining([expect.objectContaining({ state: 'independent' })]))
+  const [record] = await f.t.run(ctx => ctx.db.query('masteryRecords').take(4))
+  expect(record).toMatchObject({ state: 'independent' })
+  expect(record?.nextReviewAt).toBeUndefined()
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toEqual({ status: 'empty', nextScheduledAt: null })
   expect(await f.t.run(ctx => ctx.db.query('studySessions').take(140))).toHaveLength(before.length)
   const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').take(8))).find(row => row.horizonDays === 7)!
   expect(delayed).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'system_check_capacity' })
@@ -1223,6 +1226,72 @@ test.each(['missing_membership', 'foreign_membership', 'broken_lineage', 'bindin
     expect((await f.t.run(ctx => ctx.db.get(f.response._id)))!).toMatchObject({ contextPins: responsePins })
     expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(8))).toHaveLength(1)
   })
+
+test.each(['hub', 'mission', 'reflow'] as const)('%s skips a carried row that loses its application binding', async surface => {
+  const f = await canvasColdTeaching('canvas')
+  await f.t.run(async ctx => {
+    await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
+    await ctx.db.patch(f.graph.studySessionId, { status: 'ready', missedAt: undefined })
+  })
+  const studySessionId = f.graph.studySessionId
+  const learningVoidId = f.graph.learningVoidId
+  const attached = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, { studySessionId, expectedSessionRevision: 2,
+    expectedContentRevision: 1, idempotencyKey: 'start_before_invalid_carry_12345' })
+  if (attached.kind !== 'attached') throw new Error('Expected Canvas continuation')
+  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_before_invalid_carry_12345' })
+  const planId = reflow.successorPlanRevisionId!
+  const before = await boundaryMission(f)
+  expect(before.plan.sessions.map(row => row._id)).toContain(studySessionId)
+  const [upcoming] = before.plan.sessions.filter(row => row._id !== studySessionId)
+  if (upcoming?.status !== 'planned') throw new Error('Expected a planned sibling session')
+  const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+  if (!canvas) throw new Error('Expected carried Canvas')
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+    studySessionId, threadId: attached.threadId, activityId: attached.activityId, expectedRevision: canvas.thread.revision,
+    expectedSessionRevision: canvas.session.revision, response: 'My carried application answer.', confidence: 3,
+    idempotencyKey: 'seal_before_invalid_carry_12345',
+  })).toMatchObject({ kind: 'accepted' })
+  const session = await f.t.run(async ctx => {
+    const carried = (await ctx.db.get(studySessionId))!
+    const opportunity = (await ctx.db.get(carried.assessmentOpportunityId!))!
+    if (opportunity.contextPins.kind !== 'session') throw new Error('Expected application session pins')
+    await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, contentInputDigest: 'invalid-carried-binding' } })
+    return carried
+  })
+
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'empty', nextScheduledAt: upcoming.scheduledStartAt })
+  expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId, studySessionId })).toBeNull()
+  expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId })).toMatchObject({
+    blocks: [], claims: [], supports: [], delivered: { status: 'unavailable' }, work: { result: null },
+  })
+  if (surface === 'hub') {
+    expect(await f.owner.query(api.learnV2Journey.listHub, {})).toMatchObject({ items: [
+      { _id: learningVoidId, nextAction: 'study_session', nextScheduledAt: upcoming.scheduledStartAt },
+    ] })
+  } else if (surface === 'mission') {
+    const siblings = await f.t.run(async ctx => {
+      const ids = []
+      for (let index = 1; index < 32; index++) ids.push(await ctx.db.insert('studySessions', {
+        userId: deliveryIdentity.tokenIdentifier, studyPlanRevisionId: planId, primaryObjectiveId: f.graph.objectiveId,
+        status: 'completed', revision: 1, scheduledStartAt: Date.now(),
+      }))
+      return [...ids, upcoming._id]
+    })
+    const after = await boundaryMission(f)
+    expect(after.plan).toMatchObject({ accepted: { _id: planId }, fixedChecks: before.plan.fixedChecks })
+    expect(after.plan.sessions.map(row => row._id)).toEqual(siblings)
+  } else {
+    const next = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
+      expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_invalid_carry_12345' })
+    expect(next.changedSessionIds).toContain(upcoming._id)
+    expect(next.preservedSessionIds).not.toContain(studySessionId)
+    expect(await boundaryMission(f)).toMatchObject({ plan: {
+      accepted: { _id: next.successorPlanRevisionId }, sessions: [expect.objectContaining({ status: 'planned' })],
+    } })
+  }
+  expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(session)
+})
 
 test.each(['unsealed', 'open_check', 'separation_unknown', 'evidence'] as const)('Canvas successor retains the %s gate', async failure => {
   const f = await reflowCanvasTeaching(await canvasColdTeaching('canvas'))

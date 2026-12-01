@@ -4,9 +4,12 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 const MAX_REFLOWS = 32
+export const MAX_LEARN_VOIDS = 32
+export const MAX_LEARN_PLAN_SESSIONS = 600
 export const MAX_LEARN_DEDICATED_CHECKS = 128
 type ReadCtx = QueryCtx | MutationCtx
 type Plan = Doc<'studyPlanRevisions'>
+class FixedPlanLineageError extends Error {}
 
 export function isDedicatedLearnCheck(session: Doc<'studySessions'>) {
   return LEARN_MEASUREMENT_CAPABILITIES.responses && ['measurement_cold', 'measurement_delayed'].includes(session.assessmentPurpose ?? '')
@@ -137,12 +140,15 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
 export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, active: Plan, limit: number) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
   const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', q =>
-    q.eq('userId', userId).eq('carriedPlanRevisionId', active._id).gt('canvasColdCheckId', undefined)).take(limit + 1)
-  if (rows.length > limit) throw new Error('Carried sessions exceed the bounded Study Plan contract')
-  const continuations = rows.filter(isLearnCanvasColdContinuation)
-  for (const row of continuations) {
+    q.eq('userId', userId).eq('carriedPlanRevisionId', active._id).gt('canvasColdCheckId', undefined)).take(MAX_LEARN_PLAN_SESSIONS + 1)
+  if (rows.length > MAX_LEARN_PLAN_SESSIONS) throw new Error('Carried sessions exceed the bounded Study Plan contract')
+  const continuations: Doc<'studySessions'>[] = []
+  for (const row of rows) {
+    if (!isLearnCanvasColdContinuation(row)) continue
     const plan = await ctx.db.get(row.studyPlanRevisionId)
-    if (!plan || !await hasLearnCarriedSessionAuthority(ctx, userId, row, plan)) throw new Error('Carried session authority unavailable')
+    if (!plan || !await hasLearnCarriedSessionAuthority(ctx, userId, row, plan)) continue
+    continuations.push(row)
+    if (continuations.length > limit) throw new Error('Carried sessions exceed the bounded Study Plan contract')
   }
   return continuations.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
 }
@@ -154,7 +160,7 @@ async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan) {
   while (current.changeReason === 'future_incomplete_reflow' && current.parentRevisionId) {
     const parent: Plan | null = await ctx.db.get(current.parentRevisionId)
     if (!parent || parent.status !== 'superseded' || current.revision !== parent.revision + 1 || !samePlanScope(active, parent, userId)
-      || seen.has(parent._id) || plans.length >= MAX_REFLOWS) throw new Error('Study plan reflow lineage is unavailable')
+      || seen.has(parent._id) || plans.length >= MAX_REFLOWS) throw new FixedPlanLineageError('Study plan reflow lineage is unavailable')
     plans.push(parent); seen.add(parent._id); current = parent
   }
   return plans
@@ -175,14 +181,35 @@ export async function hasLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: strin
 
 export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, active: Plan) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
+  const rows = await readFixedPlanRows(ctx, userId, active, MAX_LEARN_DEDICATED_CHECKS)
+  return rows.filter(isDedicatedLearnCheck).sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
+}
+
+async function readFixedPlanRows(ctx: ReadCtx, userId: string, active: Plan, limit: number) {
   const checks: Doc<'studySessions'>[] = []
-  let remaining = MAX_LEARN_DEDICATED_CHECKS
   for (const plan of await fixedPlanLineage(ctx, userId, active)) {
+    const remaining = limit - checks.length
     if (!remaining) break
     const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
       q.eq('userId', userId).eq('studyPlanRevisionId', plan._id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remaining)
-    remaining -= rows.length
-    checks.push(...rows.filter(isDedicatedLearnCheck))
+    checks.push(...rows)
   }
-  return checks.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
+  return checks
+}
+
+export async function readLearnTodayFixedChecks(ctx: QueryCtx, userId: string) {
+  const roots = await ctx.db.query('studyPlans').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_LEARN_VOIDS)
+  const checks: Doc<'studySessions'>[] = []
+  for (const root of roots) {
+    const active = root.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null
+    if (!active || active.status !== 'accepted' || active.userId !== userId || active.studyPlanId !== root._id
+      || active.learningVoidId !== root.learningVoidId) continue
+    try {
+      const rows = await readFixedPlanRows(ctx, userId, active, MAX_LEARN_DEDICATED_CHECKS + 1)
+      if (rows.length <= MAX_LEARN_DEDICATED_CHECKS) checks.push(...rows.filter(isDedicatedLearnCheck))
+    } catch (error) {
+      if (!(error instanceof FixedPlanLineageError)) throw error
+    }
+  }
+  return checks
 }

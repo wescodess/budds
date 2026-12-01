@@ -133,7 +133,7 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
-- Require the complete deterministic proof, full checks and independent review ledger at the final head. Resolve #599 items 1 and 3 before enabling measurement: cross-Void Today capacity accounting and carried-row read resilience.
+- Require the complete deterministic proof, full checks and independent review ledger at the final head. Registered tests for #599 items 1 and 3 cover due Today checks across two Voids, a separate lineage at overflow, and read and reflow behavior after a carried row loses authority. Confirm both fixes in the reviewed release candidate before enabling measurement.
 - Resolve #604 before enabling measurement: provide and validate a reviewed path for catalog creation, per-learner measurement enablement, catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
 - Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.
 - Resolve #559 before enabling the responses capability: the approved "check is open" state on every teaching surface, implemented and validated in the UI and at the registered endpoint boundary.

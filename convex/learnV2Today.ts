@@ -18,7 +18,7 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions, MAX_LEARN_DEDICATED_CHECKS, readLearnTodayFixedChecks } from './lib/learnV2FixedChecks'
 import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
 import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
@@ -450,7 +450,10 @@ async function projectToday(ctx: QueryCtx, userId: string) {
         else dedicated.push(...checks)
       }
     }
-    if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
+    if (dedicatedOverflow) {
+      const fixed = await readLearnTodayFixedChecks(ctx, userId)
+      sessions.push(...fixed.filter(session => ACTIVE_SESSION_STATUSES.includes(session.status)))
+    } else sessions.push(...dedicated.filter(isDedicatedLearnCheck))
     const now = Date.now()
     const candidates: Candidate[] = []
     for (const session of sessions) {

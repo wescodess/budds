@@ -2,7 +2,7 @@ import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, MAX_LEARN_VOIDS } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
 import { query, mutation } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
@@ -19,7 +19,6 @@ import {
 import { assessmentDeliveryValidator } from './lib/learnV2PublicContract'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 
-const MAX_VOIDS = 32
 const fixedCheckSummary = v.object({ ...sessionSummary.fields, assessmentPurpose: v.union(v.literal('measurement_delayed'), v.literal('measurement_cold')),
   assessmentOpportunityId: v.id('learnAssessmentOpportunities') })
 const MAX_SOURCES = 64
@@ -244,8 +243,8 @@ export const listHub = query({
   handler: async (ctx) => {
     const userId = await requireLearnV2QueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
-    if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
+    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_LEARN_VOIDS + 1)
+    if (rows.length > MAX_LEARN_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
     const items = []
     for (const row of rows) {
       const owned = await ownedVoid(ctx, userId, row._id)
@@ -280,8 +279,8 @@ const getCurrentMissionTeaching = defineTeachingRead({name:'learnV2Journey.getCu
   handler: async (ctx) => {
     const userId = await requireLearnV2QueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
-    if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
+    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_LEARN_VOIDS + 1)
+    if (rows.length > MAX_LEARN_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
     const current = rows.find(row => !['completed', 'archived'].includes(row.status))
     if (!current) return null
     const owned = await ownedVoid(ctx, userId, current._id)

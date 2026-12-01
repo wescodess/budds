@@ -27,6 +27,7 @@ import * as canvasPreparation from './learnAdaptiveCanvas'
 import { LEARN_CHECK_SURFACE_VERSION, LEARN_V2_MEASUREMENT_ADMISSION_REASONS } from '../shared/learn-v2-measurement'
 import { todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
+import { LEARN_DELAYED_DELIVERY_VERSION, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 
 let policy = vi.hoisted(() => ({ pointers: true, responses: true, enrollment: true, delivery: true, reports: false, evidenceRows: 64, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-item-limits', async original => {
@@ -2202,6 +2203,82 @@ test('a legacy Today assignment keeps its dedicated delayed entry after rollout'
     idempotencyKey: 'legacy_delayed_start_1234567890', entryPoint: 'today' })).toMatchObject({ status: 'assessment', deliveryGrant: { status: 'granted' } })
   expect(await f.owner.query(api.learnV2Assessments.getAssessment, { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: ready._id })).toMatchObject({ status: 'delivered' })
   expect(await f.read()).toEqual([])
+})
+
+test('a due Today check and Canvas pointers survive the combined dedicated count of two Voids', async () => {
+  policy.pointers = false
+  const today = await fixture({ fixtureKey: 'today-capacity-1' })
+  await today.start('session_deep_link')
+  const todayCold = await coldFor(today)
+  expect(await today.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'cross_void_today_cold_save_12345',
+    response: { target: { assessmentOpportunityId: todayCold._id }, expectedRevision: todayCold.revision,
+      payload: { kind: 'text', text: 'My Today cold answer.' } },
+  } })).toMatchObject({ kind: 'accepted' })
+
+  policy.pointers = true
+  const canvas = await fixture({ test: today.t, fixtureKey: 'today-capacity-2' })
+  await canvas.start()
+  const canvasCold = await coldFor(canvas)
+  const opened = await attach(canvas, canvasCold)
+  expect(await canvas.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).toMatchObject({ kind: 'accepted' })
+
+  const expiredReservations = [todayCold, canvasCold].map((cold, index) => ({ userId,
+    studyPlanRevisionId: [today, canvas][index]!.graph.studyPlanRevisionId, primaryObjectiveId: cold.objectiveId, status: 'ready' as const, revision: 1,
+    schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION, assessmentPurpose: 'measurement_delayed' as const,
+    assessmentOpportunityId: cold._id, scheduledStartAt: NOW - 2000, scheduledEndAt: NOW - 1000 }))
+  await today.t.run(async ctx => {
+    for (const fields of expiredReservations) for (let index = 0; index < MAX_LEARN_DEDICATED_CHECKS / 2 - 1; index++) {
+      await ctx.db.insert('studySessions', fields)
+    }
+  })
+
+  const readDay7 = (f: typeof today) => f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(8))
+    .then(rows => rows.find(row => row.horizonDays === 7)!)
+  const day7 = await readDay7(today)
+  vi.setSystemTime(day7.openAt + 1000)
+  await today.t.mutation(due, { userId, through: Date.now() })
+  await today.t.finishAllScheduledFunctions(vi.runAllTimers)
+  const delayed = await readDay7(today)
+  const canvasDelayed = await readDay7(canvas)
+  expect(delayed).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible' })
+  if (delayed.contextPins.kind !== 'session') throw new Error('Expected Today session pins')
+  const { studySessionId } = delayed.contextPins
+  const readToday = () => today.owner.query(api.learnV2Today.getToday, { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION })
+  const atLimit = await readToday()
+  expect(atLimit).toMatchObject({ status: 'ready', sessionId: studySessionId, assessment: { kind: 'check',
+    state: { assessmentOpportunityId: delayed._id } }, checkPointers: { status: 'available', checks: expect.arrayContaining([
+    expect.objectContaining({ reference: canvasDelayed.delayedCheckId, state: 'ready' }),
+  ]) } })
+  await today.t.run(ctx => ctx.db.insert('studySessions', { ...expiredReservations[1]!, scheduledStartAt: delayed.closeAt + 1, scheduledEndAt: delayed.closeAt + 1000 }))
+  expect(await readToday()).toEqual(atLimit)
+  await today.t.run(async ctx => {
+    for (let index = 0; index < MAX_LEARN_DEDICATED_CHECKS / 2 - 1; index++) await ctx.db.insert('studySessions', expiredReservations[1]!)
+  })
+  expect(await readToday()).toEqual(atLimit)
+
+  expect(await today.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId })).toMatchObject({
+    blocks: [], claims: [], supports: [], assessment: { kind: 'check', state: { phase: 'ready' } }, work: null,
+  })
+  expect(await today.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId,
+    expectedSessionRevision: delayed.contextPins.sessionRevision, expectedContentRevision: delayed.contextPins.contentRevision,
+    idempotencyKey: 'cross_void_today_delayed_start_12345' })).toMatchObject({ status: 'assessment', deliveryGrant: { status: 'granted' } })
+  const delivery = await today.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+    studySessionId, idempotencyKey: 'cross_void_today_delayed_delivery_12345',
+  })
+  expect(delivery.value).toMatchObject({ blocks: [], claims: [], supports: [], delivered: { status: 'delivered', phase: 'test_open' } })
+  expect(JSON.stringify(delivery.value)).not.toContain('PRIVATE-RUBRIC-CANARY')
+  const granted = await readDay7(today)
+  expect(await today.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'cross_void_today_delayed_save_12345',
+    response: { target: { assessmentOpportunityId: granted._id }, expectedRevision: granted.revision,
+      payload: { kind: 'text', text: 'My Today delayed answer.' } },
+  } })).toMatchObject({ kind: 'accepted' })
+  vi.setSystemTime(granted.closeAt)
+  await today.t.mutation(due, { userId, through: Date.now() })
+  await today.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await readDay7(today)).toMatchObject({ phase: 'submitted_sealed', submissionId: expect.any(String) })
 })
 
 type SweepFixture = Awaited<ReturnType<typeof fixture>>
