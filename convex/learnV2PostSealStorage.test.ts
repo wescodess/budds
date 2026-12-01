@@ -8,7 +8,7 @@ import schema from './schema'
 import { seedCompleteMeasurementStorage as seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { POST_SEAL_CANARIES } from '../tests/fixtures/learn-v2-post-seal-storage'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
-import { LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
 import {
   fingerprintLearnPracticeHelpRequest, learnPostSealTeachingSourceStorageSchema, learnPostSealPracticeBindingStorageSchema,
   learnPostSealHelpReceiptStorageSchema, learnPostSealSourceLinkStorageSchema, learnPracticeSlotAssistanceStorageSchema,
@@ -353,9 +353,9 @@ describe('inactive post-seal storage contract', () => {
   test('exports only classified metadata, without help content, private lineage or raw request fingerprints', async () => {
     const { t, f } = await fixture()
     const authorizationId = await authorizeExport(t.withIdentity(owner))
-    for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
-      if (!entry.table.startsWith('learnPostSeal')) continue
-      const result = await t.withIdentity(owner).query(api.dataExport.getUserDataPage, { authorizationId, collection: entry.table, paginationOpts: { cursor: null, numItems: 8 } })
+    const collections = LEARN_MEASUREMENT_COLLECTIONS.filter((table): table is Extract<typeof table, `learnPostSeal${string}`> => table.startsWith('learnPostSeal'))
+    for (const collection of collections) {
+      const result = await t.withIdentity(owner).query(api.dataExport.getUserDataPage, { authorizationId, collection, paginationOpts: { cursor: null, numItems: 8 } })
       expect(result.page.length).toBeGreaterThan(0)
       for (const row of result.page) {
         for (const field of ['content', 'dependency', 'caseValidationDigest', 'checkCaseId', 'practiceCaseId', 'idempotencyKeyHash', 'requestDigest']) expect(row).not.toHaveProperty(field)
