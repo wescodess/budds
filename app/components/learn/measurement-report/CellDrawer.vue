@@ -72,7 +72,7 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
 
 <template>
   <UiSheet v-model:open="open">
-    <UiSheetContent side="right" class="w-full max-w-full gap-0 border-border bg-card p-0 sm:w-[520px] sm:max-w-[520px]" data-testid="baseline-drawer">
+    <UiSheetContent side="right" class="w-full max-w-full gap-0 border-border bg-card p-0 sm:w-[520px] sm:max-w-[520px] [&_[data-slot=sheet-close]]:top-3 [&_[data-slot=sheet-close]]:right-3 [&_[data-slot=sheet-close]]:rounded-xl [&_[data-slot=sheet-close]]:p-2.5" data-testid="baseline-drawer">
       <div v-if="measure && population" class="flex items-start justify-between gap-3 border-b border-border px-5 py-4 pr-12">
         <div class="min-w-0">
           <p class="font-inter text-xs font-medium text-muted-foreground">{{ population.label }} · {{ population.sub }}</p>
@@ -80,7 +80,7 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
           <UiSheetDescription class="sr-only">Aggregate denominators, coverage and quality for this measure.</UiSheetDescription>
         </div>
       </div>
-      <div v-if="measure" class="flex-1 space-y-4 overflow-y-auto px-5 pb-8">
+      <div v-if="measure" class="flex-1 space-y-4 overflow-y-auto px-5 pb-8 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50" tabindex="0" role="region" aria-label="Measure details">
         <section v-for="stratum in measure.strata" :key="stratum.key" class="space-y-4 border-t border-border pt-4 first:border-t-0" :data-testid="`baseline-drawer-stratum`">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h3 class="font-medium">{{ stratum.label }}</h3>
