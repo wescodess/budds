@@ -39,6 +39,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal 
 const OWNER = { tokenIdentifier: 'https://owner.example|response-owner', subject: 'response-owner' }
 const FOREIGN = { tokenIdentifier: 'https://foreign.example|response-owner', subject: 'response-owner' }
 const NOW = 1_800_000_000_001
+const REJECTION_EXPIRES_AT = NOW + 90 * 86_400_000
 const HASH = `sha256:${'a'.repeat(64)}`
 const KEY = 'response_command_1234567890'
 const modules = import.meta.glob('./**/*.ts')
@@ -315,6 +316,28 @@ describe('registered immutable response commands', () => {
     expect((await ledger(f.t)).responses).toHaveLength(1)
   })
 
+  test('replays a rejection until its 90-day boundary, then accepts a corrected command on the same key', async () => {
+    const f = await fixture()
+    const stale = { ...f.request, response: { ...f.response, expectedRevision: 2 } }
+    const rejection = await f.owner.mutation(api.learnV2Responses.acceptResponse, stale)
+    expect(rejection).toMatchObject({ kind: 'rejected', reasonCode: 'stale_revision' })
+    const original = (await ledger(f.t)).receipts[0]!
+    expect(original).toMatchObject({ createdAt: NOW, expiresAt: REJECTION_EXPIRES_AT })
+
+    vi.setSystemTime(REJECTION_EXPIRES_AT - 1)
+    expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, stale)).toEqual(rejection)
+    expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, f.request)).toMatchObject({ kind: 'rejected', reasonCode: 'idempotency_conflict' })
+    expect((await ledger(f.t)).receipts).toEqual([original])
+
+    vi.setSystemTime(REJECTION_EXPIRES_AT)
+    await expect(f.t.withIdentity(FOREIGN).mutation(api.learnV2Responses.acceptResponse, f.request)).rejects.toThrow('Learn access denied')
+    expect((await ledger(f.t)).receipts).toEqual([original])
+    const result = accepted(await f.owner.mutation(api.learnV2Responses.acceptResponse, f.request))
+    expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, f.request)).toEqual(result)
+    expect(await f.t.run(ctx => ctx.db.get(original._id))).toBeNull()
+    expect((await ledger(f.t)).receipts).toMatchObject([{ result: { kind: 'accepted', submissionId: result.submissionId } }])
+  })
+
   test('retains a sealed body when scoring is unavailable and creates no mastery', async () => {
     const f = await fixture()
     const result = accepted(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: f.submission }))
@@ -352,10 +375,17 @@ describe('registered immutable response commands', () => {
 
   test('keeps the new capability disabled without a runtime switch', async () => {
     const f = await fixture()
+    const stale = { ...f.request, response: { ...f.response, expectedRevision: 2 } }
+    await f.owner.mutation(api.learnV2Responses.acceptResponse, stale)
+    const before = await ledger(f.t)
+    expect(before.receipts).toHaveLength(1)
+    vi.setSystemTime(REJECTION_EXPIRES_AT)
     policy.responses = false
     expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, f.request)).toMatchObject({ kind: 'rejected', reasonCode: 'disabled' })
     expect(await f.owner.query(api.learnV2Responses.getResponseState, { version: LEARN_V2_PUBLIC_API_VERSION, target: f.target })).toMatchObject({ status: 'disabled' })
-    expect((await ledger(f.t)).responses).toEqual([])
+    expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
+      target: f.target, expectedRevision: 1, idempotencyKey: KEY, reason: 'cancelled' })).toMatchObject({ status: 'disabled' })
+    expect(await ledger(f.t)).toEqual(before)
   })
 })
 
@@ -493,6 +523,21 @@ describe('terminalization and receipt replay', () => {
     expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { ...request, target: f.assessmentTarget })).toMatchObject({ status: 'unavailable', reasonCodes: ['idempotency_conflict'] })
     accepted(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: { ...f.submission, idempotencyKey: KEY + '_assessment' } }))
     expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { ...request, target: f.assessmentTarget, idempotencyKey: KEY + '_terminal' })).toMatchObject({ status: 'unavailable', reasonCodes: ['already_accepted'] })
+  })
+
+  test('lets terminalization reuse an expired rejection key before scheduled cleanup', async () => {
+    const f = await fixture()
+    await f.owner.mutation(api.learnV2Responses.acceptResponse, { ...f.request, response: { ...f.response, expectedRevision: 2 } })
+    const request = { version: LEARN_V2_PUBLIC_API_VERSION, target: f.target, idempotencyKey: KEY,
+      expectedRevision: 1, reason: 'cancelled' as const }
+    vi.setSystemTime(REJECTION_EXPIRES_AT - 1)
+    expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, request)).toMatchObject({ status: 'unavailable', reasonCodes: ['idempotency_conflict'] })
+
+    vi.setSystemTime(REJECTION_EXPIRES_AT)
+    const result = await f.owner.mutation(api.learnV2Responses.terminalizeResponse, request)
+    expect(result).toMatchObject({ status: 'terminal', terminalizedAt: REJECTION_EXPIRES_AT })
+    expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, request)).toEqual(result)
+    expect((await ledger(f.t)).receipts).toMatchObject([{ result: { kind: 'terminalized' } }])
   })
 
   test('anchors both accepted and terminalized Canvas receipts to the Void and thread', async () => {

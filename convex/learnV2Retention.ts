@@ -350,6 +350,27 @@ async function removeRows<TableName extends TableNames>(ctx: MutationCtx, rows: 
   return rows.length
 }
 
+export const purgeExpiredResponseRejections = internalMutation({
+  args: { cutoff: v.optional(v.number()) },
+  returns: v.object({ deleted: v.number() }),
+  handler: async (ctx, args) => {
+    const now = Date.now()
+    const cutoff = Math.min(args.cutoff ?? now, now)
+    const oldest = await ctx.db.query('learnResponseCommandReceipts')
+      .withIndex('by_result_kind_and_expiresAt', q => q.eq('result.kind', 'rejected').lte('expiresAt', cutoff))
+      .first()
+    if (!oldest) return { deleted: 0 }
+
+    const expired = await ctx.db.query('learnResponseCommandReceipts')
+      .withIndex('by_userId_and_result_kind_and_expiresAt', q => q.eq('userId', oldest.userId)
+        .eq('result.kind', 'rejected').lte('expiresAt', cutoff))
+      .take(BATCH_SIZE)
+    const deleted = await removeRows(ctx, expired)
+    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeExpiredResponseRejections, { cutoff })
+    return { deleted }
+  },
+})
+
 async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId)) return true
 

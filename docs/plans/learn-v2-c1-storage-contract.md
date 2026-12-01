@@ -49,7 +49,7 @@ Indexes below omit the common `userId` prefix. Dotted fields use underscores in 
 | `learnResponseBodies` | Submission, owning aggregate, one typed payload/digest/byte count | Submission; Void; standalone thread | R | Owner learning history; entire dependent body purged on source loss |
 | `learnResponseEvidenceLinks` | Submission and normalized snapshot/document/folder dependency | Submission; Void; thread; each source variant + invalidation | M | Exact source cleanup; no answer-text search |
 | `learnResponseIntegrityEvents` | Submission, event sequence, later integrity fact/policy/source sequence | Submission + sequence; Void; thread | M | Owner history; separate from frozen acceptance snapshot |
-| `learnResponseCommandReceipts` | Key/request digests, safe accepted reference or rejected reason | Key hash; Void; thread; expiry | M | Accepted receipts follow history; rejection rows require expiry, policy is 90 days |
+| `learnResponseCommandReceipts` | Key/request digests, safe accepted reference or rejected reason | Key hash; Void; thread; expiry; result kind + expiry, globally and per owner | M | Accepted and terminalized receipts follow history. Rejections expire after 90 days. |
 | `learnScoringExecutions` | Submission/opportunity/job/dispatch, intended binding, observed identity, verdict/usage/commit | Submission; opportunity; job + dispatch ordinal; Void | M | Void-owned private scoring history; requested identity never substitutes for observed identity |
 | `learnMeasurementReportFacts` | Append-only owner sequence, immutable scalar source snapshots, separate Independent claim/check sequences | Sequence; epoch + sequence; fact kind + sequence; Void; assignment; opportunity; submission; claim key + claim sequence | M | Void-owned source history; no attempt-only denominator discovery |
 | `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage | Owner + sequence | M | Owner read-model guard; no growing watermark array |
@@ -437,6 +437,12 @@ Both export enumerations include all new tables, the HTTP list now includes the 
 Existing retention entry points invoke the new bounded source, excerpt, document, folder, Void and standalone-thread registrations. Account deletion invalidates source-owner report snapshots and drains requester-run descendants before deleting the run. Removing a Canvas wrapper preserves V2-owned response history; removing a Void retains only the separate owner case/exposure inventory needed to prevent reuse. No owner exposure row survives completed account deletion.
 
 This slice supplies storage/enumeration and conservative cleanup of the introduced payloads. Full runtime disclosure, integrity-event/fact emission during purge, legacy aliases/fingerprints, export exposure authorization, scoring/read races and privacy completion remain required before new admission. It supplies no collection/enrollment/scoring commands, migration/backfill, principal grant, provider invocation or UI. Protocol, rollout, live scorer validation and real cold/day-7/day-30 learning evidence remain owner-controlled and unproven.
+
+## #531 rejection-receipt expiry
+
+The server sets a rejection receipt's `expiresAt` to its creation time plus 90 days. At `expiresAt <= now`, response commands discard the expired receipt in the same transaction that evaluates the key again. The new request still has to pass current ownership, target and acceptance checks. Owner export page evaluations omit expired rejections, including while physical deletion is pending. Live receipts remain subject to the metadata allowlist.
+
+Every 24 hours, `learnV2Retention.purgeExpiredResponseRejections` finds the oldest due rejection through `by_result_kind_and_expiresAt`. It deletes up to eight due rejections for that receipt's owner through `by_userId_and_result_kind_and_expiresAt`, then schedules an immediate continuation with the original cutoff. The continuation discovers the next eligible owner and stops when that cutoff has no remaining rows. Each deletion batch belongs to one owner and selects only rejected results. Accepted and terminalized receipts follow their owning history. The sweep runs while the response capability is off, and owner-scoped aggregate and account deletion can remove their receipts independently of the sweep.
 
 ## #570 post-seal storage amendment
 

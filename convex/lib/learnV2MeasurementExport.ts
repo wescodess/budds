@@ -1,6 +1,7 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection>, _creationTime: number }
 
@@ -126,6 +127,7 @@ export async function exportMeasurementPage(
     if (collection === 'learnResponses') Object.assign(projected, projectResponseMetadata(row as Doc<'learnResponses'>))
     if (collection === 'learnResponseCommandReceipts') {
       const receipt = row as Doc<'learnResponseCommandReceipts'>
+      if (isExpiredLearnRejectionReceipt(receipt, Date.now())) continue
       if (receipt.result.kind === 'terminalized') projected.result = {
         kind: receipt.result.kind, target: receipt.result.target, revision: receipt.result.revision,
         reasonCode: receipt.result.reasonCode, terminalizedAt: receipt.result.terminalizedAt,
