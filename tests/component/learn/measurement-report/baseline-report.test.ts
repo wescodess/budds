@@ -243,7 +243,8 @@ describe('Baseline report: refresh and export', () => {
     expect(text(wrapper, 'baseline-banner-building')).toContain('stays unchanged until the new one seals')
     expect(text(wrapper, 'baseline-live')).toContain('Building a new report')
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="baseline-export-note"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('+25.0 pp')
 
     runs.run_next = { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() }

@@ -201,7 +201,17 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.get('[data-testid="baseline-banner-building"]').text()).toContain('stays unchanged until the new one seals')
     expect(page.get('[data-testid="baseline-live"]').text()).toContain('Building a new report')
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
-    expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    const created: Blob[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    await page.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
+    await until(() => !!document.querySelector('[data-testid="baseline-export-json"]'), true)
+    ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+    await until(() => created.length > 0, true)
+    expect(JSON.parse(await created[0]!.text())).toMatchObject({ manifest: { reportRunId: first, query: { cutoff: REPORT_NOW } } })
+    vi.restoreAllMocks()
 
     for (let step = 0; step < 200; step++) {
       await vi.advanceTimersByTimeAsync(100)

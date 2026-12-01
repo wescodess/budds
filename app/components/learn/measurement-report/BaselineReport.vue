@@ -65,7 +65,7 @@ const metaLine = computed(() => {
 })
 const exportNote = computed(() => {
   const current = view.value
-  if (current.kind === 'sealed') return building.value ? 'Export opens when the new report seals.' : null
+  if (current.kind === 'sealed') return null
   if (current.kind === 'denied') return 'Export needs a viewer grant.'
   if (current.kind !== 'placeholder') return null
   return {
@@ -117,7 +117,7 @@ async function copyReference() {
         <p v-if="metaLine" class="mt-2 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-meta">{{ metaLine }}</p>
         <p v-if="metaLine" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-provenance-note">
           <Info class="mt-px size-3.5 shrink-0" aria-hidden="true" />
-          <span>Evidence provenance not recorded. This report doesn’t say whether its evidence was synthetic or live, so treat its source as unknown.</span>
+          <span class="max-w-2xl text-pretty">Evidence provenance not recorded. This report doesn’t say whether its evidence was synthetic or live, so treat its source as unknown.</span>
         </p>
       </div>
       <div>

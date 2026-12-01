@@ -116,7 +116,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     return null
   })
   const canRefresh = computed(() => !refreshBlock.value && !building.value && !requesting.value && view.value.kind !== 'loading')
-  const canExport = computed(() => view.value.kind === 'sealed' && !building.value && !exporting.value)
+  const canExport = computed(() => view.value.kind === 'sealed' && !exporting.value)
 
   async function refresh() {
     const range = displayedRange.value
