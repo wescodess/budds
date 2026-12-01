@@ -23,7 +23,6 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   const now = options.now ?? (() => Date.now())
   const grant = computed(() => discovery.value?.status === 'available' ? discovery.value.grants[0] ?? null : null)
   const latestRun = computed(() => grant.value?.latestRun ?? null)
-  const latestSealedRun = computed(() => grant.value?.latestSealedRun ?? null)
   const view = shallowRef<ReportView>({ kind: 'loading' })
   const notice = ref<RefreshNotice | null>(null)
   const announcement = ref('')
@@ -54,29 +53,15 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     const cells = await readCells(manifest)
     return Array.isArray(cells) ? { kind: 'sealed', manifest, cells } : { kind: 'placeholder', placeholder: placeholderOf(cells), manifest: cells, run }
   }
-  async function show(run: RunSummary): Promise<ReportView> {
-    const manifest = await transport.readManifest(run.reportRunId)
-    return manifest.status === 'sealed' ? sealedView(manifest, run) : { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run }
-  }
-
   async function resolve(): Promise<{ view: ReportView, building: BuildingRun | null }> {
     const latest = latestRun.value
-    const sealed = latestSealedRun.value
     if (!latest) return { view: { kind: 'placeholder', placeholder: pending.value ? 'building' : 'no_report', manifest: null, run: null }, building: null }
     const manifest = await transport.readManifest(latest.reportRunId)
     const current = { reportRunId: latest.reportRunId, cutoff: latest.cutoff }
     if (manifest.status === 'sealed') {
       return { view: await sealedView(manifest, latest), building: manifest.reportRunId === latest.reportRunId ? null : current }
     }
-    if (manifest.status === 'building') {
-      if (sealed && sealed.reportRunId !== latest.reportRunId) return { view: await show(sealed), building: current }
-      return { view: { kind: 'placeholder', placeholder: 'building', manifest, run: latest }, building: current }
-    }
-    const placeholder = placeholderOf(manifest)
-    const final = { view: { kind: 'placeholder', placeholder, manifest, run: latest } as ReportView, building: null }
-    if (placeholder === 'no_eligible_population' || placeholder === 'protocol_not_frozen' || !sealed || sealed.reportRunId === latest.reportRunId) return final
-    notice.value = { tone: 'warning', title: 'The latest refresh didn’t finish', body: `${reasonText(manifest.reasonCodes[0] ?? 'source_incomplete')}. The last sealed report is shown instead.` }
-    return { view: await show(sealed), building: null }
+    return { view: { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run: latest }, building: manifest.status === 'building' ? current : null }
   }
 
   async function reload() {
@@ -100,7 +85,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     }
   }
 
-  const target = computed(() => grant.value ? JSON.stringify([grant.value.viewerGrantId, latestRun.value?.reportRunId ?? null, latestSealedRun.value?.reportRunId ?? null]) : null)
+  const target = computed(() => grant.value ? JSON.stringify([grant.value.viewerGrantId, latestRun.value?.reportRunId ?? null]) : null)
   watch(target, value => { if (value) void reload() }, { immediate: true })
 
   watch(building, value => {
@@ -118,7 +103,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   const displayedRange = computed(() => {
     const current = view.value
     if (current.kind === 'sealed') return { start: current.manifest.query.enrollmentStartAt, end: current.manifest.query.enrollmentEndAt }
-    const run = (current.kind === 'placeholder' ? current.run : null) ?? latestSealedRun.value ?? latestRun.value
+    const run = (current.kind === 'placeholder' ? current.run : null) ?? latestRun.value
     return run ? { start: run.enrollmentStartAt, end: run.enrollmentEndAt } : null
   })
 

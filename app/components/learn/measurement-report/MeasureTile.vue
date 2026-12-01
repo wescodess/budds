@@ -2,9 +2,8 @@
 import { ChevronRight } from '@lucide/vue'
 import { METRICS, POPULATIONS, STATUS, denominator, formatValue, isValued, statusKey, type MeasureView, type StratumView } from './model'
 
-const { measure, synthetic = null, selected = false } = defineProps<{
+const { measure, selected = false } = defineProps<{
   measure: MeasureView
-  synthetic?: 'synthetic_only' | 'contains_synthetic' | null
   selected?: boolean
 }>()
 defineEmits<{ open: [] }>()
@@ -36,7 +35,7 @@ function line(stratum: StratumView) {
   >
     <span class="sr-only">{{ label }}:</span>
     <span class="flex w-full items-start justify-between gap-2">
-      <LearnMeasurementReportStatusChip :status="statusKey(main.cell)" :synthetic="synthetic" />
+      <LearnMeasurementReportStatusChip :status="statusKey(main.cell)" />
       <ChevronRight class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
     </span>
     <span v-if="valued && counts" class="block">

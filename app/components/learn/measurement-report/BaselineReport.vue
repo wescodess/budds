@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Ban, ChevronRight, Clock, Download, FlaskConical, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
+import { Ban, ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
   formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, reasonText, shortDigest,
@@ -19,7 +19,6 @@ const cells = computed(() => sealed.value?.cells ?? [])
 const grouped = computed(() => groupMeasures(cells.value))
 const admission = computed(() => sealed.value?.manifest.populationAdmission ?? placeholderView.value?.manifest?.populationAdmission)
 const columns = computed(() => populationColumns(cells.value, admission.value))
-const synthetic = computed(() => sealed.value?.manifest.syntheticEvidence ?? null)
 const audit = computed(() => legacyAudit(cells.value))
 const selectedMeasure = computed(() => selected.value ? grouped.value.measures.get(selected.value) ?? null : null)
 const showsGrid = computed(() => view.value.kind === 'sealed' || view.value.kind === 'placeholder')
@@ -57,11 +56,7 @@ const banners = computed<Banner[]>(() => {
       body: 'No report has been built for this cohort. The first one is requested on the server; after that, Refresh reuses its enrollment range.' })
   }
   if (sealed.value) {
-    if (synthetic.value === 'synthetic_only') list.push({ tone: 'warning', icon: FlaskConical, testid: 'baseline-banner-synthetic', title: 'Synthetic evidence only',
-      body: 'Every admitted assignment in this report used fixture-only or offline-contract items. These numbers prove the report works end to end. They are not learning results and cannot pass the Phase C exit.' })
-    else if (synthetic.value === 'contains_synthetic') list.push({ tone: 'warning', icon: FlaskConical, testid: 'baseline-banner-synthetic', title: 'Includes synthetic evidence',
-      body: 'Some admitted assignments used fixture-only or offline-contract items. Cells can’t be separated by provenance, so none of these numbers is a learning result.' })
-    else list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-provenance', title: 'Evidence provenance not recorded',
+    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-provenance', title: 'Evidence provenance not recorded',
       body: 'This report doesn’t say whether its evidence was synthetic or live, so treat its source as unknown.' })
   }
   return list
@@ -179,7 +174,6 @@ async function copyReference() {
         :columns="columns"
         :measures="grouped.measures"
         :placeholder="placeholderView?.placeholder ?? null"
-        :synthetic="synthetic"
         :selected="selected"
         @open="selected = $event"
       />
@@ -193,6 +187,6 @@ async function copyReference() {
 
     <LearnMeasurementReportVersionsPanel v-if="showsGrid" :manifest="sealed?.manifest ?? null" :grant="grant" :cells="cells" />
 
-    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" :synthetic="synthetic" />
+    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" />
   </div>
 </template>

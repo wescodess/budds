@@ -32,7 +32,7 @@ export function useReportDiscovery(options: { reload?: boolean } = {}): {
   async function load() {
     if (!client) return
     try {
-      discovery.value = await client.query(api.learnV2MeasurementReports.discoverReports, { version: LEARN_V2_MEASUREMENT_REPORT_VERSION })
+      discovery.value = await client.mutation(api.learnV2MeasurementReports.discoverReports, { version: LEARN_V2_MEASUREMENT_REPORT_VERSION })
       failed.value = false
       scheduleExpiry()
     } catch {

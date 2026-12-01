@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { METRICS, PLACEHOLDER_TILE, POPULATIONS, ROWS, type MeasureView, type MetricKey, type PlaceholderKind, type PopulationColumn, type PopulationKey } from './model'
 
-const { columns, measures, placeholder = null, synthetic = null, selected = null } = defineProps<{
+const { columns, measures, placeholder = null, selected = null } = defineProps<{
   columns: PopulationColumn[]
   measures: Map<string, MeasureView>
   placeholder?: PlaceholderKind | null
-  synthetic?: 'synthetic_only' | 'contains_synthetic' | null
   selected?: string | null
 }>()
 const emit = defineEmits<{ open: [id: string] }>()
@@ -15,7 +14,7 @@ const tileId = (population: PopulationKey, metric: MetricKey, horizon: number) =
 const column = (population: PopulationKey) => columns.find(item => item.population === population)!
 const collapsed = (population: PopulationKey) => {
   const kind = column(population).kind
-  return kind === 'not_admitted' || kind === 'withheld' || (!placeholder && kind === 'unreported')
+  return kind === 'not_admitted' || (!placeholder && (kind === 'withheld' || kind === 'unreported'))
 }
 const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric].name, detail: `Day ${horizon} · ${METRICS[metric].detail}` })
 </script>
@@ -49,7 +48,6 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
             <LearnMeasurementReportMeasureTile
               v-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"
-              :synthetic="synthetic"
               :selected="selected === tileId(population.key, metric, horizon)"
               @open="emit('open', tileId(population.key, metric, horizon))"
             />
@@ -76,7 +74,6 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
             <LearnMeasurementReportMeasureTile
               v-else-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"
-              :synthetic="synthetic"
               :selected="selected === tileId(population.key, metric, horizon)"
               @open="emit('open', tileId(population.key, metric, horizon))"
             />

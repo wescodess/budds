@@ -13,7 +13,7 @@ useHead({ title: 'Baseline report fixture', htmlAttrs: { lang: 'en' } })
 // Static, synthetic report DTOs parsed by the shared report schemas, for design
 // captures only. They hold aggregates, never learner rows or private content.
 const states = [
-  'complete', 'partial', 'synthetic', 'mixed-synthetic', 'withheld', 'unreported', 'protocol', 'no-eligible', 'stale', 'failed',
+  'complete', 'partial', 'three-populations', 'withheld', 'unreported', 'protocol', 'no-eligible', 'stale', 'failed',
   'no-report', 'building', 'building-first', 'denied', 'refresh-declined', 'drawer', 'loading',
 ] as const
 type State = typeof states[number]
@@ -22,28 +22,27 @@ const state: State = states.find(value => value === route.query.state) ?? states
 const ready = ref(false)
 const failed = ref<string | null>(null)
 
-const FULL = admission(['published', null, null], ['not_admitted', null, 0], ['not_admitted', null, 0])
-const sealed = { reportRunId: 'run_sealed', status: 'sealed' as const }
+const FULL = admission('published', 'not_admitted', 'not_admitted')
+const sealed = { reportRunId: 'run_sealed' }
 type Run = { manifest: LearnV2Report, cells?: ReturnType<typeof SCENARIOS.complete> }
 const building: Run = { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() }
 const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<string, Run | Error>, ready: string }> = {
-  'complete': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'partial': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'synthetic': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission(['published', null, null], ['published', null, null], ['published', null, null]), syntheticEvidence: 'synthetic_only' }), cells: SCENARIOS.synthetic() } }, ready: '[data-view=sealed]' },
-  'mixed-synthetic': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL, syntheticEvidence: 'contains_synthetic' }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'withheld': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission(['published', null, null], ['withheld', null, null], ['not_admitted', null, 0]) }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'unreported': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed'), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'protocol': { discovery: discovery({ latestRun: { reportRunId: 'run_x', status: 'failed' } }), runs: { run_x: { manifest: unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) } }, ready: '[data-placeholder=protocol_not_frozen]' },
-  'no-eligible': { discovery: discovery({ latestRun: { reportRunId: 'run_x', status: 'failed' } }), runs: { run_x: { manifest: unavailableManifest('failed', ['no_eligible_population']) } }, ready: '[data-placeholder=no_eligible_population]' },
-  'stale': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: unavailableManifest('stale', ['source_invalidated']) } }, ready: '[data-placeholder=stale]' },
-  'failed': { discovery: discovery({ latestRun: { reportRunId: 'run_x', status: 'failed' } }), runs: { run_x: { manifest: unavailableManifest('failed', ['source_incomplete']) } }, ready: '[data-placeholder=failed]' },
+  'complete': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
+  'partial': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
+  'three-populations': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission('published', 'published', 'published') }), cells: SCENARIOS.threePopulations() } }, ready: '[data-view=sealed]' },
+  'withheld': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission('published', 'withheld', 'not_admitted') }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
+  'unreported': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed'), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
+  'protocol': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) } }, ready: '[data-placeholder=protocol_not_frozen]' },
+  'no-eligible': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: unavailableManifest('failed', ['no_eligible_population'], admission('withheld', 'withheld', 'withheld')) } }, ready: '[data-placeholder=no_eligible_population]' },
+  'stale': { discovery: discovery(sealed), runs: { run_sealed: { manifest: unavailableManifest('stale', ['source_invalidated']) } }, ready: '[data-placeholder=stale]' },
+  'failed': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: unavailableManifest('failed', ['source_incomplete']) } }, ready: '[data-placeholder=failed]' },
   'no-report': { discovery: discovery(), runs: {}, ready: '[data-placeholder=no_report]' },
-  'building': { discovery: discovery({ latestRun: { reportRunId: 'run_next', status: 'building', cutoff: FIXTURE_NOW }, latestSealedRun: sealed }), runs: { run_sealed: building, run_next: building }, ready: '[data-view=sealed]' },
-  'building-first': { discovery: discovery({ latestRun: { reportRunId: 'run_next', status: 'building', cutoff: FIXTURE_NOW } }), runs: { run_next: { manifest: unavailableManifest('building', ['report_building']) } }, ready: '[data-placeholder=building]' },
-  'denied': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: new Error('Learn access denied') }, ready: '[data-view=denied]' },
-  'refresh-declined': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
-  'drawer': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'loading': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: {}, ready: '[data-view=loading]' },
+  'building': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_sealed: building, run_next: building }, ready: '[data-view=sealed]' },
+  'building-first': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_next: { manifest: unavailableManifest('building', ['report_building']) } }, ready: '[data-placeholder=building]' },
+  'denied': { discovery: discovery(sealed), runs: { run_sealed: new Error('Learn access denied') }, ready: '[data-view=denied]' },
+  'refresh-declined': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
+  'drawer': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
+  'loading': { discovery: discovery(sealed), runs: {}, ready: '[data-view=loading]' },
 }
 const fixture = fixtures[state]
 const read = (id: string) => {

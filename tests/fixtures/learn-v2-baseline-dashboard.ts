@@ -165,7 +165,7 @@ export function cellPages(reportRunId: string, cells: LearnPublishedReportMetric
   return pages
 }
 
-export function sealedManifest(reportRunId: string, extra: { populationAdmission?: LearnReportPopulationAdmission, syntheticEvidence?: 'synthetic_only' | 'contains_synthetic', cutoff?: number } = {}): LearnV2Report {
+export function sealedManifest(reportRunId: string, extra: { populationAdmission?: LearnReportPopulationAdmission, cutoff?: number } = {}): LearnV2Report {
   const cutoff = extra.cutoff ?? FIXTURE_CUTOFF
   return learnPublishedMeasurementReportSchema.parse({
     version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'sealed', reportRunId,
@@ -176,7 +176,6 @@ export function sealedManifest(reportRunId: string, extra: { populationAdmission
       cutoff, extractionStartedAt: cutoff, extractionEndedAt: cutoff + 9 * 60_000, sourceCoverage: 'complete', episodeCount: null, inputBytes: null,
       bootstrapSeed: digest('aa31'), bootstrapReplicates: 10_000, publicationPolicyVersion: LEARN_REPORT_PUBLICATION_POLICY_VERSION },
     ...(extra.populationAdmission ? { populationAdmission: extra.populationAdmission } : {}),
-    ...(extra.syntheticEvidence ? { syntheticEvidence: extra.syntheticEvidence } : {}),
   }) as LearnV2Report
 }
 
@@ -187,22 +186,23 @@ export function unavailableManifest(status: 'disabled' | 'unavailable' | 'buildi
 
 export function aggregatePage(manifest: LearnV2Report, page: Exclude<LearnV2ReportCells, { status: string }>): LearnV2AggregateExport {
   if (manifest.status !== 'sealed') return manifest
-  const { reportRunId, query, provenance, populationAdmission, syntheticEvidence } = manifest
+  const { reportRunId, query, provenance, populationAdmission } = manifest
   return { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_page', page,
-    manifest: { reportRunId, query, provenance, ...(populationAdmission ? { populationAdmission } : {}), ...(syntheticEvidence ? { syntheticEvidence } : {}) } }
+    manifest: { reportRunId, query, provenance, ...(populationAdmission ? { populationAdmission } : {}) } }
 }
 
-export type RunRef = { reportRunId: string, status: 'building' | 'sealed' | 'failed' | 'stale', cutoff?: number }
-export function discovery(runs: { latestRun?: RunRef | null, latestSealedRun?: RunRef | null } = {}, grants = 1): LearnV2ReportDiscovery {
-  const summary = (run: RunRef | null | undefined) => run ? { reportRunId: run.reportRunId as never, status: run.status, enrollmentStartAt: FIXTURE_START, enrollmentEndAt: FIXTURE_END, cutoff: run.cutoff ?? FIXTURE_CUTOFF } : null
+export type RunRef = { reportRunId: string, cutoff?: number }
+export function discovery(latestRun: RunRef | null = null, grants = 1): LearnV2ReportDiscovery {
+  const summary = latestRun ? { reportRunId: latestRun.reportRunId as never, enrollmentStartAt: FIXTURE_START, enrollmentEndAt: FIXTURE_END, cutoff: latestRun.cutoff ?? FIXTURE_CUTOFF } : null
   return { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'available', isComplete: true,
     grants: Array.from({ length: grants }, () => ({ viewerGrantId: 'grant_fixture' as never, cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-10',
-      protocolVersion: 'protocol.baseline.v1', expiresAt: FIXTURE_NOW + 30 * 86_400_000, latestRun: summary(runs.latestRun), latestSealedRun: summary(runs.latestSealedRun) })) }
+      protocolVersion: 'protocol.baseline.v1', expiresAt: FIXTURE_NOW + 30 * 86_400_000, latestRun: summary })) }
 }
 
-export const admission = (today: [string, number | null, number | null], todayCanvas: [string, number | null, number | null], canvas: [string, number | null, number | null]) =>
-  ([['today', today], ['today_canvas', todayCanvas], ['canvas', canvas]] as const).map(([population, [status, considered, admitted]]) =>
-    ({ population, status, considered, admitted })) as LearnReportPopulationAdmission
+type Admission = 'published' | 'withheld' | 'not_admitted'
+export const admission = (today: Admission, todayCanvas: Admission, canvas: Admission) =>
+  ([['today', today], ['today_canvas', todayCanvas], ['canvas', canvas]] as const).map(([population, status]) =>
+    ({ population, status, considered: null, admitted: status === 'not_admitted' ? 0 : null })) as LearnReportPopulationAdmission
 
 export const SCENARIOS = {
   complete: () => publishedCells([
@@ -220,7 +220,7 @@ export const SCENARIOS = {
     { metric: 'fm', horizon: 7, population: 'today', eligible: 30, observed: 15, failed: 6, value: 0.4, bounds: [0.2, 0.7] },
     { metric: 'fm', horizon: 30, population: 'today', eligible: 0, observed: 0, notYetDue: 12, emptyStatus: 'not_yet_due' },
   ]),
-  synthetic: () => publishedCells((['today', 'today_canvas', 'canvas'] as const).flatMap(population => [
+  threePopulations: () => publishedCells((['today', 'today_canvas', 'canvas'] as const).flatMap(population => [
     { metric: 'vlg', horizon: 7, population, eligible: 30, observed: 12, value: 25, bounds: [0, 70] },
     { metric: 'vlg', horizon: 30, population, eligible: 30, observed: 21, learners: 21, value: 57.1, bounds: [30, 70], ci: [33.3, 81] },
     { metric: 'fm', horizon: 7, population, eligible: 30, observed: 15, failed: 6, value: 0.4, bounds: [0.2, 0.7] },

@@ -1,5 +1,5 @@
 import type { Component } from 'vue'
-import { Ban, Check, CircleDashed, Clock, FlaskConical, Lock, RefreshCw, TriangleAlert, Info } from '@lucide/vue'
+import { Ban, Check, CircleDashed, Clock, Lock, RefreshCw, TriangleAlert, Info } from '@lucide/vue'
 import {
   FALSE_MASTERY_NEXT_DELAYED_VERSION, VERIFIED_LEARNING_GAIN_VERSION,
   type LearnPublishedReportMetric, type LearnReportPopulationAdmission,
@@ -55,13 +55,12 @@ export const STATUS: Record<StatusKey, { label: string, tone: Tone, icon: Compon
   unknown_source_coverage: { label: 'Source coverage unknown', tone: 'warning', icon: TriangleAlert, plain: 'Source records may be incomplete, so the population is unknown.' },
   quarantined: { label: 'Quarantined', tone: 'destructive', icon: TriangleAlert, plain: 'The items or scorer were quarantined. Results are withheld.' },
   suppressed: { label: 'Under 5 learners', tone: 'muted', icon: Lock, plain: 'Fewer than five learners, so the value is withheld to protect them.' },
-  withheld_population: { label: 'Under 5 learners', tone: 'muted', icon: Lock, plain: 'All four measures are withheld to protect fewer than five learners.' },
+  withheld_population: { label: 'Withheld', tone: 'muted', icon: Lock, plain: 'Nothing is published for this population. It has fewer than five learners, or none.' },
   unreported: { label: 'Not reported', tone: 'muted', icon: Info, plain: 'This report was sealed before population status was recorded. Refresh to see whether this population was admitted or withheld.' },
   building: { label: 'Building', tone: 'warning', icon: RefreshCw, plain: 'Waiting for the first report to seal.' },
   no_report: { label: 'No report yet', tone: 'muted', icon: Clock, plain: 'Nothing has sealed for this cohort.' },
   report_failed: { label: 'Not available', tone: 'destructive', icon: TriangleAlert, plain: 'No sealed report to show.' },
 }
-export const SYNTHETIC_ICON = FlaskConical
 
 export const TONE: Record<Tone, { icon: string, border: string, text: string }> = {
   success: { icon: 'text-green-700 dark:text-green-400', border: 'border-success/40', text: 'text-foreground' },

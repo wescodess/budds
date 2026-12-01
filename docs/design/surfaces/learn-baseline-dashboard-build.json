@@ -1,7 +1,7 @@
 {
   "version": 1,
   "kind": "routes",
-  "notes": "Build capture of the internal baseline report (#443), compared in fidelity mode with the approved TARGET surface learn-baseline-dashboard (Concept 2, population matrix, #367). Each case mounts the shipped BaselineReport component on an E2E-only fixture route. A local transport answers its reads with report DTOs parsed by the shared report schemas (tests/fixtures/learn-v2-baseline-dashboard.ts). Approved states: complete (with not-admitted Canvas columns and counts), partial (suppressed rubric stratum, not-yet-due cell, negative gain), synthetic (synthetic_only marker on every tile), protocol not frozen, no eligible population, stale, denied, building with the last sealed report kept visible, and the open cell drawer. States added for the real API, not in the mockup: mixed-synthetic (contains_synthetic), withheld (withheld population and suppressed admission counts), unreported (a v3 run sealed before population status, which also shows the provenance-not-recorded banner), failed, no-report, building-first (no sealed report yet), refresh-declined and loading. Omitted: the app sidebar and its Baseline report item (the route mounts inside the normal app layout), and the mockup's control strip. The drawer is a portal outside the content crop; its full-page frame shows it. Synthetic aggregates only, with no learner rows, answers, prompts, keys or rubrics.",
+  "notes": "Build capture of the internal baseline report (#443), compared in fidelity mode with the approved design (Concept 2, population matrix, #367, amended 2026-12-01 so not-admitted columns show no counts). Each case mounts the shipped BaselineReport component on an E2E-only fixture route. A local transport answers its reads with report DTOs parsed by the shared report schemas (tests/fixtures/learn-v2-baseline-dashboard.ts), in the final #616 shapes: discovery carries only run identity, range and cutoff; status comes from the audited manifest; there is no synthetic marker, so every sealed report shows the neutral provenance-not-recorded banner. Approved states: complete (not-admitted Canvas columns), partial (suppressed rubric stratum, not-yet-due cell), protocol not frozen, no eligible population, stale, denied, building with the last sealed report kept visible, and the open cell drawer. The approved Fixture evidence state has no build counterpart because the API carries no synthetic marker; three-populations shows the same three published columns without it. States added for the real API: withheld (a withheld population), unreported (a v3 run sealed before population status), failed, no-report, building-first, refresh-declined and loading. Omitted: the app sidebar and its Baseline report item, and the mockup's control strip. The drawer is a portal outside the content crop; its full-page frame shows it. Synthetic aggregates only, with no learner rows, answers, prompts, keys or rubrics.",
   "themes": [
     "dark",
     "light"
@@ -35,13 +35,8 @@
     },
     {
       "kind": "report",
-      "state": "synthetic",
-      "path": "/__e2e/baseline-report-harness?state=synthetic"
-    },
-    {
-      "kind": "report",
-      "state": "mixed-synthetic",
-      "path": "/__e2e/baseline-report-harness?state=mixed-synthetic"
+      "state": "three-populations",
+      "path": "/__e2e/baseline-report-harness?state=three-populations"
     },
     {
       "kind": "report",

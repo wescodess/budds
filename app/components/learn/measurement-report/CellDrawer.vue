@@ -6,7 +6,7 @@ import {
 } from './model'
 
 const open = defineModel<boolean>('open', { required: true })
-const { measure, synthetic = null } = defineProps<{ measure: MeasureView | null, synthetic?: 'synthetic_only' | 'contains_synthetic' | null }>()
+const { measure } = defineProps<{ measure: MeasureView | null }>()
 
 const population = computed(() => POPULATIONS.find(item => item.key === measure?.population) ?? null)
 const metric = computed(() => measure?.metric ?? 'vlg')
@@ -84,7 +84,7 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
         <section v-for="stratum in measure.strata" :key="stratum.key" class="space-y-4 border-t border-border pt-4 first:border-t-0" :data-testid="`baseline-drawer-stratum`">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h3 class="font-medium">{{ stratum.label }}</h3>
-            <LearnMeasurementReportStatusChip :status="statusKey(stratum.cell)" :synthetic="synthetic" />
+            <LearnMeasurementReportStatusChip :status="statusKey(stratum.cell)" />
           </div>
           <p class="text-sm text-muted-foreground">{{ STATUS[statusKey(stratum.cell)].plain }}</p>
           <template v-if="stratum.cell.counts">
