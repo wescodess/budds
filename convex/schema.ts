@@ -1791,10 +1791,14 @@ export default defineSchema({
   learnMeasurementReportRuns: defineTable(measurementStorage.reportRunFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_status_and_createdAt', ['userId', 'status', 'createdAt'])
-    .index('by_userId_and_epoch_and_cutoff', ['userId', 'epoch', 'cutoff']),
+    .index('by_userId_and_epoch_and_cutoff', ['userId', 'epoch', 'cutoff'])
+    .index('by_userId_and_cohortVersion_and_epoch_and_createdAt', ['userId', 'cohortVersion', 'epoch', 'createdAt'])
+    .index('by_userId_and_cohortVersion_and_epoch_and_status_and_createdAt', ['userId', 'cohortVersion', 'epoch', 'status', 'createdAt']),
   learnMeasurementReportViewerGrants: defineTable(measurementStorage.reportViewerGrantFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_cohortVersion_and_epoch', ['userId', 'cohortVersion', 'epoch'])
+    .index('by_userId_and_status_and_expiresAt', ['userId', 'status', 'expiresAt'])
+    .index('by_userId_and_cohortVersion_and_epoch_and_status_and_expiresAt', ['userId', 'cohortVersion', 'epoch', 'status', 'expiresAt'])
     .index('by_expiresAt', ['expiresAt']),
   learnPostSealSourceLinks: defineTable(measurementStorage.postSealSourceLinkFields)
     .index('by_userId', ['userId'])

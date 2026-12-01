@@ -129,6 +129,14 @@ pnpm typecheck:convex
 
 Independent review and its final-head ledger remain required under [review-gate](../../.agents/skills/review-gate/SKILL.md); no gate pass is claimed here.
 
+## C1.4 dashboard contract
+
+The dashboard can discover current viewer grants, the latest scoped run and the last sealed run. Run metadata supplies the enrollment range for refresh. The manifest, cells and export still require their current audited access paths, including source invalidation checks. The grant list is empty while reports are disabled.
+
+New reports can describe Today, Today with Canvas check and Canvas separately. A population with no admission is distinct from one whose measurements were withheld. Assignment counts are nullable under the five-learner and complementary suppression rules. A sealed manifest and its aggregate export carry an explicit synthetic evidence marker when the frozen source used fixture-only or offline-contract-only item publication. Real provisional validation has its own status. Retained v3 runs can lack the new metadata.
+
+Registered fixtures exercise these shapes and the suppressed and disabled states. They leave live provenance, collection readiness and the activation holds below pending. Dashboard integration remains with C8.1. [C1.4 public contract](../plans/learn-v2-c1-public-api-contract.md#c14-dashboard-discovery-and-sealed-metadata)
+
 ## Pending owner work before collection
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
