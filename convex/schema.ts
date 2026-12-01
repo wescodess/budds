@@ -1777,6 +1777,7 @@ export default defineSchema({
     .index('by_userId_and_reportRunId_and_cellKey', ['userId', 'reportRunId', 'cellKey']),
   learnMeasurementReportRows: defineTable(measurementStorage.reportRowFields)
     .index('by_userId_and_invalidatedAt', ['userId', 'invalidatedAt'])
+    .index('by_userId_and_invalidatedAt_and_createdAt', ['userId', 'invalidatedAt', 'createdAt'])
     .index('by_userId', ['userId'])
     .index('by_reportRunId_and_sequence', ['reportRunId', 'sequence'])
     .index('by_userId_and_reportRunId_and_sequence', ['userId', 'reportRunId', 'sequence'])

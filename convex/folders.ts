@@ -9,6 +9,7 @@ import { cancelActiveAudioOverviewTasksForFolders } from './tasks'
 import { DEFAULT_COLOR_KEY, isValidColorKey } from './folderPalette'
 import { DEFAULT_ICON_KEY, isValidIconKey } from './folderIcons'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
 
 function normalizeName(name: string): string {
   const trimmed = name.trim()
@@ -336,6 +337,7 @@ export const deleteFolder = mutation({
 
     const descendants = await collectDescendants(ctx, userId, args.id)
     const folderIds: Id<'folders'>[] = [...descendants.map((d) => d._id), args.id]
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId)
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,
@@ -373,6 +375,7 @@ export const deleteFolder = mutation({
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, {
           userId,
           documentId: doc._id,
+          reportRevokedAt,
         })
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentManifestHeaders, {
           userId,
@@ -396,10 +399,12 @@ export const deleteFolder = mutation({
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, {
         userId,
         folderId,
+        reportRevokedAt,
       })
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, {
         userId,
         folderId,
+        reportRevokedAt,
       })
       await ctx.scheduler.runAfter(0, internal.audioOverviews.deleteFolderOverviews, {
         folderId,

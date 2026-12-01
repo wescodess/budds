@@ -22,7 +22,7 @@ Admission is absent in this slice. Every new storage capability is false. Admitt
 
 ## Collection policy matrix
 
-`M` means an explicit metadata allowlist in both direct Convex and HTTP ZIP export; it withholds prompts, keys, rubrics, solutions, private evidence, seeds, fingerprints and scorer payloads. `R` exports the owned canonical answer once after checking its submission, aggregate and current evidence. `W` enumerates a bounded page but exports no grant rows. Every row is removed by account deletion; report runs additionally drain their indexed children across the source-owner roster.
+`M` means an explicit metadata allowlist in both direct Convex and HTTP ZIP export. It withholds prompts, keys, rubrics, solutions, private evidence, seeds, fingerprints and scorer payloads. `R` exports the owned canonical answer once after checking its submission, aggregate and current evidence. `W` withholds the collection. Account deletion removes every row and drains each report run's indexed children across the source-owner roster.
 
 Indexes below omit the common `userId` prefix. Dotted fields use underscores in index names. The registry lists every exact field order.
 
@@ -52,12 +52,12 @@ Indexes below omit the common `userId` prefix. Dotted fields use underscores in 
 | `learnResponseCommandReceipts` | Key/request digests, safe accepted reference or rejected reason | Key hash; Void; thread; expiry; result kind + expiry, globally and per owner | M | Accepted and terminalized receipts follow history. Rejections expire after 90 days. |
 | `learnScoringExecutions` | Submission/opportunity/job/dispatch, intended binding, observed identity, verdict/usage/commit | Submission; opportunity; job + dispatch ordinal; Void | M | Void-owned private scoring history; requested identity never substitutes for observed identity |
 | `learnMeasurementReportFacts` | Append-only owner sequence, immutable scalar source snapshots, separate Independent claim/check sequences | Sequence; epoch + sequence; fact kind + sequence; Void; assignment; opportunity; submission; claim key + claim sequence | M | Void-owned source history; no attempt-only denominator discovery |
-| `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage | Owner + sequence | M | Owner read-model guard; no growing watermark array |
+| `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage, optional report revocation time | Owner + sequence | M | Owner read-model guard. Timestamps are private |
 | `learnMeasurementDueWork` | Owner-scoped due work, dispatch timestamp/job/generation, processed timestamp/generation, earliest unprocessed dispatch and fault/backoff state | Owner; Void; owner + key; owner + state + due time; state + next attempt; next attempt; in-flight | Withheld | Optional dispatch/outcome fields are additive; receipt expiry cannot clear undelivered work. Void/account deletion remains bounded |
 | `learnMeasurementDueWorkCursors` | Global delayed-check due-work lease: last completed target, rotating lease token and expiry | Key (no owner prefix) | None | One global row; holds no learner data, so export and deletion do not apply |
-| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease, optional approval digest | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + approval digest + status + range + code + cutoff | M | Snapshot retained with owner; source-owner invalidation marks dependent runs stale |
-| `learnMeasurementReportRows` | Source owner, run/sequence/watermark, typed scalar episode/claim snapshot, private provenance flag | Run + sequence; owner + run + sequence; Void; assignment + horizon; invalidation | M | Source-owner and requester-run descendants; no response/item/scorer payloads |
-| `learnMeasurementReportCells` | Requester/run, report v3, complete typed metric cell including weighting, stratum and aggregate breakdowns | Run + sequence; owner + run + sequence; run + cell key | M | Requester/run descendants; all run/owner indexes and cleanup remain unchanged |
+| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease, optional approval digest | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + approval digest + status + range + code + cutoff | W | Snapshot retained with owner. Source-owner invalidation marks dependent runs stale |
+| `learnMeasurementReportRows` | Source owner, run/sequence/watermark, typed scalar episode/claim snapshot, private provenance flag | Run + sequence; owner + run + sequence; Void; assignment + horizon; invalidation; invalidation + creation | W | Source-owner and requester-run descendants carry scalar measurement inputs |
+| `learnMeasurementReportCells` | Requester/run, report v3, complete typed metric cell including weighting, stratum and aggregate breakdowns | Run + sequence; owner + run + sequence; run + cell key | W | Requester/run descendants |
 | `learnMeasurementReportViewerGrants` | Verified principal binding, approved cohort/epoch, grant/revocation/expiry | Cohort + epoch; status + expiry; cohort + epoch + status + expiry; expiry | W | Server-managed, default deny; no provisioning or public self-grant |
 
 History follows the owning aggregate/account rather than a new 90-day response expiry. Operational rejection expiry is the exception. There are no unbounded history arrays; family children, responses, executions, facts, source-owner watermarks and report output rows are normalized. Source manifests and response/report payloads have the declared finite ceilings in `LEARN_MEASUREMENT_STORAGE_LIMITS`; the next validators own their command-time enforcement.
@@ -91,7 +91,7 @@ The source v4 `owner_watermark` snapshot requires the same `legacyIndependentAud
 
 The corrected partial fixture follows [#366 §1](https://github.com/wescodess/budds/issues/366#issuecomment-6652156993): one pair goes from 60 to 40 (−20 percentage points), and the other episode has cold score 40 with no delayed score. That missing contribution is [−40, 60], giving all-eligible bounds [(−20−40)/2, (−20+60)/2] = [−30, 20]. Both the replacement and flag-excluding missing episode use [−40, 60]. Both cold scores belong in [40,80); no unknown starting band is implied.
 
-With reports off, personal export retains cell metadata (`reportVersion`, `sequence`, `metric`, `horizonDays`, `weighting`, `status` and common metadata) and the allowlisted source-row metadata. With reports enabled, personal export withholds both collections before pagination. The legacy audit, counts, strata and detailed aggregate outputs require the report viewer boundary.
+Personal export withholds report runs, cells and source rows before pagination in every capability state. The legacy audit, counts, strata and detailed aggregate outputs require the report viewer boundary.
 
 ## 517 report source v3
 
@@ -248,11 +248,13 @@ no migration or backfill is needed.
 Terminal status and its original reason are preserved: late source, computation,
 cell and seal writes are ignored, and failure recording cannot overwrite a
 sealed, stale or failed run. Continuation IDs and lease timestamps stay internal;
-run diagnostics stay internal. While reports are enabled, personal export
-withholds report runs, source rows and cells before pagination. Watermark
-metadata omits `updatedAt` because report pinning can advance it. The
-capability-off export projection is preserved. Capability defaults,
-the empty approval catalogue and responses-off learner paths are unchanged.
+run diagnostics stay internal. Source deletion records `reportRevokedAt` on
+the owner's watermark. This invalidates runs started at or before that time
+before an independent worker can drain their cache rows. The worker marks
+rows in bounded owner batches using the revocation time, so a delayed worker
+preserves newer runs. Void deletion schedules removal of its report rows
+separately from the owner graph. Watermark timestamps and aggregate caches stay
+outside personal export throughout rollout and rollback.
 
 ## 524 publication policy and pin conflicts
 

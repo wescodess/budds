@@ -1,4 +1,4 @@
-import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
+import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, revokeMeasurementReports, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internalMutation, type MutationCtx } from './_generated/server'
 import { internal } from './_generated/api'
@@ -24,6 +24,28 @@ const BATCH_SIZE = 8
 const REJECTION_RECEIPT_BATCH_SIZE = 128
 // Leave room for owner discovery, a final full document, and delete-side reads.
 const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
+const reportRevokedAtArg = { reportRevokedAt: v.optional(v.number()) }
+
+export const invalidateReportRows = internalMutation({
+  args: { userId: v.string(), revokedAt: v.number() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    if (await invalidateMeasurementReportRowsBatch(ctx, args.userId, args.revokedAt))
+      await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, args)
+    return null
+  },
+})
+
+export const deleteVoidReportRows = internalMutation({
+  args: { userId: v.string(), learningVoidId: v.id('learningVoids') },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const rows = await readMeasurementVoidDescendants(ctx, args.userId, args.learningVoidId, 'learnMeasurementReportRows')
+    for (const row of rows) await ctx.db.delete(row.id)
+    if (rows.length === BATCH_SIZE) await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteVoidReportRows, args)
+    return null
+  },
+})
 
 async function redactLegacyAttempt(ctx: MutationCtx, attempt: Doc<'masteryAttempts'>) {
   await ctx.db.patch(attempt._id, { response: undefined, rubricSnapshot: undefined, criterionResultsJson: undefined,
@@ -81,7 +103,6 @@ export const purgeResponseCopies = internalMutation({
 })
 
 async function purgeResponseSourceBatch(ctx: MutationCtx, userId: string, source: import('convex/values').Infer<typeof measurementSourceValidator>) {
-  if (await invalidateMeasurementReportRowsBatch(ctx, userId)) return true
   const references = await readMeasurementSourceDescendants(ctx, userId, source)
   for (const reference of references) {
     if (reference.collection === 'learnMeasurementSupports') {
@@ -573,12 +594,14 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   if (await removeRows(ctx, blueprints)) return true
   await ctx.db.delete(learningVoidId)
+  await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteVoidReportRows, { userId, learningVoidId })
   return true
 }
 
 export const deleteFolderFoundation = internalMutation({
-  args: { userId: v.string(), folderId: v.id('folders') },
-  handler: async (ctx, args) => {
+  args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
+  handler: async (ctx, input) => {
+    const args = { ...input, reportRevokedAt: input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) }
     const voids = await ctx.db.query('learningVoids')
       .withIndex('by_userId_and_folderId', q => q.eq('userId', args.userId).eq('folderId', args.folderId)).take(BATCH_SIZE)
     for (const learningVoid of voids) {
@@ -654,9 +677,20 @@ export const purgeSourceEvidence = internalMutation({
     userId: v.string(),
     sourceIdentityId: v.id('learnSourceIdentities'),
     reason: v.optional(v.string()),
+    ...reportRevokedAtArg,
   },
-  handler: async (ctx, args) => {
-    const identity = await ctx.db.get(args.sourceIdentityId)
+  handler: async (ctx, input) => {
+    const identity = await ctx.db.get(input.sourceIdentityId)
+    const entries = await ctx.db.query('learnFolderSourceManifestEntries')
+      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
+        .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
+      .take(BATCH_SIZE)
+    const snapshots = entries.length ? [] : await ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
+        .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
+      .take(BATCH_SIZE)
+    const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
+    const args = { ...input, reportRevokedAt: hasOwnedEvidence ? input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) : input.reportRevokedAt }
     // Snapshot ownership is the cleanup authority. A denormalized identity can
     // already be absent (or even point at a foreign row after damaged legacy
     // state); neither condition may strand this owner's protected descendants.
@@ -675,10 +709,6 @@ export const purgeSourceEvidence = internalMutation({
     const reason = args.reason === 'access_lost' || args.reason === 'policy_denied'
       ? args.reason
       : 'source_deleted'
-    const entries = await ctx.db.query('learnFolderSourceManifestEntries')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
-        .eq('userId', args.userId).eq('sourceIdentityId', args.sourceIdentityId).eq('evidencePurgedAt', undefined))
-      .take(BATCH_SIZE)
     for (const entry of entries) {
       if (entry.availability === 'available') {
         const manifest = await ctx.db.get(entry.manifestId)
@@ -705,10 +735,6 @@ export const purgeSourceEvidence = internalMutation({
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
       return { pending: true }
     }
-    const snapshots = await ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
-        .eq('userId', args.userId).eq('sourceIdentityId', args.sourceIdentityId).eq('evidencePurgedAt', undefined))
-      .take(BATCH_SIZE)
     for (const snapshot of snapshots) {
       if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'snapshot', id: snapshot._id })) {
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
@@ -781,8 +807,9 @@ export const purgeSourceEvidence = internalMutation({
 })
 
 export const purgeFolderDocumentSources = internalMutation({
-  args: { userId: v.string(), documentId: v.id('documents') },
-  handler: async (ctx, args) => {
+  args: { userId: v.string(), documentId: v.id('documents'), ...reportRevokedAtArg },
+  handler: async (ctx, input) => {
+    const args = { ...input, reportRevokedAt: input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'document', id: args.documentId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, args)
       return { pending: true }
@@ -816,6 +843,7 @@ export const purgeFolderDocumentSources = internalMutation({
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, {
         userId: args.userId,
         sourceIdentityId: identity._id,
+        reportRevokedAt: args.reportRevokedAt,
       })
     }
     if (identities.length === BATCH_SIZE) {
@@ -864,8 +892,9 @@ export const purgeFolderDocumentManifestHeaders = internalMutation({
 })
 
 export const purgeFolderManifestFolder = internalMutation({
-  args: { userId: v.string(), folderId: v.id('folders') },
-  handler: async (ctx, args) => {
+  args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
+  handler: async (ctx, input) => {
+    const args = { ...input, reportRevokedAt: input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'folder', id: args.folderId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, args)
       return { pending: true }

@@ -385,6 +385,7 @@ export const reportFactFields = {
 export const reportWatermarkFields = {
   ...base, sequence: v.number(), sourceVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION),
   dueWorkThrough: v.union(v.number(), v.null()), historyCoverage: v.union(v.literal('complete'), v.literal('unknown')), updatedAt: v.number(),
+  reportRevokedAt: v.optional(v.number()),
 }
 export const reportRunFields = {
   ...base, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), baselineSha: v.string(),

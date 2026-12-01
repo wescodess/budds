@@ -20,7 +20,7 @@ import { learnSerializedBytes } from '../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as limits, LEARN_MEASUREMENT_STORAGE_VERSION as storageVersion } from '../shared/learn-v2-measurement-storage-manifest'
 import {
   activeReportGrantsForScope, approvedReportGrant, approvalDigest, reportControl, reportControlSchema,
-  requireReportGrant, requireReportRun, reportRevocationReason, reportRunMatchesApproval,
+  requireReportGrant, requireReportRun, reportRevocationReason, reportRunMatchesApproval, reportSourceWasRevoked,
   REPORT_ADAPTER_VERSION, REPORT_BUILD_VERSION, REPORT_CODE_VERSION, REPORT_MAX_OWNERS, type LearnReportApproval, type ReportControl,
 } from './lib/learnV2MeasurementReportAccess'
 import { requireOwnedReport, requireOwnedReportGrant } from './lib/learnV2PublicAccess'
@@ -221,6 +221,13 @@ export const beginReportSnapshot = internalMutation({
   handler: async (ctx, args): Promise<LearnV2ReportRequest> => requestWithAudit(ctx, args, false, 'request'),
 })
 
+async function requireLiveReportWatermark(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasurementReportRuns'>, userId: string) {
+  const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
+  if (!watermark) throw new Error('missing_owner_watermark')
+  if (reportSourceWasRevoked(run, watermark)) throw new Error('source_invalidated')
+  return watermark
+}
+
 async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRuns'>, sequence: number, rows: Infer<typeof sourceRow>[]) {
   if (!rows.length || rows.length > 8) throw new Error('source_page_overflow')
   const snapshots = rows.map(row => learnReportInputSnapshotSchema.parse(row.snapshot))
@@ -233,6 +240,7 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     return
   }
   if (sequence !== run.rowCount + 1 || sequence + rows.length - 1 > 40_000) throw new Error('missing_source_page')
+  for (const userId of new Set(rows.map(row => row.userId))) await requireLiveReportWatermark(ctx, run, userId)
   for (const [index, row] of rows.entries()) {
     const snapshot = snapshots[index]!
     const claim = snapshot.kind === 'first_check_claim' || snapshot.kind === 'first_check_claim_v2' ? snapshot : null
@@ -280,8 +288,7 @@ export const pinReportOwners = internalMutation({
       const rows = []
       for (const userId of owners.slice(control.pinnedOwners, control.pinnedOwners + 8)) {
         if (await hasAccountDeletionTombstone(ctx, userId)) throw new Error('source_invalidated')
-        const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
-        if (!watermark) throw new Error('missing_owner_watermark')
+        const watermark = await requireLiveReportWatermark(ctx, run, userId)
         await extendLearnDueWorkCoverage(ctx, watermark, run.cutoff)
         rows.push({ userId, sourceWatermark: watermark.sequence, snapshot: await readLearnMeasurementWatermarkSnapshot(ctx, userId, run._id), synthetic: false })
       }
@@ -306,10 +313,12 @@ export const readSourcePage = internalQuery({
   args: { ...runArgs, after: v.number(), count: v.optional(v.number()) }, returns: v.array(retainedSourceRow), handler: async (ctx, args) => {
     const { run } = await internalRun(ctx, args.reportRunId)
     if (!Number.isSafeInteger(args.after) || args.after < 0 || (args.count !== undefined && (!Number.isInteger(args.count) || args.count < 1 || args.count > 8))) throw new Error('invalid_source_page')
+    if (run.status === 'stale') throw new Error('source_invalidated')
     const rows = await ctx.db.query('learnMeasurementReportRows')
       .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', args.after)).take(args.count ?? 8)
     learnSerializedBytes(rows.map(row => row.snapshot), limits.maxReportPageBytes)
     if (rows.some(row => row.invalidatedAt !== undefined)) throw new Error('source_invalidated')
+    for (const userId of new Set(rows.map(row => row.userId))) await requireLiveReportWatermark(ctx, run, userId)
     return rows.map(row => ({ userId: row.userId, sourceWatermark: row.sourceWatermark, snapshot: row.snapshot,
       ...(row.synthetic === undefined ? {} : { synthetic: row.synthetic }) }))
   },
@@ -322,6 +331,7 @@ async function ownerPin(ctx: QueryCtx, args: { reportRunId: Id<'learnMeasurement
   const pin = await ctx.db.query('learnMeasurementReportRows')
     .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).eq('sequence', args.ownerIndex + 1)).unique()
   if (!pin || pin.userId !== owner || pin.rowKind !== 'owner_watermark' || pin.invalidatedAt !== undefined) throw new Error('missing_owner_watermark')
+  await requireLiveReportWatermark(ctx, run, owner)
   return { run, approval, owner, pin }
 }
 export const readInventoryPage = internalQuery({
@@ -566,18 +576,21 @@ async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval, sco
   }
   if (allowFallback) {
     const { userId, cohortVersion, epoch, enrollmentStartAt, enrollmentEndAt, cutoff } = run
-    const candidates = ctx.db.query('learnMeasurementReportRuns')
-      .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
-        .eq('epoch', epoch).eq('approvalDigest', scopeDigest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
-        .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
     let inspected = 0
-    for await (const candidate of candidates) {
-      budget.bytes += getDocumentSize(candidate)
-      if (candidate._id !== run._id && reportRunMatchesApproval(candidate, approval, scopeDigest)) {
-        const manifest = await sealedManifest(ctx, candidate, approval, budget)
-        if (manifest) return manifest
+    for (const digest of [scopeDigest, undefined]) {
+      const candidates = ctx.db.query('learnMeasurementReportRuns')
+        .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
+          .eq('epoch', epoch).eq('approvalDigest', digest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
+          .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
+      for await (const candidate of candidates) {
+        budget.bytes += getDocumentSize(candidate)
+        if (candidate._id !== run._id && reportRunMatchesApproval(candidate, approval, scopeDigest)) {
+          const manifest = await sealedManifest(ctx, candidate, approval, budget)
+          if (manifest) return manifest
+        }
+        if (++inspected === REPORT_SEALED_LOOKUP_LIMIT) break
       }
-      if (++inspected === REPORT_SEALED_LOOKUP_LIMIT) break
+      if (inspected === REPORT_SEALED_LOOKUP_LIMIT) break
     }
   }
   return run.status === 'building' ? unavailable('building', 'report_building') : failedReceipt

@@ -99,6 +99,10 @@ export async function requireReportRun(ctx: QueryCtx | MutationCtx, reportRunId:
   return deny()
 }
 
+export function reportSourceWasRevoked(run: Doc<'learnMeasurementReportRuns'>, watermark: Doc<'learnMeasurementSourceWatermarks'>) {
+  return watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= run.extractionStartedAt
+}
+
 // All candidates in one manifest read share the revocation budget.
 export async function reportRevocationReason(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval,
   budget = { ranges: 0, bytes: 0 }) {
@@ -115,6 +119,7 @@ export async function reportRevocationReason(ctx: QueryCtx | MutationCtx, run: D
     if (pin) budget.bytes += getDocumentSize(pin)
     if (watermark) budget.bytes += getDocumentSize(watermark)
     if (!watermark || !pin || watermark.sequence < pin.sourceWatermark) return 'missing_owner_watermark'
+    if (reportSourceWasRevoked(run, watermark)) return 'source_invalidated'
     if (pin.snapshot.kind === 'owner_watermark' && pin.snapshot.historyCoverage === 'complete' && watermark.historyCoverage !== 'complete') return 'source_invalidated'
     if (pin.userId !== owner || pin.rowKind !== 'owner_watermark' || pin.invalidatedAt !== undefined) return 'missing_owner_watermark'
     const lost = await ctx.db.query('learnMeasurementReportRows')

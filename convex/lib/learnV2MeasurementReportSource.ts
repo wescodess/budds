@@ -143,6 +143,8 @@ async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoid
   const [voidRow, blueprint, objective] = await Promise.all([ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId)])
   if (!voidRow || !blueprint || !objective || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || blueprint.learningVoidId !== voidRow._id || objective.blueprintRevisionId !== blueprint._id) incomplete('source_invalidated')
+  const folder = await ctx.db.get(voidRow.folderId)
+  if (folder?.userId !== userId) incomplete('source_invalidated')
 }
 
 async function usesSyntheticPublication(ctx: QueryCtx, userId: string, frozen: Pick<Episode['assignment'], 'familyId' | 'familyRevision'>,
