@@ -133,10 +133,10 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
-The carried-row resilience change addresses #599 item 3. Registered endpoint tests cover Hub, Mission, Today and reflow after a carried Canvas session loses its application binding, including Mission with 32 ordinary sessions.
+The carried-row resilience change addresses #599 item 3 for Hub, Mission and reflow. Registered endpoint tests exercise those paths after a carried Canvas session loses its application binding, including Mission with 32 ordinary sessions.
 
 - Require the complete deterministic proof, full checks and independent review ledger at the final head.
-- Resolve the Today check admission and expiry redesign in [#621](https://github.com/wescodess/budds/issues/621) before enabling measurement. It tracks [#599](https://github.com/wescodess/budds/issues/599) item 1.
+- Keep measurement activation on hold pending the Today check admission and expiry redesign. The redesign covers #599 item 1 and the remaining Today cases from item 3, including invalid carried rows at the 128-candidate limit and keeping carried authority validation within Convex read budgets. [#621](https://github.com/wescodess/budds/issues/621), [#599](https://github.com/wescodess/budds/issues/599)
 - Resolve #604 before enabling measurement: provide and validate a reviewed path for catalog creation, per-learner measurement enablement, catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
 - Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.
 - Resolve #559 before enabling the responses capability: the approved "check is open" state on every teaching surface, implemented and validated in the UI and at the registered endpoint boundary.
