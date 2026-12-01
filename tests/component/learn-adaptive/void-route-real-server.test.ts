@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises, type VueWrapper } from '@vue/test-utils'
 import { api } from '~~/convex/_generated/api'
+import { LEARN_V2_PUBLIC_API_VERSION } from '~~/convex/lib/learnV2PublicContract'
 import { syntheticDeliveryProtocol } from '../../fixtures/learn-v2-assessment-delivery'
 import { instructionalReservationSemanticAdapter } from '~~/convex/lib/learnV2ArtifactLineage'
 import { canvasCheckEndpoints, canvasCheckScoreArgs, canvasCheckStartArgs, canvasCheckSubmitArgs, canvasCheckTeachingReference } from '~/utils/learn-canvas-check'
@@ -165,4 +166,34 @@ describe('the Void route shows an authorized Canvas check at every phase, from r
     await f.t.run(ctx => ctx.db.patch(sealed.submissionId as never, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() }))
     unmount(await expectPhase(f, '[data-testid="learn-canvas-check-receipt"][data-receipt="invalid"]', check))
   }, 120_000)
+
+  it.each([
+    ['cancelled', 'awaiting its start', false],
+    ['abandoned', 'awaiting its start', false],
+    ['cancelled', 'open', true],
+    ['abandoned', 'open', true],
+  ] as const)('shows the approved not-ready state for a check %s while %s, after the registered terminalization command', async (reason, _when, started) => {
+    const f = await canvasCheckServerFixture(policy, 'canvas', true)
+    if (started) expect(await f.owner.mutation(canvasCheckEndpoints.start, canvasCheckStartArgs(await f.bind(), `route_terminal_start_${reason}_12345`)!)).toMatchObject({ kind: 'attached' })
+    const target = { assessmentOpportunityId: f.row._id }
+    const state = await f.owner.query(canvasCheckEndpoints.responseState, { version: LEARN_V2_PUBLIC_API_VERSION, target }) as { revision: number }
+    expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION, target, expectedRevision: state.revision,
+      idempotencyKey: `route_terminal_${reason}_${started}_12345`, reason })).toMatchObject({ status: 'terminal' })
+    expect(await f.projection()).toMatchObject({ status: 'blocked', assessment: { phase: reason, reasonCode: 'not_admitted', observations: 'no_observations' } })
+    bridge.server = f.owner
+    requestedRoute.params.threadId = f.threadId
+    const Page = await import(path)
+    const wrapper = await mountSuspended(Page.default, { route: `/app/learn/void/${f.threadId}`, attachTo: document.body })
+    await vi.waitFor(() => expect(visible(wrapper, '[data-testid="learn-canvas-check-unavailable"]')).toBe(true), { timeout: 5000 })
+    expect(wrapper.get('[data-testid="learn-canvas-check-unavailable"] h2').text()).toBe('Your check isn’t ready yet')
+    expect(visible(wrapper, '[data-testid="learn-canvas-check-leave"]')).toBe(true)
+    for (const testId of ['question', 'answer', 'submit', 'start', 'receipt', 'retry-score', 'practice', 'try-practice']) {
+      expect(wrapper.find(`[data-testid="learn-canvas-check-${testId}"]`).exists()).toBe(false)
+    }
+    expect(wrapper.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-adaptive-canvas"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Evidence is blocked')
+    expect(wrapper.text()).not.toMatch(/mastery|delayed|retained/i)
+    wrapper.unmount()
+  }, 60_000)
 })

@@ -65,6 +65,8 @@ export type CanvasCheckWork = {
   validitySnapshot: { status: string }
 }
 
+const TERMINAL_PHASES: readonly string[] = ['cancelled', 'abandoned']
+
 function measurementPurpose(value: unknown) {
   return typeof value === 'string' && (LEARN_CANVAS_ASSESSMENT_PURPOSES as readonly string[]).includes(value)
 }
@@ -100,7 +102,8 @@ export function bindCanvasCheckProjection(canvas: CanvasCheckProjection): Canvas
   if (!measurementPurpose(assessment?.assessmentPurpose ?? receipt?.assessmentPurpose)) return null
   const awaitingStart = !receipt && assessment?.reasonCode === 'awaiting_start' && assessment.observations === undefined
   const delivered = Boolean(receipt) || (assessment !== null && !awaitingStart && assessment.reasonCode !== 'not_admitted' && assessment.observations === undefined)
-  if (!delivered && !awaitingStart) return null
+  const terminal = !receipt && !delivered && !awaitingStart && TERMINAL_PHASES.includes(assessment?.phase ?? '')
+  if (!delivered && !awaitingStart && !terminal) return null
   const assessmentOpportunityId = assessment?.assessmentOpportunityId ?? null
   if (!assessmentOpportunityId && !receipt) return null
   const phase = assessment ? assessmentPhase(assessment.phase) : null

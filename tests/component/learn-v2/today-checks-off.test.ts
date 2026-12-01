@@ -3,6 +3,7 @@ import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 import { learnTodayCheckRoute } from '#shared/learn-v2-today-check'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
+import devMarkup from './fixtures/today-off-dev-markup.json'
 
 const today = ref<any>(null)
 const todayArgs: unknown[] = []
@@ -22,6 +23,7 @@ mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
 const pagePath = ['~', 'pages', 'app', 'learn', 'today.vue'].join('/')
 const check = { version: 'learn-v2.today-check-pointer.v1', reference: 'ref_1', state: 'ready', destination: { kind: 'canvas', threadId: 'thread_1', route: learnTodayCheckRoute('thread_1', 'ref_1') } }
 const checkPointers = { status: 'available', reasonCode: null, checks: [{ ...check, version: 'learn-v2.today-check-pointer.v2', timing: 'about_a_week', topic: 'Enzymes' }], isDone: false, continueCursor: 'next' }
+const blocked = { status: 'blocked', sessionId: 'session_1', sessionRevision: 1, canRetryGeneration: true, nextScheduledAt: null }
 const ready = { status: 'ready', sessionId: 'session_1', sessionRevision: 1, content: { revision: 2 }, plan: { recordRevision: 3, blueprintRecordRevision: 4 }, objective: { title: 'Explain enzymes', estimatedMinutes: 12 }, scheduledStartAt: 0, timezone: 'UTC' }
 
 async function render(value: unknown) {
@@ -41,22 +43,13 @@ describe('Today checks with responses off', () => {
     expect(LEARN_MEASUREMENT_CAPABILITIES.todayCanvasChecks).toBe(false)
   })
 
-  it('renders Today exactly as without pointers, even if a pointer envelope arrives', async () => {
-    const baseline = await render(ready)
-    const withPointers = await render({ ...ready, assessment: { kind: 'check', reasonCode: null, state: null, check }, checkPointers })
-    expect(withPointers).toBe(baseline)
-    expect(baseline).toContain('data-testid="learn-v2-start"')
-    expect(baseline).not.toContain('learn-v2-today-checks')
-    expect(baseline).not.toContain('Opens after your check')
-    expect(baseline).not.toContain('learn-v2-check-header')
+  it.each(['ready', 'pending', 'blocked', 'empty'] as const)('renders the %s view byte-identical to dev markup, even if a pointer envelope arrives', async (view) => {
+    const base = { ready, pending: { status: 'pending', nextScheduledAt: null }, blocked, empty: { status: 'empty', nextScheduledAt: null } }[view]
+    const withPointers = view === 'ready' ? { ...base, assessment: { kind: 'check', reasonCode: null, state: null, check }, checkPointers } : { ...base, checkPointers }
+    expect(await render(base)).toBe(devMarkup[view])
+    expect(await render(withPointers)).toBe(devMarkup[view])
     expect(todayArgs.length).toBeGreaterThan(0)
     expect(todayArgs.every(args => JSON.stringify(args) === '{}')).toBe(true)
-
-    const emptyBaseline = await render({ status: 'empty', nextScheduledAt: null })
-    expect(await render({ status: 'empty', nextScheduledAt: null, checkPointers })).toBe(emptyBaseline)
-    const pendingBaseline = await render({ status: 'pending', nextScheduledAt: null })
-    expect(await render({ status: 'pending', nextScheduledAt: null, checkPointers })).toBe(pendingBaseline)
-    expect(pendingBaseline).not.toContain('learn-v2-today-checks')
     expect(onUpdate).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ cursor: 'next' }), expect.anything(), expect.anything())
   })
 })
