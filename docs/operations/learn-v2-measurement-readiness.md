@@ -133,7 +133,7 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
-The carried-row resilience change addresses #599 item 3. Registered endpoint tests cover Hub, Mission, Today and reflow after a carried Canvas session loses its application binding, including Mission with 32 ordinary sessions.
+The carried-row resilience change addresses #599 item 3. Registered endpoint tests cover Hub, Mission, Today and reflow after a carried Canvas session loses its application binding, including Mission with 32 ordinary sessions and Today with 128 across four Voids. With responses enabled, Today checks carried authority before counting ordinary candidates. It scans up to 160 active ordinary rows across statuses, plus one overflow probe, and returns `today_candidate_limit` if that scan bound or the 128-candidate limit is exceeded.
 
 - Require the complete deterministic proof, full checks and independent review ledger at the final head.
 - Resolve the Today check admission and expiry redesign in [#621](https://github.com/wescodess/budds/issues/621) before enabling measurement. It tracks [#599](https://github.com/wescodess/budds/issues/599) item 1.
