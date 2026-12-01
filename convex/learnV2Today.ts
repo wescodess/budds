@@ -18,7 +18,7 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnCarriedSessionAuthority, hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
+import { CarriedValidationBudgetError, createLearnCarriedSessionReader, hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
 import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
@@ -439,6 +439,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     const authorizedCarries = new Set<Doc<'studySessions'>['_id']>()
+    const carried = LEARN_MEASUREMENT_CAPABILITIES.responses ? createLearnCarriedSessionReader(ctx, userId) : null
     let scanRemaining = MAX_ORDINARY_SESSION_SCAN
     let dedicatedOverflow = false
     for (const status of ACTIVE_SESSION_STATUSES) {
@@ -447,9 +448,14 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       if (rows.length > limit) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
       scanRemaining -= rows.length
       for (const row of rows) {
-        if (LEARN_MEASUREMENT_CAPABILITIES.responses && row.carriedPlanRevisionId !== undefined) {
-          const plan = await ctx.db.get(row.studyPlanRevisionId)
-          if (!plan || !await hasLearnCarriedSessionAuthority(ctx, userId, row, plan)) continue
+        if (carried && row.carriedPlanRevisionId !== undefined) {
+          try {
+            if (!await carried.hasAuthority(row)) continue
+          }
+          catch (error) {
+            if (error instanceof CarriedValidationBudgetError) return { status: 'blocked' as const, reason: error.data.reason }
+            throw error
+          }
           authorizedCarries.add(row._id)
         }
         if (sessions.length === MAX_SESSIONS) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
@@ -562,7 +568,9 @@ export const getToday = query({
     if (!await surfaceCanvasPointers(ctx, userId)) return await projectToday(ctx, userId)
     ctx = measurementReadContext(ctx, userId)
     const today = await projectToday(ctx, userId)
-    const checks = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6 ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion)
+    const canReadPointers = !(today.status === 'blocked' && today.reason === 'carried_validation_budget')
+      && remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6
+    const checks = canReadPointers ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion)
       : { status: 'unavailable' as const, reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null }
     return { ...today, checkPointers: checks }
   },
