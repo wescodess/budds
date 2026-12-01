@@ -16,8 +16,7 @@ import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
 // the 16 MiB transaction and return-value ceilings even at the per-row limit.
 const MAX_EXPORT_PAGE_SIZE = 8
 
-const exportCollectionValidator = v.union(...PERSONAL_EXPORT_COLLECTIONS
-  .filter(table => table !== 'learnResponseCommandReceipts').map(table => v.literal(table)))
+const exportCollectionValidator = v.union(...PERSONAL_EXPORT_COLLECTIONS.map(table => v.literal(table)))
 
 function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: string | null }) {
   return {
@@ -92,6 +91,8 @@ export const getUserDataPage = query({
     if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row))
     if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
     if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row))
+    // Keep older ZIP handlers working during rollout without caching expiring rejections.
+    if (args.collection === 'learnResponseCommandReceipts') return await exportResponseReceiptPage(ctx, userId, paginationOpts)
     if (isLearnMeasurementCollection(args.collection)) {
       const result = await exportMeasurementPage(ctx, userId, args.collection, paginationOpts)
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')

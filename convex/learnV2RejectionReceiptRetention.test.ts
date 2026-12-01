@@ -137,8 +137,6 @@ test('re-reading the same authorized receipt page at expiry omits the stored row
   expect((await readPage(skipped.continueCursor)).page).toMatchObject([{ _id: live }])
   expect(await t.run(ctx => ctx.db.get(due))).not.toBeNull()
   const exportArgs = { paginationOpts: { cursor: null, numItems: 8 } }
-  await expect(owner.query(api.dataExport.getUserDataPage, { ...exportArgs, authorizationId,
-    collection: 'learnResponseCommandReceipts' as never })).rejects.toThrow(/Validator error:.*learnResponseCommandReceipts/)
   await expect(other.mutation(api.dataExport.getResponseReceiptPage, { ...exportArgs, authorizationId })).rejects.toThrow('Export authorization unavailable')
   const foreignExport = await other.mutation(api.dataExport.getResponseReceiptPage, { ...exportArgs, authorizationId: await authorizeExport(other) })
   expect(foreignExport.page).toMatchObject([{ _id: foreign }])
@@ -153,4 +151,41 @@ test('re-reading the same authorized receipt page at expiry omits the stored row
   expect(await t.run(ctx => ctx.db.get(due))).toBeNull()
   expect(await t.run(ctx => ctx.db.get(live))).toBeNull()
   expect(await t.run(ctx => ctx.db.get(foreign))).not.toBeNull()
+})
+
+test('base ZIP receipt queries paginate only authorized durable metadata during a Convex-first rollout', async () => {
+  const t = convexTest(schema, modules)
+  const { due, live, accepted, terminalized, terminalResult, createdAt } = await t.run(async (ctx) => {
+    const due = await insertRejection(ctx, OWNER.tokenIdentifier, NOW, 'due')
+    const live = await insertRejection(ctx, OWNER.tokenIdentifier, NOW + 1, 'live')
+    const fixture = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+    const createdAt = fixture.base.createdAt
+    const accepted = fixture.rows.learnResponseCommandReceipts
+    await ctx.db.patch(accepted, { expiresAt: NOW - 1, result: {
+      kind: 'accepted', submissionId: fixture.rows.learnResponses, acceptedAt: createdAt,
+    } })
+    const target = { responseSlotId: fixture.rows.learnResponseSlots }
+    const terminalResult = { kind: 'terminalized', target, revision: 2, reasonCode: 'cancelled', terminalizedAt: createdAt } as const
+    const terminalized = await ctx.db.insert('learnResponseCommandReceipts', { ...fixture.base, learningVoidId: fixture.learningVoidId,
+      idempotencyKeyHash: 'terminalized-key', requestDigest: 'terminalized-request', commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION,
+      target, result: terminalResult })
+    return { due, live, accepted, terminalized, terminalResult, createdAt }
+  })
+  const owner = t.withIdentity(OWNER)
+  const other = t.withIdentity(FOREIGN)
+  const authorizationId = await authorizeExport(owner)
+  const args = { collection: 'learnResponseCommandReceipts', authorizationId, paginationOpts: { cursor: null, numItems: 2 } } as const
+
+  const first = await owner.query(api.dataExport.getUserDataPage, args)
+  expect(first).toMatchObject({ page: [], isDone: false })
+  const last = await owner.query(api.dataExport.getUserDataPage, { ...args, paginationOpts: { ...args.paginationOpts, cursor: first.continueCursor } })
+  expect(last.page).toEqual([
+    { _id: accepted, _creationTime: expect.any(Number), createdAt, commandVersion: 'accept.v1', expiresAt: NOW - 1 },
+    { _id: terminalized, _creationTime: expect.any(Number), createdAt, commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION, result: terminalResult },
+  ])
+  expect((await owner.query(api.dataExport.getUserDataPage, { ...args, paginationOpts: { cursor: null, numItems: 8 } })).page).toEqual(last.page)
+  expect(await t.run(ctx => Promise.all([ctx.db.get(due), ctx.db.get(live)]))).toMatchObject([{ expiresAt: NOW }, { expiresAt: NOW + 1 }])
+  await expect(other.query(api.dataExport.getUserDataPage, args)).rejects.toThrow('Export authorization unavailable')
+  const empty = await other.query(api.dataExport.getUserDataPage, { ...args, authorizationId: await authorizeExport(other) })
+  expect(empty).toMatchObject({ page: [], isDone: true })
 })

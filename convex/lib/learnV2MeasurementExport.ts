@@ -143,13 +143,14 @@ export async function exportMeasurementPage(
 }
 
 export async function exportResponseReceiptPage(
-  ctx: QueryCtx, userId: string, paginationOpts: { cursor: string | null, numItems: number }, cutoff: number,
+  ctx: QueryCtx, userId: string, paginationOpts: { cursor: string | null, numItems: number }, rejectionCutoff?: number,
 ) {
   const result = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const page: ExportRow[] = []
   for (const receipt of result.page) {
-    if (isExpiredLearnRejectionReceipt(receipt, cutoff)) continue
+    if (receipt.result.kind === 'rejected'
+      && (rejectionCutoff === undefined || isExpiredLearnRejectionReceipt(receipt, rejectionCutoff))) continue
     const projected: ExportRow = { _id: receipt._id, _creationTime: receipt._creationTime,
       createdAt: receipt.createdAt, commandVersion: receipt.commandVersion }
     if ('expiresAt' in receipt && receipt.expiresAt !== undefined) projected.expiresAt = receipt.expiresAt
