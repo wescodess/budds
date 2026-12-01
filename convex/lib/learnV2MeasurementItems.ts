@@ -19,7 +19,7 @@ import {
 } from '../../shared/learn-v2-measurement'
 import { learnTextSchema, learnVersionSchema, parseLearnContract, learnSerializedBytes } from '../../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
-import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
+import { learnTodayFamilyReadUnits, requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
@@ -425,8 +425,10 @@ async function requireValidation(ctx: ReadCtx, family: Doc<'learnMeasurementFami
 export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>) {
   if (job.checkpoint !== 'family_publication_pending' || family.status !== 'quarantined'
     || !['offline_contract_only', 'validated_inventory'].includes(family.reasonCode) || family.validationId !== job.publicationValidationId) fail('publication_not_validated')
+  const before = LEARN_MEASUREMENT_CAPABILITIES.responses ? await ctx.meta.getTransactionMetrics() : null
   const loaded = await loadFamily(ctx, family)
   const validation = await requireValidation(ctx, family, loaded)
+  const todayReadUnits = before ? learnTodayFamilyReadUnits(before, await ctx.meta.getTransactionMetrics()) : undefined
   const catalog = await requireMeasurementCapability(ctx, job.userId)
   const compared = await corpus(ctx, job.userId, catalog, new Set(loaded.members.map(row => row.item.caseId)))
   if (catalog.catalogRevision !== validation.comparedCatalogRevision || compared.digest !== validation.corpusDigest
@@ -438,7 +440,8 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
     await ctx.db.patch(item._id, { status: 'published' })
   }
   await ctx.db.patch(catalog._id, { catalogRevision: catalog.catalogRevision + 1 })
-  await ctx.db.patch(family._id, { status: 'provisional_equivalent', recordRevision: family.recordRevision + 1 })
+  await ctx.db.patch(family._id, { status: 'provisional_equivalent', recordRevision: family.recordRevision + 1,
+    ...(todayReadUnits !== undefined ? { todayReadUnits } : {}) })
   await ctx.db.patch(job._id, { status: 'succeeded', checkpoint: undefined, leaseToken: undefined, leaseExpiresAt: undefined,
     revision: job.revision + 1, updatedAt: now })
   return { status: 'published' as const, familyId: family._id, catalogRevision: catalog.catalogRevision + 1, evidenceStatus: validation.reasonCode }

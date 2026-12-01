@@ -134,6 +134,7 @@ export const measurementFamilyFields = {
   equivalenceVersion: v.string(), equivalenceDescriptor: v.object({ operation: v.string(), contentCoverage: v.string(), transferDemand: v.string(), responseModality: v.string(), scoreScale: v.literal('percent_0_100'), criteriaDigest: v.string(), thresholdVersion: v.string(), rationale: v.string(), difficultyPrior: v.string() }),
   coreFormCount: v.union(v.literal(2), v.literal(3)), totalFormCount: v.number(),
   validationId: v.optional(v.id('learnMeasurementValidations')), validationArtifactDigest: v.string(),
+  todayReadUnits: v.optional(v.number()),
   status: v.union(v.literal('provisional_equivalent'), v.literal('empirically_supported'), v.literal('quarantined'), v.literal('retired')),
   reasonCode: v.string(),
 }
@@ -238,6 +239,7 @@ export const assessmentOpportunityFields = {
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),
   revision: v.number(), eligibilityPolicyVersion: v.string(), operationalEligibility: v.union(v.literal('pending'), v.literal('eligible'), v.literal('blocked')),
   dueAt: v.optional(v.number()), openAt: v.number(), closeAt: v.number(), eligibleAt: v.optional(v.number()), reasonCode: v.optional(v.string()),
+  todayAdmission: v.optional(v.object({ state: v.literal('admitted'), readUnits: v.number() })),
   deliveryGrantId: v.optional(v.id('learnAssessmentExposures')), submissionId: v.optional(v.id('learnResponses')),
   scoringJobId: v.optional(v.id('learnJobs')), authoritativeAttemptId: v.optional(v.id('masteryAttempts')),
   replacesOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), replacementReason: v.optional(v.string()),

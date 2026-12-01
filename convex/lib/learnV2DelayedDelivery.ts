@@ -14,7 +14,8 @@ import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWo
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { hadLearnTodayDelayedCheckRoom, hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isLearnTodayDelayedCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
+import { hasLearnTodayAdmission, hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isLearnTodayDelayedCheck,
+  learnTodayAdmissionBlock, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
 
 const VERSION = LEARN_DELAYED_DELIVERY_VERSION
 type Binding = { kind: 'ready', sessionId: Id<'studySessions'>, scheduledStartAt: number } | { kind: 'blocked', reasonCode: string }
@@ -47,22 +48,23 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const now = Date.now()
   let reasonCode = row.reasonCode
   let systemMissing = isLearnSystemMissingReason(reasonCode)
-  let status: 'completed' | 'missed' | 'cancelled' | null = row.submissionId ? 'completed' : systemMissing || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
+  const closedUnavailable = isLearnTodayDelayedCheck(row) && row.phase === 'abandoned' && row.operationalEligibility === 'blocked'
+    && row.reasonCode !== undefined && !['abandoned', 'missed_window'].includes(row.reasonCode)
+  let status: 'completed' | 'missed' | 'cancelled' | null = row.submissionId ? 'completed' : systemMissing || closedUnavailable || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
   if (!status) return null
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
   if (!binding) return null
-  if (status === 'missed' && row.phase !== 'abandoned' && !row.deliveryGrantId && isLearnTodayDelayedCheck(row)
-    && !await hadLearnTodayDelayedCheckRoom(ctx, row)) {
+  if (status === 'missed' && row.phase !== 'abandoned' && isLearnTodayDelayedCheck(row) && !hasLearnTodayAdmission(row)) {
     status = 'cancelled'
     systemMissing = true
-    reasonCode = row.eligibleAt === undefined ? LEARN_SYSTEM_DUE_WORK_LATE : LEARN_SYSTEM_CHECK_CAPACITY
+    reasonCode = learnTodayAdmissionBlock(row) ?? LEARN_SYSTEM_DUE_WORK_LATE
   }
-  if (!['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemMissing ? ['missed'] : [])].includes(binding.session.status)) return null
+  if (!['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemMissing || closedUnavailable ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   // Operational closure keeps the accepted content and assistance revision pinned.
   await ctx.db.patch(session._id, { status, ...(status === 'missed' ? { missedAt: now, auditReasonCode: 'session_expired' }
-    : status === 'cancelled' ? { auditReasonCode: reasonCode ?? 'assessment_unavailable', ...(systemMissing ? { missedAt: undefined } : {}) } : {}) })
+    : status === 'cancelled' ? { auditReasonCode: reasonCode ?? 'assessment_unavailable', ...(systemMissing || closedUnavailable ? { missedAt: undefined } : {}) } : {}) })
   return status
 }
 

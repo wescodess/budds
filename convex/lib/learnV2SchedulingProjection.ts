@@ -1,5 +1,7 @@
 import { z } from 'zod'
 import type { StudyPlanSchedulingInput, StudyPlanScheduleResult, StudyPlacement, StudySessionReflowResult } from '../../shared/learn-v2-scheduling'
+import type { Doc } from '../_generated/dataModel'
+import type { QueryCtx } from '../_generated/server'
 
 // Writers validate scheduling policy. Readers allowlist its data without adding policy limits.
 export const schedulingPreferences = z.object({
@@ -67,4 +69,11 @@ export function projectSchedulingSnapshot(value: string | undefined, kind: 'inpu
     if (!(error instanceof SyntaxError)) throw error
     return undefined
   }
+}
+export async function readLearnPlanSnapshots(ctx: Pick<QueryCtx, 'db'>, revision: Doc<'studyPlanRevisions'>) {
+  if (!revision.reflowSnapshotId) return { inputSnapshot: revision.inputSnapshot, resultSnapshot: revision.resultSnapshot }
+  const audit = await ctx.db.get(revision.reflowSnapshotId)
+  if (!audit || audit.userId !== revision.userId || audit.learningVoidId !== revision.learningVoidId
+    || audit.studyPlanRevisionId !== revision._id || audit.reasonCode !== 'future_incomplete_reflow_accepted') return null
+  return audit.schedulingSnapshot ?? null
 }

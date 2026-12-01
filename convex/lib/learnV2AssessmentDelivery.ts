@@ -25,6 +25,8 @@ import {
 import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
+import { isLearnTodayDelayedCheck, learnTodayAdmissionBlock } from './learnV2FixedChecks'
+import { readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
@@ -44,11 +46,17 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   if (!purpose.success || !pins.success || !learnScorerBindingSchema.safeParse(row.scoringBinding).success
     || !doesLearnAssessmentPurposeMatchPins(purpose.data, pins.data)) return deny('pins_mismatch')
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+  const todayDelayed = isLearnTodayDelayedCheck(row)
+  if (todayDelayed && (!assignment || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
+    || assignment.evidenceStatus !== 'available')) return deny('evidence_unavailable')
+  if (todayDelayed && !row.deliveryGrantId && !LEARN_MEASUREMENT_CAPABILITIES.delivery) return deny('disabled')
   const canvas = row.contextPins.kind === 'session' ? row.contextPins.canvas : undefined
   const explicit = assignment?.checkSurface || row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface
   const boundFlow = explicit ? learnAssessmentBoundSurface(assignment?.status === 'admitted' ? assignment : null, row.contextPins)
     : assignment?.status === 'admitted' ? assignment.flow === 'v2_canvas' ? 'canvas' : 'today' : canvas ? 'canvas' : 'today'
   if (flow !== boundFlow || canvas && flow !== 'canvas') return deny('flow_mismatch')
+  const admissionBlock = learnTodayAdmissionBlock(row)
+  if (admissionBlock) return deny(admissionBlock)
   if (row.contextPins.kind !== 'calibration') {
     const reason = await measurementScopeReason(ctx, userId, row)
     if (reason) return deny(reason)
@@ -60,6 +68,10 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   if (['invalid', 'cancelled', 'abandoned', 'preparing'].includes(row.phase)) return deny('assessment_unavailable')
   if (!row.submissionId && (Date.now() < row.openAt || Date.now() >= row.closeAt)) return deny('outside_window')
   if (!row.submissionId && row.operationalEligibility !== 'eligible') return deny('assessment_unavailable')
+  if (todayDelayed && !row.submissionId) {
+    const binding = await readLearnDelayedCheckBinding(ctx, userId, row)
+    if (!binding || binding.content.status !== 'published' || !['ready', 'in_progress'].includes(binding.session.status)) return deny('pins_mismatch')
+  }
   if (pins.data.kind !== 'measurement' && !row.submissionId) {
     try { await readLearnAssessmentScoringInput(ctx, userId, row, 'publication', 'x') }
     catch (error) {
@@ -110,6 +122,10 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId
       || !isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })) return deny('retained_promotion_ineligible')
+  }
+  if (todayDelayed && !row.deliveryGrantId) {
+    const reason = await assessmentGrantReason(ctx, userId, row, row.revision)
+    if (reason) return deny(reason)
   }
   return { row, context, reasonCode: null }
 }
@@ -190,7 +206,9 @@ export async function grantLearnAssessmentDeliveryForOwner(
   }
   if (row.deliveryGrantId && row.phase === 'test_open') return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted',
     assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
-  const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
+  const reason = isLearnTodayDelayedCheck(row) && !row.deliveryGrantId
+    ? row.revision !== request.expectedRevision ? 'revision_conflict' : null
+    : await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
   if (reason) return unavailable(reason)
   const pins = row.assessmentPins
   const now = Date.now()

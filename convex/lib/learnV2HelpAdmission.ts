@@ -1,5 +1,6 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
+import { isLearnTodayDelayedCheck, learnTodayAdmissionBlock, learnTodayCheckInvalidated } from './learnV2FixedChecks'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -263,6 +264,8 @@ async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, base
     for (const row of rows) {
       if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
         && row.contextPins.sessionContentId === baselineSessionContent) continue
+      if (learnTodayAdmissionBlock(row)) continue
+      if (isLearnTodayDelayedCheck(row) && !row.deliveryGrantId && await learnTodayCheckInvalidated(ctx, row)) continue
       if (!Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt)) return { kind: 'limit', open, future }
       if (futureUnopened(row, now)) future.push(row)
       else open.push(row)

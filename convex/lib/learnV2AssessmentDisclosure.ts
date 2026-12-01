@@ -22,7 +22,7 @@ import { adaptiveActivityFallbackForReason } from '../../shared/learn-adaptive-a
 import { adaptiveFixedNextPlanValidator, adaptiveOverrideOptionValidator } from '../../shared/learn-adaptive-controls'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
-import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
+import { projectSchedulingSnapshot, readLearnPlanSnapshots } from './learnV2SchedulingProjection'
 
 type ReadCtx = QueryCtx | MutationCtx
 export const disclosureLiterals = <const T extends string>(values: readonly T[]) => v.union(...values.map(value => v.literal(value)))
@@ -95,12 +95,13 @@ export const planSummary = v.object({
   inputSnapshot: v.optional(v.string()), resultSnapshot: v.optional(v.string()), feasibility: v.optional(disclosureLiterals(['feasible', 'infeasible'])),
   createdAt: v.number(), acceptedAt: v.optional(v.number()), updatedAt: v.optional(v.number()),
 })
-export function projectPlan(row: Doc<'studyPlanRevisions'>, summary = false) {
+export async function projectPlan(ctx: ReadCtx, row: Doc<'studyPlanRevisions'>, summary = false) {
   const safe = projectFields(planSummary.fields, row)
   delete safe.inputSnapshot
   delete safe.resultSnapshot
-  const input = projectSchedulingSnapshot(row.inputSnapshot, 'input', summary)
-  const result = projectSchedulingSnapshot(row.resultSnapshot, 'result', summary)
+  const snapshots = await readLearnPlanSnapshots(ctx, row)
+  const input = projectSchedulingSnapshot(snapshots?.inputSnapshot, 'input', summary)
+  const result = projectSchedulingSnapshot(snapshots?.resultSnapshot, 'result', summary)
   if (input !== undefined) safe.inputSnapshot = input
   if (result !== undefined) safe.resultSnapshot = result
   return safe

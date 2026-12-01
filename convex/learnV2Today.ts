@@ -1,4 +1,4 @@
-import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
+import { LearnAccessError, LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc } from './_generated/dataModel'
 import { v } from 'convex/values'
 import { query } from './_generated/server'
@@ -10,7 +10,7 @@ import { getScopedMasteryRecord, masteryScopeKey } from './lib/learnV2MasterySco
 import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import { enrollLearnMeasurementForOwner, learnMeasurementInstructionBlock, type AdmittedAssignment } from './lib/learnV2Measurement'
 import { readLessonDisclosureChecks } from './lib/learnV2LessonDisclosure'
-import { isLearnAssessmentTestOnly, LEARN_SYSTEM_CHECK_CAPACITY } from '../shared/learn-v2-delayed-check'
+import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
 import { learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery'
@@ -18,12 +18,13 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, isLearnTodayDelayedCheck, readLearnOrdinaryStatusSessions, readLearnTodayDelayedChecks } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, isLearnTodayDelayedCheck, learnTodayAdmissionBlock,
+  readLearnOrdinaryStatusSessions, readLearnTodayDelayedChecks } from './lib/learnV2FixedChecks'
 import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
 import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
-import { privacyRead, remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
+import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
@@ -53,7 +54,8 @@ function rank(session: { assessmentPurpose?: string, placementKind?: string, sch
   return 3
 }
 
-type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null }
+type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>,
+  blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null }
 
 export type TodayAssessment =
   | { kind: 'ordinary' }
@@ -93,17 +95,6 @@ function dueTodayChecks(checks: Doc<'learnAssessmentOpportunities'>[], now: numb
     && row.submissionId === undefined && ['preparing', 'ready', 'test_open'].includes(row.phase) && row.openAt <= now && now < row.closeAt)
 }
 
-function todayDelayedChecks(ctx: QueryCtx | MutationCtx, userId: string, now: number) {
-  return privacyRead(ctx, userId, ['today-delayed-checks', now], { kind: 'overflow' as const, rows: [] }, scoped => readLearnTodayDelayedChecks(scoped, userId, now))
-}
-
-async function todayDelayedCheckOverflow(ctx: QueryCtx | MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>) {
-  const now = Date.now()
-  return isLearnTodayDelayedCheck(row) && !row.deliveryGrantId && !row.submissionId && row.operationalEligibility === 'eligible'
-    && ['ready', 'test_open'].includes(row.phase)
-    && row.openAt <= now && now < row.closeAt && (await todayDelayedChecks(ctx, userId, now)).kind === 'overflow'
-}
-
 type UnplayableCheck = { row: Doc<'learnAssessmentOpportunities'>, assignment: AdmittedAssignment, reasonCode: string }
 export type TodayLesson = { assessment: TodayAssessment, own: TodayAssessment, unplayable: UnplayableCheck[] }
 
@@ -139,9 +130,6 @@ async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, sess
   if (disclosure.status === 'unknown') {
     const playable = await firstPlayable(ctx, userId, session, disclosure.open)
     if (playable) return playable
-    for (const row of disclosure.open) {
-      if (await todayDelayedCheckOverflow(ctx, userId, row)) return { kind: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY }
-    }
     return { kind: 'blocked', reasonCode: disclosure.reasonCode }
   }
   const locked = await firstPlayable(ctx, userId, session, disclosure.checks.filter(check => check.resolved).map(check => check.row))
@@ -152,7 +140,7 @@ async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, sess
     if (assignment?.userId === userId && canvasTodayAssignment(assignment))
       unplayable.push({ row, assignment, reasonCode: await unplayableReason(ctx, assignment, row) })
     else if (!resolved || row.submissionId || row.phase !== 'test_open' || isLearnAssessmentTestOnly(row.purpose))
-      return { kind: 'blocked', reasonCode: await todayDelayedCheckOverflow(ctx, userId, row) ? LEARN_SYSTEM_CHECK_CAPACITY : 'open_check_unavailable' }
+      return { kind: 'blocked', reasonCode: 'open_check_unavailable' }
   }
   return { kind: 'open', unplayable }
 }
@@ -212,7 +200,8 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
       || opportunity.contextPins.kind === 'session' && opportunity.contextPins.studySessionId !== session._id
       || session.assessmentPurpose !== undefined && opportunity.purpose.kind !== session.assessmentPurpose
       || session.placementKind === 'retained_review' && !['retained_transfer', 'measurement_delayed'].includes(opportunity.purpose.kind)) return blocked('pins_mismatch')
-    if (await todayDelayedCheckOverflow(ctx, userId, opportunity)) return blocked(LEARN_SYSTEM_CHECK_CAPACITY)
+    const admissionBlock = learnTodayAdmissionBlock(opportunity)
+    if (admissionBlock) return blocked(admissionBlock)
     return await assessmentState(ctx, userId, opportunity)
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment || !await measurementCatalogEnabled(ctx, userId)) return { kind: 'ordinary' }
@@ -451,31 +440,57 @@ export const getCheckPointers = query({
   },
 })
 
+function projectTodayCheck(candidate: Candidate, content: Doc<'sessionContent'>, assessment: Extract<TodayAssessment, { kind: 'check' }>, nextScheduledAt: number | null) {
+  return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
+    scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null,
+    timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning',
+    objective: { id: candidate.objective._id, title: candidate.objective.title, capability: candidate.objective.capability ?? null, estimatedMinutes: candidate.objective.estimatedMinutes ?? null },
+    mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null },
+    content: { id: content._id, revision: content.revision, assessmentRubricVersion: null },
+    plan: { revisionId: candidate.plan._id, recordRevision: candidate.plan.recordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision },
+    assessment: todayAssessmentSummary(assessment), nextScheduledAt }
+}
+
+async function firstTodayDelayedCheck(ctx: QueryCtx, userId: string, now: number) {
+  const checks = (await readLearnTodayDelayedChecks(ctx, userId, now)).sort((a, b) => a.closeAt - b.closeAt
+    || a.delayedCheckId.localeCompare(b.delayedCheckId) || String(a._id).localeCompare(String(b._id)))
+  for (const check of checks) {
+    if (!isLearnTodayDelayedCheck(check) || check.contextPins.kind !== 'session' || check.openAt > now) continue
+    const binding = await readLearnDelayedCheckBinding(ctx, userId, check)
+    if (!binding || binding.content.status !== 'published' || !['ready', 'in_progress'].includes(binding.session.status)) continue
+    let assessment
+    try { assessment = await assessmentState(ctx, userId, check) }
+    catch (error) {
+      if (!(error instanceof LearnAccessError)) throw error
+      continue
+    }
+    if (assessment.kind !== 'check' || assessment.flow !== 'today'
+      || !(check.deliveryGrantId ? assessment.state.capabilities.canSubmit : assessment.state.capabilities.canDeliver)) continue
+    const [plan, blueprint, objective] = await Promise.all([
+      ctx.db.get(check.contextPins.studyPlanRevisionId), ctx.db.get(check.blueprintRevisionId), ctx.db.get(check.objectiveId),
+    ])
+    if (!plan || !blueprint || !objective) continue
+    const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
+    return { candidate: { session: binding.session, plan, blueprint, objective, record }, content: binding.content, assessment }
+  }
+  return null
+}
+
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
 async function projectToday(ctx: QueryCtx, userId: string) {
     const now = Date.now()
-    const delayed: Doc<'studySessions'>[] = []
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
-      const checks = await todayDelayedChecks(ctx, userId, now)
-      for (const check of checks.rows) {
-        const binding = await readLearnDelayedCheckBinding(ctx, userId, check)
-        if (binding?.content.status === 'published' && ['ready', 'in_progress'].includes(binding.session.status)) delayed.push(binding.session)
-      }
-      if (checks.kind === 'overflow' && !delayed.length) return { status: 'blocked' as const, reason: LEARN_SYSTEM_CHECK_CAPACITY }
-    }
+    const delayed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await firstTodayDelayedCheck(ctx, userId, now) : null
+    if (delayed) return projectTodayCheck(delayed.candidate, delayed.content, delayed.assessment, null)
     const sessions: Doc<'studySessions'>[] = []
     for (const status of ACTIVE_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
       const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
       if (rows.length > remaining) {
-        if (!delayed.length) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
-        sessions.length = 0
-        break
+        return { status: 'blocked' as const, reason: 'today_candidate_limit' }
       }
       sessions.push(...rows)
     }
-    sessions.push(...delayed)
     const candidates: Candidate[] = []
     for (const session of sessions) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
@@ -533,14 +548,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
     const assessment = (await resolveTodayLesson(ctx, userId, candidate.session)).assessment
     if (assessment.kind === 'blocked') return { status: 'blocked' as const, reason: assessment.reasonCode,
       sessionId: candidate.session._id, sessionRevision: candidate.session.revision, canRetryGeneration: false, nextScheduledAt }
-    if (assessment.kind === 'check') return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
-      scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null,
-      timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning',
-      objective: { id: candidate.objective._id, title: candidate.objective.title, capability: candidate.objective.capability ?? null, estimatedMinutes: candidate.objective.estimatedMinutes ?? null },
-      mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null },
-      content: { id: content._id, revision: content.revision, assessmentRubricVersion: null },
-      plan: { revisionId: candidate.plan._id, recordRevision: candidate.plan.recordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision },
-      assessment: todayAssessmentSummary(assessment), nextScheduledAt }
+    if (assessment.kind === 'check') return projectTodayCheck(candidate, content, assessment, nextScheduledAt)
     const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(MAX_CLAIMS + 1)
     if (!claims.length || claims.length > MAX_CLAIMS) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
     for (const claim of claims) {

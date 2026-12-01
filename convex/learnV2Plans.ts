@@ -14,6 +14,7 @@ import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { disclosureLiterals, planSummary, projectFields, projectPlan } from './lib/learnV2AssessmentDisclosure'
+import { readLearnPlanSnapshots } from './lib/learnV2SchedulingProjection'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MAX_OBJECTIVES = 15
@@ -101,8 +102,9 @@ async function replay(ctx: MutationCtx, userId: string, key: string, requestFing
 async function receipt(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, idempotencyKey: string, command: string, requestFingerprint: string, response: Record<string, unknown>, nowUtcMs: number }) {
   await ctx.db.insert('learnPlanCommandReceipts', { userId: data.userId, learningVoidId: data.learningVoidId, idempotencyKey: data.idempotencyKey, command: data.command, requestFingerprint: data.requestFingerprint, response: JSON.stringify(data.response), createdAt: data.nowUtcMs })
 }
-async function audit(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, studyPlanRevisionId?: Id<'studyPlanRevisions'>, studySessionId?: Id<'studySessions'>, reasonCode: string, details: Record<string, unknown>, nowUtcMs: number }) {
-  await ctx.db.insert('learnPlanAuditEvents', { userId: data.userId, learningVoidId: data.learningVoidId, studyPlanRevisionId: data.studyPlanRevisionId, studySessionId: data.studySessionId, reasonCode: data.reasonCode, details: JSON.stringify(data.details), createdAt: data.nowUtcMs })
+async function audit(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, studyPlanRevisionId?: Id<'studyPlanRevisions'>, studySessionId?: Id<'studySessions'>, reasonCode: string, details: Record<string, unknown>, nowUtcMs: number,
+  schedulingSnapshot?: Doc<'learnPlanAuditEvents'>['schedulingSnapshot'] }) {
+  return await ctx.db.insert('learnPlanAuditEvents', { userId: data.userId, learningVoidId: data.learningVoidId, studyPlanRevisionId: data.studyPlanRevisionId, studySessionId: data.studySessionId, reasonCode: data.reasonCode, details: JSON.stringify(data.details), schedulingSnapshot: data.schedulingSnapshot, createdAt: data.nowUtcMs })
 }
 async function currentBlueprint(ctx: MutationCtx, userId: string, blueprintRevisionId: Id<'learnBlueprintRevisions'>, learningVoidId: Id<'learningVoids'>) {
   const blueprint = await ctx.db.get(blueprintRevisionId)
@@ -326,7 +328,9 @@ export const reflowFutureIncomplete = mutation({
     const carried = await readLearnCarriedSessions(ctx, userId, plan, MAX_SESSIONS - currentSessions.length)
     const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, plan) : []
     const sessions = [...currentSessions, ...carried]
-    const storedInput = JSON.parse(plan.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
+    const snapshots = await readLearnPlanSnapshots(ctx, plan)
+    if (!snapshots) throw new Error('Study-plan scheduling snapshot is unavailable')
+    const storedInput = JSON.parse(snapshots.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
     const reflow = rescheduleStudySessions({
       version: 'learn-v2.session-reflow-input.v1',
@@ -343,7 +347,10 @@ export const reflowFutureIncomplete = mutation({
       if (session.status !== 'missed') await ctx.db.patch(session._id, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
       await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: session.status === 'missed' ? 'missed_session_replacement' : 'future_incomplete_reflow', details: { priorStatus: session.status, scheduledStartAt: session.scheduledStartAt }, nowUtcMs: now })
     }
-    const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone, inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
+    const schedulingSnapshot = { inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow) }
+    const compact = LEARN_MEASUREMENT_CAPABILITIES.responses || !!plan.reflowSnapshotId
+    const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone,
+      ...(compact ? {} : schedulingSnapshot), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
     const generationCandidates: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, scheduledStartAt: number }> = []
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
@@ -383,7 +390,9 @@ export const reflowFutureIncomplete = mutation({
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: [...reflow.preservedSessionIds, ...fixed.map(row => String(row._id))], recordRevision: 1 }
-    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted', details: { ...response, parentRevisionId: plan._id }, nowUtcMs: now })
+    const reflowAudit = await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted',
+      details: { ...response, parentRevisionId: plan._id }, schedulingSnapshot: compact ? schedulingSnapshot : undefined, nowUtcMs: now })
+    if (compact) await ctx.db.patch(successorId, { reflowSnapshotId: reflowAudit })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'reflowFutureIncomplete', requestFingerprint, response, nowUtcMs: now })
     return response
   },
@@ -396,6 +405,6 @@ export const getPlanPreview = query({
     const userId = await requireLearnV2QueryAccess(ctx); const row = await ctx.db.get(args.studyPlanRevisionId)
     if (!row || row.userId !== userId) return null
     const voidRow = await ctx.db.get(row.learningVoidId); const folder = voidRow && await ctx.db.get(voidRow.folderId)
-    return voidRow?.userId === userId && folder?.userId === userId ? projectPlan(row) : null
+    return voidRow?.userId === userId && folder?.userId === userId ? await projectPlan(ctx, row) : null
   },
 })

@@ -18,8 +18,9 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { parseLearnContract } from '../../shared/learn-v2-responses'
 import { learnMeasurementAllocationSchema, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { learnMeasurementEventInputSchema, LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION } from '../../shared/learn-adaptive-events'
-import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
-import { hadLearnTodayDelayedCheckRoom, hasLearnTodayDelayedCheckRoom, isLearnTodayDelayedCheck } from './learnV2FixedChecks'
+import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
+import { hasLearnTodayAdmission, hasLearnTodayDelayedCheckRoom, isLearnTodayDelayedCheck, learnTodayAdmissionBlock, learnTodayCheckInvalidated,
+  learnTodayCheckReadUnits, readLearnTodayDelayedChecks } from './learnV2FixedChecks'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 
@@ -48,7 +49,7 @@ export async function extendLearnDueWorkCoverage(ctx: MutationCtx, watermark: Do
 }
 
 async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
-  patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding'>>) {
+  patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'todayAdmission'>>) {
   if (Object.entries(patch).every(([key, value]) => row[key as keyof typeof row] === value)) return
   await ctx.db.patch(row._id, { ...patch, revision: row.revision + 1 })
   if (patch.phase && ['invalid', 'cancelled', 'abandoned'].includes(patch.phase))
@@ -60,6 +61,19 @@ export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: Ad
   if (row.submissionId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
   await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode })
   await updateOpportunity(ctx, assignment, (await ctx.db.get(row._id))!, { phase: 'cancelled' })
+}
+
+async function reserveTodayCheckRoom(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, readUnits: number, now: number) {
+  const slots = (await readLearnTodayDelayedChecks(ctx, row.userId, now)).filter(slot => slot._id !== row._id)
+  if (hasLearnTodayDelayedCheckRoom(slots, readUnits)) return true
+  const remaining = []
+  for (const slot of slots) {
+    const assignment = slot.assignmentId ? await ctx.db.get(slot.assignmentId) : null
+    if (assignment?.userId === row.userId && assignment.status === 'admitted' && await learnTodayCheckInvalidated(ctx, slot)) {
+      await closeUnplayableLearnCheck(ctx, assignment, slot, 'evidence_unavailable')
+    } else remaining.push(slot)
+  }
+  return hasLearnTodayDelayedCheckRoom(remaining, readUnits)
 }
 
 async function emitEligibility(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
@@ -109,14 +123,28 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
+  const legacyAdmissionBlock = learnTodayAdmissionBlock(row)
   if (observedAt >= row.closeAt) {
-    const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
-      && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
-    const capacityMissing = playable && LEARN_MEASUREMENT_CAPABILITIES.responses && !row.deliveryGrantId
-      && isLearnTodayDelayedCheck(row) && !await hadLearnTodayDelayedCheckRoom(ctx, row)
+    const todayDelayed = LEARN_MEASUREMENT_CAPABILITIES.responses && isLearnTodayDelayedCheck(row)
+    const binding = LEARN_MEASUREMENT_CAPABILITIES.responses && row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
+      ? await readLearnDelayedCheckBinding(ctx, assignment.userId, row) : null
+    const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || binding !== null
+    if (todayDelayed) {
+      const unavailable = legacyAdmissionBlock || await learnOpportunityFaultedInWindow(ctx, row) ? null
+        : await openingBlockReason(ctx, assignment, protocol, row)
+          ?? (hasLearnTodayAdmission(row) && (!binding || binding.content.status !== 'published'
+            || !['ready', 'in_progress', 'missed'].includes(binding.session.status)) ? 'pins_mismatch' : null)
+      if (unavailable) {
+        await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: unavailable })
+        row = (await ctx.db.get(row._id))!
+      }
+      const reasonCode = legacyAdmissionBlock ?? unavailable ?? (playable && hasLearnTodayAdmission(row) ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE)
+      await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
+      return
+    }
     const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
     const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
-    const reasonCode = capacityMissing ? LEARN_SYSTEM_CHECK_CAPACITY : !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
+    const reasonCode = !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
       : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
     await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
     return
@@ -128,6 +156,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
       assessmentOpportunityId: row._id, key: `${row._id}:open`, kind: 'open', dueAt: Date.now() })
     return
   }
+  let todayAdmission: Doc<'learnAssessmentOpportunities'>['todayAdmission']
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery) {
     const binding = await bindLearnDelayedCheck(ctx, assignment, row)
     if (binding.kind === 'blocked') {
@@ -138,13 +167,18 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
       return
     }
     row = (await ctx.db.get(row._id))!
-    if (!row.deliveryGrantId && isLearnTodayDelayedCheck(row) && !await hasLearnTodayDelayedCheckRoom(ctx, row, observedAt)) {
-      await updateOpportunity(ctx, assignment, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY })
-      return
+    if (isLearnTodayDelayedCheck(row) && !row.deliveryGrantId) {
+      const readUnits = await learnTodayCheckReadUnits(ctx, row)
+      if (legacyAdmissionBlock || !await reserveTodayCheckRoom(ctx, row, readUnits, observedAt)) {
+        await updateOpportunity(ctx, assignment, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY })
+        return
+      }
+      todayAdmission = row.todayAdmission ?? { state: 'admitted', readUnits }
     }
   }
   await updateOpportunity(ctx, assignment, row, { phase: row.phase === 'preparing' ? 'ready' : row.phase,
-    operationalEligibility: 'eligible', reasonCode: undefined, eligibleAt: row.eligibleAt ?? observedAt })
+    operationalEligibility: 'eligible', reasonCode: undefined, eligibleAt: row.eligibleAt ?? observedAt,
+    ...(todayAdmission ? { todayAdmission } : {}) })
   await emitEligibility(ctx, assignment, (await ctx.db.get(row._id))!)
 }
 
@@ -188,16 +222,20 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     if (assigned.length > 8) return { status: 'novel_item_unavailable' as const }
     if (assigned.some(row => row.assessmentPins.kind === 'measurement' && row.assessmentPins.itemPins.caseId === item.caseId)) continue
     const { _id, _creationTime, deliveryGrantId: _grant, submissionId: _submission, scoringJobId: _job,
-      authoritativeAttemptId: _attempt, firstCheckClaim: _claim, eligibleAt: _eligible, replacementBinding: _replacement, ...fields } = original
+      authoritativeAttemptId: _attempt, firstCheckClaim: _claim, eligibleAt: _eligible, replacementBinding: _replacement, todayAdmission: _admitted, ...fields } = original
+    const bindToday = LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery
+      && !learnCheckUsesCanvasSurface(assignment) && assignment.flow === 'v2_today'
     const id = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, createdAt: Date.now(), delayedCheckId,
-      assessmentPins: { kind: 'measurement', itemPins: parsed.data }, phase: 'ready', revision: 1, operationalEligibility: 'eligible', eligibleAt: Date.now(),
+      assessmentPins: { kind: 'measurement', itemPins: parsed.data }, phase: 'ready', revision: 1,
+      operationalEligibility: bindToday ? 'pending' : 'eligible', ...(bindToday ? {} : { eligibleAt: Date.now() }),
       reasonCode: undefined, replacesOpportunityId: original._id, replacementReason: input.reason, originalSlot: false, checkSequence: 0 })
     await updateOpportunity(ctx, assignment, original, { phase: original.phase === 'abandoned' ? 'abandoned' : 'invalid', operationalEligibility: 'blocked', reasonCode: input.reason,
       ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { replacementBinding: { assessmentOpportunityId: id, itemPinsDigest: await privacyDigest(parsed.data) } } : {}) })
     const replacement = (await ctx.db.get(id))!
     await enqueueLearnOpportunityEdges(ctx, replacement)
     await writeMeasurementOpportunityFact(ctx, assignment, replacement)
-    await emitEligibility(ctx, assignment, replacement)
+    if (bindToday) await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, replacement, Date.now())
+    else await emitEligibility(ctx, assignment, replacement)
     return { status: 'replaced' as const, assessmentOpportunityId: id }
   }
   return { status: 'novel_item_unavailable' as const }

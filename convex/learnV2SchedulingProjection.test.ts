@@ -48,12 +48,20 @@ test.each([false, true])('scheduling edits and reflow preserve writer results wi
     studyPlanRevisionId: id, expectedPlanRecordRevision: active.recordRevision!, idempotencyKey: 'scheduling-reflow',
   })
   const successorId = reflow.successorPlanRevisionId as Id<'studyPlanRevisions'>
-  const successor = (await s.t.run(ctx => ctx.db.get(successorId)))!
+  const snapshots = await s.t.run(async ctx => {
+    const successor = (await ctx.db.get(successorId))!
+    if (!responses) return successor
+    expect(successor.inputSnapshot).toBeUndefined()
+    expect(successor.resultSnapshot).toBeUndefined()
+    const audit = (await ctx.db.get(successor.reflowSnapshotId!))!
+    expect(audit.studyPlanRevisionId).toBe(successorId)
+    return audit.schedulingSnapshot!
+  })
   const preview = await s.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: successorId })
-  expect(preview?.inputSnapshot).toBe(successor.inputSnapshot)
-  expect(preview?.resultSnapshot).toBe(successor.resultSnapshot)
+  expect(preview?.inputSnapshot).toBe(snapshots.inputSnapshot)
+  expect(preview?.resultSnapshot).toBe(snapshots.resultSnapshot)
   const mission = await s.owner.query(api.learnV2Journey.getMission, { learningVoidId: s.f.learningVoidId })
-  expect(JSON.parse(mission?.plan.accepted?.resultSnapshot ?? 'null')).toEqual(JSON.parse(successor.resultSnapshot!))
+  expect(JSON.parse(mission?.plan.accepted?.resultSnapshot ?? 'null')).toEqual(JSON.parse(snapshots.resultSnapshot!))
 })
 
 test.each([false, true])('scheduling projections omit nested private fields while retaining writer data with responses=%s', async responses => {
