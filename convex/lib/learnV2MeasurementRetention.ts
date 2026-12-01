@@ -1,7 +1,6 @@
 import { v } from 'convex/values'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { internal } from '../_generated/api'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { readPostSealSourceLinks, purgePostSealSourceLink } from './learnV2PostSealRetention'
@@ -47,9 +46,8 @@ export async function readMeasurementSourceDescendants(ctx: QueryCtx | MutationC
 export async function revokeMeasurementReports(ctx: MutationCtx, userId: string) {
   const revokedAt = Date.now()
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
-  if (watermark?.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt) return watermark.reportRevokedAt
-  if (watermark) await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
-  await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, { userId, revokedAt })
+  if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null
+  await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
   return revokedAt
 }
 
@@ -61,7 +59,9 @@ export async function invalidateMeasurementReportRowsBatch(ctx: MutationCtx, use
     }).take(BATCH_SIZE)
   for (const row of rows) {
     const run = await ctx.db.get(row.reportRunId)
-    if (run) await ctx.db.patch(run._id, { status: 'stale', reasonCode: 'source_invalidated' })
+    if (run?.status === 'building' || run?.status === 'sealed') {
+      await ctx.db.patch(run._id, { status: 'stale', reasonCode: 'source_invalidated' })
+    }
     await ctx.db.patch(row._id, { invalidatedAt: revokedAt ?? Date.now() })
   }
   return rows.length > 0

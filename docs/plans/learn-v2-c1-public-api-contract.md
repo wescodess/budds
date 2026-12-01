@@ -313,7 +313,7 @@ readReportManifest({ version, reportRunId, exactRun?: boolean })
   { version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] }
 ```
 
-The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission`. Terminal build reasons stay on the internal run for diagnosis. `report_building` signals pending work with a fixed reason across all build phases.
+The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission`. Terminal build reasons stay on the internal run for diagnosis. `report_building` requires a live continuation and an unexpired progress lease. A stranded run returns the same failure receipt when no seal is returned. Request and refresh check the requested cutoff and inspect up to two of the oldest building leases in each indexed and pre-index scope across cutoffs.
 
 Public operational outcomes reflect current configuration, command state and access authority.
 
@@ -348,7 +348,7 @@ Learner-facing outputs, including personal exports and errors, must stay indepen
 - **Command replay.** Reuse or allocation of a run ID can distinguish terminal states behind the uniform read receipt. Allocations count toward the run inventory that can produce `refresh_inventory_overflow`. That outcome also covers the bounded replay-key inventory.
 - **Cross-approval inventory.** Discovery shares one run-read budget across grants. Runs from other approvals in the indexed scope can consume that budget, leave `latestRun` empty and set `isComplete: false`. Request admission counts rows at the viewer, epoch and cutoff before filtering by approval, so another approval's runs can contribute to `refresh_inventory_overflow`.
 - **Temporal differencing.** Comparing released snapshots across ranges or cutoffs can reveal population changes. Released Today gain cells carry exact cohort-wide `counts.notAdmitted`, and the frozen protocol identifies the excluded treatment flow. This remains inside the existing owner-only disclosure limit.
-- **Fallback scope.** Recovery can reveal whether another seal is readable within the current approval, enrollment range, cutoff and validation budget. Any returned seal passes current grant and source checks and is recorded in the access audit.
+- **Fallback scope.** Recovery can reveal whether another seal is readable within the current approval, enrollment range, cutoff and validation budget. Pre-index rows can consume the shared fallback candidate and byte budgets before the stored approval is matched. Any returned seal passes current grant and source checks and is recorded in the access audit.
 - **Build timing.** Progress and completion latency can vary with asynchronous work and the source inventory. The fixed failure receipt standardizes the terminal response body.
 
 ## 517 report source v3

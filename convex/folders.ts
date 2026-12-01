@@ -375,7 +375,7 @@ export const deleteFolder = mutation({
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, {
           userId,
           documentId: doc._id,
-          reportRevokedAt,
+          reportRevokedAt: null,
         })
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentManifestHeaders, {
           userId,
@@ -399,12 +399,12 @@ export const deleteFolder = mutation({
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, {
         userId,
         folderId,
-        reportRevokedAt,
+        reportRevokedAt: folderId === args.id ? reportRevokedAt : null,
       })
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, {
         userId,
         folderId,
-        reportRevokedAt,
+        reportRevokedAt: null,
       })
       await ctx.scheduler.runAfter(0, internal.audioOverviews.deleteFolderOverviews, {
         folderId,

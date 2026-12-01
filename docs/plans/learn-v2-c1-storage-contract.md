@@ -55,7 +55,7 @@ Indexes below omit the common `userId` prefix. Dotted fields use underscores in 
 | `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage, optional report revocation time | Owner + sequence | M | Owner read-model guard. Timestamps are private |
 | `learnMeasurementDueWork` | Owner-scoped due work, dispatch timestamp/job/generation, processed timestamp/generation, earliest unprocessed dispatch and fault/backoff state | Owner; Void; owner + key; owner + state + due time; state + next attempt; next attempt; in-flight | Withheld | Optional dispatch/outcome fields are additive; receipt expiry cannot clear undelivered work. Void/account deletion remains bounded |
 | `learnMeasurementDueWorkCursors` | Global delayed-check due-work lease: last completed target, rotating lease token and expiry | Key (no owner prefix) | None | One global row; holds no learner data, so export and deletion do not apply |
-| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease, optional approval digest | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + approval digest + status + range + code + cutoff | W | Snapshot retained with owner. Source-owner invalidation marks dependent runs stale |
+| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease, optional approval digest | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + approval digest + status + range + code + cutoff; cohort + epoch + approval digest + status + progress deadline | W | Snapshot retained with owner. Source-owner invalidation marks dependent active runs stale and preserves terminal diagnostics |
 | `learnMeasurementReportRows` | Source owner, run/sequence/watermark, typed scalar episode/claim snapshot, private provenance flag | Run + sequence; owner + run + sequence; Void; assignment + horizon; invalidation; invalidation + creation | W | Source-owner and requester-run descendants carry scalar measurement inputs |
 | `learnMeasurementReportCells` | Requester/run, report v3, complete typed metric cell including weighting, stratum and aggregate breakdowns | Run + sequence; owner + run + sequence; run + cell key | W | Requester/run descendants |
 | `learnMeasurementReportViewerGrants` | Verified principal binding, approved cohort/epoch, grant/revocation/expiry | Cohort + epoch; status + expiry; cohort + epoch + status + expiry; expiry | W | Server-managed, default deny; no provisioning or public self-grant |
@@ -208,10 +208,11 @@ its own access; repeated calls are separate records. A served fallback manifest
 records the actual returned run. The additive range index
 `by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff` covers
 `[userId, cohortVersion, epoch, approvalDigest, status, enrollmentStartAt, enrollmentEndAt, codeVersion, cutoff]`.
-Sealing writes the validated approval digest together with the sealed state. The
-resolver searches up to eight same-approval, same-range candidates under the
-requested cutoff and shares one source-validation budget across candidates.
-Retained seals without the digest remain eligible for direct reads by ID.
+New runs record the approval digest at creation. Sealing records it for eligible
+pre-index runs. The resolver examines up to eight same-range candidates at or
+before the requested cutoff, checking the indexed approval first and then
+pre-index seals. All candidates share the source-validation budget and must match
+the current approval before publication.
 An unavailable request without a run records a null reference. Denied attempts
 use a structured status-only runtime log, with no
 actor, requested reference or exception text; existing and missing foreign runs
@@ -235,15 +236,17 @@ scheduled in the same mutation that saves its ID and a 15-minute progress lease.
 Committed source pages, the first computed-input manifest and new cell pages
 renew the lease. Duplicate pages and coalescing requests do not renew it.
 
-Before coalescing onto a building run, a request reads that exact continuation
+Requests and audited manifest reads check a building run's exact continuation
 through `ctx.db.system.get('_scheduled_functions', continuationId)`. A missing
-record or a `success`, `failed` or `canceled` job without a terminal run status
-fails the run as `continuation_lost`. A pending or in-progress job whose lease
-has expired fails as `progress_deadline_exceeded`. Failure and replacement-run
-creation commit in the request's transaction. Recovery retains the existing
-bounded candidate lookup and uses direct system-record reads, with no sweep or
-cron. Old building rows without continuation metadata are rebuilt on request;
-no migration or backfill is needed.
+record or a `success`, `failed` or `canceled` job yields `continuation_lost`
+internally. A pending or in-progress job whose lease has expired yields
+`progress_deadline_exceeded`. A stranded manifest returns the fixed failure
+receipt or a readable prior seal. Failure and replacement-run creation commit in
+the request's transaction. Recovery checks building candidates at the requested
+cutoff and uses `by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt`
+to check up to two of the oldest building leases per approval digest and two
+pre-index candidates across cutoffs. The pre-index candidates must match the
+stored approval. Recovery is on demand and requires no migration.
 
 Terminal status and its original reason are preserved: late source, computation,
 cell and seal writes are ignored, and failure recording cannot overwrite a

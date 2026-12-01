@@ -80,10 +80,16 @@ export function activeReportGrantsForScope(ctx: QueryCtx | MutationCtx, scope: P
       .eq('cohortVersion', scope.cohortVersion).eq('epoch', scope.epoch).eq('status', 'active').gt('expiresAt', Date.now()))
     .order('desc').take(8)
 }
+export function approvedReportRunControl(run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval, scopeDigest: string) {
+  if (run.userId !== approval.tokenIdentifier || run.cohortVersion !== approval.cohortVersion || run.epoch !== approval.epoch
+    || run.protocolVersion !== approval.protocolVersion || run.baselineSha !== approval.baselineSha) return null
+  try {
+    const control = reportControl(run)
+    return control.scopeDigest === scopeDigest ? control : null
+  } catch { return null }
+}
 export function reportRunMatchesApproval(run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval, scopeDigest: string) {
-  if (run.protocolVersion !== approval.protocolVersion || run.baselineSha !== approval.baselineSha) return false
-  try { return reportControl(run).scopeDigest === scopeDigest }
-  catch { return false }
+  return approvedReportRunControl(run, approval, scopeDigest) !== null
 }
 export async function requireReportRun(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>) {
   const userId = await requireConfiguredReportViewer(ctx)

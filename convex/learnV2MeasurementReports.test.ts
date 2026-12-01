@@ -827,6 +827,93 @@ describe('viewer grants and current revocation', () => {
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
   })
 
+  test.each([false, true])('deletes a 332-subfolder tree at the scheduler limit with reports enabled=%s', async reports => {
+    capabilities.reports = reports
+    const f = await fixture(reports ? 5 : 0, 'scored', {}, true)
+    const reportRunId = reports ? await f.begin() : null
+    if (reportRunId) expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed' })
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    const rootId = await f.t.run(async ctx => {
+      const userId = OWNER
+      const rootId = await ctx.db.insert('folders', { userId, name: 'Root', documentCount: 0 })
+      for (let index = 0; index < 332; index++) {
+        await ctx.db.insert('folders', { userId, name: `Subfolder ${index}`, parentId: rootId, documentCount: 0 })
+      }
+      return rootId
+    })
+    const learner = f.t.withIdentity({ tokenIdentifier: OWNER })
+    await expect(learner.mutation(api.folders.deleteFolder, { id: rootId })).resolves.toEqual({ deletedFolders: 333, deletedDocuments: 0 })
+    const scheduled = () => f.t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    const jobs = (await scheduled()).filter(job => job.state.kind === 'pending')
+    expect(jobs).toHaveLength(1000)
+    expect(jobs.some(job => job.name === 'learnV2Retention:invalidateReportRows')).toBe(false)
+    expect(await f.t.run(ctx => ctx.db.get(rootId))).toBeNull()
+    if (reportRunId) {
+      expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })).toEqual(failedReceipt)
+      expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'sealed' })
+    }
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect((await scheduled()).some(job => job.name === 'learnV2Retention:invalidateReportRows')).toBe(reports)
+    if (reportRunId) expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'stale' })
+  }, 60_000)
+
+  test('normalizes two scores with twenty large backing documents under transaction limits', async () => {
+    const f = await fixture(5, 'scored', {}, true)
+    const owner = f.sources[0]!
+    const backingBytes = 860 * 1024
+    const snapshot = (await f.t.run(ctx => ctx.db.get(owner.sourceSnapshotId)))!
+    const lastDocuments: Id<'documents'>[] = []
+    for (const { submissionId } of owner.outcomes) {
+      for (let index = 0; index < 10; index++) {
+        const documentId = await f.t.run(async ctx => {
+          const documentId = await ctx.db.insert('documents', { userId: OWNER, folderId: owner.folderId, status: 'success',
+            filename: `Source ${index}`, fileSize: 1, sourceUrl: 'x'.repeat(backingBytes),
+            sourceRevision: snapshot.sourceRevision, contentHash: snapshot.contentHash })
+          const identityId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER, learningVoidId: owner.learningVoidId,
+            origin: 'folder_document', externalKey: String(documentId), folderDocumentId: documentId })
+          const { _id, _creationTime, ...fields } = snapshot
+          const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { ...fields, sourceIdentityId: identityId })
+          await ctx.db.insert('learnResponseEvidenceLinks', { ...owner.base, learningVoidId: owner.learningVoidId,
+            aggregate: { learningVoidId: owner.learningVoidId }, submissionId, evidenceStatus: 'available',
+            dependency: { kind: 'snapshot', sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: 'support-hash' } })
+          return documentId
+        })
+        if (index === 9) lastDocuments.push(documentId)
+      }
+    }
+    expect(backingBytes * 20).toBeGreaterThan(16 * 1024 * 1024)
+    const runId = await f.begin()
+    expect(await f.complete(runId)).toMatchObject({ status: 'sealed' })
+    const episodeFor = async (reportRunId: Id<'learnMeasurementReportRuns'>) => (await f.t.run(ctx => ctx.db.query('learnMeasurementReportRows')
+      .withIndex('by_userId_and_reportRunId_and_sequence', q => q.eq('userId', OWNER).eq('reportRunId', reportRunId)).take(4)))
+      .find(row => row.rowKind === 'episode')?.snapshot
+    expect(await episodeFor(runId)).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } })
+
+    await f.t.run(ctx => ctx.db.patch(lastDocuments[1]!, { contentHash: 'revised' }))
+    vi.setSystemTime(REPORT_NOW + 1)
+    const refreshed = await f.begin({ cutoff: Date.now() })
+    await f.extract(refreshed)
+    expect(await episodeFor(refreshed)).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: false } })
+  })
+
+  test('cache invalidation preserves failed and stale build diagnostics', async () => {
+    const f = await fixture(1)
+    const failed = await f.begin()
+    const stale = await f.begin({ enrollmentEndAt: REPORT_END + 1, idempotencyKey: 'report-stale-diagnostic' })
+    for (const reportRunId of [failed, stale]) {
+      await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+      await f.t.mutation(internal.learnV2MeasurementReports.failReport, { reportRunId, reason: 'progress_deadline_exceeded', stale: reportRunId === stale })
+    }
+    await f.t.withIdentity({ tokenIdentifier: OWNER }).mutation(api.documents.deleteDocument, { id: f.sources[0]!.documentId })
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    for (const [reportRunId, status] of [[failed, 'failed'], [stale, 'stale']] as const) {
+      expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status, reasonCode: 'progress_deadline_exceeded' })
+      const rows = await f.t.run(ctx => ctx.db.query('learnMeasurementReportRows')
+        .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', reportRunId)).take(1))
+      expect(rows).toMatchObject([{ invalidatedAt: REPORT_NOW }])
+    }
+  })
+
   test('large post-watermark score history in another epoch leaves audited reads sealed until an integrity change', async () => {
     const f = await fixture(5, 'scored', {}, true)
     const runId = await f.begin()
@@ -931,6 +1018,48 @@ async function continuation(f: Awaited<ReturnType<typeof fixture>>, reportRunId:
 }
 
 describe('report continuation recovery', () => {
+  test.each([false, true])('reads and recovers a stranded run at another cutoff with a prior seal=%s', async priorSeal => {
+    const f = await fixture()
+    const sealed = priorSeal ? await f.begin() : null
+    if (sealed) expect(await f.complete(sealed)).toMatchObject({ status: 'sealed' })
+    vi.setSystemTime(REPORT_NOW + 1)
+    const cutoff = Date.now()
+    const reportRunId = await f.begin({ cutoff })
+    const { run } = await continuation(f, reportRunId)
+    await f.t.run(async ctx => {
+      await ctx.scheduler.cancel(run.continuationId!)
+      if (priorSeal) await ctx.db.patch(reportRunId, { approvalDigest: undefined })
+    })
+    vi.setSystemTime(run.progressDeadlineAt!)
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version })).toMatchObject({
+      grants: [{ latestRun: { reportRunId, cutoff, enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END } }],
+    })
+    const reference = { version, reportRunId }
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { ...reference, exactRun: true })).toEqual(failedReceipt)
+    const resolved = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, reference)
+    if (sealed) expect(resolved).toMatchObject({ status: 'sealed', reportRunId: sealed })
+    else expect(resolved).toEqual(failedReceipt)
+    const healthy = await f.begin({ cutoff: Date.now(), enrollmentEndAt: REPORT_END + 1, idempotencyKey: 'report-healthy-new-cutoff' })
+    const refresh = await f.begin({ cutoff: Date.now() })
+    expect(refresh).not.toBe(reportRunId)
+    expect(await f.t.run(ctx => ctx.db.get(healthy))).toMatchObject({ status: 'building' })
+    expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'failed', reasonCode: 'continuation_lost' })
+    expect((await continuation(f, refresh)).job?.state.kind).toBe('pending')
+  })
+
+  test('checks keys bound to a later candidate before coalescing with a building run', async () => {
+    const f = await fixture(1)
+    const first = await f.begin()
+    const idempotencyKey = 'report-other-range-command'
+    const second = await f.begin({ enrollmentEndAt: REPORT_END + 1, idempotencyKey })
+    const before = await f.t.run(ctx => ctx.db.get(first))
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { ...f.request, idempotencyKey })).toEqual({
+      version, status: 'unavailable', reasonCodes: ['idempotency_conflict'],
+    })
+    expect(await f.t.run(ctx => ctx.db.get(first))).toEqual(before)
+    expect(await f.begin({ enrollmentEndAt: REPORT_END + 1, idempotencyKey })).toBe(second)
+  })
+
   test.each(['success', 'failed', 'canceled'] as const)('recovers a building run whose current continuation is %s', async state => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     const f = await fixture(1, 'scored', { finalizeReport: internalAction({

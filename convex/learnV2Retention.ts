@@ -24,7 +24,13 @@ const BATCH_SIZE = 8
 const REJECTION_RECEIPT_BATCH_SIZE = 128
 // Leave room for owner discovery, a final full document, and delete-side reads.
 const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
-const reportRevokedAtArg = { reportRevokedAt: v.optional(v.number()) }
+// Older jobs omit this field. Null means the caller handled revocation and cache scheduling.
+const reportRevokedAtArg = { reportRevokedAt: v.optional(v.union(v.number(), v.null())) }
+
+async function scheduleReportCacheInvalidation(ctx: MutationCtx, userId: string, reportRevokedAt: number | null | undefined) {
+  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId) : reportRevokedAt
+  if (revokedAt !== null) await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, { userId, revokedAt })
+}
 
 export const invalidateReportRows = internalMutation({
   args: { userId: v.string(), revokedAt: v.number() },
@@ -594,14 +600,16 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   if (await removeRows(ctx, blueprints)) return true
   await ctx.db.delete(learningVoidId)
-  await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteVoidReportRows, { userId, learningVoidId })
+  const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
+  if (watermark) await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteVoidReportRows, { userId, learningVoidId })
   return true
 }
 
 export const deleteFolderFoundation = internalMutation({
   args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    const args = { ...input, reportRevokedAt: input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) }
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    const args = { ...input, reportRevokedAt: null }
     const voids = await ctx.db.query('learningVoids')
       .withIndex('by_userId_and_folderId', q => q.eq('userId', args.userId).eq('folderId', args.folderId)).take(BATCH_SIZE)
     for (const learningVoid of voids) {
@@ -690,7 +698,10 @@ export const purgeSourceEvidence = internalMutation({
         .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
       .take(BATCH_SIZE)
     const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
-    const args = { ...input, reportRevokedAt: hasOwnedEvidence ? input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) : input.reportRevokedAt }
+    if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
+      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    }
+    const args = { ...input, reportRevokedAt: null }
     // Snapshot ownership is the cleanup authority. A denormalized identity can
     // already be absent (or even point at a foreign row after damaged legacy
     // state); neither condition may strand this owner's protected descendants.
@@ -809,7 +820,8 @@ export const purgeSourceEvidence = internalMutation({
 export const purgeFolderDocumentSources = internalMutation({
   args: { userId: v.string(), documentId: v.id('documents'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    const args = { ...input, reportRevokedAt: input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) }
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'document', id: args.documentId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, args)
       return { pending: true }
@@ -894,7 +906,8 @@ export const purgeFolderDocumentManifestHeaders = internalMutation({
 export const purgeFolderManifestFolder = internalMutation({
   args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    const args = { ...input, reportRevokedAt: input.reportRevokedAt ?? await revokeMeasurementReports(ctx, input.userId) }
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'folder', id: args.folderId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, args)
       return { pending: true }
