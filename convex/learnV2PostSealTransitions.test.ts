@@ -1224,7 +1224,7 @@ test.each(['missing_membership', 'foreign_membership', 'broken_lineage', 'bindin
     expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(8))).toHaveLength(1)
   })
 
-test.each(['hub', 'mission', 'today', 'reflow'] as const)('%s skips a carried row that loses its application binding', async surface => {
+test.each(['hub', 'mission', 'reflow'] as const)('%s skips a carried row that loses its application binding', async surface => {
   const f = await canvasColdTeaching('canvas')
   await f.t.run(async ctx => {
     await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
@@ -1286,37 +1286,6 @@ test.each(['hub', 'mission', 'today', 'reflow'] as const)('%s skips a carried ro
     const after = await boundaryMission(f)
     expect(after.plan).toMatchObject({ accepted: { _id: planId }, fixedChecks: before.plan.fixedChecks })
     expect(after.plan.sessions.map(row => row._id)).toEqual(siblings)
-  } else if (surface === 'today') {
-    await f.t.run(async ctx => {
-      const userId = deliveryIdentity.tokenIdentifier
-      const now = Date.now()
-      const future = now + 86_400_000
-      await ctx.db.patch(upcoming._id, { scheduledStartAt: now })
-      const plans = [{ studyPlanRevisionId: planId, primaryObjectiveId: f.graph.objectiveId }]
-      for (let index = 1; index < 4; index++) {
-        const folderId = await ctx.db.insert('folders', { userId, name: `Ordinary folder ${index}`, documentCount: 0 })
-        const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: `Ordinary Void ${index}`,
-          status: 'scheduled', revision: 1, createdAt: now, updatedAt: now })
-        const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
-        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
-          revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now })
-        await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
-        const primaryObjectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0,
-          title: 'Apply a rule', depth: 'working' })
-        const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
-        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId, learningVoidId,
-          blueprintRevisionId, blueprintRecordRevision: 1, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now,
-          timezone: 'UTC', createdAt: now, updatedAt: now })
-        await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
-        plans.push({ studyPlanRevisionId, primaryObjectiveId })
-      }
-      for (const plan of plans) {
-        for (let index = plan.studyPlanRevisionId === planId ? 1 : 0; index < 32; index++) {
-          await ctx.db.insert('studySessions', { ...plan, userId, status: 'planned', revision: 1, scheduledStartAt: future })
-        }
-      }
-    })
-    expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: upcoming._id })
   } else {
     const next = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
       expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_invalid_carry_12345' })
