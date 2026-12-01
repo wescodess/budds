@@ -10,7 +10,7 @@ import {
 } from '../../shared/learn-v2-session-content'
 import { EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
-import { SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationCheck, type SeparationSource, type SeparationTeaching } from './learnV2SeparationPolicy'
+import { isPackCheck, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationCheck, type SeparationSource, type SeparationTeaching } from './learnV2SeparationPolicy'
 
 type ReadCtx = Pick<QueryCtx, 'db'>
 type Case = Doc<'learnAssessmentCases'>
@@ -104,8 +104,7 @@ async function publishedSeparationItem(ctx: ReadCtx, userId: string, caseId: Id<
 
 export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow: Case, staged?: StagedCheckPins) {
   if (caseRow.userId !== userId || caseRow.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION
-    || (staged ? caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined
-      : caseRow.usageClass !== 'measurement_reserved' || caseRow.reservedAt === undefined)) return null
+    || !staged && (caseRow.usageClass !== 'measurement_reserved' || caseRow.reservedAt === undefined)) return null
   const item = staged ? await ctx.db.get(staged.itemId) : await publishedSeparationItem(ctx, userId, caseRow._id)
   if (!item?.prompt || !item.scoringSpecId || !isEqualGroupsRenderer(item.generatorVersion) || !available(item, userId) || item.caseId !== caseRow._id) return null
   if (staged && (!['candidate', 'quarantined'].includes(item.status) || item.familyId !== staged.familyId
@@ -174,6 +173,7 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
     prompt: item.prompt, declaredStimulus, responseSpec: item.responseSpec, privateScoring: spec.payload,
     referenceSolution: spec.referenceSolution, derivation: spec.derivation, scoringBinding: spec.scoringBinding,
     source: source.projection, claims: claimManifest.map(({ claimDigest: _digest, supports: _supports, ...claim }) => claim) }
+  if (!isPackCheck(projection)) return null
   const pins: CheckPins = {
     caseId: caseRow._id, familyId: family._id, familyRevision: family.revision, itemId: item._id, itemRevision: item.revision,
     scoringSpecId: spec._id, scoringSpecRevision: spec.revision, promptDigest: item.promptDigest, scoringDigest: item.scoringSpecDigest,

@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { blueprintSummary, mapSummary, milestoneSummary, projectFields, projectObjective, sourceLinkSummary } from './lib/learnV2AssessmentDisclosure'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
@@ -1258,6 +1259,7 @@ export const getBlueprintMap = query({
     const blueprint = await ctx.db.get(args.blueprintRevisionId)
     if (!blueprint || blueprint.userId !== userId) return null
     await requireLiveVoid(ctx, userId, blueprint.learningVoidId)
+    if (await hasSeparationReservation(ctx, userId)) return { blueprint: projectFields(blueprintSummary.fields, blueprint), milestones: [], objectives: [] }
     const { milestones, objectives } = await existingMap(ctx, userId, blueprint._id)
     if (milestones.length > LEARN_V2_BLUEPRINT_LIMITS.maximumMilestones || objectives.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives) throw new Error('Blueprint map exceeds its bounded contract')
     const objectiveIds = new Set(objectives.map(objective => String(objective._id)))

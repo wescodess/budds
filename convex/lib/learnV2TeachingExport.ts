@@ -4,6 +4,8 @@ import type { TableNames } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { isCurrentTeachingReadScope, teachingReadScope, type TeachingReadTarget } from './learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { hasProspectiveSeparation, hasSeparationReservation } from './learnV2SeparationSurfaces'
+import { projectLearnerQuiz } from './quizAnswerAssessment'
 
 const copies = new Set(['courses', 'courseSections', 'quizzes', 'quizQuestions', 'quizAttempts', 'quizAnswerAssessments', 'flashcards', 'flashcardSets', 'flashcardRoomCards', 'flashcardRoomVersions', 'flashcardVersionCards', 'reviewItems',
   'audioOverviewJobs', 'audioOverviewOutlines', 'audioOverviewLearningObjectives', 'audioOverviewClaims', 'audioOverviewEpisodes', 'audioOverviewScenes', 'audioOverviewUtterances', 'audioOverviewSceneQualityGates', 'audioOverviewAlignments', 'audioOverviewAlignmentSegments', 'audioOverviewJobTurns', 'audioOverviews', 'audioOverviewInterjections', 'audioOverviewInterjectionsV2', 'audioOverviewInterjectionUtterances'])
@@ -47,8 +49,14 @@ export async function exportTeachingCopy<T extends { _id: string, _creationTime:
       }
     }
   }
-  if (target && isCurrentTeachingReadScope(await teachingReadScope(ctx, userId, [target]))) {
+  const withheld = collection === 'quizAnswerAssessments' ? await hasProspectiveSeparation(ctx, userId)
+    : !(collection === 'quizzes' || collection === 'quizQuestions' || collection === 'quizAttempts') && await hasSeparationReservation(ctx, userId)
+  if (!withheld && target && isCurrentTeachingReadScope(await teachingReadScope(ctx, userId, [target]))) {
     if (target.kind === 'review_item') { const review = await ctx.db.get(target.id); if (review) return publicReviewItem(review) }
+    if (target.kind === 'quiz') {
+      const quiz = await ctx.db.get(target.id)
+      if (quiz) return projectLearnerQuiz(quiz)
+    }
     return value
   }
   return { _id: value._id, _creationTime: value._creationTime, userId, evidenceStatus: 'evidence_unavailable' as const,

@@ -1,7 +1,8 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead, defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, teachingDocuments, teachingUnavailable, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
+import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, readQuizTeaching, teachingDocuments, teachingUnavailable, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
+import { hasProspectiveSeparation, hasReservedAssessmentCase } from './lib/learnV2SeparationSurfaces'
 import { v } from 'convex/values'
 import { mutation, query, internalMutation } from './_generated/server'
 import { internal } from './_generated/api'
@@ -10,7 +11,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { QUIZ_RUBRIC_GRADE_VERSION, quizGradingCriterionValidator } from '../shared/quiz-grading'
 import { validatedQuestionGradingCriteria } from './lib/quizQuestionGrading'
-import { createPendingAnswerAssessment, isQuizGradingEnabled, isRubricAssessment, projectLearnerQuizQuestion, projectQuizGrade } from './lib/quizAnswerAssessment'
+import { createPendingAnswerAssessment, isQuizGradingEnabled, isRubricAssessment, projectLearnerQuiz, projectLearnerQuizQuestion, projectQuizGrade } from './lib/quizAnswerAssessment'
 import { getQuizAttemptAnswers, getQuizAttemptAssessments, getQuizGradingState, isQuizGradingParentEligible, scheduleQuizGrading } from './lib/quizGrading'
 
 const MAX_QUIZ_QUESTIONS = 200
@@ -60,11 +61,7 @@ async function publishQuizQuestions(ctx: MutationCtx, userId: string, quizId: Id
   const questions = await ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).take(MAX_QUIZ_QUESTIONS + 1)
   if (questions.length > MAX_QUIZ_QUESTIONS || questions.some(question => question.userId !== userId)) teachingUnavailable()
   if (!questions.length) {
-    const reservation = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_usageClass', q =>
-      q.eq('userId', userId).eq('usageClass', 'measurement_reserved')).first()
-      ?? await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_reservedAt', q =>
-        q.eq('userId', userId).gt('reservedAt', undefined)).first()
-    if (reservation) throw new Error('Instructional reservation check unknown')
+    if (await hasReservedAssessmentCase(ctx, userId)) throw new Error('Instructional reservation check unknown')
     return
   }
   await publishTeaching(ctx, userId, questions.map(question => ({ artifact: { kind: 'quiz_question', id: question._id }, key: 'whole', sources })))
@@ -381,15 +378,11 @@ const getWithQuestionsRead = defineTeachingRead({
     const quiz = await ctx.db.get(args.id)
     if (!quiz || quiz.userId !== userId || quiz.deletedAt !== undefined) return null
 
-    const questions = await ctx.db
-      .query('quizQuestions')
-      .withIndex('by_quizId', (q) => q.eq('quizId', quiz._id))
-      .take(MAX_QUIZ_QUESTIONS)
-
-    await assertTeachingInputs(ctx, userId, questions.map(question => ({ kind: 'quiz_question', id: question._id })))
+    const questions = await readQuizTeaching(ctx, userId, quiz._id)
+    if (!questions) return null
     questions.sort((a, b) => a.order - b.order)
 
-    return { quiz, questions: questions.map(projectLearnerQuizQuestion) }
+    return { quiz: projectLearnerQuiz(quiz), questions: questions.map(projectLearnerQuizQuestion) }
   },
 
 }, { hasContent: value => Boolean(value?.questions.length) })
@@ -425,7 +418,8 @@ const updateQuizTeaching = defineTeachingMutation({name:'quizzes.updateQuiz',sco
       }
     }
 
-    return await ctx.db.get(args.quizId)
+    const updated = await ctx.db.get(args.quizId)
+    return updated && projectLearnerQuiz(updated)
   },
 })
 export const updateQuiz = mutation(updateQuizTeaching)
@@ -631,7 +625,7 @@ const startAttemptTeaching = defineTeachingMutation({name:'quizzes.startAttempt'
         currentQuestionIndex: existingInProgress.currentQuestionIndex ?? 0,
         questions: safeQuestions,
         answeredQuestionIds: Array.from(answeredIds),
-        answers,
+        answers: await hasProspectiveSeparation(ctx, userId) ? answers.map(({ feedback: _feedback, ...answer }) => answer) : answers,
       }
     }
 
@@ -902,13 +896,9 @@ const getAttemptResultsRead = defineTeachingRead({
 
     const quiz = await ctx.db.get(attempt.quizId)
     if (!quiz || quiz.deletedAt !== undefined) return null
-    await assertQuizTeaching(ctx, userId, attempt.quizId)
+    const questions = await assertQuizTeaching(ctx, userId, attempt.quizId)
     const eligibleQuestionIds = attempt.gradingQuestionIds ? new Set(attempt.gradingQuestionIds) : undefined
-
-    const questions = await ctx.db
-      .query('quizQuestions')
-      .withIndex('by_quizId', q => q.eq('quizId', attempt.quizId))
-      .take(MAX_QUIZ_QUESTIONS)
+    const withholdUnprovedText = await hasProspectiveSeparation(ctx, userId)
 
     const questionMap = new Map(questions.map(q => [q._id as string, q]))
 
@@ -928,17 +918,18 @@ const getAttemptResultsRead = defineTeachingRead({
       const results = attemptAnswers.map(a => {
         const q = questionMap.get(a.questionId as string)
         const assessment = assessmentMap.get(a._id as string)
+        const teachingSnapshot = withholdUnprovedText ? undefined : assessment?.questionSnapshot
         return {
           questionId: a.questionId,
-          questionText: assessment?.questionSnapshot.question ?? q?.question ?? '',
-          questionType: assessment?.questionSnapshot.questionType ?? q?.type ?? 'multiple-choice',
+          questionText: teachingSnapshot?.question ?? q?.question ?? '',
+          questionType: teachingSnapshot?.questionType ?? q?.type ?? 'multiple-choice',
           options: q?.options,
           userAnswer: a.userAnswer,
           isCorrect: a.isCorrect,
-          correctAnswer: assessment?.questionSnapshot.expectedAnswer ?? q?.correctAnswer ?? '',
-          explanation: assessment?.questionSnapshot.explanation ?? q?.explanation,
-          feedback: a.feedback,
-          ...(assessment && isRubricAssessment(assessment) ? { attemptAnswerId: a._id, grade: projectQuizGrade(assessment) } : {}),
+          correctAnswer: teachingSnapshot?.expectedAnswer ?? q?.correctAnswer ?? '',
+          explanation: teachingSnapshot?.explanation ?? q?.explanation,
+          feedback: withholdUnprovedText ? undefined : a.feedback,
+          ...(assessment && isRubricAssessment(assessment) ? { attemptAnswerId: a._id, grade: projectQuizGrade(assessment, withholdUnprovedText) } : {}),
           semanticAssessment: assessment && !isRubricAssessment(assessment) ? {
             status: assessment.status,
             label: assessment.label,

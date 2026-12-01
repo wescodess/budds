@@ -8,11 +8,13 @@ import { responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { projectStoredMessage, inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { hasSeparationReservation } from './learnV2SeparationSurfaces'
 
 export async function messageReplayAccess(ctx: QueryCtx | MutationCtx, userId: string, row: Doc<'messages'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { proof: { state: 'unknown' as const }, available: true, unavailable: false, ownText: row.role === 'user' }
   const proof = await inspectStoredMessageProof(userId, row)
-  const available = proof.state === 'independent' || proof.state === 'known' && await currentMessageSourceAccess(ctx, userId, proof.references)
+  const available = (proof.state === 'independent' || proof.state === 'known' && await currentMessageSourceAccess(ctx, userId, proof.references))
+    && !await hasSeparationReservation(ctx, userId)
   const teaching = row.role === 'assistant' || Boolean(row.sources?.length || row.model || row.interjectionContext)
   return { proof, available, unavailable: teaching && !available, ownText: row.role === 'user' && proof.state !== 'invalid' }
 }

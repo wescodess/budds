@@ -372,6 +372,15 @@ async function compareMeasurementFamily(ctx: MutationCtx, catalog: Doc<'learnAss
   jobId: Id<'learnJobs'>, loaded: Loaded, compared: Awaited<ReturnType<typeof corpus>>) {
   const pilot = loaded.members.some(({ item }) => isEqualGroupsRenderer(item.generatorVersion))
   const checks = pilot ? await readStagedSeparationChecks(ctx, family, jobId, loaded.members) : null
+  if (pilot && !checks) fail('comparison_coverage_unknown')
+  const fingerprints = new Set<string>()
+  for (const { caseRow } of loaded.members) {
+    if (caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined || caseRow.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION) fail('case_collision')
+    for (const fingerprint of [caseRow.scenarioFingerprint, caseRow.solutionFingerprint]) {
+      if (fingerprints.has(fingerprint) || compared.cases.some(row => row.scenarioFingerprint === fingerprint || row.solutionFingerprint === fingerprint)) fail('case_collision')
+      fingerprints.add(fingerprint)
+    }
+  }
   let teaching = null
   if (checks) {
     for (const { caseRow } of loaded.members) {
@@ -395,14 +404,6 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
   const loaded = await loadFamily(ctx, family)
   const catalog = await requireMeasurementCapability(ctx, job.userId)
   const compared = await corpus(ctx, job.userId, catalog, new Set(loaded.members.map(row => row.item.caseId)))
-  const fingerprints = new Set<string>()
-  for (const { caseRow } of loaded.members) {
-    if (caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined || caseRow.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION) fail('case_collision')
-    for (const fingerprint of [caseRow.scenarioFingerprint, caseRow.solutionFingerprint]) {
-      if (fingerprints.has(fingerprint) || compared.cases.some(row => row.scenarioFingerprint === fingerprint || row.solutionFingerprint === fingerprint)) fail('case_collision')
-      fingerprints.add(fingerprint)
-    }
-  }
   await compareMeasurementFamily(createArtifactLineageReadContext(ctx).ctx, catalog, family, job._id, loaded, compared)
   const first = loaded.members[0]!.member
   const criteria = (member: Member) => member.privateScoring.kind === 'bounded_rubric' ? member.privateScoring.criteria : { kind: member.privateScoring.kind }

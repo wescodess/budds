@@ -1,6 +1,7 @@
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
@@ -185,8 +186,9 @@ function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCoun
 
 async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow, folder: Doc<'folders'>) {
   const blueprint = await currentBlueprint(ctx, userId, voidRow)
-  const sources = await sourceProjection(ctx, userId, blueprint)
-  const map = await mapProjection(ctx, userId, blueprint)
+  const withholdTeaching = await hasSeparationReservation(ctx, userId)
+  const sources = await sourceProjection(ctx, userId, blueprint, withholdTeaching)
+  const map = withholdTeaching ? null : await mapProjection(ctx, userId, blueprint)
   const generation = await blueprintGenerationProjection(ctx, userId, blueprint)
   const calibrationAttempts = blueprint ? await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(8) : []
   const plan = await planProjection(ctx, userId, voidRow)
@@ -270,7 +272,7 @@ const getMissionTeaching = defineTeachingRead({name:'learnV2Journey.getMission',
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
     return owned ? await journey(ctx, userId, owned.row, owned.folder) : null
   },
-},{hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
+},{projectsReservedMetadata:true,hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
 export const getMission = query(getMissionTeaching.query)
 export const getMissionDelivery = mutation(getMissionTeaching.delivery)
 
@@ -287,7 +289,7 @@ const getCurrentMissionTeaching = defineTeachingRead({name:'learnV2Journey.getCu
     const owned = await ownedVoid(ctx, userId, current._id)
     return owned ? await journey(ctx, userId, owned.row, owned.folder) : null
   },
-},{hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
+},{projectsReservedMetadata:true,hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
 export const getCurrentMission = query(getCurrentMissionTeaching.query)
 export const getCurrentMissionDelivery = mutation(getCurrentMissionTeaching.delivery)
 

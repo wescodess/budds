@@ -1919,6 +1919,7 @@ export default defineSchema({
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementItems: defineTable(measurementStorage.measurementItemValidator)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_generatorVersion', ['userId', 'generatorVersion'])
     .index('by_userId_and_familyId_and_familyRevision_and_formLabel', ['userId', 'familyId', 'familyRevision', 'formLabel'])
     .index('by_userId_and_itemKey_and_revision', ['userId', 'itemKey', 'revision'])
     .index('by_userId_and_caseId', ['userId', 'caseId'])

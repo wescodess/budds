@@ -174,6 +174,10 @@ test('reserve first publishes Quiz and the whole session atomically, then opens 
   expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)).toEqual(result)
   expect(await f.practiceBindings()).toHaveLength(1)
   expect(await f.proofs()).toEqual(proof)
+  const mission = await f.owner.mutation(api.learnV2Journey.getMissionDelivery, { learningVoidId: f.graph.learningVoidId,
+    idempotencyKey: 'equal_groups_mission_123456' })
+  expect(mission.value).toMatchObject({ map: null, sources: { items: [], counts: { accepted: 1 } },
+    plan: { sessions: [expect.objectContaining({ _id: f.graph.studySessionId })] } })
   expect(fetch).not.toHaveBeenCalled()
 })
 
@@ -343,6 +347,108 @@ test('the artifact adapter covers Quiz headings and learner-visible citation lab
   }
   expect(await f.t.run(ctx => ctx.db.query('quizzes').take(1))).toEqual([])
   expect(await f.proofs()).toEqual([])
+})
+
+test('empty Quiz metadata stays withheld before and after reservation', async () => {
+  const f = await pilot()
+  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
+  const title = 'The check subtotal is twenty-seven items'
+  const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title, questions: [] })
+  const checkVisibility = async () => {
+    expect(await f.owner.query(api.quizzes.listByFolder, { folderId })).toEqual([])
+    expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toBeNull()
+    expect(await f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: quizId, idempotencyKey: 'empty_quiz_delivery_123456' }))
+      .toMatchObject({ value: null })
+  }
+  await checkVisibility()
+  await f.reserve()
+  await checkVisibility()
+  policy.enabled = false
+  expect(await f.owner.query(api.quizzes.listByFolder, { folderId })).toMatchObject([{ _id: quizId, title }])
+})
+
+test('graded Quiz results withhold provider prose and retain the grade after reservation', async () => {
+  vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
+  const f = await pilot()
+  await f.reserve()
+  const { quizId } = await f.quiz()
+  const quiz = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
+  const { attemptId } = await f.owner.mutation(api.quizzes.submitAttempt, { quizId,
+    answers: [{ questionId: quiz!.questions[0]!._id, response: 'Seventy-seven items' }] })
+  const { claimId, items } = (await f.t.mutation(internal.quizGrading.claimBatch, { attemptId }))!
+  const [input] = (await f.t.mutation(internal.quizGrading.markDispatched, { attemptId, claimId, items }))!
+  const feedback = 'The check subtotal is twenty-seven items'
+  expect(await f.t.mutation(internal.quizGrading.commitBatch, { attemptId, claimId,
+    results: [{ ...items[0]!, criterionResults: input!.criteria.map(({ key }) => ({ key, verdict: 'met' as const })), feedback }] })).toBe(1)
+  const checkResults = async () => {
+    const read = await f.owner.query(api.quizzes.getAttemptResults, { attemptId })
+    const delivered = await f.owner.mutation(api.quizzes.getAttemptResultsDelivery, { attemptId, idempotencyKey: 'graded_quiz_delivery_123456' })
+    expect(read?.results[0]?.grade).toEqual({ status: 'graded', credit: 1, label: 'fully_correct', source: 'model' })
+    expect(delivered.value).toEqual(read)
+    expect(JSON.stringify(read)).not.toContain(feedback)
+  }
+  await checkResults()
+  const answer = (await f.t.run(ctx => ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
+  const storedGrade = (await f.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptAnswerId', q => q.eq('attemptAnswerId', answer._id)).unique()))!
+  expect(storedGrade).not.toHaveProperty('feedback')
+  await f.t.run(async (ctx) => {
+    // Exercise pre-existing feedback on both storage paths.
+    await ctx.db.patch(storedGrade._id, { feedback, questionSnapshot: { ...storedGrade.questionSnapshot, explanation: feedback } })
+    await ctx.db.patch(answer._id, { feedback })
+  })
+  await checkResults()
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('Quiz read, delivery and edit projections omit free-form model metadata', async () => {
+  const f = await pilot()
+  await f.reserve()
+  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
+  const { title, ...question } = renderEqualGroupsQuiz()
+  const model = 'The check subtotal is twenty-seven items'
+  const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title, model, questions: [question] })
+  const read = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
+  expect(read?.quiz).toMatchObject({ title })
+  expect(read?.quiz).not.toHaveProperty('model')
+  expect((await f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: quizId, idempotencyKey: 'quiz_model_delivery_123456' })).value).toEqual(read)
+  expect(await f.owner.mutation(api.quizzes.updateQuiz, { quizId })).not.toHaveProperty('model')
+  policy.enabled = false
+  expect((await f.owner.query(api.quizzes.getWithQuestions, { id: quizId }))?.quiz.model).toBe(model)
+})
+
+test('check key drift takes precedence over an apparent collision at family validation', async () => {
+  const f = await pilot(false, 'ABC', true)
+  const key = f.members[0]!.privateScoring
+  if (key.kind !== 'numeric') throw new Error('Expected a numeric key')
+  key.expected = 6
+  expect(await f.validate()).toEqual({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
+  expect(await f.proofs()).toEqual([])
+})
+
+test('reservation withholds unsupported Flashcard metadata and live generated help before the first check opens', async () => {
+  const f = await pilot()
+  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
+  const { roomId } = await f.owner.mutation(api.flashcardRooms.createRoom, { folderId, title: 'The check subtotal is twenty-seven items' })
+  expect(await f.owner.query(api.flashcardRooms.listRoomsByFolder, { folderId })).toEqual([])
+  await f.reserve()
+  expect(await f.owner.query(api.flashcardRooms.listRoomsByFolder, { folderId })).toEqual([])
+  expect(await f.owner.mutation(api.flashcardRooms.getRoomDelivery, { roomId, idempotencyKey: 'room_delivery_123456' }))
+    .toMatchObject({ admission: { status: 'denied', reasonCode: 'unavailable' }, value: null })
+  expect(await f.owner.mutation(api.learnV2Assistance.admitHelp, { version: 'learn-v2.help-admission.v1',
+    kind: 'chat', scope: null, idempotencyKey: 'unreviewed_generated_help_123456' })).toMatchObject({ status: 'denied' })
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('both Quiz read modes require a live proof for every reserved item', async () => {
+  const f = await pilot()
+  const { quizId } = await f.quiz()
+  await f.reserve()
+  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toMatchObject({ quiz: { title: renderEqualGroupsQuiz().title } })
+  const [proof] = await f.proofs()
+  await f.t.run(ctx => ctx.db.delete(proof!._id))
+  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).rejects.toThrow(/unavailable/i)
+  await expect(f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: quizId,
+    idempotencyKey: 'quiz_proof_delivery_123456' })).rejects.toThrow(/unavailable/i)
 })
 
 test('Quiz metadata edits require a fresh passing comparison and roll back on rejection or abstention', async () => {

@@ -6,6 +6,7 @@ import { LearnSessionContentInputError, LearnBlueprintAuthorityError, LearnInput
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { lessonBaselineSessionContent, lessonTeachingScope } from './lib/learnV2LessonDisclosure'
+import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -1768,8 +1769,9 @@ const getSessionContentRead = defineTeachingRead({
         ...rows.map(({ sourceExcerptId: _private, ...row }) => row),
       );
     }
-    const { providerRequestId: _providerRequestId, ...publicContent } = content;
-    const adaptive = session.status === "in_progress" && await hasAdaptiveExperienceAccess(ctx, userId)
+    const { providerRequestId: _providerRequestId, providerModel, ...publicContent } = content;
+    const requiresSeparation = await hasSeparationReservation(ctx, userId);
+    const adaptive = !requiresSeparation && session.status === "in_progress" && await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const))
       : null;
     const adaptivePrimitive = adaptive?.activity.primitivePlan[0];
@@ -1788,7 +1790,7 @@ const getSessionContentRead = defineTeachingRead({
           },
         }
       : null;
-    return { ...publicContent, blocks: visibleBlocks, claims, supports, ...(adaptivePresentation ? { adaptivePresentation } : {}) };
+    return { ...publicContent, ...(!requiresSeparation ? { providerModel } : {}), blocks: visibleBlocks, claims, supports, ...(adaptivePresentation ? { adaptivePresentation } : {}) };
   },
 
 })

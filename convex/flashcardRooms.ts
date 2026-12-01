@@ -1,5 +1,6 @@
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { hasProspectiveSeparation } from './lib/learnV2SeparationSurfaces'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { cardCopyOrigins, teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertRoomTeaching, teachingDocuments, publishTeaching, publishCardRoom, publishContainingSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
@@ -309,9 +310,11 @@ export const listRoomsByFolder = query({
       .take(200)
 
     const rooms = allRooms.filter((r) => r.courseScoped !== true)
+    const withholdUnversioned = await hasProspectiveSeparation(ctx, userId)
 
     const admitted = []
     for (const room of rooms) {
+      if (withholdUnversioned && !room.activeVersionId) continue
       try { await assertRoomTeaching(ctx, userId, room._id); admitted.push(room) }
       catch { continue }
     }
@@ -339,6 +342,7 @@ const getRoomRead = defineTeachingRead({
     if (!userId) return null
     const room = await ctx.db.get(args.roomId)
     if (!room || room.userId !== userId) return null
+    if (!room.activeVersionId && await hasProspectiveSeparation(ctx, userId)) return null
 
     await assertRoomTeaching(ctx, userId, room._id)
     const collection = ctx.db

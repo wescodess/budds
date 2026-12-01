@@ -12,6 +12,7 @@ import { releaseUploadOwnership } from './audioOverviewUploads'
 import { stageV2OverviewDeletion } from './audioOverviewV2'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 
 const speakerValidator = v.union(v.literal('host_a'), v.literal('host_b'))
 
@@ -213,6 +214,7 @@ export const getInterjectionMetadata = query({
     const userId = await getOptionalAuthUserId(ctx)
     const row = await ctx.db.get(args.id)
     if (!userId || !row || row.userId !== userId) return null
+    if (await hasSeparationReservation(ctx, userId)) return null
     return { _id: row._id, title: row.title, status: row.status, folderId: row.folderId,
       episodeId: row.episodeId, scopeDocIds: row.scopeDocIds, hostNames: row.hostNames, voiceProfile: row.voiceProfile }
   },

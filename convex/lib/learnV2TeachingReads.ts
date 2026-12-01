@@ -11,6 +11,7 @@ import { createResponsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { requireAudioOverviewOrchestrationCredential } from './audioOverviewOrchestrationAuth'
 import { messageSigningSecret } from './learnV2MessageProvenance'
 import { isCurrentTeachingReadScope } from './learnV2TeachingReadScope'
+import { hasSeparationReservation, isCoveredSeparationOperation } from './learnV2SeparationSurfaces'
 
 export function unavailableScope(error: unknown): null {
   if (!(error instanceof LearnAccessError) && !(error instanceof LearnBlueprintAuthorityError) && !(error instanceof LearnTeachingScopeError)) throw error
@@ -46,6 +47,8 @@ function reject(admission: LearnHelpAdmission, revision?: string): never {
   throw new ConvexError({ admission, ...(revision ? { code: 'help_delivery_required', revision } : {}) })
 }
 
+const unavailableTeaching = { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' } as const
+
 async function deliveryRevision(ctx: QueryCtx, userId: string, name: string, args: unknown, scope: ReadScope, value: unknown) {
   const secret = messageSigningSecret()
   if (!secret) reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
@@ -62,7 +65,11 @@ async function deliveryRevision(ctx: QueryCtx, userId: string, name: string, arg
   return `hmac-sha256:${Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
-export function defineTeachingRead<Args extends PropertyValidators, Result>(definition: Definition<Args, Result>, options: { hasContent?: (result: Result) => boolean } = {}) {
+export function defineTeachingRead<Args extends PropertyValidators, Result>(definition: Definition<Args, Result>, options: {
+  hasContent?: (result: Result) => boolean
+  projectsReservedMetadata?: boolean
+} = {}) {
+  const withhold = !options.projectsReservedMetadata && !isCoveredSeparationOperation(definition.name)
   const readArgs = (input: ObjectType<Args> & { idempotencyKey: string }) => {
     const values: Record<string, unknown> = input
     return Object.fromEntries(Object.keys(definition.args).filter(key => values[key] !== undefined).map(key => [key, values[key]])) as ObjectType<Args>
@@ -86,6 +93,7 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
       const owner = await getOptionalAuthUserId(ctx)
       ctx = createResponsePrivacyReadContext(ctx, owner ?? 'anonymous_teaching_share').ctx
+      if (owner && withhold && await hasSeparationReservation(ctx, owner)) reject(unavailableTeaching)
 
       const contextual = Boolean(owner && await hasOpenLearnHelp(ctx, owner))
       let authorization = await request(ctx, args, 'query_read_admission', contextual)
@@ -106,6 +114,7 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
   const deliver = async (ctx: MutationCtx, args: ObjectType<Args>, key: string, delivery: boolean) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: await definition.handler(readOnlyTeachingContext(ctx), args) }
     const owner = await getOptionalAuthUserId(ctx)
+    if (owner && withhold && await hasSeparationReservation(ctx, owner)) return { admission: unavailableTeaching, value: null }
     const contextual = Boolean(owner && await hasOpenLearnHelp(ctx, owner))
     let authorization = await request(ctx, args, key, contextual)
     const admission = LEARN_MEASUREMENT_CAPABILITIES.responses && authorization.userId && authorization.input
@@ -153,6 +162,7 @@ export function defineTeachingMutation<Args extends PropertyValidators, Result>(
     handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
       const userId = await requireAuth(ctx)
+      if (!isCoveredSeparationOperation(definition.name) && await hasSeparationReservation(ctx, userId)) reject(unavailableTeaching)
       const scope = await definition.scope(ctx, userId, args).catch(unavailableScope)
       const input = { version: LEARN_HELP_ADMISSION_VERSION, kind: 'replay' as const, scope: scope?.references.length ? scope : null,
         idempotencyKey: await helpAdmissionKey(definition.name, await privacyDigest(args)) }
@@ -173,6 +183,7 @@ export function defineTeachingMutation<Args extends PropertyValidators, Result>(
 
 export async function assertOrdinaryTeachingRead(ctx: QueryCtx, userId: string, scope: () => Promise<ReadScope>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
+  if (await hasSeparationReservation(ctx, userId)) reject(unavailableTeaching)
   const resolved = await scope()
   if (!isCurrentTeachingReadScope(resolved)) reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
   const admission = await inspectLearnHelpForOwner(ctx, userId, { version: LEARN_HELP_ADMISSION_VERSION,

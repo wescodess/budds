@@ -2,6 +2,7 @@ import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, Le
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { v, type Infer } from 'convex/values'
 import { paginationOptsValidator } from 'convex/server'
 import { api, internal } from './_generated/api'
@@ -543,7 +544,8 @@ export const getMemory = query({
     }))
     const continuation: { nextAction: { label: string } | null } | null = await ctx.runQuery(api.learnAdaptive.getThread, { threadId: thread._id })
     const current = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
-    const currentCompletion = current && current.userId === userId && current.threadId === thread._id
+    const withholdTeaching = await hasSeparationReservation(ctx, userId)
+    const currentCompletion = !withholdTeaching && current && current.userId === userId && current.threadId === thread._id
       && !await artifactEvidenceUnavailable(ctx, thread, current)
       ? await representativeCompletion(ctx, userId, current) : null
     const promotionCandidates: MemoryProjection['promotionCandidates'] = [
@@ -553,13 +555,13 @@ export const getMemory = query({
       ...(current && currentCompletion ? [{ basis: 'representative_performance' as const,
         sourceId: String(current._id), label: current.purpose,
         allowedKinds: currentCompletion.status === 'passed' ? ['review', 'mastery'] as Array<'review' | 'mastery'> : ['review'] as Array<'review' | 'mastery'> }] : []),
-      ...history.filter(row => row.completionStatus && row.evidenceStatus === 'ready')
+      ...history.filter(row => !withholdTeaching && row.completionStatus && row.evidenceStatus === 'ready')
         .map(row => ({ basis: 'representative_performance' as const, sourceId: String(row.sourceActivityId),
           label: row.purpose,
           allowedKinds: row.completionStatus === 'passed' ? ['review', 'mastery'] as Array<'review' | 'mastery'> : ['review'] as Array<'review' | 'mastery'> })),
     ]
     const artifactLabels = new Map(artifacts.map(row => [String(row.id), row]))
-    const activityLabels = new Map([...(current ? [[String(current._id), current.purpose] as const] : []),
+    const activityLabels = new Map([...(current && !withholdTeaching ? [[String(current._id), current.purpose] as const] : []),
       ...history.map(row => [String(row.sourceActivityId), row.purpose] as const)])
     return {
       ownerId: owner._id,
@@ -728,6 +730,7 @@ export const listThreadArtifacts = query({
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
     if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) throw new Error('Thread not found')
+    if (await hasSeparationReservation(ctx, userId)) return []
     const [drafts, saved] = await Promise.all([
       ctx.db.query('learningThreadArtifacts')
         .withIndex('by_userId_and_threadId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('threadId', thread._id).eq('status', 'draft'))
@@ -1251,7 +1254,7 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const reflectionDecisionValid = Boolean(activity && reflectionPrimitive
     && await validPersistedReflectionDecision(ctx, thread, activity, reflectionPrimitive))
   const artifactActionValid = await validArtifactNextAction(ctx, thread)
-  const liveArtifact = await latestLiveThreadArtifact(ctx, thread)
+  const liveArtifact = await hasSeparationReservation(ctx, userId) ? null : await latestLiveThreadArtifact(ctx, thread)
   const artifactActivity = liveArtifact ? await ctx.db.get(liveArtifact.activityId) : null
   const artifactHistorical = !artifactActivity || artifactActivity.userId !== userId || artifactActivity.threadId !== thread._id
     || await artifactEvidenceUnavailable(ctx, thread, artifactActivity)

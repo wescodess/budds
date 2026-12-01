@@ -10,6 +10,7 @@ import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContex
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { personalResponsePage } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
+import { hasProspectiveSeparation } from './lib/learnV2SeparationSurfaces'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
 
 // A single Convex document can approach 1 MiB. Keep pages comfortably below
@@ -137,8 +138,12 @@ export const getUserDataPage = query({
         return await ctx.db.query('flashcardSets').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'flashcards':
         return await ctx.db.query('flashcards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'flashcardRooms':
-        return await ctx.db.query('flashcardRooms').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      case 'flashcardRooms': {
+        const result = await ctx.db.query('flashcardRooms').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await hasProspectiveSeparation(ctx, userId)
+          ? { ...result, page: result.page.map(({ title: _title, ...row }) => row) }
+          : result
+      }
       case 'flashcardRoomCards':
         return await ctx.db.query('flashcardRoomCards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'flashcardRoomVersions':
@@ -386,10 +391,13 @@ export const getAttemptAnswersPage = query({
     if (!attempt || attempt.userId !== userId) return null
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
 
-    return await ctx.db
+    const result = await ctx.db
       .query('attemptAnswers')
       .withIndex('by_attemptId', q => q.eq('attemptId', args.attemptId))
       .paginate(boundedPaginationOpts(args.paginationOpts))
+    return await hasProspectiveSeparation(ctx, userId)
+      ? { ...result, page: result.page.map(({ feedback: _feedback, ...row }) => row) }
+      : result
   },
 })
 

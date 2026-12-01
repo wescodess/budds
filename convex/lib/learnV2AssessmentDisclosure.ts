@@ -9,6 +9,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import { requireAuth } from './auth'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
+import { hasSeparationReservation } from './learnV2SeparationSurfaces'
 import { canonicalPrivacyJson, legacyResponseAvailable, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import {
   LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAssessmentDisclosureContextSchema,
@@ -357,6 +358,7 @@ export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id
   const voidRow = await ctx.db.get(learningVoidId)
   if (!voidRow || voidRow.userId !== userId || (await ctx.db.get(voidRow.folderId))?.userId !== userId) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
+  if (await hasSeparationReservation(ctx, userId)) return false
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return false
   for (const row of rows) {
@@ -511,6 +513,7 @@ export async function canReadActivityTeaching(ctx: ReadCtx, thread: Doc<'learnin
     const opportunity = content?.assessmentOpportunityId ? await ctx.db.get(content.assessmentOpportunityId) : null
     return !opportunity || opportunity.userId === userId && opportunity.purpose.kind === 'independent_application'
   }
+  if (await hasSeparationReservation(ctx, userId)) return false
   if (activity.learningVoidId && activity.learningVoidId !== thread.learningVoidId) return false
   if (activity.sessionContentId) {
     const content = await ctx.db.get(activity.sessionContentId)

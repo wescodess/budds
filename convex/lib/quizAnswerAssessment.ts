@@ -4,6 +4,7 @@ import { boundQuizGradingEvidence } from '../../server/utils/quiz-grading'
 import { admitQuizGradingAttempt } from './quizGradingLimits'
 import manifest from '../../workers/laya-evaluator/learningDecisionManifest.json'
 import { QUIZ_RUBRIC_GRADE_VERSION, defaultQuizGradingCriteria, validateQuizGradingCriteria, type QuizGrade, type QuizGradingCriterion } from '../../shared/quiz-grading'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 
 export const FREE_RESPONSE_ASSESSMENT_KIND = manifest.decisionKinds.freeResponse.kind as 'quiz.free_response_assessment.v1'
 export const FREE_RESPONSE_RUBRIC = manifest.decisionKinds.freeResponse.rubric
@@ -21,17 +22,29 @@ export function isRubricAssessment(row: Pick<Doc<'quizAnswerAssessments'>, 'rubr
 }
 
 export function projectLearnerQuizQuestion({ gradingCriteria: _criteria, ...question }: Doc<'quizQuestions'>) {
-  return question
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return question
+  const { _id, _creationTime, quizId, userId, order, type, options, correctAnswer, explanation,
+    sourceDocumentId, sourceChunkContent, sourceFilename, flagged, correctedAnswer, correctedExplanation, flaggedAt } = question
+  return { _id, _creationTime, quizId, userId, order, question: question.question, type, options, correctAnswer, explanation,
+    sourceDocumentId, sourceChunkContent, sourceFilename, flagged, correctedAnswer, correctedExplanation, flaggedAt }
 }
 
-export function projectQuizGrade(row: Doc<'quizAnswerAssessments'>): QuizGrade {
+export function projectLearnerQuiz(quiz: Doc<'quizzes'>): Doc<'quizzes'> {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return quiz
+  const { _id, _creationTime, userId, folderId, title, status, score, completedAt, description, creationMethod, difficulty,
+    language, questionCount, latestAttemptStatus, courseScoped, courseId, deletedAt } = quiz
+  return { _id, _creationTime, userId, folderId, title, status, score, completedAt, description, creationMethod, difficulty,
+    language, questionCount, latestAttemptStatus, courseScoped, courseId, deletedAt }
+}
+
+export function projectQuizGrade(row: Doc<'quizAnswerAssessments'>, withholdFeedback: boolean): QuizGrade {
   const status = row.status === 'available' ? (row.label === 'uncertain' ? 'needs_review' : 'graded') : row.status
   return {
     status,
     credit: row.status === 'available' ? row.credit : undefined,
     label: row.label,
     source: row.gradeSource,
-    feedback: row.feedback,
+    feedback: withholdFeedback ? undefined : row.feedback,
   }
 }
 

@@ -5,6 +5,7 @@ import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { v } from 'convex/values'
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
@@ -1262,6 +1263,7 @@ export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: strin
     if (scope?.opportunity.delayedCheckId !== options.checkReference) return null
   }
   if (await hasCanvasAssessment(ctx, userId, threadId)) return await loadAssessmentCanvas(ctx, userId, threadId, options)
+  if (await hasSeparationReservation(ctx, userId)) return null
   return await loadLegacyReadyCanvas(ctx, userId, threadId, options)
 }
 
@@ -1285,6 +1287,7 @@ export const getCanvas = query({ ...getCanvasRead.query, handler: async (ctx, ar
   if (saved) return saved
   const userId = await requireAdaptiveQueryAccess(ctx)
   if (await hasCanvasAssessment(ctx, userId, args.threadId)) return await loadReadyCanvas(ctx, userId, args.threadId, args)
+  if (await hasSeparationReservation(ctx, userId)) return null
   return await getCanvasRead.query.handler(ctx, args)
 } })
 export const getCanvasDelivery = mutation({ ...getCanvasRead.delivery, handler: async (ctx, args) => {
@@ -1297,6 +1300,7 @@ export const getCanvasDelivery = mutation({ ...getCanvasRead.delivery, handler: 
     admission: { version: 'learn-v2.help-admission.v1' as const, status: 'ordinary' as const },
     value: await loadReadyCanvas(ctx, userId, args.threadId, args),
   }
+  if (await hasSeparationReservation(ctx, userId)) return { admission: { version: 'learn-v2.help-admission.v1' as const, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null }
   return await getCanvasRead.delivery.handler(ctx, args)
 } })
 

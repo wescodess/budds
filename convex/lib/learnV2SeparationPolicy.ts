@@ -103,7 +103,7 @@ export function isPackTeaching(teaching: SeparationTeaching) {
     && canonicalPrivacyJson(teaching.candidate) === canonicalPrivacyJson(renderEqualGroupsSession(teaching.sources[0]!.snapshotId))
 }
 
-function isPackCheck(check: SeparationCheck) {
+export function isPackCheck(check: SeparationCheck) {
   const { rendererVersion, scoringBinding, source, ...payload } = check
   const lossFixture = rendererVersion === EQUAL_GROUPS_LOSS_RENDERER
   if (!isPackSource(source) || rendererVersion !== EQUAL_GROUPS_RENDERER && !lossFixture
@@ -119,7 +119,7 @@ function bounded(value: unknown, maximum: number) {
 
 export function compareLearnSeparation(input: SeparationComparison | undefined): SeparationDecision {
   if (!input || !input.checks.length || input.checks.length > SEPARATION_LIMITS.checks || input.teaching.length > SEPARATION_LIMITS.lineages
-    || !bounded(input, SEPARATION_LIMITS.projectionBytes)) return unknown
+    || !bounded(input, SEPARATION_LIMITS.projectionBytes) || !input.checks.every(isPackCheck)) return unknown
   if (input.teaching.some(teaching => teaching.origin === 'restricted')) return reject
 
   const instructional = input.teaching.flatMap(teachingTexts)
@@ -143,12 +143,11 @@ export function compareLearnSeparation(input: SeparationComparison | undefined):
     const pair = [groups, size].sort((a, b) => a - b).join(':')
     if (pairs.has(pair) || totals.has(total) || numbers.has(total) || numbers.has(groups) && numbers.has(size)
       || sums.some(terms => terms.length === groups && terms.every(term => term === size)
-        || terms.length === size && terms.every(term => term === groups))
-      || check.privateScoring.kind === 'numeric' && numbers.has(check.privateScoring.expected)) return reject
+        || terms.length === size && terms.every(term => term === groups))) return reject
     pairs.add(pair)
     totals.add(total)
   }
   if (input.delivery && (input.delivery.texts.some(text => !instructional.includes(text))
     || input.delivery.citations.some(citation => citation.label !== 'Accepted source 1'))) return unknown
-  return input.checks.every(isPackCheck) && input.teaching.every(isPackTeaching) ? pass : unknown
+  return input.teaching.every(isPackTeaching) ? pass : unknown
 }

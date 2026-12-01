@@ -27,9 +27,10 @@ import {
 import { learnSequenceSchema, learnVersionSchema, learnSerializedBytes, parseLearnContract } from '../../shared/learn-v2-responses'
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import {
-  readSeparationChecks, readSeparationSession, requireSeparation, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
+  readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
 } from './learnV2SeparationEvidence'
-import { compareLearnSeparation, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
+import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
+import { hasSeparationReservation, isCoveredSeparationArtifact } from './learnV2SeparationSurfaces'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Lineage = Doc<'learnArtifactLineages'>
@@ -1298,6 +1299,9 @@ async function admitInput(scope: Invocation, userId: string, input: unknown, gra
 async function admitInputGraph(scope: Invocation, userId: string, reference: LearnArtifactReference, graph: InputAdmissionGraph): Promise<AdmittedInput> {
   const version = LEARN_ARTIFACT_INPUT_ADMISSION_VERSION
   if (reference.artifact.kind === 'measurement_item' || reference.artifact.kind === 'scoring_spec') restrictedLineage()
+  const requiresSeparation = reference.artifact.kind !== 'document' && reference.artifact.kind !== 'document_chunk'
+    && await validated(scope, ['separation-reservation', userId], () => hasSeparationReservation(scope.ctx, userId))
+  if (requiresSeparation && !isCoveredSeparationArtifact(reference.artifact.kind)) unavailable()
   if (reference.artifact.kind === 'session_block') {
     const block = await scope.get(reference.artifact.id)
     const content = block ? await scope.get(block.sessionContentId) : null
@@ -1309,6 +1313,7 @@ async function admitInputGraph(scope: Invocation, userId: string, reference: Lea
   let result: LearnArtifactInputAdmissionResult
   let prepared = false
   if (!bindings.length) {
+    if (requiresSeparation) unavailable()
     if (enrolled) return { result: { version, status: 'rejected', reasonCode: 'registration_required' }, height: 0 }
     await requireLiveArtifact(scope, userId, reference)
     result = { version, status: 'admitted_unregistered', reasonCode: 'unregistered_ordinary_input' }
@@ -1317,6 +1322,7 @@ async function admitInputGraph(scope: Invocation, userId: string, reference: Lea
     const resolved = bindings.find(binding => canonicalJson(binding.reference) === canonicalJson(reference))
     if (!resolved) { if (enrolled) throw new RegistrationRequired('Artifact registration required'); unavailable() }
     if (!resolved.instructionalRegistered) return { result: { version, status: 'rejected', reasonCode: 'registration_required' }, height: 0 }
+    if (requiresSeparation) await requireSeparationSurfaceProofs(scope, userId, resolved)
     result = { version, status: 'admitted_registered', reasonCode: 'registered_lineage' }
     prepared = resolved.validation.preparation?.kind === 'instructional_reservation'
   }
@@ -1773,8 +1779,8 @@ function separationSessionSources(session: NonNullable<Awaited<ReturnType<typeof
   return [{ kind: 'snapshot', ...pin }, { kind: 'excerpt', sourceExcerptId: excerpt._id, ...pin }]
 }
 
-async function separationTeaching(scope: Invocation, userId: string, artifact: PreparationMember['artifact'], sources: Dependency[], originCount: number): Promise<SeparationTeaching | null> {
-  if (originCount !== 0) return null
+async function separationTeaching(scope: Invocation, userId: string, artifact: LearnArtifactReference['artifact'], sources: Dependency[], originCount: number): Promise<SeparationTeaching | null> {
+  if (originCount !== 0 || !isCoveredSeparationArtifact(artifact.kind)) return null
   if (artifact.kind === 'session_block') {
     const block = await scope.get(artifact.id)
     const content = block?.userId === userId ? await scope.get(block.sessionContentId) : null
@@ -1797,6 +1803,24 @@ async function separationTeaching(scope: Invocation, userId: string, artifact: P
   }).filter(([, value]) => value !== undefined)) as Extract<SeparationTeaching, { kind: 'quiz' }>['payload'] }
 }
 
+async function requireSeparationSurfaceProofs(scope: Invocation, userId: string, binding: InputBinding) {
+  const row = await scope.get(binding.lineageId)
+  if (binding.classification !== 'teaching' || !row?.publication || row.publication.validationId !== binding.validation.validationId) unavailable()
+  const projection = await separationTeaching(scope, userId, row.artifact, binding.dependencies, row.originCount)
+  if (!projection || !isPackTeaching(projection)) unavailable()
+  const catalog = await readCatalog(scope, userId)
+  const checks = await validated(scope, ['separation-checks', userId], async () =>
+    readSeparationChecks(scope.ctx, userId, await reservedCases(scope, userId)))
+  if (!checks?.length) unavailable()
+  const teaching = await separationTeachingPins(row, projection)
+  for (const { pins } of checks) {
+    const proofs = await scope.read(() => scope.ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
+      q.eq('userId', userId).eq('teaching.lineageId', row._id).eq('check.itemId', pins.itemId)).take(2))
+    if (proofs.length !== 1 || !separationProofMatches(proofs[0]!, catalog, teaching, pins)) unavailable()
+    if (proofs[0]!.inventory.items.length !== checks.length || checks.some(check => !proofs[0]!.inventory.items.includes(check.pins.itemId))) unavailable()
+  }
+}
+
 export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc<'learnAssessmentCatalogs'>, cases: Doc<'learnAssessmentCases'>[]) {
   try {
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
@@ -1811,7 +1835,7 @@ export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc
       const blocks = new Set<string>()
       for (const row of rows) {
         if (!row.publication) return null
-        if (row.artifact.kind !== 'session_block' && row.artifact.kind !== 'quiz_question') return null
+        if (!isCoveredSeparationArtifact(row.artifact.kind)) return null
         if (row.originCount !== 0 || row.caseCount !== 1 || row.sourceCount !== (row.artifact.kind === 'session_block' ? 2 : 0)) return null
         const { validation, dependencies, caseFacts } = await inspectNode(scope, userId, row)
         if (row.publication.validationId !== validation.validationId || row.publication.catalogRevision !== validation.comparedCatalogRevision + 1
