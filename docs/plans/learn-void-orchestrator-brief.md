@@ -9,10 +9,11 @@ THIS ENTIRE MESSAGE IS THE ORIGINAL INSTRUCTION. Retain it in full, word for wor
 - "first start with running mattpocock skills grill with docs or wayfinder, which ever is best. use sol6.1 on max to answer all questions on auto till you get to the implementation phase."
 - "implement as many tickets as possible in tandem using subagents. both frontend and backend at the same time if possible."
 - "if the orchestrator context becomes too large, always retain the original instruction in full when compacting to make sure we dont stray."
+- 2026-12-01: "lets update our orchestrate workflows to use sol6.2 instead of 6.1". The sol6.1 in the quotes above now means Sol 6.2 (`gpt-6.2-sol`).
 
 ## Delegation
 - Use `delegate_task`. Call `orchestrator_capabilities` once first. If a required model is unavailable, tell me. Never substitute a model or fall back to other tools.
-- Sol 6.1: provider `codex`, model `gpt-6.1-sol`, `target.options.reasoningEffort`. Use `max` for Wayfinder answers, mastery and scoring authority, delayed-check semantics, schema, the learner model, measurement and security-sensitive work. Use `high` for reviews and normal features. Use `medium` for mechanical work.
+- Sol 6.2: provider `codex`, model `gpt-6.2-sol`, `target.options.reasoningEffort`. Use `max` for Wayfinder answers, mastery and scoring authority, delayed-check semantics, schema, the learner model, measurement and security-sensitive work. Use `high` for reviews and normal features. Use `medium` for mechanical work.
 - Opus 5.5: provider `claudeAgent`, model `claude-opus-5-5`, `target.options.effort` chosen for complexity. All UI/UX work goes here: concepts, iteration, implementation, browser comparison and UI fixes.
 - Give each code task its own worktree (`isolation: "worktree"`) and branch from `origin/dev`, because worktrees start from your commit. Don't make checkouts in the shell.
 - Children start cold, so each brief stands alone: goal, pointers, relevant decisions, exit test, what not to touch. Children must not spawn subagents unless the brief says so.
@@ -51,11 +52,11 @@ From the repo: `.agents/skills/wayfinder/SKILL.md`, `.agents/skills/grilling/SKI
 ### Step 1: Land the setup
 You're authorized to merge these. Land #351, then #353 (retarget it to `dev`, and mark it ready), then #352, resolving `skills-lock.json`, `CLAUDE.md` and `AGENTS.md` conflicts and recomputing lock hashes per docs/agents/skill-customizations.md. Then open and merge a docs-only PR with the files above, including CONTEXT.md, the ADR-0007 note and this brief. That worktree branched from `main`, so reconcile with `dev` rather than copying blindly.
 
-These PRs are skills and docs, so a full review gate would be disproportionate: read each diff yourself and run one Sol 6.1 high review on each. #352 also touches `eslint.config.mjs`, so check that closely. They currently fail CI at `pnpm audit`, a repo-wide failure unrelated to them, which `dev` also fails. Check whether branch protection allows merging. Don't bypass protection: if it blocks these, do the audit fix from step 3 first.
+These PRs are skills and docs, so a full review gate would be disproportionate: read each diff yourself and run one Sol 6.2 high review on each. #352 also touches `eslint.config.mjs`, so check that closely. They currently fail CI at `pnpm audit`, a repo-wide failure unrelated to them, which `dev` also fails. Check whether branch protection allows merging. Don't bypass protection: if it blocks these, do the audit fix from step 3 first.
 
 ### Step 2: Wayfinder, on auto
 Use Wayfinder, not grill-with-docs. This work is bigger than one session, Wayfinder keeps its state on the issue tracker where it survives compaction, and it already includes grilling and domain modeling. Follow its skill file, with these overrides recorded in the map's Notes:
-- **Sol stands in for me.** Wayfinder normally requires a human for HITL tickets. I authorize Sol 6.1 at `max` to answer them on auto, from the docs and code, with its reasoning recorded on the ticket. You check each answer and may overrule it.
+- **Sol stands in for me.** Wayfinder normally requires a human for HITL tickets. I authorize Sol 6.2 at `max` to answer them on auto, from the docs and code, with its reasoning recorded on the ticket. You check each answer and may overrule it.
 - **Exceptions:** anything on the stop list below, and every UI/UX choice. UI choices become `ui-design-gate` work in the implementation phase. Sol does not choose UI.
 - **Input:** the decisions above and the sequence in the deep dive. Don't re-derive what's decided. Focus on what's still open.
 - **Destination:** one spec per phase with a ticket graph using native blocking, ready for `implement-spec`. Each spec gets its own branch and PR into `dev`.
