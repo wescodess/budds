@@ -24,7 +24,8 @@ export function scorerReply(pass: boolean) {
       endpoints: { available: [{ provider: 'Synthetic Provider', model: 'synthetic/model', selected: true }] }, pipeline: [] } }))
 }
 
-export async function canvasCheckServerFixture(policy: CanvasCheckServerPolicy, entryPoint: 'today' | 'canvas', pass: boolean) {
+export async function canvasCheckServerFixture(policy: CanvasCheckServerPolicy, entryPoint: 'today' | 'canvas', pass: boolean,
+  options: { teachingBlocks?: readonly string[] } = {}) {
   const definition = { configurationId: 'canvas-client.synthetic', configurationVersion: 'canvas-client.synthetic.v1',
     kind: 'measurement_rubric' as const, requestedModel: 'synthetic/model', endpoint: null,
     identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model', family: 'synthetic',
@@ -42,7 +43,7 @@ export async function canvasCheckServerFixture(policy: CanvasCheckServerPolicy, 
   const blocks = await f.t.run(ctx => ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', contentId)).take(16))
   await f.owner.run(ctx => prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, {
-    artifacts: blocks.map(block => ({ artifact: { kind: 'session_block', id: block._id }, key: 'whole', origins: [], sources: [{ kind: 'excerpt',
+    artifacts: blocks.filter(block => !options.teachingBlocks || options.teachingBlocks.includes(block.kind)).map(block => ({ artifact: { kind: 'session_block', id: block._id }, key: 'whole', origins: [], sources: [{ kind: 'excerpt',
       sourceSnapshotId: f.graph.sourceSnapshotId, sourceExcerptId: f.graph.sourceExcerptId, revision: 1, recordRevision: 1,
       contentHash: f.graph.support.sourceContentHash }] })),
   }))

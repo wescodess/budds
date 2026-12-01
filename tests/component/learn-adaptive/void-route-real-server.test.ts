@@ -196,4 +196,46 @@ describe('the Void route shows an authorized Canvas check at every phase, from r
     expect(wrapper.text()).not.toMatch(/mastery|delayed|retained/i)
     wrapper.unmount()
   }, 60_000)
+
+  it.each([false, true])('keeps practice going from a result_unconfirmed receipt with todayCanvasChecks %s', async (todayCanvas) => {
+    policy.todayCanvas = true
+    const f = await canvasCheckServerFixture(policy, 'canvas', false, { teachingBlocks: ['faded_example'] })
+    policy.todayCanvas = todayCanvas
+    expect(await f.owner.mutation(canvasCheckEndpoints.start, canvasCheckStartArgs(await f.bind(), `route_continuity_start_${todayCanvas}_12345`)!)).toMatchObject({ kind: 'attached' })
+    const sealed = await f.owner.mutation(canvasCheckEndpoints.submit, canvasCheckSubmitArgs(await f.bind(), {
+      response: 'Enzyme B is probably just a slower enzyme.', confidence: 2, idempotencyKey: `route_continuity_submit_${todayCanvas}_12345` })!) as { kind: string, submissionId: string }
+    expect(sealed.kind).toBe('accepted')
+    expect(await f.owner.action(canvasCheckEndpoints.score, canvasCheckScoreArgs(await f.bind(), sealed.submissionId))).toMatchObject({ kind: 'accepted', status: 'completed' })
+    const scored = await f.bind()
+    expect(scored.receipt).toMatchObject({ state: 'result_ready', postSealReference: canvasCheckTeachingReference(f.row._id) })
+    const opened = await f.owner.mutation(canvasCheckEndpoints.openPractice, canvasCheckTeachingReference(f.row._id)) as { status: string, practice: { responseSlotId: string, revision: number, prompt: string } | null }
+    if (opened.status !== 'available' || !opened.practice) throw new Error(JSON.stringify(opened))
+
+    await f.t.run(async ctx => {
+      await ctx.db.patch(f.row._id, { phase: 'reconciliation_required', authoritativeAttemptId: undefined })
+      const teaching = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+        q.eq('userId', f.row.userId).eq('submissionId', sealed.submissionId as never)).unique()
+      if (!teaching || teaching.content.status !== 'pending') throw new Error('Expected unpublished score-based teaching')
+      await ctx.db.patch(teaching._id, { attemptId: null })
+    })
+    expect(await f.owner.query(canvasCheckEndpoints.teaching, canvasCheckTeachingReference(f.row._id)))
+      .toMatchObject({ status: 'available', availability: { practice: { status: 'available' } }, practice: opened.practice })
+    const unconfirmed = await f.projection()
+    expect(unconfirmed?.checkReceipt).toMatchObject({ state: 'result_unconfirmed', postSealReference: canvasCheckTeachingReference(f.row._id) })
+    expect(unconfirmed?.assessment).toBeUndefined()
+
+    const { wrapper } = await expectPhase(f, '[data-testid="learn-canvas-check-receipt"][data-receipt="unconfirmed"]')
+    await vi.waitFor(() => expect(visible(wrapper, '[data-testid="learn-canvas-check-continue-practice"]')).toBe(true), { timeout: 5000 })
+    expect(wrapper.find('[data-testid="learn-canvas-check-retry-score"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="learn-canvas-check-continue-practice"]').trigger('click')
+    await vi.waitFor(() => expect(visible(wrapper, '[data-testid="learn-canvas-check-practice-prompt"]')).toBe(true), { timeout: 5000 })
+    expect(wrapper.get('[data-testid="learn-canvas-check-practice-prompt"]').text()).toBe(opened.practice.prompt)
+    await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Each enzyme works best where its organism lives.')
+    await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
+    await vi.waitFor(() => expect(visible(wrapper, '[data-testid="learn-canvas-check-practice-saved"]')).toBe(true), { timeout: 5000 })
+    expect(await f.owner.query(canvasCheckEndpoints.responseState, { version: LEARN_V2_PUBLIC_API_VERSION, target: { responseSlotId: opened.practice.responseSlotId as never } }))
+      .toMatchObject({ status: 'available', state: 'accepted' })
+    expect(wrapper.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(false)
+    wrapper.unmount()
+  }, 60_000)
 })
