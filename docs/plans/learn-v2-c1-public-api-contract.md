@@ -85,7 +85,7 @@ The #579 opt-in v2 fixtures originally recorded the following measurements befor
 
 Canvas-entered cold checks also use a dedicated check session. After sealing, `learnAdaptiveCanvas.startCanvasSession` takes the original instructional session ID, expected session/content revisions and an idempotency key. It authorizes the exact sealed Canvas cold check and the current post-seal/open-check gate, starts the original session's canonical independent application, and returns only Canvas attachment references. Its application grant and response surface are `canvas`; its instruction receipt records `learn-v2.instructional-flow.v2_canvas.v1`. It never calls the Today instruction recorder. Replay rechecks current Canvas, pilot, evidence and publication pins without a second application or teaching exposure. Today-treatment assignments cannot use this entry. Original instructional content remains immutable; the ordinary application binds its exact publication through opportunity/session pins. No migration repairs older Canvas layouts that converted the instructional session itself. The capability remains off, and the Canvas cold writer and this continuation both return before any write unless enrollment, delivery and responses are enabled.
 
-During scoring reconciliation, Canvas can start the original planned session after verifying the accepted check, current instructional evidence and complete separation of its registered independent application from the exact check. The start retains the relevant-open-check gate. Published feedback from an unconfirmed attempt grants no authority to start the session. The saved check remains `result_unconfirmed`.
+Provider loss can put a sealed check into reconciliation before the score commits. Canvas can start the original planned session after rechecking the accepted check, its instructional publication, current evidence and relevant open checks. The stored case validations must show that the later comparison covered the exact cold check and the original independent application. Missing or stale validation denies start. The saved check remains `result_unconfirmed`.
 
 With responses enabled, dedicated cold and delayed checks have a separate creation allowance of 128 across the bounded C5 plan lineage. Every dedicated writer checks it in the same transaction before inserting or converting a session. Capacity loss records `system_check_capacity` as system missing, without a learner miss; a retained placeholder is removed instead of becoming a blocked lesson. Hub and Mission retain 32 ordinary sessions, scheduling retains 600, and Today retains 128 ordinary candidates. Indexed scheduler-version ranges exclude dedicated reservations from ordinary reads, including historical overflow and stranded reservations. Fixed-check lists show at most 128 rows; Today omits its dedicated candidates if their active allowance overflows and still selects ordinary work. Enrollment history and Canvas origin lookup read ordinary rows independently. Capability-off reads retain their original indexes, bounds and output; immutable check pins and teaching admission are unchanged.
 
@@ -179,11 +179,12 @@ omits `assessment` and cannot infer pass/fail or authorize a scoring retry.
 The endpoints reauthorize the authenticated owner and the complete post-seal
 contract on each read, opening and help replay. An accepted cancellation may
 retain separate-case practice. During reconciliation, practice may open or
-continue under its own evidence and separation checks, including when the
-check retains a prior feedback publication. The endpoints withhold that
-publication and its citations. Evidence loss, relevant open checks, revocation
-or failed separation deny content. Score-driven lessons and hints still require
-a valid scored failure. Worked examples retain the separate-practice gate.
+continue under its own evidence and separation checks. As a defensive measure,
+the endpoints withhold any retained feedback publication and its citations.
+Score commit records the authoritative attempt and completes the scoring job
+atomically. Evidence loss, relevant open checks, revocation or failed separation
+deny content. Score-driven lessons and hints still require a valid scored
+failure. Worked examples retain the separate-practice gate.
 
 With responses enabled, `getCanvas` and `getCanvasDelivery` include
 `postSealReference` on an owned saved Canvas-native check receipt even when

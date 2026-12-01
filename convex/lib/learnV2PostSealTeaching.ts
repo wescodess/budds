@@ -6,7 +6,8 @@ import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './lea
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { learnCheckUsesCanvasSurface } from './learnV2DelayedDelivery'
 import { normalizedInstructionalCaseFingerprints, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
-import { measurementItemAdapters } from './learnV2MeasurementItems'
+import { MeasurementValidationError, measurementItemAdapters } from './learnV2MeasurementItems'
+import { hasPublishedApplicationSeparation } from './learnV2SessionApplication'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, canonicalPrivacyJson, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -298,24 +299,32 @@ async function separateCaseProof(ctx: ReadCtx, userId: string, authority: Author
 }
 
 export async function postSealApplicationAdmissionForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>,
-  contentId: Id<'sessionContent'>): Promise<Reason | null> {
+  content: Doc<'sessionContent'>): Promise<Reason | null> {
   ctx = measurementReadContext(ctx, userId)
   await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'disabled'
   try {
     const authority = await checkAuthority(ctx, userId, id)
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
-      q.eq('userId', userId).eq('sessionContentId', contentId)).take(17)
+      q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
     const applications = blocks.filter(block => block.kind === 'independent_application')
     if (blocks.length > 16 || applications.length !== 1) deny()
-    const proof = await blockAuthority(ctx, userId, authority, applications[0]!._id, 'independent_application')
-    if (authority.row.phase === 'reconciliation_required' && authority.row.contextPins.kind === 'session'
-      && proof.content.studyPlanRevisionId === authority.row.contextPins.studyPlanRevisionId) {
+    const application = applications[0]!
+    const row = authority.row
+    if (row.phase === 'reconciliation_required' && row.contextPins.kind === 'session'
+      && content.studyPlanRevisionId === row.contextPins.studyPlanRevisionId) {
       await readCurrentTeachingSource(ctx, userId, authority)
+      if (row.assessmentPins.kind !== 'measurement' || !application.content
+        || !await hasPublishedApplicationSeparation(ctx, userId, application.content, row.assessmentPins.itemPins)) deny()
+      return null
     }
+    const proof = await blockAuthority(ctx, userId, authority, application._id, 'independent_application')
     await separateCaseProof(ctx, userId, authority, proof, true, { kind: 'independent_application', content: proof.block.content, texts: [proof.block.content!] })
     return null
-  } catch (error) { return validationReason(error) }
+  } catch (error) {
+    if (error instanceof MeasurementValidationError) return 'disclosure_unknown'
+    return validationReason(error)
+  }
 }
 
 async function publication(payload: unknown, dependencies: Dependency[], validationDigest: string, publishedAt = Date.now(), policyVersion = policy) {

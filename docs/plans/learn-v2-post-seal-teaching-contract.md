@@ -175,16 +175,18 @@ storage may be absent. A missing source after an authoritative score, duplicate
 sources, malformed publication or mismatched attempt fail closed, subject to
 the reconciliation rule below. Reads leave persisted publications intact.
 
-When an accepted check enters `reconciliation_required` with no authoritative
-attempt, a retained publication bound to the same owner, Void, check and
-submission is withheld in full, including its citations and score-driven
-lesson. Feedback availability stays `scoring_pending`. Practice can open or
-resume under its own current binding, evidence and exact-check separation
-requirements. Worked examples retain their practice gate, and hints require a
-valid scored failure. This exception applies to the attempt binding of retained
-published content only. Invalid source scope, duplicate or malformed rows, and
-purged content continue to deny the read. The saved receipt stays
-`result_unconfirmed` and authorizes no scoring retry.
+Provider loss enters `reconciliation_required` before score commit. Score commit
+records the authoritative attempt and completes the scoring job atomically.
+If retained state nevertheless contains a publication for the same owner, Void,
+check and submission with no authoritative attempt, the runtime withholds that
+publication in full, including citations and the score-driven lesson. Feedback
+availability stays `scoring_pending`. Practice can open or resume under its own
+current binding, evidence and exact-check separation requirements. Worked
+examples retain their practice gate, and hints require a valid scored failure.
+The defensive exception covers only the retained publication's attempt binding.
+Invalid source scope, duplicate or malformed rows, and purged content continue
+to deny the read. The saved receipt stays `result_unconfirmed` and authorizes no
+scoring retry.
 
 The scoring action attempts publication after the authoritative score commit.
 An authorized practice-opening mutation always attempts that bounded, idempotent

@@ -52,7 +52,7 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers()
 })
 
-type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean }
+type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean, registerApplication?: boolean }
 async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 'near', lineage?: 'sibling' | 'unknown', options: TeachingOptions = {}) {
   const definition = { configurationId: 'post-seal.synthetic', configurationVersion: 'post-seal.synthetic.v1',
     kind: canvas ? 'measurement_rubric' as const : 'legacy_baseline' as const, requestedModel: 'synthetic/model', endpoint: null,
@@ -79,7 +79,8 @@ async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 
   const blocks = await f.t.run(ctx => ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', contentId)).take(16))
   const registered = await f.owner.run(ctx => prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, {
-    artifacts: blocks.filter(block => !lineage || block.kind !== 'faded_example').map(block => ({
+    artifacts: blocks.filter(block => (!lineage || block.kind !== 'faded_example')
+      && (options.registerApplication !== false || block.kind !== 'independent_application')).map(block => ({
       artifact: { kind: 'session_block', id: block._id }, key: 'whole', origins: [], sources: [{ kind: 'excerpt',
         sourceSnapshotId: f.graph.sourceSnapshotId, sourceExcerptId: f.graph.sourceExcerptId, revision: 1, recordRevision: 1,
         contentHash: f.graph.support.sourceContentHash }],
@@ -515,9 +516,9 @@ test('Canvas scoring preserves its sealed check and teaching authority', async (
   expect(await f.t.run(ctx => ctx.db.get(receipt.submissionId))).toEqual(response)
 })
 
-async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = false) {
+async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', options: TeachingOptions = {}) {
   policy.todayCanvas = entryPoint === 'today'
-  const f = await fixture(true, undefined, undefined, { pass })
+  const f = await fixture(true, undefined, undefined, { pass: false, ...options })
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { pilotApproved: true, startsAt: new Date(Date.now() - 86_400_000).toISOString(),
     endsAt: new Date(Date.now() + 40 * 86_400_000).toISOString(),
     cohort: { ...originalManifest.cohort, subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', deliveryIdentity.tokenIdentifier])] },
@@ -532,10 +533,10 @@ async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = fals
   return f
 }
 
-async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean,
+async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean, registerApplication?: boolean,
   beforePreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
   afterPreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> } = {}) {
-  const f = await canvasTeachingFixture(entryPoint, options.pass)
+  const f = await canvasTeachingFixture(entryPoint, { pass: options.pass ?? false, registerApplication: options.registerApplication })
   const instructionalSession = await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))
   const instructionalContent = await f.t.run(ctx => ctx.db.get(f.contentId))
   await options.beforePreparation?.(f)
@@ -1337,9 +1338,9 @@ test('Canvas cold permits separate practice while scoring is pending and withhol
 })
 
 test.each([
-  ['canvas', 'published'], ['canvas', 'pending'], ['today', 'published'],
+  ['canvas', 'retained'], ['canvas', 'pending'], ['today', 'retained'],
 ] as const)('%s reconciliation with %s feedback preserves separate practice and the planned lesson', async (entryPoint, publication) => {
-  const f = await canvasColdTeaching(entryPoint, { score: false })
+  const f = await canvasColdTeaching(entryPoint, { score: false, registerApplication: false })
   const sealed = (await f.t.run(ctx => ctx.db.get(f.row._id)))!
   const jobId = sealed.scoringJobId
   if (!jobId) throw new Error('Expected a sealed scoring job')
@@ -1349,7 +1350,7 @@ test.each([
   const teachingSource = () => f.t.run(ctx => ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('submissionId', f.response._id)).unique())
   let citationRequest
-  if (publication === 'published') {
+  if (publication === 'retained') {
     expect(await f.owner.action(api.learnAdaptive.submitResponse, score)).toMatchObject({ kind: 'accepted', status: 'completed' })
     const published = await f.owner.mutation(learnV2CanvasMeasurementApi.publishPostSealFeedback, reference)
     expect(published).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: { tier: 'T0' } })
@@ -1361,14 +1362,15 @@ test.each([
   const opened = entryPoint === 'canvas' ? await f.open() : null
   if (opened && (opened.status !== 'available' || !opened.practice)) throw new Error('Expected separate practice before loss')
   const source = await teachingSource()
-  expect(source).toMatchObject({ content: { status: publication === 'published' ? 'available' : 'pending' } })
-  if (publication === 'published') {
-    // Simulate recovery of pre-commit scoring authority with the published teaching still retained.
+  expect(source).toMatchObject({ content: { status: publication === 'retained' ? 'available' : 'pending' } })
+  if (publication === 'retained') {
+    // Retain published teaching in an otherwise pre-commit fixture.
     await f.t.run(async ctx => {
       await ctx.db.replace(sealed._id, postSealApplicationFields(sealed))
       await ctx.db.patch(jobId, { status: 'queued' })
     })
   }
+  if (entryPoint === 'canvas') vi.mocked(measurementItemAdapters.compare).mockRestore()
   const network = vi.fn(async () => { throw new TypeError('lost provider receipt') })
   vi.stubGlobal('fetch', network)
   const lost = { ...score, idempotencyKey: 'post_seal_reconciliation_lost_12345' }
@@ -1400,12 +1402,29 @@ test.each([
   const start = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
     idempotencyKey: 'post_seal_reconciliation_lesson_12345' }
   if (entryPoint === 'canvas') {
-    const compare = vi.mocked(measurementItemAdapters.compare)
-    compare.mockResolvedValueOnce({ decision: 'unknown', coverage: 'unknown' })
-    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
-    expect(deliveryKind(compare.mock.lastCall?.[0].content)).toBe('independent_application')
-    expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toEqual(f.instructionalSession)
-    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'attached' })
+    if (publication === 'pending') {
+      const fingerprints = await normalizedInstructionalCaseFingerprints(ordinaryPrompt, ordinaryPrompt)
+      const originalProof = await f.t.run(async ctx => {
+        if (sealed.assessmentPins.kind !== 'measurement') throw new Error('Expected the sealed cold check pins')
+        const item = (await ctx.db.get(sealed.assessmentPins.itemPins.itemId))!
+        const application = (await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
+          q.eq('userId', deliveryIdentity.tokenIdentifier).eq('scenarioFingerprint', fingerprints.scenarioFingerprint)
+            .eq('solutionFingerprint', fingerprints.solutionFingerprint)).unique())!
+        const proof = (await ctx.db.get(application.identityValidationId!))!
+        await ctx.db.patch(proof._id, { comparedCatalogRevision: item.catalogRevision })
+        return proof
+      })
+      const before = await canvasContinuationWrites(f)
+      expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+      expect(await canvasContinuationWrites(f)).toEqual(before)
+      await f.t.run(ctx => ctx.db.patch(originalProof._id, { comparedCatalogRevision: originalProof.comparedCatalogRevision }))
+    }
+    const attached = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)
+    if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({
+      session: { studySessionId: f.graph.studySessionId }, responsePrompt: ordinaryPrompt,
+    })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toEqual({ ...attached, replayed: true })
   } else {
     expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ status: 'available',
       checks: [expect.objectContaining({ state: 'result_unconfirmed', reference: f.row.delayedCheckId })] })

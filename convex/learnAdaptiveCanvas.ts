@@ -302,7 +302,7 @@ export const startCanvasSession = mutation({
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
       if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
     } else {
-      const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content._id)
+      const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content)
       if (reason) return canvasUnavailable(reason)
     }
     await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,
