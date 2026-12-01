@@ -21,6 +21,9 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 // only has live lifecycle producers today; later producers must add their
 // child-before-parent rows here in the ticket that introduces them.
 const BATCH_SIZE = 8
+const REJECTION_RECEIPT_BATCH_SIZE = 128
+// Leave room for owner discovery, a final full document, and delete-side reads.
+const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
 
 async function redactLegacyAttempt(ctx: MutationCtx, attempt: Doc<'masteryAttempts'>) {
   await ctx.db.patch(attempt._id, { response: undefined, rubricSnapshot: undefined, criterionResultsJson: undefined,
@@ -361,10 +364,10 @@ export const purgeExpiredResponseRejections = internalMutation({
       .first()
     if (!oldest) return { deleted: 0 }
 
-    const expired = await ctx.db.query('learnResponseCommandReceipts')
+    const { page: expired } = await ctx.db.query('learnResponseCommandReceipts')
       .withIndex('by_userId_and_result_kind_and_expiresAt', q => q.eq('userId', oldest.userId)
         .eq('result.kind', 'rejected').lte('expiresAt', cutoff))
-      .take(BATCH_SIZE)
+      .paginate({ cursor: null, numItems: REJECTION_RECEIPT_BATCH_SIZE, maximumBytesRead: REJECTION_RECEIPT_BATCH_BYTES })
     const deleted = await removeRows(ctx, expired)
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeExpiredResponseRejections, { cutoff })
     return { deleted }

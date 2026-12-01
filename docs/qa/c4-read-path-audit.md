@@ -185,6 +185,7 @@ The original C4 inventory below lists 128 public query names. C5 and C6 addition
 | `dataExport.getDocumentDownloadUrl` | `personal_export` | Original export policy always on; new teaching revocation Responses |
 | `dataExport.getExportMetadata` | `summary_or_own_work` | Always on original access and fixed projection |
 | `dataExport.getUserDataPage` | `personal_export` | Original export policy always on; new teaching revocation Responses |
+| `dataExport.getResponseReceiptPage` | `personal_export` | Owner metadata export checks rejection expiry at the start of each mutation |
 | `documents.countsByFolder` | `summary_or_own_work` | Always on original access and fixed projection |
 | `documents.getTeachingScope` | `summary_or_own_work` | Always on original access and fixed projection |
 | `documents.listDocumentsByFolder` | `summary_or_own_work` | Always on original access and fixed projection |

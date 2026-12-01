@@ -1,7 +1,7 @@
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection } from '../shared/learn-v2-measurement-storage-manifest'
-import { exportMeasurementPage } from './lib/learnV2MeasurementExport'
+import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { mutation, query } from './_generated/server'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
@@ -16,7 +16,8 @@ import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
 // the 16 MiB transaction and return-value ceilings even at the per-row limit.
 const MAX_EXPORT_PAGE_SIZE = 8
 
-const exportCollectionValidator = v.union(...PERSONAL_EXPORT_COLLECTIONS.map(table => v.literal(table)))
+const exportCollectionValidator = v.union(...PERSONAL_EXPORT_COLLECTIONS
+  .filter(table => table !== 'learnResponseCommandReceipts').map(table => v.literal(table)))
 
 function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: string | null }) {
   return {
@@ -60,6 +61,19 @@ export const authorizePersonalExport = mutation({
   args: { authorizationId: v.optional(v.id('learnAssessmentExposures')), cursor: v.optional(v.string()), documentId: v.optional(v.id('documents')) },
   returns: v.object({ authorizationId: v.id('learnAssessmentExposures'), cursor: v.union(v.string(), v.null()), done: v.boolean() }),
   handler: async (ctx, args) => await authorizePersonalExportPage(ctx, await requireAuth(ctx), args),
+})
+
+export const getResponseReceiptPage = mutation({
+  args: {
+    paginationOpts: paginationOptsValidator,
+    authorizationId: v.optional(v.id('learnAssessmentExposures')),
+  },
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx)
+    const readCtx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
+    await requirePersonalExportAuthorization(readCtx, userId, args.authorizationId)
+    return await exportResponseReceiptPage(readCtx, userId, boundedPaginationOpts(args.paginationOpts), Date.now())
+  },
 })
 
 export const getUserDataPage = query({

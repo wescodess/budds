@@ -4,6 +4,7 @@ import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } fro
 import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection>, _creationTime: number }
+type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResponseCommandReceipts'>
 
 const metadataFields = {
   learnMeasurementDueWork: [],
@@ -33,7 +34,6 @@ const metadataFields = {
   learnResponseBodies: [],
   learnResponseEvidenceLinks: ['submissionId', 'evidenceStatus', 'invalidatedAt'],
   learnResponseIntegrityEvents: ['submissionId', 'sequence', 'kind', 'effectiveAt', 'policyVersion'],
-  learnResponseCommandReceipts: ['commandVersion', 'expiresAt'],
   learnScoringExecutions: ['submissionId', 'assessmentOpportunityId', 'outcome', 'committedAt', 'authoritativeAttemptId', 'evidenceStatus'],
   learnMeasurementReportFacts: ['learningVoidId', 'sequence', 'epoch', 'factVersion', 'occurredAt'],
   learnMeasurementSourceWatermarks: ['sequence', 'sourceVersion', 'historyCoverage', 'updatedAt'],
@@ -41,7 +41,7 @@ const metadataFields = {
   learnMeasurementReportRows: ['sequence', 'sourceVersion', 'rowKind', 'invalidatedAt'],
   learnMeasurementReportCells: ['reportVersion', 'sequence', 'metric', 'horizonDays', 'weighting', 'status'],
   learnMeasurementReportViewerGrants: [],
-} as const satisfies Record<LearnMeasurementCollection, readonly string[]>
+} as const satisfies Record<MeasurementQueryCollection, readonly string[]>
 
 function projectResponseMetadata(row: Doc<'learnResponses'>) {
   const assistance = row.assistanceSnapshot
@@ -112,7 +112,7 @@ function projectBody(payload: Doc<'learnResponseBodies'>['payload']) {
 }
 
 export async function exportMeasurementPage(
-  ctx: QueryCtx, userId: string, collection: LearnMeasurementCollection,
+  ctx: QueryCtx, userId: string, collection: MeasurementQueryCollection,
   paginationOpts: { cursor: string | null, numItems: number },
 ) {
   const result = await ctx.db.query(collection)
@@ -125,14 +125,6 @@ export async function exportMeasurementPage(
     const record = row as unknown as Record<string, unknown>
     for (const field of metadataFields[collection]) if (record[field] !== undefined) projected[field] = record[field]
     if (collection === 'learnResponses') Object.assign(projected, projectResponseMetadata(row as Doc<'learnResponses'>))
-    if (collection === 'learnResponseCommandReceipts') {
-      const receipt = row as Doc<'learnResponseCommandReceipts'>
-      if (isExpiredLearnRejectionReceipt(receipt, Date.now())) continue
-      if (receipt.result.kind === 'terminalized') projected.result = {
-        kind: receipt.result.kind, target: receipt.result.target, revision: receipt.result.revision,
-        reasonCode: receipt.result.reasonCode, terminalizedAt: receipt.result.terminalizedAt,
-      }
-    }
     if (collection === 'learnResponseBodies') {
       const body = row as Doc<'learnResponseBodies'>
       projected.submissionId = body.submissionId
@@ -144,6 +136,26 @@ export async function exportMeasurementPage(
         projected.bodyAvailability = 'unavailable'
         projected.bodyUnavailableReason = 'evidence_unavailable'
       }
+    }
+    page.push(projected)
+  }
+  return { ...result, page }
+}
+
+export async function exportResponseReceiptPage(
+  ctx: QueryCtx, userId: string, paginationOpts: { cursor: string | null, numItems: number }, cutoff: number,
+) {
+  const result = await ctx.db.query('learnResponseCommandReceipts')
+    .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+  const page: ExportRow[] = []
+  for (const receipt of result.page) {
+    if (isExpiredLearnRejectionReceipt(receipt, cutoff)) continue
+    const projected: ExportRow = { _id: receipt._id, _creationTime: receipt._creationTime,
+      createdAt: receipt.createdAt, commandVersion: receipt.commandVersion }
+    if ('expiresAt' in receipt && receipt.expiresAt !== undefined) projected.expiresAt = receipt.expiresAt
+    if (receipt.result.kind === 'terminalized') projected.result = {
+      kind: receipt.result.kind, target: receipt.result.target, revision: receipt.result.revision,
+      reasonCode: receipt.result.reasonCode, terminalizedAt: receipt.result.terminalizedAt,
     }
     page.push(projected)
   }

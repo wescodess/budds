@@ -48,8 +48,8 @@ test('the daily sweep drains due rejections in owner batches at a fixed cutoff w
       idempotencyKeyHash: 'terminalized-key', requestDigest: 'terminalized-request', commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION,
       target, result: { kind: 'terminalized', target, revision: 2, reasonCode: 'cancelled', terminalizedAt: fixture.base.createdAt } })
     const due = []
-    for (let index = 0; index <= 8; index++) {
-      due.push(await insertRejection(ctx, OWNER.tokenIdentifier, NOW - 8 + index, `owner-due-${index}`))
+    for (let index = 0; index <= 128; index++) {
+      due.push(await insertRejection(ctx, OWNER.tokenIdentifier, NOW - 128 + index, `owner-due-${index}`))
     }
     const foreignDue = await insertRejection(ctx, FOREIGN.tokenIdentifier, NOW - 1, 'foreign-due')
     const nextDue = await insertRejection(ctx, OWNER.tokenIdentifier, NOW + 1, 'owner-next-due')
@@ -59,15 +59,15 @@ test('the daily sweep drains due rejections in owner batches at a fixed cutoff w
   const read = (ids: Id<'learnResponseCommandReceipts'>[]) => t.run(ctx => Promise.all(ids.map(id => ctx.db.get(id))))
   const durableBefore = await read([accepted, terminalized, foreignLive])
 
-  expect(await t.mutation(sweep, {})).toEqual({ deleted: 8 })
-  expect(await read(due.slice(0, 8))).toEqual(Array(8).fill(null))
-  expect(await read([due[8]!, foreignDue, nextDue])).toMatchObject([
+  expect(await t.mutation(sweep, {})).toEqual({ deleted: 128 })
+  expect(await read(due.slice(0, 128))).toEqual(Array(128).fill(null))
+  expect(await read([due[128]!, foreignDue, nextDue])).toMatchObject([
     { expiresAt: NOW }, { userId: FOREIGN.tokenIdentifier }, { expiresAt: NOW + 1 },
   ])
 
   vi.setSystemTime(NOW + 1)
   await t.finishAllScheduledFunctions(() => vi.runAllTimers())
-  expect(await read([due[8]!, foreignDue])).toEqual([null, null])
+  expect(await read([due[128]!, foreignDue])).toEqual([null, null])
   expect(await read([nextDue])).toMatchObject([{ expiresAt: NOW + 1 }])
   expect(await t.mutation(sweep, { cutoff: NOW })).toEqual({ deleted: 0 })
   expect(await t.mutation(sweep, {})).toEqual({ deleted: 1 })
@@ -76,7 +76,43 @@ test('the daily sweep drains due rejections in owner batches at a fixed cutoff w
   expect(await read([accepted, terminalized, foreignLive])).toEqual(durableBefore)
 })
 
-test('owner export skips expired receipts before cleanup and account deletion still drains live receipts', async () => {
+test('a sparse backlog drains across owners without pulling in live rejections', async () => {
+  const t = convexTest(schema, modules)
+  const { due, live } = await t.run(async (ctx) => {
+    const due = []
+    const live = []
+    for (let index = 0; index < 12; index++) {
+      const owner = `sparse-owner-${index}`
+      due.push(await insertRejection(ctx, owner, NOW - 12 + index, 'due'))
+      live.push(await insertRejection(ctx, owner, NOW + 1, 'live'))
+    }
+    return { due, live }
+  })
+  expect(await t.mutation(sweep, {})).toEqual({ deleted: 1 })
+  expect(await t.run(ctx => ctx.db.get(due[1]!))).not.toBeNull()
+  await t.finishAllScheduledFunctions(() => vi.runAllTimers())
+  expect(await t.run(ctx => Promise.all(due.map(id => ctx.db.get(id))))).toEqual(due.map(() => null))
+  const retained = await t.run(ctx => ctx.db.query('learnResponseCommandReceipts').collect())
+  expect(retained.map(row => row._id)).toEqual(live)
+  expect(await t.mutation(sweep, {})).toEqual({ deleted: 0 })
+})
+
+test('large stored rejections drain in smaller batches within transaction limits', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  await t.run(async (ctx) => {
+    for (let index = 0; index < 8; index++) {
+      const id = await insertRejection(ctx, OWNER.tokenIdentifier, NOW, `large-${index}`)
+      await ctx.db.patch(id, { result: { kind: 'rejected', reasonCode: 'x'.repeat(768 * 1024) } })
+    }
+  })
+  const first = await t.mutation(sweep, {})
+  expect(first.deleted).toBeGreaterThan(0)
+  expect(first.deleted).toBeLessThan(8)
+  await t.finishAllScheduledFunctions(() => vi.runAllTimers())
+  expect(await t.run(ctx => ctx.db.query('learnResponseCommandReceipts').first())).toBeNull()
+})
+
+test('re-reading the same authorized receipt page at expiry omits the stored row and preserves the cursor', async () => {
   const t = convexTest(schema, modules)
   const [due, live, foreign] = await t.run(async ctx => [
     await insertRejection(ctx, OWNER.tokenIdentifier, NOW, 'shared-key'),
@@ -86,8 +122,8 @@ test('owner export skips expired receipts before cleanup and account deletion st
   const owner = t.withIdentity(OWNER)
   const other = t.withIdentity(FOREIGN)
   const authorizationId = await authorizeExport(owner)
-  const readPage = (cursor: string | null) => owner.query(api.dataExport.getUserDataPage, {
-    authorizationId, collection: 'learnResponseCommandReceipts', paginationOpts: { cursor, numItems: 1 },
+  const readPage = (cursor: string | null) => owner.mutation(api.dataExport.getResponseReceiptPage, {
+    authorizationId, paginationOpts: { cursor, numItems: 1 },
   })
 
   vi.setSystemTime(NOW - 1)
@@ -100,9 +136,11 @@ test('owner export skips expired receipts before cleanup and account deletion st
   expect(skipped).toMatchObject({ page: [], isDone: false })
   expect((await readPage(skipped.continueCursor)).page).toMatchObject([{ _id: live }])
   expect(await t.run(ctx => ctx.db.get(due))).not.toBeNull()
-  const exportArgs = { collection: 'learnResponseCommandReceipts' as const, paginationOpts: { cursor: null, numItems: 8 } }
-  await expect(other.query(api.dataExport.getUserDataPage, { ...exportArgs, authorizationId })).rejects.toThrow('Export authorization unavailable')
-  const foreignExport = await other.query(api.dataExport.getUserDataPage, { ...exportArgs, authorizationId: await authorizeExport(other) })
+  const exportArgs = { paginationOpts: { cursor: null, numItems: 8 } }
+  await expect(owner.query(api.dataExport.getUserDataPage, { ...exportArgs, authorizationId,
+    collection: 'learnResponseCommandReceipts' as never })).rejects.toThrow(/Validator error:.*learnResponseCommandReceipts/)
+  await expect(other.mutation(api.dataExport.getResponseReceiptPage, { ...exportArgs, authorizationId })).rejects.toThrow('Export authorization unavailable')
+  const foreignExport = await other.mutation(api.dataExport.getResponseReceiptPage, { ...exportArgs, authorizationId: await authorizeExport(other) })
   expect(foreignExport.page).toMatchObject([{ _id: foreign }])
 
   expect(await t.mutation(sweep, {})).toEqual({ deleted: 1 })
