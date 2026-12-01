@@ -10,7 +10,7 @@ import { LEARN_MEASUREMENT_STORAGE_LIMITS } from './learn-v2-measurement-storage
 import { addCalendarDays, localDateAt } from './learn-v2-mastery'
 import { computeLearnReportEstimate, type ReportObservation, type ReportEvidence } from './learn-v2-measurement-report-math'
 import {
-  LEARN_REPORT_INSUFFICIENT_LEARNERS, LEARN_REPORT_PUBLICATION_POLICY_VERSION, learnReportDisclosure,
+  LEARN_REPORT_INSUFFICIENT_LEARNERS, LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS, LEARN_REPORT_PUBLICATION_POLICY_VERSION, learnReportDisclosure,
   publishLearnReportCell, reconcileLearnReportBandDisclosures, type LearnReportDisclosure,
 } from './learn-v2-measurement-report-policy'
 export { LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS, LEARN_REPORT_INSUFFICIENT_LEARNERS } from './learn-v2-measurement-report-policy'
@@ -33,11 +33,26 @@ export const LEARN_V2_REPORT_DISPOSITIONS = [
 export const LEARN_V2_REPORT_RESPONSE_KINDS = ['keyed', 'numeric', 'ordered', 'bounded_rubric'] as const
 export const LEARN_V2_REPORT_STARTING_BANDS = ['0_40', '40_80', '80_100', 'unknown', 'all'] as const
 export const LEARN_V2_REPORT_SENSITIVITY_POLICY_VERSION = 'learn-v2.exclude-observed-instrumentation-flags.v1' as const
+export const LEARN_REPORT_POPULATIONS = ['today', 'today_canvas', 'canvas'] as const
+export const LEARN_REPORT_ADMISSION_STATUSES = ['not_admitted', 'withheld', 'published'] as const
+export const LEARN_REPORT_SYNTHETIC_EVIDENCE = ['synthetic_only', 'contains_synthetic'] as const
 export const learnReportStatusSchema = z.enum(LEARN_V2_REPORT_STATUSES)
 export const learnReportDispositionSchema = z.enum(LEARN_V2_REPORT_DISPOSITIONS)
 export const learnReportOpportunityStatusSchema = z.union([learnAssessmentPhaseSchema, z.enum(['pending', 'eligible', 'blocked'])])
 const sourceCoverage = z.enum(['complete', 'unknown'])
 const count = z.number().int().min(0).max(LEARN_MEASUREMENT_STORAGE_LIMITS.maxReportEpisodes)
+const disclosedCount = count.refine(value => value === 0 || value >= LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS).nullable()
+const populationAdmission = z.strictObject({
+  population: z.enum(LEARN_REPORT_POPULATIONS), status: z.enum(LEARN_REPORT_ADMISSION_STATUSES),
+  considered: disclosedCount, admitted: disclosedCount,
+}).refine(value => {
+  if (value.status === 'withheld') return value.considered === null && value.admitted === null
+  if (value.status === 'not_admitted') return value.admitted === 0
+  return value.considered === null ? value.admitted === null : value.admitted !== null && value.admitted <= value.considered
+}, 'Admission counts must reconcile or be suppressed')
+export const learnReportPopulationAdmissionSchema = z.array(populationAdmission).length(LEARN_REPORT_POPULATIONS.length)
+  .refine(values => LEARN_REPORT_POPULATIONS.every((population, index) => values[index]?.population === population))
+export type LearnReportPopulationAdmission = z.infer<typeof learnReportPopulationAdmissionSchema>
 const masteryState = z.enum(['unseen', 'learning', 'guided', 'independent', 'retained', 'needs_review', 'blocked', 'provisionally_known'])
 export const learnReportCapturedMasteryStateSchema = z.union([masteryState, z.literal('unknown')])
 export const learnReportLegacyIndependentAuditSchema = z.strictObject({
@@ -665,8 +680,11 @@ export function publishLearnReportProvenance(provenance: z.infer<typeof learnRep
     publicationPolicyVersion: LEARN_REPORT_PUBLICATION_POLICY_VERSION, episodeCount: null, inputBytes: null })
 }
 export const learnPublishedMeasurementReportSchema = z.discriminatedUnion('status', [
-  learnMeasurementReportSchema.options[0].extend({ provenance: learnPublishedReportProvenanceSchema }),
-  learnMeasurementReportSchema.options[1],
+  learnMeasurementReportSchema.options[0].extend({
+    provenance: learnPublishedReportProvenanceSchema, populationAdmission: learnReportPopulationAdmissionSchema.optional(),
+    syntheticEvidence: z.enum(LEARN_REPORT_SYNTHETIC_EVIDENCE).optional(),
+  }),
+  learnMeasurementReportSchema.options[1].extend({ populationAdmission: learnReportPopulationAdmissionSchema.optional() }),
 ])
 export const learnPublishedMeasurementReportCellsSchema = z.strictObject({ ...learnMeasurementReportCellsSchema.shape,
   cells: z.array(learnPublishedReportMetricSchema).max(8),
@@ -1115,7 +1133,36 @@ type ComputedReportCell = { cell: LearnReportMetric, disclosure: LearnReportDisc
 function publishableReportGroup(group: ReportGroup) {
   return learnReportDisclosure(group.metric === VERIFIED_LEARNING_GAIN_VERSION, group.rows, group.rows.filter(row => row.stage === 'matured')).cell
 }
-async function computeLearningMeasurementReport(input: LearnReportBuildInput, publication: boolean): Promise<{ report: LearnMeasurementReport, cells: ComputedReportCell[] }> {
+function reportPopulation(stratum: Pick<LearnReportMetric['stratum'], 'flow' | 'checkSurface'>) {
+  const surface = learnReportCheckSurface(stratum)
+  if (stratum.flow === 'v2_today') return surface === 'today' ? 'today' : 'today_canvas'
+  return surface === 'canvas' ? 'canvas' : null
+}
+function summarizePopulationAdmission(inventory: readonly ReportEpisode[], groups: readonly ReportGroup[],
+  released: readonly ReportGroup[], releasedAssignments: ReadonlySet<string>): LearnReportPopulationAdmission {
+  const admittedGroups = new Set(groups.map(group => reportPopulation(group.stratum)))
+  const publishedGroups = new Set(released.map(group => reportPopulation(group.stratum)))
+  const buckets = LEARN_REPORT_POPULATIONS.map(population => {
+    const considered = inventory.filter(row => reportPopulation(row.assignment) === population)
+    const admitted = considered.filter(row => row.assignment.status === 'admitted')
+    const nonAdmitted = considered.filter(row => row.assignment.status !== 'admitted')
+    return { population, considered, admitted, nonAdmitted }
+  })
+  const safe = (rows: readonly ReportEpisode[]) => !rows.length || new Set(rows.map(row => row.learnerKey)).size >= LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS
+  // Legacy gain cells repeat the cohort's non-admitted total. Guard every population's complement.
+  const inventorySafe = buckets.reduce((total, bucket) => total + bucket.considered.length, 0) === inventory.length
+    && buckets.every(bucket => safe(bucket.nonAdmitted))
+  return buckets.map(({ population, considered, admitted }) => {
+    const status = publishedGroups.has(population) ? 'published' : admittedGroups.has(population) ? 'withheld' : 'not_admitted'
+    const countsSafe = status !== 'withheld' && inventorySafe && safe(admitted)
+      && admitted.every(row => releasedAssignments.has(row.assignmentId))
+    return { population, status, considered: countsSafe ? considered.length : null,
+      admitted: status === 'not_admitted' ? 0 : countsSafe ? admitted.length : null }
+  })
+}
+async function computeLearningMeasurementReport(input: LearnReportBuildInput, publication: boolean, includePopulationAdmission = false): Promise<{
+  report: LearnMeasurementReport, cells: ComputedReportCell[], populationAdmission?: LearnReportPopulationAdmission,
+}> {
   const metadata = z.strictObject({ reportRunId: learnIdSchema<'learnMeasurementReportRuns'>(), query: learnReportQuerySchema,
     provenance: learnReportProvenanceSchema, roster: z.array(learnReportOpaqueKeySchema).max(10_000), rows: z.array(z.unknown()).max(40_000) }).parse(input)
   const source = validatedReportRows(metadata.rows)
@@ -1219,7 +1266,7 @@ async function computeLearningMeasurementReport(input: LearnReportBuildInput, pu
     if (considered.some(row => row.reasonCodes.includes('unmeasurable_no_t0'))) reasons.push('unmeasurable_no_t0')
     return unavailable('unavailable', reasons)
   }
-  if (!groups.size) return empty(inventory)
+  const originalGroups = includePopulationAdmission ? [...groups.values()] : []
   const frozenGroups = new Map<string, ReportGroup[]>()
   for (const group of groups.values()) {
     const key = JSON.stringify([group.metric, group.horizon, { ...group.stratum, observedModel: null, observedUpstream: null }, group.policy])
@@ -1246,7 +1293,9 @@ async function computeLearningMeasurementReport(input: LearnReportBuildInput, pu
   const released = [...groups].filter(([, group]) => !publication || publishableReportGroup(group))
   const releasedAssignments = new Set(released.flatMap(([, group]) => group.assignmentIds))
   const considered = publication ? inventory.filter(row => row.assignment.status !== 'admitted' || releasedAssignments.has(row.assignmentId)) : inventory
-  if (!released.length) return empty(considered)
+  const populationAdmission = includePopulationAdmission
+    ? summarizePopulationAdmission(inventory, originalGroups, released.map(([, group]) => group), releasedAssignments) : undefined
+  if (!released.length) return { ...empty(considered), populationAdmission }
   const cells: ComputedReportCell[] = []
   for (const [key, group] of released.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const bands = ['all', ...LEARN_V2_REPORT_STARTING_BANDS.filter(band => band !== 'all')] as const
@@ -1261,7 +1310,7 @@ async function computeLearningMeasurementReport(input: LearnReportBuildInput, pu
     })
   }
   return { report: learnMeasurementReportSchema.parse({ version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'sealed',
-    reportRunId: metadata.reportRunId, query: metadata.query, provenance: metadata.provenance }), cells }
+    reportRunId: metadata.reportRunId, query: metadata.query, provenance: metadata.provenance }), cells, populationAdmission }
 }
 function reportPages<Cell, Page>(reportRunId: string, cells: readonly Cell[], validate: (page: unknown) => Page) {
   const pages: Page[] = []
@@ -1279,10 +1328,11 @@ export async function buildLearningMeasurementReport(input: LearnReportBuildInpu
   return { report: computed.report, pages: reportPages(input.reportRunId, computed.cells.map(({ cell }) => cell), validateLearnMeasurementReportCells) }
 }
 
-export async function buildPublishedLearningMeasurementReport(input: LearnReportBuildInput) {
-  const computed = await computeLearningMeasurementReport(input, true)
-  if (computed.report.status !== 'sealed') return { report: computed.report, pages: [] }
+export async function buildPublishedLearningMeasurementReport(input: LearnReportBuildInput, options: { includePopulationAdmission?: boolean } = {}) {
+  const computed = await computeLearningMeasurementReport(input, true, options.includePopulationAdmission)
+  const metadata = computed.populationAdmission ? { populationAdmission: computed.populationAdmission } : {}
+  if (computed.report.status !== 'sealed') return { report: { ...computed.report, ...metadata }, pages: [] }
   const cells = computed.cells.map(({ cell, disclosure }) => publishLearnReportCell(cell, disclosure))
-  return { report: learnPublishedMeasurementReportSchema.parse({ ...computed.report, provenance: publishLearnReportProvenance(computed.report.provenance) }),
+  return { report: learnPublishedMeasurementReportSchema.parse({ ...computed.report, ...metadata, provenance: publishLearnReportProvenance(computed.report.provenance) }),
     pages: reportPages(input.reportRunId, cells, validateLearnPublishedMeasurementReportCells) }
 }

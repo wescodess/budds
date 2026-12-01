@@ -5,7 +5,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import type { learnReportReplacementPolicySchema } from '../../shared/learn-v2-measurement-report'
+import { learnReportPopulationAdmissionSchema, type learnReportReplacementPolicySchema } from '../../shared/learn-v2-measurement-report'
 
 export type LearnReportApproval = {
   tokenIdentifier: string
@@ -35,6 +35,8 @@ export const reportControlSchema = z.strictObject({
   episodeCount: z.number().int().min(0).max(10_000), claimCount: z.number().int().min(0).max(10_000),
   ownerIndex: z.number().int().min(0).max(10_000), afterSequence: z.number().int().nonnegative(),
   scannedBytes: z.number().int().nonnegative(), emittedBytes: z.number().int().nonnegative(),
+  populationAdmission: learnReportPopulationAdmissionSchema.optional(),
+  sourceEvidence: z.strictObject({ synthetic: z.boolean(), unmarked: z.boolean() }).optional(),
 })
 export type ReportControl = z.infer<typeof reportControlSchema>
 export function reportControl(run: Doc<'learnMeasurementReportRuns'>) {
@@ -62,18 +64,25 @@ export async function requireReportGrant(ctx: QueryCtx | MutationCtx, grantId: I
   const approval = approvedReportGrant(grant, userId)
   return { userId, grant, approval }
 }
+export function activeReportGrantsForScope(ctx: QueryCtx | MutationCtx, scope: Pick<Doc<'learnMeasurementReportRuns'>, 'userId' | 'cohortVersion' | 'epoch'>) {
+  return ctx.db.query('learnMeasurementReportViewerGrants')
+    .withIndex('by_userId_and_cohortVersion_and_epoch_and_status_and_expiresAt', q => q.eq('userId', scope.userId)
+      .eq('cohortVersion', scope.cohortVersion).eq('epoch', scope.epoch).eq('status', 'active').gt('expiresAt', Date.now()))
+    .order('desc').take(8)
+}
+export function reportRunMatchesApproval(run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval, scopeDigest: string) {
+  if (run.protocolVersion !== approval.protocolVersion || run.baselineSha !== approval.baselineSha) return false
+  try { return reportControl(run).scopeDigest === scopeDigest }
+  catch { return false }
+}
 export async function requireReportRun(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>) {
   const userId = await requireAuth(ctx)
   const run = await ctx.db.get(reportRunId)
   if (!run || run.userId !== userId) deny()
-  const grants = await ctx.db.query('learnMeasurementReportViewerGrants')
-    .withIndex('by_userId_and_cohortVersion_and_epoch', q => q.eq('userId', userId).eq('cohortVersion', run.cohortVersion).eq('epoch', run.epoch)).take(8)
-  for (const grant of grants) {
+  for (const grant of await activeReportGrantsForScope(ctx, run)) {
     try {
       const approval = approvedReportGrant(grant, userId)
-      if (run.protocolVersion !== approval.protocolVersion || run.baselineSha !== approval.baselineSha
-        || reportControl(run).scopeDigest !== await approvalDigest(approval)) deny()
-      return { run, approval }
+      if (reportRunMatchesApproval(run, approval, await approvalDigest(approval))) return { run, approval }
     } catch { /* Another active grant may still authorize this exact scope. */ }
   }
   return deny()

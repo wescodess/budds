@@ -18,7 +18,7 @@ import {
 import { REPORT_NOW, REPORT_START, REPORT_END, seedReportSource, seedOrdinaryReportClaim, seedReportClaimLink } from '../tests/fixtures/learn-v2-measurement-report-source'
 import { sealedMeasurementReportInput } from '../tests/fixtures/learn-v2-measurement-report-run'
 import { STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
-import type { LearnV2ReportCells } from './lib/learnV2PublicContract'
+import { reportPopulationAdmissionValidator, type LearnV2ReportCells } from './lib/learnV2PublicContract'
 import type { Id } from './_generated/dataModel'
 
 const capabilities = vi.hoisted(() => ({ reports: true, maxInputBytes: 64 * 1024 * 1024, maxEpisodes: 10_000 }))
@@ -91,7 +91,92 @@ async function computedCells(f: Awaited<ReturnType<typeof fixture>>, reportRunId
   return (await buildLearningMeasurementReport(input)).pages.flatMap(page => page.cells)
 }
 
+async function notAdmitted(f: Awaited<ReturnType<typeof fixture>>, index: number, flow: 'v2_today' | 'v2_canvas') {
+  await f.t.run(async ctx => {
+    const id = f.sources[index]!.rows.learnMeasurementAssignments
+    const row = (await ctx.db.get(id))!
+    if (row.status !== 'admitted') throw new Error('Expected an admitted fixture')
+    const { _id, _creationTime, responseKind, allocation, randomizationSeed, allocationVersion, sequenceIndex, protocolVersion,
+      schedulingPolicyVersion, enrollmentAt, enrollmentTimezone, anchorKind, anchorEventId, anchorAt, windowPolicyDigest, scoringBinding, ...base } = row
+    const candidate = { ...base, createdAt: enrollmentAt, flow, status: 'not_admitted' as const, protocolStatus: 'blocked' as const, reasonCode: 'not_admitted' }
+    await ctx.db.replace(id, candidate)
+    await writeLearnMeasurementEnrollmentFact(ctx, row.userId, (await ctx.db.get(id))!)
+  })
+}
+
 describe('bounded real-table report snapshots', () => {
+  test('distinguishes all three populations and returns safe assigned counts', async () => {
+    const f = await fixture(11)
+    await f.t.run(async ctx => {
+      const id = f.sources[5]!.rows.learnMeasurementAssignments
+      await ctx.db.patch(id, { checkSurface: { version: 'learn-v2.check-surface.v1', surface: 'canvas', measurementFlow: 'v2_today' } })
+      const assignment = (await ctx.db.get(id))!
+      await writeLearnMeasurementEnrollmentFact(ctx, assignment.userId, assignment)
+    })
+    for (let index = 6; index < 11; index++) await notAdmitted(f, index, 'v2_canvas')
+    const reportRunId = await f.begin()
+    const populationAdmission = [
+      { population: 'today', status: 'published', considered: 5, admitted: 5 },
+      { population: 'today_canvas', status: 'withheld', considered: null, admitted: null },
+      { population: 'canvas', status: 'not_admitted', considered: 5, admitted: 0 },
+    ]
+    expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed', populationAdmission })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }))
+      .toMatchObject({ status: 'aggregate_page', manifest: { populationAdmission } })
+  })
+
+  test('withholds population counts whose complement would expose a small non-admitted group', async () => {
+    const f = await fixture(11)
+    await notAdmitted(f, 5, 'v2_today')
+    for (let index = 6; index < 11; index++) await notAdmitted(f, index, 'v2_canvas')
+    expect(await f.complete(await f.begin())).toMatchObject({ status: 'sealed', populationAdmission: [
+      { population: 'today', status: 'published', considered: null, admitted: null },
+      { population: 'today_canvas', status: 'not_admitted', considered: null, admitted: 0 },
+      { population: 'canvas', status: 'not_admitted', considered: null, admitted: 0 },
+    ] })
+  })
+
+  test.each([
+    { fixtureFamilies: 5, marker: 'synthetic_only' },
+    { fixtureFamilies: 1, marker: 'contains_synthetic' },
+    { fixtureFamilies: 0, marker: undefined },
+  ])('uses explicit evidence provenance when $fixtureFamilies families are fixture-only', async ({ fixtureFamilies, marker }) => {
+    const f = await fixture()
+    await f.t.run(async ctx => {
+      for (const source of f.sources.slice(fixtureFamilies)) {
+        await ctx.db.patch(source.rows.learnMeasurementValidations, { reasonCode: 'validated_inventory' })
+      }
+    })
+    const reportRunId = await f.begin()
+    const manifest = await f.complete(reportRunId)
+    expect(manifest.status).toBe('sealed')
+    const all = (await allCells(f, reportRunId)).find(cell => cell.stratum.startingBand === 'all' && cell.horizonDays === 7)!
+    expect(all.stratum.familyValidationStatus).toBe('provisional_equivalent')
+    expect(all.reasonCodes).toContain('provisional_form_or_scorer')
+    if (marker) expect(manifest).toHaveProperty('syntheticEvidence', marker)
+    else expect(manifest).not.toHaveProperty('syntheticEvidence')
+    const exported = await f.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId, cursor: null })
+    if (marker) expect(exported).toHaveProperty('manifest.syntheticEvidence', marker)
+    else expect(exported).not.toHaveProperty('manifest.syntheticEvidence')
+  })
+
+  test('still reads a sealed v3 report created before population and evidence metadata', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    await f.t.run(async ctx => {
+      const run = (await ctx.db.get(reportRunId))!
+      const { populationAdmission: _admission, sourceEvidence: _evidence, ...legacyControl } = reportControl(run)
+      await ctx.db.patch(reportRunId, { cursor: JSON.stringify(legacyControl) })
+    })
+    const manifest = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })
+    expect(manifest).toMatchObject({ version, status: 'sealed', reportRunId })
+    expect(manifest).not.toHaveProperty('populationAdmission')
+    expect(manifest).not.toHaveProperty('syntheticEvidence')
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }))
+      .toMatchObject({ reportRunId, cells: expect.any(Array) })
+  })
+
   test('rejects 601 owners before creating a run or scheduling work, but accepts 600', async () => {
     const f = await fixture()
     const approval = LEARN_REPORT_APPROVALS[0]!
@@ -135,7 +220,8 @@ describe('bounded real-table report snapshots', () => {
     vi.stubGlobal('fetch', fetch)
     const f = await fixture(9)
     const runId = await f.begin()
-    expect(await f.complete(runId)).toMatchObject({ status: 'sealed', provenance: { sourceCoverage: 'complete', episodeCount: null, inputBytes: null } })
+    expect(await f.complete(runId)).toMatchObject({ status: 'sealed', provenance: { sourceCoverage: 'complete', episodeCount: null, inputBytes: null },
+      populationAdmission: expect.arrayContaining([{ population: 'today', status: 'published', considered: null, admitted: null }]) })
     const run = (await f.t.run(ctx => ctx.db.get(runId)))!
     expect(reportControl(run).sourcePages.slice(0, 2).map(page => page.count)).toEqual([8, 1])
     expect(reportControl(run).sourcePages.every(page => page.count <= 8)).toBe(true)
@@ -166,15 +252,22 @@ describe('bounded real-table report snapshots', () => {
     expect(cell.counts).toMatchObject({ considered: 5, maturedEpisodes: 5, acceptedSubmissions: mode === 'missing' ? 0 : 5 })
   })
 
-  test('a singleton cohort reads exactly like an empty one, withholding its cold score from cells and the owner export', async () => {
+  test('a singleton cohort exposes only its withheld status and no counts or scores', async () => {
     const f = await fixture(1, 'unscored')
     const runId = await f.begin()
     const empty = { status: 'failed', reasonCodes: ['no_eligible_population'] }
-    expect(await f.complete(runId)).toMatchObject(empty)
+    expect(await f.complete(runId)).toMatchObject({ ...empty, populationAdmission: [
+      { population: 'today', status: 'withheld', considered: null, admitted: null },
+      { population: 'today_canvas', status: 'not_admitted', considered: 0, admitted: 0 },
+      { population: 'canvas', status: 'not_admitted', considered: 0, admitted: 0 },
+    ] })
     expect(await f.t.run(ctx => ctx.db.query('learnMeasurementReportCells').withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', runId)).take(1))).toEqual([])
     const exported = await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })
     expect(exported).toMatchObject(empty)
     expect(JSON.stringify(exported)).not.toMatch(/"(lower|upper)":/)
+    await f.t.run(ctx => ctx.db.delete(f.sources[0]!.watermarkId))
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId }))
+      .toEqual({ version, status: 'stale', reasonCodes: ['missing_owner_watermark'] })
   })
 
   test('withholds a sealed run from an earlier publication policy and rebuilds instead of reusing it', async () => {
@@ -283,6 +376,51 @@ describe('bounded real-table report snapshots', () => {
 })
 
 describe('viewer grants and current revocation', () => {
+  test('discovers an owned grant, the latest run and the last sealed run with their refresh ranges', async () => {
+    const f = await fixture()
+    const discover = () => f.viewer.query(api.learnV2MeasurementReports.discoverReports, { version })
+    const grant = { viewerGrantId: f.grantId, cohortVersion: 'cohort.v1', epoch: 'fixture-epoch', protocolVersion: 'protocol.fixture',
+      expiresAt: REPORT_NOW + 10 * 86_400_000 }
+    expect(await discover()).toEqual({ version, status: 'available', grants: [{ ...grant, latestRun: null, latestSealedRun: null }], isComplete: true })
+
+    const sealedId = await f.begin()
+    await f.complete(sealedId)
+    vi.setSystemTime(REPORT_NOW + 1000)
+    const next = await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { ...f.request, cutoff: Date.now(),
+      idempotencyKey: 'report-fixture-refresh-0002' })
+    if (next.status !== 'requested') throw new Error('Expected refresh')
+    const sealed = { reportRunId: sealedId, status: 'sealed', cutoff: REPORT_NOW, enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END }
+    expect(await discover()).toEqual({ version, status: 'available', isComplete: true, grants: [{ ...grant, latestSealedRun: sealed,
+      latestRun: { ...sealed, reportRunId: next.reportRunId, status: 'building', cutoff: REPORT_NOW + 1000 } }] })
+  })
+
+  test('discovery inherits signed-in ownership and hides grant and run metadata while reports are off', async () => {
+    const f = await fixture()
+    const runId = await f.begin()
+    await f.complete(runId)
+    await expect(f.t.query(api.learnV2MeasurementReports.discoverReports, { version })).rejects.toThrow('Unauthenticated')
+    expect(await f.t.withIdentity(FOREIGN).query(api.learnV2MeasurementReports.discoverReports, { version }))
+      .toEqual({ version, status: 'available', grants: [], isComplete: true })
+    capabilities.reports = false
+    expect(await f.viewer.query(api.learnV2MeasurementReports.discoverReports, { version }))
+      .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId }))
+      .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
+  })
+
+  test('discovers only current-scope runs and cannot fall back to a sealed run under a previous approval', async () => {
+    const f = await fixture()
+    await f.complete(await f.begin())
+    LEARN_REPORT_APPROVALS[0]!.owners = f.sources.slice(0, 4).map(source => source.base.userId)
+    expect(await f.viewer.query(api.learnV2MeasurementReports.discoverReports, { version }))
+      .toMatchObject({ isComplete: true, grants: [{ viewerGrantId: f.grantId, latestRun: null, latestSealedRun: null }] })
+    vi.setSystemTime(REPORT_NOW + 1000)
+    const next = await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { ...f.request, cutoff: Date.now() })
+    if (next.status !== 'requested') throw new Error('Expected refresh')
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: next.reportRunId }))
+      .toEqual({ version, status: 'building', reasonCodes: ['report_building'] })
+  })
+
   test('direct request, manifest, page and export reject foreign and different-issuer principals', async () => {
     const f = await fixture()
     const runId = await f.begin()
@@ -314,6 +452,8 @@ describe('viewer grants and current revocation', () => {
     else await f.t.run(ctx => ctx.db.patch(f.grantId, change === 'revoked' ? { status: 'revoked', revokedAt: REPORT_NOW }
       : change === 'expired' ? { expiresAt: REPORT_NOW } : change === 'binding' ? { principalBindingVersion: 'forged' }
         : change === 'grantVersion' ? { grantVersion: 'forged' } : change === 'cohort' ? { cohortVersion: 'foreign.cohort' } : { epoch: 'foreign.epoch' }))
+    expect(await f.viewer.query(api.learnV2MeasurementReports.discoverReports, { version }))
+      .toEqual({ version, status: 'available', grants: [], isComplete: true })
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.requestReport, f.request)).rejects.toThrow('Learn access denied')
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).rejects.toThrow('Learn access denied')
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: runId, cursor: null })).rejects.toThrow('Learn access denied')
@@ -520,7 +660,9 @@ describe('report continuation recovery', () => {
   test('ignores a late valid seal after recovery and keeps the original terminal reason', async () => {
     let allowSeal = false
     const f = await fixture(5, 'scored', { sealReport: internalMutation({
-      args: { reportRunId: v.id('learnMeasurementReportRuns'), cellCount: v.number(), inputDigest: v.string() }, returns: v.null(),
+      args: { reportRunId: v.id('learnMeasurementReportRuns'), cellCount: v.number(), inputDigest: v.string(),
+        populationAdmission: v.optional(reportPopulationAdmissionValidator), emptyReason: v.optional(v.union(v.literal('not_admitted'), v.literal('no_eligible_population'))) },
+      returns: v.null(),
       handler: async (ctx, args) => allowSeal ? ctx.runMutation(originalSealReport, args) : null,
     }) })
     const reportRunId = await f.begin()
@@ -624,7 +766,7 @@ describe('snapshot failure controls', () => {
     const f = await fixture(1)
     const runId = await f.begin()
     await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: runId })
-    const page = await f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId: runId, ownerIndex: 0, factId: (await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q => q.eq('userId', OWNER).eq('fact.assignmentId', f.sources[0]!.rows.learnMeasurementAssignments)).first()))!._id })
+    const { rows: page } = await f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId: runId, ownerIndex: 0, factId: (await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q => q.eq('userId', OWNER).eq('fact.assignmentId', f.sources[0]!.rows.learnMeasurementAssignments)).first()))!._id })
     await expect(f.t.mutation(internal.learnV2MeasurementReports.saveSourcePage, { reportRunId: runId, sequence: 2, rows: Array(9).fill(page[0]) })).rejects.toThrow('source_page_overflow')
     await f.t.mutation(internal.learnV2MeasurementReports.saveSourcePage, { reportRunId: runId, sequence: 2, rows: page })
     const row = page[0]!

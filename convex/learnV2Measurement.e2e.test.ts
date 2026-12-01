@@ -157,7 +157,7 @@ async function snapshot(learners: MeasurementLearner[], sourceCoverage: 'complet
   const input = await sealedMeasurementReportInput(first.t, reference.reportRunId)
   expect(input.rows.filter(row => row.kind === 'owner_watermark')).toHaveLength(learners.length)
   expect(input.rows.filter(row => row.kind === 'episode')).toHaveLength(learners.length * 2)
-  return { viewer, reference, input, cells, grantId }
+  return { viewer, reference, input, cells, grantId, manifest }
 }
 
 function assertArithmetic(cells: LearnPublishedReportMetric[], route: ProofRoute) {
@@ -286,6 +286,11 @@ test('server-created watermarks preserve unknown history coverage and null repor
   for (const f of learners) await submitMeasurement(f, (await f.opportunities()).find(row => row.horizonDays === 7)!, 100, setVerdict)
   await advanceProofClock(first.t, day7.closeAt + 1)
   const report = await snapshot(learners, 'unknown')
+  expect(report.manifest).toMatchObject({ syntheticEvidence: 'synthetic_only', populationAdmission: [
+    { population: 'today', status: 'published', considered: 6, admitted: 6 },
+    { population: 'today_canvas', status: 'not_admitted', considered: 0, admitted: 0 },
+    { population: 'canvas', status: 'not_admitted', considered: 0, admitted: 0 },
+  ] })
   expect(report.input.rows.filter(row => row.kind === 'owner_watermark'))
     .toEqual(learners.map(() => expect.objectContaining({ historyCoverage: 'unknown' })))
   const cells = report.cells.filter(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === 7
