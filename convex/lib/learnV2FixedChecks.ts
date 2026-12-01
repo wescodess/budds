@@ -4,6 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 const MAX_REFLOWS = 32
+export const MAX_LEARN_PLAN_SESSIONS = 600
 export const MAX_LEARN_DEDICATED_CHECKS = 128
 type ReadCtx = QueryCtx | MutationCtx
 type Plan = Doc<'studyPlanRevisions'>
@@ -137,12 +138,15 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
 export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, active: Plan, limit: number) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
   const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', q =>
-    q.eq('userId', userId).eq('carriedPlanRevisionId', active._id).gt('canvasColdCheckId', undefined)).take(limit + 1)
-  if (rows.length > limit) throw new Error('Carried sessions exceed the bounded Study Plan contract')
-  const continuations = rows.filter(isLearnCanvasColdContinuation)
-  for (const row of continuations) {
+    q.eq('userId', userId).eq('carriedPlanRevisionId', active._id).gt('canvasColdCheckId', undefined)).take(MAX_LEARN_PLAN_SESSIONS + 1)
+  if (rows.length > MAX_LEARN_PLAN_SESSIONS) throw new Error('Carried sessions exceed the bounded Study Plan contract')
+  const continuations: Doc<'studySessions'>[] = []
+  for (const row of rows) {
+    if (!isLearnCanvasColdContinuation(row)) continue
     const plan = await ctx.db.get(row.studyPlanRevisionId)
-    if (!plan || !await hasLearnCarriedSessionAuthority(ctx, userId, row, plan)) throw new Error('Carried session authority unavailable')
+    if (!plan || !await hasLearnCarriedSessionAuthority(ctx, userId, row, plan)) continue
+    continuations.push(row)
+    if (continuations.length > limit) throw new Error('Carried sessions exceed the bounded Study Plan contract')
   }
   return continuations.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
 }

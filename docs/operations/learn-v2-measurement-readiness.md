@@ -37,7 +37,7 @@ Controls include unauthorized direct report/export/download RPCs, unaudited lega
 
 The former original-session Canvas blocker is replaced by a positive registered control and the Canvas collection/report journey. These are fresh-layout, no-reflow C6 journeys. The focused transition suite supplies separate runtime reflow coverage; this collection matrix does not establish post-reflow C6 reporting. Already-converted Canvas layouts and previously started continuations without the new cold-check stamp are outside the proof and have no migration here. No deployed database inventory was inspected.
 
-Collection remains subject to the owner work below, including #599's activation holds. Browser/device behavior, live semantic/provider adapters, deployment, real baseline/outcomes and production capacity/concurrency are unproven. Successful synthetic execution is not collection or release permission.
+Collection remains subject to the owner work below, including the Today check admission and expiry hold in [#621](https://github.com/wescodess/budds/issues/621). Browser/device behavior, live semantic/provider adapters, deployment, real baseline/outcomes and production capacity/concurrency are unproven. Successful synthetic execution is not collection or release permission.
 
 ## Review-fix validation
 
@@ -133,7 +133,10 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
-- Require the complete deterministic proof, full checks and independent review ledger at the final head. Resolve #599 items 1 and 3 before enabling measurement: cross-Void Today capacity accounting and carried-row read resilience.
+The carried-row resilience change addresses #599 item 3. Registered endpoint tests cover Hub, Mission, Today and reflow after a carried Canvas session loses its application binding, including Mission with 32 ordinary sessions.
+
+- Require the complete deterministic proof, full checks and independent review ledger at the final head.
+- Resolve the Today check admission and expiry redesign in [#621](https://github.com/wescodess/budds/issues/621) before enabling measurement. It tracks [#599](https://github.com/wescodess/budds/issues/599) item 1.
 - Resolve #604 before enabling measurement: provide and validate a reviewed path for catalog creation, per-learner measurement enablement, catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
 - Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.
 - Resolve #559 before enabling the responses capability: the approved "check is open" state on every teaching surface, implemented and validated in the UI and at the registered endpoint boundary.
