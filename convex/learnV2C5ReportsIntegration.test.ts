@@ -365,7 +365,7 @@ test.each([{ reserve: false, score: 100 }, { reserve: false, score: 0 }, { reser
     expect(await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
       q.eq('userId', userId).eq('fact.kind', 'integrity')).take(2))).toHaveLength(1)
     expect(await viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, reportRunId }))
-      .toMatchObject({ status: 'stale', reasonCodes: ['source_invalidated'] })
+      .toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   }, 30_000)
 
 test('a reserve leaves a sealed snapshot intact, then response integrity revokes it through the C6 index', async () => {
@@ -383,7 +383,7 @@ test('a reserve leaves a sealed snapshot intact, then response integrity revokes
     q.eq('userId', userId).eq('fact.kind', 'integrity')).take(1))).toEqual([])
   await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId: played.accepted.submissionId })
   expect(await viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, reportRunId }))
-    .toMatchObject({ status: 'stale', reasonCodes: ['source_invalidated'] })
+    .toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
 }, 30_000)
 
 test('later grants and scores preserve unknown historical eligibility instead of inferring it from current mastery', async () => {

@@ -1793,7 +1793,8 @@ export default defineSchema({
     .index('by_userId_and_status_and_createdAt', ['userId', 'status', 'createdAt'])
     .index('by_userId_and_epoch_and_cutoff', ['userId', 'epoch', 'cutoff'])
     .index('by_userId_and_cohortVersion_and_epoch_and_createdAt', ['userId', 'cohortVersion', 'epoch', 'createdAt'])
-    .index('by_userId_and_cohortVersion_and_epoch_and_status_and_createdAt', ['userId', 'cohortVersion', 'epoch', 'status', 'createdAt']),
+    .index('by_userId_and_cohortVersion_and_epoch_and_status_and_createdAt', ['userId', 'cohortVersion', 'epoch', 'status', 'createdAt'])
+    .index('by_userId_cohortVersion_epoch_status_range_codeVersion_cutoff', ['userId', 'cohortVersion', 'epoch', 'status', 'enrollmentStartAt', 'enrollmentEndAt', 'codeVersion', 'cutoff']),
   learnMeasurementReportViewerGrants: defineTable(measurementStorage.reportViewerGrantFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_cohortVersion_and_epoch', ['userId', 'cohortVersion', 'epoch'])

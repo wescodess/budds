@@ -1,10 +1,11 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection>, _creationTime: number }
 type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResponseCommandReceipts'>
+const reportIdentityFields = ['reportVersion', 'queryVersion', 'cutoff'] as const
 
 const metadataFields = {
   learnMeasurementDueWork: [],
@@ -37,7 +38,7 @@ const metadataFields = {
   learnScoringExecutions: ['submissionId', 'assessmentOpportunityId', 'outcome', 'committedAt', 'authoritativeAttemptId', 'evidenceStatus'],
   learnMeasurementReportFacts: ['learningVoidId', 'sequence', 'epoch', 'factVersion', 'occurredAt'],
   learnMeasurementSourceWatermarks: ['sequence', 'sourceVersion', 'historyCoverage', 'updatedAt'],
-  learnMeasurementReportRuns: ['reportVersion', 'queryVersion', 'cutoff', 'status', 'sourceCoverage', 'extractionStartedAt', 'extractionEndedAt'],
+  learnMeasurementReportRuns: [...reportIdentityFields, 'status', 'sourceCoverage', 'extractionStartedAt', 'extractionEndedAt'],
   learnMeasurementReportRows: ['sequence', 'sourceVersion', 'rowKind', 'invalidatedAt'],
   learnMeasurementReportCells: ['reportVersion', 'sequence', 'metric', 'horizonDays', 'weighting', 'status'],
   learnMeasurementReportViewerGrants: [],
@@ -115,15 +116,19 @@ export async function exportMeasurementPage(
   ctx: QueryCtx, userId: string, collection: MeasurementQueryCollection,
   paginationOpts: { cursor: string | null, numItems: number },
 ) {
+  if (LEARN_MEASUREMENT_CAPABILITIES.reports && collection === 'learnMeasurementReportCells') {
+    return { page: [], isDone: true, continueCursor: '' }
+  }
   const result = await ctx.db.query(collection)
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+  const fields = LEARN_MEASUREMENT_CAPABILITIES.reports && collection === 'learnMeasurementReportRuns' ? reportIdentityFields : metadataFields[collection]
   const page: ExportRow[] = []
   for (const row of result.page) {
     // Grant provisioning is operational access data, not a personal report.
     if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork') continue
     const projected: ExportRow = { _id: row._id, _creationTime: row._creationTime, createdAt: row.createdAt }
     const record = row as unknown as Record<string, unknown>
-    for (const field of metadataFields[collection]) if (record[field] !== undefined) projected[field] = record[field]
+    for (const field of fields) if (record[field] !== undefined) projected[field] = record[field]
     if (collection === 'learnResponses') Object.assign(projected, projectResponseMetadata(row as Doc<'learnResponses'>))
     if (collection === 'learnResponseBodies') {
       const body = row as Doc<'learnResponseBodies'>

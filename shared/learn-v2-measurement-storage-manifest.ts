@@ -54,6 +54,7 @@ export const LEARN_MEASUREMENT_STORAGE_MANIFEST = [
   { table: 'learnMeasurementReportRuns', retention: 'report_snapshot', export: 'metadata_only', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [
     ['userId', 'status', 'createdAt'], ['userId', 'epoch', 'cutoff'],
     ['userId', 'cohortVersion', 'epoch', 'createdAt'], ['userId', 'cohortVersion', 'epoch', 'status', 'createdAt'],
+    ['userId', 'cohortVersion', 'epoch', 'status', 'enrollmentStartAt', 'enrollmentEndAt', 'codeVersion', 'cutoff'],
   ] },
   { table: 'learnMeasurementReportViewerGrants', retention: 'viewer_grant', export: 'withheld', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [
     ['userId', 'cohortVersion', 'epoch'], ['userId', 'status', 'expiresAt'],
@@ -84,6 +85,9 @@ export const LEARN_MEASUREMENT_STORAGE_MANIFEST = [
 export type LearnMeasurementCollection = typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number]['table']
 export function learnMeasurementIndexName(table: string, fields: readonly string[]) {
   const name = `by_${fields.map(field => field.replaceAll('.', '_')).join('_and_')}`
+  if (table === 'learnMeasurementReportRuns' && name === 'by_userId_and_cohortVersion_and_epoch_and_status_and_enrollmentStartAt_and_enrollmentEndAt_and_codeVersion_and_cutoff') {
+    return 'by_userId_cohortVersion_epoch_status_range_codeVersion_cutoff'
+  }
   return table === 'learnAssessmentOpportunities' && name === 'by_userId_and_contextPins_canvas_planVersion_and_purpose_kind_and_phase_and_closeAt_and_delayedCheckId'
     ? 'by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId' : name
 }

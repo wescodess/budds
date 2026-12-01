@@ -125,7 +125,7 @@ wrong-answer failures, non-returners, partial coverage, null precision and
 provisional validity remain visible. Exit 0 means replay succeeded; it is never
 a numerical pass, baseline capture, sample-adequacy or release decision.
 
-Online requests support at most **600 roster owners** (five revocation ranges per owner within the 3,000-range budget). Larger rosters return `unavailable` / `roster_capacity_exceeded` before any run, owner pinning or extraction is scheduled. The 10,000-assignment/claim ceiling is separate. Revocation checks remain transactional and are not paged; the byte budget can still fail closed with `source_validation_incomplete`.
+Online requests support at most **600 roster owners** (five revocation ranges per owner within the 3,000-range budget). Larger rosters return `unavailable` / `roster_capacity_exceeded` before any run, owner pinning or extraction is scheduled. The 10,000-assignment/claim ceiling is separate. Revocation checks run within a transaction. The byte budget can still fail closed with the internal `source_validation_incomplete` reason and the public `report_unavailable` receipt.
 
 Publication policy `learn-v2.report-publication.minimum-five-learners.v3` releases only these:
 
@@ -192,8 +192,8 @@ index to find one integrity fact after each owner's pinned watermark across all
 epochs. The existing required `fact.kind` covers historical rows without a
 migration or backfill. Unrelated score history is never scanned. Validation has
 shared 3,000-range and 8-MiB document-read budgets, reserving five maximum-size
-documents before each owner; exhaustion withholds output with
-`source_validation_incomplete`. See [snapshot operations](learn-v2-measurement-snapshots.v1.md)
+documents before each owner. Exhaustion withholds output with the internal
+reason `source_validation_incomplete`. See [snapshot operations](learn-v2-measurement-snapshots.v1.md)
 for the remaining deletion, watermark and invalidation guards.
 
 The separate audit table stores only actor, run reference, action/status and

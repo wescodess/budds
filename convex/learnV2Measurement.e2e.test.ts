@@ -263,7 +263,7 @@ test.each(['today', 'today_canvas', 'canvas'] as const)('registered collection, 
   }
   const pinned = structuredClone(report.input.rows)
   await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId: f.userId, submissionId: f.accepted.get(7)! })
-  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'stale', reasonCodes: ['source_invalidated'] })
+  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   expect((await sealedMeasurementReportInput(f.t, report.reference.reportRunId)).rows).toEqual(pinned)
   expect(JSON.stringify(await report.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { ...report.reference, cursor: null }))).not.toContain(ANSWER_CANARY)
 }, 300_000)
@@ -410,7 +410,7 @@ test('one trusted snapshot separates teaching flow, check surface and scorer, th
   expect(await first.t.run(ctx => ctx.db.get(first.accepted.get(0)!))).toEqual(response)
   await first.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: first.userId, sourceIdentityId: first.graph.sourceIdentityId })
   await first.t.finishAllScheduledFunctions(() => vi.runAllTimers(), 4000)
-  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'stale' })
+  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   expect(await report.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { ...report.reference, cursor: null })).not.toHaveProperty('cells')
 }, 120_000)
 
