@@ -60,6 +60,7 @@ export const disclosureProofInventory = [
   { surface: 'learnV2PostSealTeaching.publishFeedback', owner: 'C5.6 #535', tests: ['convex/learnV2PostSealRuntime.test.ts'] },
   { surface: 'learnV2Assistance.authorizePracticeAssistance', owner: 'C5.6 #535', tests: ['convex/learnV2PostSealRuntime.test.ts', 'convex/learnV2PostSealTransitions.test.ts'] },
   { surface: 'dataExport.getUserDataPage', owner: 'C2.2 #425', tests: ['convex/learnV2MeasurementStorage.test.ts', 'convex/learnV2PersonalExport.test.ts'] },
+  { surface: 'dataExport.getResponseReceiptPage', owner: 'C2.2 #425', tests: ['convex/learnV2RejectionReceiptRetention.test.ts', 'server/api/export/me.get.test.ts'] },
   { surface: 'dataExport.getExportMetadata', owner: 'C2.2 #425', tests: ['convex/learnV2MeasurementStorage.test.ts', 'convex/learnV2PersonalExport.test.ts'] },
   { surface: 'dataExport.getAttemptAnswersPage', owner: 'C2.2 #425', tests: ['convex/learnV2MeasurementStorage.test.ts', 'convex/learnV2PersonalExport.test.ts'] },
   { surface: 'dataExport.getCourseSourceDocsPage', owner: 'C2.2 #425', tests: ['convex/learnV2MeasurementStorage.test.ts', 'convex/learnV2PersonalExport.test.ts'] },

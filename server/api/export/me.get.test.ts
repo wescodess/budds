@@ -1,5 +1,6 @@
 import { privacyDigest } from '../../../convex/lib/learnV2ResponsePrivacy'
 import { ConvexError } from 'convex/values'
+import { getFunctionName, type FunctionReference } from 'convex/server'
 import { applyLearnMapEdit } from '../../../app/utils/learn-v2-map-editor'
 import { vi, describe, test, expect, beforeEach, afterEach } from 'vitest'
 import { unzipSync, strFromU8 } from 'fflate'
@@ -10,9 +11,9 @@ import { LINEAGE_EXPORT_FIELDS, seedMeasurementStorage, seedCompleteMeasurementS
 import { POST_SEAL_CANARIES } from '../../../tests/fixtures/learn-v2-post-seal-storage'
 import { authorizeExport, folderBackedExportFixture } from '../../../tests/fixtures/learn-v2-personal-export'
 import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-learn-storage-manifest'
-import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS } from '../../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION } from '../../../shared/learn-v2-measurement-report'
-import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
+import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
 import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
@@ -61,6 +62,7 @@ vi.stubGlobal('defineEventHandler', (handler: (...args: never[]) => unknown) => 
 const authorizeExportMock = vi.fn()
 const getExportMetadataMock = vi.fn()
 const getUserDataPageMock = vi.fn()
+const getResponseReceiptPageMock = vi.fn()
 const getAttemptAnswersPageMock = vi.fn()
 const getCourseSourceDocsPageMock = vi.fn()
 const getDocumentDownloadUrlMock = vi.fn()
@@ -68,7 +70,10 @@ const getDocumentDownloadUrlMock = vi.fn()
 vi.mock('convex/browser', () => ({
   ConvexHttpClient: class {
     setAuth(_token: string) {}
-    mutation(_fnRef: unknown, args: unknown) { return authorizeExportMock(args) }
+    mutation(fnRef: FunctionReference<'mutation'>, args: unknown) {
+      if (getFunctionName(fnRef) === getFunctionName(api.dataExport.getResponseReceiptPage)) return getResponseReceiptPageMock(args)
+      return authorizeExportMock(args)
+    }
     query(_fnRef: unknown, args: unknown) {
       const queryArgs = args as Record<string, unknown>
       if ('collection' in queryArgs) return getUserDataPageMock(queryArgs)
@@ -115,6 +120,7 @@ describe('GET /api/export/me', () => {
     authorizeExportMock.mockReset().mockResolvedValue({ authorizationId: 'fixture-export-authorization', done: true, cursor: null })
     getExportMetadataMock.mockReset()
     getUserDataPageMock.mockReset()
+    getResponseReceiptPageMock.mockReset().mockResolvedValue({ page: [], isDone: true, continueCursor: '' })
     getAttemptAnswersPageMock.mockReset()
     getCourseSourceDocsPageMock.mockReset()
     getDocumentDownloadUrlMock.mockReset()
@@ -355,6 +361,7 @@ describe('GET /api/export/me', () => {
         calls.push({ collection: args.collection, ranges: traced.stats.calls })
         return result
       }))
+      getResponseReceiptPageMock.mockImplementation(args => f.owner.mutation(api.dataExport.getResponseReceiptPage, args))
       getAttemptAnswersPageMock.mockImplementation(args => f.owner.query(api.dataExport.getAttemptAnswersPage, args))
       getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
       getDocumentDownloadUrlMock.mockResolvedValue(null)
@@ -375,7 +382,8 @@ describe('GET /api/export/me', () => {
         if (mode === 'reduced') expect(rows[0]).toMatchObject({ bodyAvailability: 'unavailable' })
         else expect(rows[0]).toMatchObject({ bodyAvailability: 'available' })
       }
-      expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS))
+      expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS.filter(collection => collection !== 'learnResponseCommandReceipts')))
+      expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
   }, 90_000)
@@ -559,6 +567,32 @@ describe('GET /api/export/me', () => {
     vi.unstubAllEnvs()
   })
 
+  test('ZIP re-reads the same authorized receipt page at the expiry boundary', async () => {
+    vi.useFakeTimers()
+    const expiresAt = 1_800_000_000_001
+    vi.setSystemTime(expiresAt - 1)
+    const t = convexTest(schema, import.meta.glob('../../../convex/**/*.ts'))
+    const userId = 'https://auth.example.com|zip-receipt-owner'
+    const owner = t.withIdentity({ tokenIdentifier: userId })
+    const [due, live] = await t.run(ctx => Promise.all([expiresAt, expiresAt + 1].map(expiry => ctx.db.insert('learnResponseCommandReceipts', {
+      userId, expiresAt: expiry, createdAt: expiry - 90 * 86_400_000, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKeyHash: `key-${expiry}`, requestDigest: `request-${expiry}`,
+      result: { kind: 'rejected', reasonCode: 'stale_revision' },
+    }))))
+    const authorizationId = await authorizeExport(owner)
+    const args = { authorizationId, paginationOpts: { cursor: null, numItems: 8 } }
+    expect((await owner.mutation(api.dataExport.getResponseReceiptPage, args)).page.map(row => row._id)).toEqual([due, live])
+
+    vi.setSystemTime(expiresAt)
+    mockExportData({ userId, user: null })
+    authorizeExportMock.mockResolvedValue({ authorizationId, done: true, cursor: null })
+    getResponseReceiptPageMock.mockImplementation(args => owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    expect(getResponseReceiptPageMock).toHaveBeenCalledWith(args)
+    expect(JSON.parse(strFromU8(entries['learnResponseCommandReceipts.json']!))).toMatchObject([{ _id: live }])
+    expect(await t.run(ctx => ctx.db.get(due!))).not.toBeNull()
+  })
+
   test('pages the real owned Phase C records through ZIP with the same safe projections', async () => {
     vi.stubEnv('LEARN_V2_ENABLED', 'false')
     const identity = { tokenIdentifier: 'https://auth.example.com|zip-owner' }
@@ -601,6 +635,7 @@ describe('GET /api/export/me', () => {
     authorizeExportMock.mockImplementation(args => asUser.mutation(api.dataExport.authorizePersonalExport, args))
     getExportMetadataMock.mockImplementation(() => asUser.query(api.dataExport.getExportMetadata, {}))
     getUserDataPageMock.mockImplementation(args => asUser.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => asUser.mutation(api.dataExport.getResponseReceiptPage, args))
     getAttemptAnswersPageMock.mockImplementation(args => asUser.query(api.dataExport.getAttemptAnswersPage, args))
     getCourseSourceDocsPageMock.mockImplementation(args => asUser.query(api.dataExport.getCourseSourceDocsPage, args))
     getDocumentDownloadUrlMock.mockResolvedValue(null)

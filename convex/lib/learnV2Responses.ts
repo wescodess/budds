@@ -23,7 +23,7 @@ import {
   learnSerializedBytes, parseLearnContract, learnAssistanceSnapshotSchema, learnValiditySnapshotSchema,
   learnResponseSlotPinsSchema, learnResponseDependencySchema, learnResponseReceiptSchema, learnResponseTerminalizedResultSchema,
   learnPracticeSlotAssistanceStorageSchema,
-  resolveLearnInstrumentation, validateLearnAcceptResponseRequest, validateLearnFinalResponseBundle,
+  isExpiredLearnRejectionReceipt, resolveLearnInstrumentation, validateLearnAcceptResponseRequest, validateLearnFinalResponseBundle,
   learnIdSchema, learnTimestampSchema, learnCodeSchema, learnVersionSchema,
   type LearnResponseTarget, type LearnResponseReceipt, type LearnAssistanceSnapshot,
   type learnAcceptResponseEntrySchema, type LEARN_V2_RESPONSE_REJECTION_CODES,
@@ -49,6 +49,7 @@ type Target = Doc<'learnResponseSlots'> | Doc<'learnAssessmentOpportunities'>
 type Entry = z.infer<typeof learnAcceptResponseEntrySchema>
 type Dependency = z.infer<typeof learnResponseDependencySchema>
 type Rejection = typeof LEARN_V2_RESPONSE_REJECTION_CODES[number]
+const REJECTION_RETENTION_MS = LEARN_V2_RESPONSE_LIMITS.rejectionRetentionDays * 86_400_000
 
 class ResponseRejection extends Error {
   constructor(readonly code: Rejection) { super(code) }
@@ -471,22 +472,27 @@ async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: 
     payloadDigest: await digest(entry.payload), payloadBytes: learnSerializedBytes(entry.payload, LEARN_V2_RESPONSE_LIMITS.maxResponseBytes) }
 }
 
-async function commandReceipt(ctx: ReadCtx, userId: string, key: string) {
+async function findLiveCommandReceipt(ctx: MutationCtx, userId: string, key: string) {
   const idempotencyKeyHash = await digest(key)
   const receipt = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', idempotencyKeyHash)).unique()
+  if (receipt && isExpiredLearnRejectionReceipt(receipt, Date.now())) {
+    await ctx.db.delete(receipt._id)
+    return { idempotencyKeyHash, receipt: null }
+  }
   return { idempotencyKeyHash, receipt }
 }
 
 async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key: string, requestDigest: string, reason: Rejection) {
-  const { idempotencyKeyHash, receipt } = await commandReceipt(ctx, userId, key)
+  const { idempotencyKeyHash, receipt } = await findLiveCommandReceipt(ctx, userId, key)
   if (!receipt) {
+    const now = Date.now()
     const recent = await ctx.db.query('learnResponseCommandReceipts')
-      .withIndex('by_userId', q => q.eq('userId', userId).gte('_creationTime', Date.now() - 60_000)).take(8)
+      .withIndex('by_userId', q => q.eq('userId', userId).gte('_creationTime', now - 60_000)).take(8)
     if (recent.length < 8) {
-      await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
+      await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
         ...anchors(row), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, target: targetReference(row),
-        result: { kind: 'rejected', reasonCode: reason }, expiresAt: Date.now() + LEARN_V2_RESPONSE_LIMITS.rejectionRetentionDays * 86_400_000 })
+        result: { kind: 'rejected', reasonCode: reason }, expiresAt: now + REJECTION_RETENTION_MS })
     }
   }
   return rejected(reason)
@@ -513,7 +519,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledResponseReceipt()
   const main = rows[rows.length - 1]!
   const requestDigest = await digest(request)
-  const { receipt, idempotencyKeyHash } = await commandReceipt(ctx, userId, request.idempotencyKey)
+  const { receipt, idempotencyKeyHash } = await findLiveCommandReceipt(ctx, userId, request.idempotencyKey)
   if (receipt) {
     if (receipt.commandVersion !== LEARN_V2_RESPONSE_CONTRACT_VERSION || receipt.requestDigest !== requestDigest) return rejected('idempotency_conflict')
     if (receipt.result.kind === 'rejected') return learnResponseReceiptSchema.parse({ kind: 'rejected', version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: receipt.result.reasonCode })
@@ -547,7 +553,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   }
   const receiptId = await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, ...anchors(main), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-    target: targetReference(main), result: { kind: 'rejected', reasonCode: 'unavailable' }, expiresAt: now + 90 * 86_400_000 })
+    target: targetReference(main), result: { kind: 'rejected', reasonCode: 'unavailable' }, expiresAt: now + REJECTION_RETENTION_MS })
   let submissionId: Id<'learnResponses'> | null = null
   for (const value of prepared) {
     const base = { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, evidenceStatus: 'available' as const,
@@ -661,7 +667,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')
-  const { receipt, idempotencyKeyHash } = await commandReceipt(ctx, userId, request.idempotencyKey)
+  const { receipt, idempotencyKeyHash } = await findLiveCommandReceipt(ctx, userId, request.idempotencyKey)
   if (receipt) {
     if (receipt.commandVersion !== LEARN_V2_RESPONSE_TERMINALIZATION_VERSION || receipt.result.kind !== 'terminalized'
       || canonical(receipt.target) !== canonical(request.target) || canonical(receipt.result.target) !== canonical(request.target)) return unavailable('idempotency_conflict')

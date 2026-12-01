@@ -21,6 +21,9 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 // only has live lifecycle producers today; later producers must add their
 // child-before-parent rows here in the ticket that introduces them.
 const BATCH_SIZE = 8
+const REJECTION_RECEIPT_BATCH_SIZE = 128
+// Leave room for owner discovery, a final full document, and delete-side reads.
+const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
 
 async function redactLegacyAttempt(ctx: MutationCtx, attempt: Doc<'masteryAttempts'>) {
   await ctx.db.patch(attempt._id, { response: undefined, rubricSnapshot: undefined, criterionResultsJson: undefined,
@@ -349,6 +352,27 @@ async function removeRows<TableName extends TableNames>(ctx: MutationCtx, rows: 
   for (const row of rows) await ctx.db.delete(row._id)
   return rows.length
 }
+
+export const purgeExpiredResponseRejections = internalMutation({
+  args: { cutoff: v.optional(v.number()) },
+  returns: v.object({ deleted: v.number() }),
+  handler: async (ctx, args) => {
+    const now = Date.now()
+    const cutoff = Math.min(args.cutoff ?? now, now)
+    const oldest = await ctx.db.query('learnResponseCommandReceipts')
+      .withIndex('by_result_kind_and_expiresAt', q => q.eq('result.kind', 'rejected').lte('expiresAt', cutoff))
+      .first()
+    if (!oldest) return { deleted: 0 }
+
+    const { page: expired } = await ctx.db.query('learnResponseCommandReceipts')
+      .withIndex('by_userId_and_result_kind_and_expiresAt', q => q.eq('userId', oldest.userId)
+        .eq('result.kind', 'rejected').lte('expiresAt', cutoff))
+      .paginate({ cursor: null, numItems: REJECTION_RECEIPT_BATCH_SIZE, maximumBytesRead: REJECTION_RECEIPT_BATCH_BYTES })
+    const deleted = await removeRows(ctx, expired)
+    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeExpiredResponseRejections, { cutoff })
+    return { deleted }
+  },
+})
 
 async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId)) return true
