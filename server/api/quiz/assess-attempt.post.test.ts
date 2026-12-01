@@ -1,3 +1,5 @@
+import { HELP_OWNER, helpConsumerFixture } from '../../../tests/fixtures/learn-v2-help-consumers'
+import { seedTeachingReads } from '../../../tests/fixtures/learn-v2-teaching-reads'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 const query = vi.hoisted(() => vi.fn())
@@ -79,6 +81,27 @@ describe('POST /api/quiz/assess-attempt', () => {
     } as ReturnType<typeof useRuntimeConfig>)
     query.mockRejectedValue(new Error('Teaching input is unavailable'))
     await expect(handler(event())).rejects.toThrow('Teaching input is unavailable')
+    expect(mutation).not.toHaveBeenCalled()
+    expect(evaluateTypedDecision).not.toHaveBeenCalled()
+  })
+
+  test.each(['advisory', 'shadow'])('%s refuses a pilot attempt through the registered query', async mode => {
+    const s = await helpConsumerFixture(import.meta.glob('../../../convex/**/*.ts'))
+    const { attemptId } = await s.t.run(async ctx => {
+      await ctx.db.patch(s.f.documentId, { contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' })
+      const seeded = await seedTeachingReads(ctx, HELP_OWNER.tokenIdentifier, s.f.folderId, s.f.documentId, await ctx.storage.store(new Blob(['audio'])))
+      await ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId })
+      return seeded
+    })
+    vi.mocked(useRuntimeConfig).mockReturnValue({
+      learningDecisionMode: mode,
+      quizSemanticApplicationEnvironment: 'development',
+      quizAssessmentWriteSecret: 'test-assessment-write-secret-long-enough',
+      public: { convex: { url: 'https://convex.test' } },
+    } as ReturnType<typeof useRuntimeConfig>)
+    vi.mocked(readBody).mockResolvedValue({ attemptId })
+    query.mockImplementation((reference, args) => s.owner.query(reference, args))
+    await expect(handler(event())).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
     expect(mutation).not.toHaveBeenCalled()
     expect(evaluateTypedDecision).not.toHaveBeenCalled()
   })

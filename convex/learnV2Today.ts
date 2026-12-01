@@ -1,3 +1,4 @@
+import { pilotCheckSeparationUnavailable } from './lib/learnV2ArtifactLineage'
 import { PILOT_SPACE_TITLE } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc } from './_generated/dataModel'
@@ -155,6 +156,9 @@ async function lessonGate(ctx: QueryCtx | MutationCtx, userId: string, session: 
 
 export async function resolveTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>): Promise<TodayLesson> {
   const assessment = await resolveTodayAssessment(ctx, userId, session)
+  if (assessment.kind === 'teach' && await pilotCheckSeparationUnavailable(ctx, userId, assessment.opportunity)) {
+    return { assessment, own: assessment, unplayable: [{ row: assessment.opportunity, assignment: assessment.assignment, reasonCode: 'evidence_unavailable' }] }
+  }
   return gatedLesson(assessment, await lessonGate(ctx, userId, session, assessment))
 }
 
@@ -217,6 +221,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
       ? { kind: 'ordinary' } : blocked(reasonCode)
     if (checks.length === 8) return blocked('assessment_inventory_limit')
     for (const row of dueTodayChecks(checks, Date.now())) {
+      if (await pilotCheckSeparationUnavailable(ctx, userId, row)) continue
       const state = await assessmentState(ctx, userId, row)
       if (state.kind === 'check' || assignment.flow !== 'v2_today') return state
     }
@@ -226,7 +231,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
   } else opportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
   if (!opportunity || opportunity.purpose.kind !== 'measurement_cold' || opportunity.objectiveId !== session.primaryObjectiveId) return blocked('assessment_unavailable')
-  if (!coldOpen(opportunity, Date.now())) return await teachToday(ctx, userId, session, opportunity, assignment as AdmittedAssignment)
+  if (!coldOpen(opportunity, Date.now()) || await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) return await teachToday(ctx, userId, session, opportunity, assignment as AdmittedAssignment)
   if (assignment.flow !== 'v2_today' && !todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return blocked('flow_mismatch')
   return await assessmentState(ctx, userId, opportunity)
 }

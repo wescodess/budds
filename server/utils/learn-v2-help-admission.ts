@@ -11,9 +11,10 @@ export function assertHelpAdmission(result: ScopedHelpAdmission, ordinaryOnly = 
   if (result.status !== 'ordinary' && (ordinaryOnly || result.status !== 'authorized')) throw createError({ statusCode: 503, message: 'Service unavailable' })
 }
 
-export function createHelpAdmissionGuard(event: H3Event, input: Pick<LearnHelpRequest, 'kind' | 'scope' | 'ordinaryOnly'> & { pilotTarget?: LearnHelpReference }, existingClient?: ConvexHttpClient) {
+export function createHelpAdmissionGuard(event: H3Event, input: Pick<LearnHelpRequest, 'kind' | 'scope' | 'ordinaryOnly'> & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] }, existingClient?: ConvexHttpClient) {
+  const { pilotReferences, ...request } = input
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const references = [...(input.scope?.references ?? []), ...(input.pilotTarget ? [input.pilotTarget] : [])]
+    const references = [...(pilotReferences ?? input.scope?.references ?? []), ...(input.pilotTarget ? [input.pilotTarget] : [])]
     const client = references.length ? existingClient ?? makeConvexClient(event) : null
     let checked: Promise<null> | undefined
     return async (_delivery = false) => {
@@ -27,7 +28,7 @@ export function createHelpAdmissionGuard(event: H3Event, input: Pick<LearnHelpRe
   const key = helpAdmissionKey(`nitro:${input.kind}`, suppliedKey || crypto.randomUUID())
   return async (delivery = false) => {
     const result: ScopedHelpAdmission = await client.mutation(delivery ? api.learnV2Assistance.deliverHelp : api.learnV2Assistance.admitHelp, {
-      version: LEARN_HELP_ADMISSION_VERSION, ...input, idempotencyKey: await key,
+      version: LEARN_HELP_ADMISSION_VERSION, ...request, idempotencyKey: await key,
     })
     assertHelpAdmission(result, input.ordinaryOnly)
   }

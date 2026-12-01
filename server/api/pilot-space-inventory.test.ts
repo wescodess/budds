@@ -8,7 +8,7 @@ import { isPilotScopedTable } from '../../convex/lib/learnV2PilotBoundary'
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
 const alternateAuthority = {
-  folders: ['deleteFolder'],
+  folders: ['deleteFolder', 'deletePilotFolderCourses', 'resolveScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],

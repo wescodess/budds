@@ -1881,6 +1881,42 @@ export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc
   }
 }
 
+export async function pilotCheckSeparationUnavailable(ctx: ReadCtx, userId: string,
+  row: Doc<'learnAssessmentOpportunities'>) {
+  if (row.assessmentPins.kind !== 'measurement' || row.submissionId) return false
+  const space = await ctx.db.get(row.learningVoidId)
+  if (!space?.pilotPack) return false
+  const { itemId } = row.assessmentPins.itemPins
+  const pilotSpaceId = space._id
+  try {
+    return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+      const catalog = await readCatalog(scope, userId)
+      const cases = await scope.read(() => scope.ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
+          q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('usageClass', 'instructional')).take(257))
+      if (cases.length > 256) return true
+      const teaching = await readPublishedSeparationTeaching(scope.ctx, catalog, cases, pilotSpaceId)
+      const checks = teaching && await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
+      if (!teaching || !checks?.some(check => check.pins.itemId === itemId)) return true
+      const items = checks.map(check => check.pins.itemId).sort()
+      for (const { pins: lesson } of teaching) {
+        for (const { pins: check } of checks) {
+          const proofs = await scope.read(() => scope.ctx.db.query('learnSeparationProofs')
+            .withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
+              q.eq('userId', userId).eq('teaching.lineageId', lesson.lineageId).eq('check.itemId', check.itemId)).take(2))
+          const proof = proofs[0]
+          if (proofs.length !== 1 || !proof || !separationProofMatches(proof, catalog, pilotSpaceId, lesson, check)
+            || canonicalJson([...proof.inventory.items].sort()) !== canonicalJson(items)) return true
+        }
+      }
+      return false
+    })
+  } catch (error) {
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError || error instanceof MeasurementReadBudgetExceeded) return true
+    throw error
+  }
+}
+
 async function casesForPair(scope: Invocation, userId: string, pin: CaseFingerprints) {
   const ctx = scope.ctx
   return scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q => q.eq('userId', userId)

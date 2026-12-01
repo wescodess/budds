@@ -1,3 +1,5 @@
+import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { closeUnplayableLearnCheck } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -92,6 +94,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       || assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
       || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)
       || !protocol.flows.includes(assignment.flow)) return deny('not_admitted')
+    if (await pilotCheckSeparationUnavailable(ctx, userId, row)) return { ...deny('evidence_unavailable'), separationLost: assignment }
     if (!row.submissionId) try {
       const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)
       const itemPins = pins.data.itemPins
@@ -175,6 +178,9 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const { flow, ...input } = request
   parsePublicLearnRequest(grantAssessmentDeliverySchema, { version: LEARN_V2_PUBLIC_API_VERSION, ...input })
   const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow)
+  if ('separationLost' in authority && authority.separationLost?.status === 'admitted') {
+    await closeUnplayableLearnCheck(ctx, authority.separationLost, authority.row, 'evidence_unavailable')
+  }
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const { row } = authority
   const key = `assessment-delivery:${await privacyDigest(request.idempotencyKey)}`

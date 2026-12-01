@@ -1,3 +1,5 @@
+import { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
+import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
 import { anyApi, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
@@ -175,7 +177,7 @@ test('teach first receives exact proof at the reservation commit and can open pr
   expect(fetch).not.toHaveBeenCalled()
 })
 
-async function attachPilotCanvas() {
+async function preparePilotCanvas() {
   const f = await pilot(true)
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
@@ -188,10 +190,89 @@ async function attachPilotCanvas() {
   const prepared = await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, { ...request,
     idempotencyKey: 'equal_groups_prepare_canvas_123456' })
   if (prepared.kind !== 'prepared') throw new Error(JSON.stringify(prepared))
+  return { f, prepared, request }
+}
+
+async function attachPilotCanvas() {
+  const { f, request } = await preparePilotCanvas()
   const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...request, idempotencyKey: 'equal_groups_attach_canvas_123456' })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
   return { f, attached }
 }
+
+async function withdrawPilotPair(f: Pilot) {
+  const proofs = await f.proofs()
+  const proof = proofs.find(row => row.check.itemId === proofs.at(-1)!.check.itemId)!
+  await f.t.run(ctx => ctx.db.delete(proof._id))
+}
+
+test('Canvas refuses a grant after withdrawal from a prepared lesson', async () => {
+  const { f, prepared } = await preparePilotCanvas()
+  const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  if (cold.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected prepared Canvas check')
+  await withdrawPilotPair(f)
+  const { studySessionId, sessionRevision, canvas } = cold.contextPins
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+    studySessionId, expectedSessionRevision: sessionRevision, idempotencyKey: 'withdrawn_canvas_grant_123456',
+  })).toMatchObject({ kind: 'not_admitted', reasonCode: 'evidence_unavailable' })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: canvas.threadId }))
+    .toMatchObject({ status: 'blocked', responsePrompt: null })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
+
+test('Canvas withholds a granted prompt and rejects an answer after proof withdrawal', async () => {
+  const { f, attached } = await attachPilotCanvas()
+  const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first())
+  if (cold?.contextPins.kind !== 'session') throw new Error('Expected Canvas-bound check')
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
+    .toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
+  await withdrawPilotPair(f)
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
+    .toMatchObject({ status: 'blocked', responsePrompt: null })
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+    threadId: attached.threadId, activityId: attached.activityId, studySessionId: cold.contextPins.studySessionId,
+    expectedRevision: 1, expectedSessionRevision: cold.contextPins.sessionRevision, response: '26 items', confidence: 3,
+    idempotencyKey: 'withdrawn_canvas_answer_123456',
+  })).toMatchObject({ kind: 'rejected', reasonCode: 'evidence_unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
+
+test.each([false, true])('Today withdraws a check after enrollment (granted=%s)', async granted => {
+  const f = await pilot(false, 'ABCD')
+  await f.reserve()
+  await f.publish()
+  const enrolled = await f.owner.mutation(measurement.enrollProspect, {
+    studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today',
+  })
+  expect(enrolled).toMatchObject({ status: 'admitted' })
+  const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+  const ref = { version: 'learn-v2.public-api.v1' as const, assessmentOpportunityId: cold._id }
+  const grant = { ...ref, idempotencyKey: 'withdrawn_today_grant_123456', expectedRevision: cold.revision }
+  if (granted) {
+    expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, grant)).toMatchObject({ status: 'granted' })
+    expect(await f.owner.query(api.learnV2Assessments.getAssessment, ref)).toMatchObject({ status: 'delivered' })
+  }
+  await withdrawPilotPair(f)
+  expect(await f.owner.query(api.learnV2Assessments.getAssessment, ref)).toMatchObject({
+    status: 'unavailable', reasonCodes: ['evidence_unavailable'],
+  })
+  if (granted) {
+    expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'withdrawn_today_answer_123456',
+      response: { target: { assessmentOpportunityId: cold._id }, expectedRevision: cold.revision + 1,
+        payload: { kind: 'numeric', value: 26, unit: 'items' } },
+    } })).toMatchObject({ kind: 'rejected', reasonCode: 'evidence_unavailable' })
+  } else {
+    expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, grant))
+      .toMatchObject({ status: 'unavailable', reasonCodes: ['evidence_unavailable'] })
+  }
+  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+    studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    entryPoint: 'today', idempotencyKey: 'withdrawn_today_start_123456',
+  })
+  expect(started).toMatchObject({ status: 'assessment', assessment: { kind: 'teach', reasonCode: 'instructional_holdout_unknown' }, deliveryGrant: null })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
 
 test('Canvas can open its first practice after a lost scoring response before attempt commit', async () => {
   const { f, attached } = await attachPilotCanvas()
@@ -422,6 +503,34 @@ test('legacy previews, course starts and offline copies are refused at the pilot
   expect(fetch).not.toHaveBeenCalled()
 })
 
+test('folder deletion keeps legacy course content private through bounded cleanup', async () => {
+  const f = await pilot()
+  const { folderId } = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const ordinary = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const { courseId } = await f.owner.mutation(api.courses.create, { folderId: ordinary, title: 'Legacy course', sourceType: 'web-only' })
+  const sectionId = await f.t.run(async ctx => {
+    const child = await ctx.db.insert('folders', { userId, parentId: folderId, name: 'Legacy child', documentCount: 0 })
+    await ctx.db.patch(courseId, { folderId: child })
+    const sections = []
+    for (let order = 0; order < 35; order++) {
+      sections.push(await ctx.db.insert('courseSections', { userId, courseId, order, title: 'Private lesson', status: 'completed',
+        knowledgeType: 'factual', masteryLevel: 'new', contentBlocks: [{ type: 'text', order: 0, content: 'Private' }] }))
+    }
+    return sections.at(-1)!
+  })
+  policy.enabled = false
+  await f.owner.mutation(api.folders.deleteFolder, { id: folderId })
+  await expect(f.owner.query(api.courseSections.get, { id: sectionId })).rejects.toThrow('pilot_space_generation_off')
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  for (const enabled of [false, true]) {
+    policy.enabled = enabled
+    expect(await f.owner.query(api.courses.get, { id: courseId })).toBeNull()
+    expect(await f.owner.query(api.courses.listByUser, {})).toEqual([])
+    expect(await f.owner.query(api.courseSections.get, { id: sectionId })).toBeNull()
+    expect(await f.owner.query(api.courseSections.listByCourse, { courseId })).toEqual([])
+  }
+})
+
 test('an active pilot rejects generation, notes and uploads in its folder while ordinary generation works', async () => {
   const f = await pilot()
   const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
@@ -589,5 +698,69 @@ test.each([false, true])('section finalization and offline download enforce indi
   await expect(f.owner.mutation(api.courseSections.finalizeSectionGeneration, { sectionId, audioEntityId: String(audioId) }))
     .rejects.toThrow('pilot_space_generation_off')
   await f.t.run(ctx => ctx.db.patch(sectionId, { contentBlocks: [{ type: 'audio', order: 0, entityId: String(audioId) }] }))
-  await expect(f.owner.query(api.courseSections.getOfflineCachePayload, download)).rejects.toThrow('pilot_space_generation_off')
+  const section = api.courseSections
+  const key = 'indirect_pilot_read_123456'
+  const score = { sectionId, practiceScore: 0, quizCorrect: 0, quizTotal: 1 }
+  const reads = [
+    () => f.owner.query(section.get, { id: sectionId }),
+    () => f.owner.mutation(section.getDelivery, { id: sectionId, idempotencyKey: key }),
+    () => f.owner.query(section.listByCourse, { courseId }),
+    () => f.owner.mutation(section.listByCourseDelivery, { courseId, idempotencyKey: key }),
+    () => f.owner.query(section.getNextSection, { courseId, currentOrder: -1 }),
+    () => f.owner.mutation(section.getNextSectionDelivery, { courseId, currentOrder: -1, idempotencyKey: key }),
+    () => f.owner.query(section.getOfflineCachePayload, download),
+    () => f.owner.mutation(section.getOfflineCachePayloadDelivery, { ...download, idempotencyKey: key }),
+    () => f.owner.query(internal.courseSections.getForGeneration, { sectionId }),
+  ]
+  const writes = [
+    () => f.owner.mutation(section.updateTitle, { sectionId, title: 'Updated' }),
+    () => f.owner.mutation(section.updateKnowledgeType, { sectionId, knowledgeType: 'mixed' }),
+    () => f.owner.mutation(section.remove, { sectionId }),
+    () => f.owner.mutation(section.updateOrder, { courseId, sectionIds: [sectionId] }),
+    () => f.owner.mutation(section.completeSection, score),
+    () => f.owner.mutation(section.setOfflineAvailable, { sectionId, offlineAvailable: true }),
+    () => f.owner.mutation(section.reviewSection, score),
+    () => f.owner.mutation(internal.courseSections.markReady, { sectionId, contentBlocks: [] }),
+  ]
+  for (const operation of [...reads, ...writes]) await expect(operation()).rejects.toThrow('pilot_space_generation_off')
+})
+
+
+test.each([false, true])('stored source inputs refuse pilot documents with responses %s', async enabled => {
+  const f = await pilot()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const { documentId, roomId, seeded, taskId } = await f.t.run(async ctx => {
+    const documentId = await ctx.db.insert('documents', { userId, folderId, filename: 'legacy.txt', status: 'success',
+      fileSize: 1, sourceRevision: 'legacy.r1', contentHash: 'a'.repeat(64), r2Key: 'fixture/legacy' })
+    const roomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId, title: 'Ordinary audio', createdAt: now, updatedAt: now })
+    const seeded = await seedTeachingReads(ctx, userId, folderId, documentId, await ctx.storage.store(new Blob(['audio'])))
+    const job = (await ctx.db.get(seeded.jobId))!
+    await ctx.db.patch(documentId, { folderId: space.folderId })
+    await ctx.db.patch(seeded.sectionId, { contentBlocks: [] })
+    const task = (await ctx.db.get(job.taskId))!
+    await ctx.db.patch(task._id, { audioOverviewRequest: { ...task.audioOverviewRequest!, scope: { mode: 'folder' },
+      hostNames: { hostA: 'A', hostB: 'B' } } })
+    return { documentId, roomId, seeded, taskId: job.taskId }
+  })
+  policy.enabled = enabled
+  const question = { order: 0, question: 'Name the rule', type: 'free-response' as const, correctAnswer: 'Grouping',
+    explanation: 'Use equal groups', sourceDocumentId: documentId }
+  const quiz = { folderId, title: 'Quiz', questions: [question] }
+  await expect(f.owner.mutation(api.quizzes.createWithQuestions, quiz)).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(internal.quizzes.createCourseScopedQuiz, { ...quiz, courseId: seeded.courseId, userId }))
+    .rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.query(internal.courseSections.getForGeneration, { sectionId: seeded.sectionId })).rejects.toThrow('pilot_space_generation_off')
+  const secret = 'fixture-audio-secret'
+  vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', secret)
+  const idempotencyKey = 'pilot_audio_frozen_source'
+  const capability = await deriveAudioOverviewJobCapability(secret, userId, idempotencyKey)
+  const capabilityHash = await hashAudioOverviewJobCapability(capability)
+  await f.t.run(ctx => ctx.db.patch(seeded.jobId, { idempotencyKey, capabilityHash, roomId }))
+  const request = { idempotencyKey, capability }
+  await expect(f.owner.mutation(api.audioOverviewJobs.request, { ...request, folderId, roomId,
+    scope: { mode: 'folder' }, preferences: { lengthMinutes: 5, complexity: 'beginner' },
+    voiceProfile: { hostA: 'asteria', hostB: 'orion' }, hostNames: { hostA: 'A', hostB: 'B' },
+  })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(api.audioOverviewJobs.adoptLegacyRequest, { ...request, taskId })).rejects.toThrow('pilot_space_generation_off')
 })

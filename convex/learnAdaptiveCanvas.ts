@@ -1,10 +1,11 @@
+import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
 import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib/learnV2MeasurementItems'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
-import { readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
+import { pilotCheckSeparationUnavailable, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
 import { assertPilotGenerationAllowed, isPilotTarget } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
@@ -430,6 +431,13 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   const attachment = await canvasAssessmentAttachmentScope(ctx, userId, args.studySessionId)
   if (!attachment.ok) return unavailable(attachment.reasonCode)
   const { session, opportunity, content, learningVoid, item, responseSpec, claims, evidenceReferences } = attachment
+  if (opportunity.assignmentId && await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) {
+    const assignment = await ctx.db.get(opportunity.assignmentId)
+    if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === opportunity.learningVoidId) {
+      await closeUnplayableLearnCheck(ctx, assignment, opportunity, 'evidence_unavailable')
+    }
+    return unavailable('evidence_unavailable')
+  }
   const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)
   if (linked) {
     const scope = await canvasAssessmentScope(ctx, userId, linked.thread._id)
@@ -1435,7 +1443,15 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
   }
   const { opportunity, activity } = scope
   const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
-  if (delivery.status !== 'delivered') return { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'evidence_unavailable' as const }
+  if (delivery.status !== 'delivered') {
+    if (opportunity.assignmentId && await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) {
+      const assignment = await ctx.db.get(opportunity.assignmentId)
+      if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === opportunity.learningVoidId) {
+        await closeUnplayableLearnCheck(ctx, assignment, opportunity, 'evidence_unavailable')
+      }
+    }
+    return { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'evidence_unavailable' as const }
+  }
   if (prior) {
     const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id })
     if (state.status !== 'available' || state.work?.body.bodyAvailability !== 'available') return { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'evidence_unavailable' as const }

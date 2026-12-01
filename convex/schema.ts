@@ -36,6 +36,10 @@ export default defineSchema({
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
   }).index('by_tokenIdentifier', ['tokenIdentifier']),
 
+  learnPilotFolderTombstones: defineTable({
+    folderId: v.id('folders'),
+  }).index('by_folderId', ['folderId']),
+
   folders: defineTable({
     userId: v.string(),
     pilotSpaceId: v.optional(v.id('learningVoids')),

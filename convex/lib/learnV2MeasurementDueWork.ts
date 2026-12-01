@@ -204,7 +204,9 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
     || assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion
     || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) return 'protocol_pins_mismatch'
-  if (assignment.anchorKind === 'enrollment' && Date.now() >= cold.closeAt && !cold.submissionId) {
+  const coldSeparationLost = LEARN_MEASUREMENT_CAPABILITIES.responses && assignment.pilotSpaceId !== undefined
+    && cold.phase === 'cancelled' && cold.reasonCode === 'evidence_unavailable'
+  if (!coldSeparationLost && assignment.anchorKind === 'enrollment' && Date.now() >= cold.closeAt && !cold.submissionId) {
     await updateOpportunity(ctx, assignment, cold, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'missing_cold' })
   }
   if (assignment.anchorAt === null && assignment.anchorKind === 'sealed_cold' && cold.submissionId) {
@@ -216,7 +218,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
     await writeLearnMeasurementEnrollmentFact(ctx, assignment.userId, assignment)
   }
   if (assignment.anchorAt === null || assignment.anchorEventId === null) {
-    await updateOpportunity(ctx, assignment, cold, { reasonCode: 'anchor_not_started', ...(through >= cold.closeAt && !cold.submissionId ? { phase: 'abandoned' as const, operationalEligibility: 'blocked' as const } : {}) })
+    if (!coldSeparationLost) await updateOpportunity(ctx, assignment, cold, { reasonCode: 'anchor_not_started', ...(through >= cold.closeAt && !cold.submissionId ? { phase: 'abandoned' as const, operationalEligibility: 'blocked' as const } : {}) })
     return 'anchor_not_started'
   }
   const allocation = parseLearnContract(learnMeasurementAllocationSchema, assignment.allocation)

@@ -129,6 +129,27 @@ describe('GET /api/export/me', () => {
     process.env.CONVEX_URL = 'https://test.convex.cloud'
   })
 
+  test('the ZIP omits legacy course content scoped to a pilot folder', async () => {
+    const f = await folderBackedExportFixture(convexTest(schema, import.meta.glob('../../../convex/**/*.ts')), 'https://owner.example|zip-pilot-folder')
+    const folderId = (await f.t.run(ctx => ctx.db.get(f.documentId)))!.folderId
+    const { courseId } = await f.owner.mutation(api.courses.create, { folderId, title: 'Private pilot course', sourceType: 'web-only' })
+    await f.t.run(async ctx => {
+      await ctx.db.insert('courseSections', { courseId, userId: f.userId, title: 'Private pilot section', order: 0, status: 'completed',
+        knowledgeType: 'factual', masteryLevel: 'new', contentBlocks: [{ type: 'text', order: 0, content: 'Pilot-only export canary' }] })
+      await ctx.db.patch(folderId, { pilotSpaceId: f.learningVoidId })
+    })
+    authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => f.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => f.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => f.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+    getDocumentDownloadUrlMock.mockResolvedValue(null)
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    expect(JSON.parse(strFromU8(entries['courses.json']!))).toEqual([])
+    expect(JSON.parse(strFromU8(entries['courseSections.json']!))).toEqual([])
+  })
+
   test('the real map editor can clone and edit the server projection after contract purge', async () => {
     vi.useFakeTimers()
     vi.stubEnv('LEARN_V2_ENABLED', 'true')

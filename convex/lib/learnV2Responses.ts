@@ -1,3 +1,5 @@
+import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { closeUnplayableLearnCheck } from './learnV2MeasurementDueWork'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -399,12 +401,20 @@ async function practiceHelpTimestamps(ctx: ReadCtx, userId: string, row: Doc<'le
   return { hint, reveal }
 }
 
-async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: Target, now: number) {
+async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, row: Target, now: number) {
   if (row.submissionId) reject('already_accepted')
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
   if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
   const authority = await currentScope(ctx, userId, row)
   await requireDelivery(ctx, userId, row, now)
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && 'assessmentPins' in row
+    && await pilotCheckSeparationUnavailable(ctx, userId, row)) {
+    const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+    if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId) {
+      await closeUnplayableLearnCheck(ctx, assignment, row, 'evidence_unavailable')
+    }
+    reject('evidence_unavailable')
+  }
   const dependencies = await responseDependencies(ctx, userId, authority, row)
   const observation = resolveLearnInstrumentation(entry.instrumentation)
   const exposures = 'assessmentPins' in row ? await ctx.db.query('learnAssessmentExposures')

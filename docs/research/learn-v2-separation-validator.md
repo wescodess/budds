@@ -18,7 +18,7 @@ Pilot exceptions are limited to provisioning, canonical check operations, determ
 
 Legacy plan previews, source readers and course starts refuse a pilot target. The course check precedes task creation. Ordinary lists and personal exports skip protected content rows, including session blocks, plan text, and legacy copies scoped to the pilot. Direct and ZIP proof export retains ordinary row metadata, decision and coverage. Account deletion drains the proof collection using the existing bounded registration. Void and thread deletion revoke the authorizing parents and preserve the detached evidence under the existing lineage policy.
 
-Offline section replay under the responses capability requires a current server projection for the exact folder, course and section. The encrypted cache must match that projection. Replay fails closed when the server cannot be reached. The disabled capability retains the existing ordinary local-cache path. A pilot ID is allocated at creation and is never assigned to a preexisting folder.
+Ordinary and legacy untagged sections replay from the local cache. The server refuses pilot downloads. Pilot-tagged cache entries require live server authority for the exact folder, course and section. A pilot ID is allocated at creation and is never assigned to a preexisting folder.
 
 ## Publication and delivery
 

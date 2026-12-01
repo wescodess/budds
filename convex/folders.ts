@@ -1,9 +1,10 @@
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
 import type { QueryCtx, MutationCtx } from './_generated/server'
 import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
-import { mutation as pilotMutation } from './_generated/server'
+import { internalMutation as pilotInternalMutation, mutation as pilotMutation, query as pilotQuery } from './_generated/server'
 import { internal } from './_generated/api'
 import { enqueueDocumentCleanup } from './accountDeletion'
 import { cancelActiveAudioOverviewTasksForFolders } from './tasks'
@@ -338,6 +339,21 @@ export const deleteFolder = pilotMutation({
     const descendants = await collectDescendants(ctx, userId, args.id)
     const folderIds: Id<'folders'>[] = [...descendants.map((d) => d._id), args.id]
 
+    const pilotFolders = new Set<Id<'folders'>>()
+    const ancestors = new Set<Id<'folders'>>()
+    for (let parent: Doc<'folders'> | null = folder; parent?.userId === userId && !ancestors.has(parent._id);) {
+      if (parent.pilotSpaceId) { pilotFolders.add(folder._id); break }
+      ancestors.add(parent._id)
+      parent = parent.parentId ? await ctx.db.get(parent.parentId) : null
+    }
+    for (const child of descendants) {
+      if (child.pilotSpaceId || child.parentId && pilotFolders.has(child.parentId)) pilotFolders.add(child._id)
+    }
+    for (const folderId of pilotFolders) {
+      await ctx.db.insert('learnPilotFolderTombstones', { folderId })
+      await ctx.scheduler.runAfter(0, internal.folders.deletePilotFolderCourses, { userId, folderId })
+    }
+
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,
       userId,
@@ -419,6 +435,30 @@ export const deleteFolder = pilotMutation({
     }
 
     return { deletedFolders: descendants.length + 1, deletedDocuments }
+  },
+})
+
+export const deletePilotFolderCourses = pilotInternalMutation({
+  args: { userId: v.string(), folderId: v.id('folders') },
+  handler: async (ctx, args) => {
+    const { userId, folderId } = args
+    const tombstone = await ctx.db.query('learnPilotFolderTombstones')
+      .withIndex('by_folderId', q => q.eq('folderId', folderId)).first()
+    if (!tombstone || await ctx.db.get(folderId)) return
+    const course = await ctx.db.query('courses').withIndex('by_userId_and_folderId', q =>
+      q.eq('userId', userId).eq('folderId', folderId)).first()
+    if (!course) return
+    const batches = await Promise.all([
+      ctx.db.query('courseSections').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(32),
+      ctx.db.query('courseSourceDocs').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(32),
+      ctx.db.query('reviewItems').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(32),
+    ])
+    for (const row of batches.flat()) {
+      if (row.userId !== userId) throw new Error('Pilot course ownership mismatch')
+      await ctx.db.delete(row._id)
+    }
+    if (batches.every(batch => batch.length < 32)) await ctx.db.delete(course._id)
+    await ctx.scheduler.runAfter(0, internal.folders.deletePilotFolderCourses, args)
   },
 })
 
@@ -537,7 +577,7 @@ export const searchScopeItems = query({
   },
 })
 
-export const resolveScope = query({
+export const resolveScope = pilotQuery({
   args: {
     folderIds: v.optional(v.array(v.id('folders'))),
     fileIds: v.optional(v.array(v.id('documents'))),
@@ -545,6 +585,10 @@ export const resolveScope = query({
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return { documentIds: [], documents: [], ownedFolderIds: [] }
+    await assertPilotGenerationAllowed(ctx, [
+      ...(args.folderIds ?? []).map(id => ({ table: 'folders', id })),
+      ...(args.fileIds ?? []).map(id => ({ table: 'documents', id })),
+    ], LEARN_MEASUREMENT_CAPABILITIES.responses ? undefined : Infinity)
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const documents = new Map<string, { id: Id<'documents'>, folderId: Id<'folders'>, filename: string, r2Key?: string }>()
       const ownedFolderIds: Id<'folders'>[] = []

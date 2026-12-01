@@ -7,7 +7,7 @@ import { assertPilotGenerationAllowed, PILOT_SPACE_TITLE, pilotTargets, readPilo
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { requireAuth } from './lib/auth'
-import { helpReference, LEARN_HELP_LIMITS } from './lib/learnV2HelpContract'
+import { helpReference } from './lib/learnV2HelpContract'
 
 export const assertActionTarget = internalQuery({
   args: { targets: v.array(v.object({ table: v.string(), id: v.string() })) },
@@ -21,8 +21,7 @@ export const assertRouteTarget = query({
   args: { references: v.array(helpReference) },
   handler: async (ctx, args) => {
     await requireAuth(ctx)
-    if (args.references.length > LEARN_HELP_LIMITS.references) throw new Error('Generation scope is unavailable')
-    await assertPilotGenerationAllowed(ctx, args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]))
+    await assertPilotGenerationAllowed(ctx, args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), Infinity)
     return null
   },
 })

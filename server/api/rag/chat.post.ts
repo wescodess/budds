@@ -117,7 +117,7 @@ export default definePilotRoute(async (event) => {
   // Unbound client history may originate outside the selected scope.
   const client = makeConvexClient(event)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && !client) throw createError({ statusCode: 503, message: 'Convex client unavailable' })
-  const authorizeHelp = createHelpAdmissionGuard(event, { kind: 'chat', scope: body.history?.length ? null : { references },
+  const authorizeHelp = createHelpAdmissionGuard(event, { kind: 'chat', scope: body.history?.length ? null : { references }, pilotReferences: references,
     ...(hasScope || body.history?.length ? { pilotTarget: { kind: 'folder', id: body.folderId as Id<'folders'> } as const } : {}) }, client ?? undefined)
   await authorizeHelp()
   let scopedDocumentIds: Set<string> | null = hasScope ? new Set() : null

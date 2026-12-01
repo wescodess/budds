@@ -50,6 +50,7 @@ const audioStep = (await import('./audio-overview/jobs/step.post')).default
 const ownerMedia = (await import('./audio-overview/media/[artifactId].get')).default
 const sharedMedia = (await import('./audio-overview/public/[token]/media.get')).default
 const interjectionMedia = (await import('./audio-overview/interjections/[interjectionId]/media.get')).default
+const interjectionDelete = (await import('./audio-overview/interjections/[interjectionId]/index.delete')).default
 const sectionCache = (await import('./learn/section-cache-payload.get')).default
 const event = { context: { convexToken: `fixture.${Buffer.from(JSON.stringify({ iss: 'https://owner.example', sub: 'help-owner' })).toString('base64url')}.fixture` } } as never
 const modules = import.meta.glob('../../convex/**/*.ts')
@@ -111,6 +112,63 @@ test('a reserved folder still refuses chat, retrieval and generation after respo
   await expect(general(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
   expect(searchDocuments).not.toHaveBeenCalled()
   expect(generateCompletion).not.toHaveBeenCalled()
+})
+
+test('off-state Nitro folder chat handles 65 references and classifies the final reference', async () => {
+  const { fileIds, pilotFolder } = await s.t.run(async ctx => {
+    const pilotFolder = await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Pilot', documentCount: 1,
+      pilotSpaceId: s.f.learningVoidId })
+    const fileIds = [s.f.documentId]
+    for (let index = 1; index < 65; index++) fileIds.push(await ctx.db.insert('documents', {
+      userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, filename: `source-${index}.txt`, status: 'success', fileSize: 1,
+    }))
+    return { fileIds, pilotFolder }
+  })
+  vi.mocked(readBody).mockResolvedValue({ query: 'Explain this fact', model: SERVER_DEFAULT_MODEL,
+    folderId: s.f.folderId, scope: { fileIds } })
+  expect(await rag(event)).toBeDefined()
+  expect(generateCompletion).toHaveBeenCalledOnce()
+  expect(mutation).not.toHaveBeenCalled()
+  await s.t.run(ctx => ctx.db.patch(fileIds.at(-1)!, { folderId: pilotFolder }))
+  await expect(rag(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(generateCompletion).toHaveBeenCalledOnce()
+})
+
+test.each([
+  ['outline', outline, () => ({ courseId: r.courseId })],
+  ['section', section, () => ({ courseId: r.courseId, sectionId: r.sectionId })],
+  ['audio generation', audioGenerate, () => ({ folderId: s.f.folderId, roomId: r.roomId,
+    scope: { mode: 'folder' }, preferences: { lengthMinutes: 5, complexity: 'beginner' }, idempotencyKey: 'pilot_audio_123456' })],
+  ['audio interjection', audioInterject, () => ({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'Explain' })],
+] as const)('Nitro %s refuses pilot scope before dispatch', async (_name, handler, args) => {
+  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  vi.mocked(getRequestHeader).mockReturnValue('a'.repeat(43))
+  vi.mocked(readBody).mockResolvedValue(args())
+  await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(generateCompletion).not.toHaveBeenCalled()
+  expect(searchDocuments).not.toHaveBeenCalled()
+})
+
+test('Nitro audio step returns a terminal denial for pilot scope', async () => {
+  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  vi.mocked(getRequestHeader).mockReturnValue('a'.repeat(43))
+  vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare' })
+  expect(await audioStep(event)).toMatchObject({ ok: false, retryable: false, status: 'denied', reasonCode: 'pilot_space_generation_off' })
+  expect(generateCompletion).not.toHaveBeenCalled()
+})
+
+test.each([
+  ['owner media', ownerMedia, () => r.artifactId],
+  ['public media', sharedMedia, () => r.token],
+  ['interjection media', interjectionMedia, () => r.interjectionV2Id],
+  ['interjection deletion', interjectionDelete, () => r.interjectionV2Id],
+  ['section cache', sectionCache, () => r.sectionId],
+] as const)('Nitro %s refuses stored pilot scope', async (_name, handler, parameter) => {
+  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  vi.mocked(getRouterParam).mockReturnValue(parameter())
+  vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId })
+  await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(fetchMedia).not.toHaveBeenCalled()
 })
 
 async function outcome(run: () => Promise<unknown>) {

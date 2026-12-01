@@ -172,10 +172,13 @@ export async function assertAudioTeaching(ctx: ReadCtx, overview: Doc<'audioOver
 }
 
 export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOverviewJobs'>, session = false) {
+  const task = await ctx.db.get(job.taskId)
+  if (task?.userId === job.userId && task.audioOverviewRequest) {
+    await assertPilotGenerationAllowed(ctx, task.audioOverviewRequest.documents.map(({ documentId }) => ({ table: 'documents', id: documentId })))
+  }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
   const admission = await inspectLearnHelpForAudioJob(ctx, job)
   if (admission.status !== 'ordinary') throw new ConvexError({ admission })
-  const task = await ctx.db.get(job.taskId)
   if (!task || task.userId !== job.userId || !task.audioOverviewRequest) teachingUnavailable()
   const documents = await teachingDocuments(ctx, job.userId, task.audioOverviewRequest.documents.map(document => String(document.documentId)), session ? undefined : { kind: 'audio_job', id: job._id })
   for (const frozen of task.audioOverviewRequest.documents) {

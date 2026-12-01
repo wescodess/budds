@@ -110,7 +110,7 @@ flashcardRooms
   Schema: createCard, createCourseScopedRoom, createRoom, deleteCard, deleteRoom, generateRoomCards, getRoom, getRoomDelivery, getRoomVersion, getRoomVersionDelivery, listRoomVersions, listRoomVersionsDelivery, listRoomsByFolder, renameRoom, reorderCards, restoreRoomVersion, updateCard
 
 folders
-  Schema: createSubfolder, getFolder, getFolderDescendantCounts, listChildFolders, listSubtree, renameFolder, resolveScope, searchScopeItems, setPreferredMainPane, setReferenceScope, updateFolder
+  Schema: createSubfolder, getFolder, getFolderDescendantCounts, listChildFolders, listSubtree, renameFolder, searchScopeItems, setPreferredMainPane, setReferenceScope, updateFolder
   No typed scope: backfillFolderDefaults, createFolder, listAllFolders, listTopLevelFolders
 
 learnActivityEventRetention

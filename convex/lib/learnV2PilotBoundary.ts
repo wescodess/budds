@@ -79,7 +79,7 @@ export function* pilotTargets(validator: GenericValidator, value: unknown) {
   for (const target of targets(validator, value)) if (isPilotScopedTable(target.table)) yield target
 }
 
-function pilotMatcher(ctx: ReadCtx) {
+function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT) {
   const documents = new Map<string, Doc<TableNames> | null>()
   return async (targets: Iterable<PilotTarget>) => {
     const seen = new Set<string>()
@@ -90,11 +90,12 @@ function pilotMatcher(ctx: ReadCtx) {
       if (depth >= 16) return true
       seen.add(id)
       if (!documents.has(id)) {
-        if (documents.size >= PILOT_SCOPE_READ_LIMIT) return true
+        if (documents.size >= readLimit) return true
         documents.set(id, await ctx.db.get(normalized))
       }
       const row = documents.get(id)
-      if (!row) return false
+      if (!row) return table === 'folders' && Boolean(await ctx.db.query('learnPilotFolderTombstones')
+        .withIndex('by_folderId', q => q.eq('folderId', normalized as Id<'folders'>)).first())
       if (table === 'folders' && 'pilotSpaceId' in row && row.pilotSpaceId !== undefined) return true
       if (table === 'learningVoids' && 'pilotPack' in row && row.pilotPack !== undefined) return true
       const fields = row as Record<string, unknown>
@@ -112,8 +113,8 @@ export async function isPilotTarget(ctx: ReadCtx, targets: Iterable<PilotTarget>
   return await pilotMatcher(ctx)(targets)
 }
 
-export async function assertPilotGenerationAllowed(ctx: ReadCtx, targets: Iterable<PilotTarget>) {
-  if (await isPilotTarget(ctx, targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
+export async function assertPilotGenerationAllowed(ctx: ReadCtx, targets: Iterable<PilotTarget>, readLimit?: number) {
+  if (await pilotMatcher(ctx, readLimit)(targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
 }
 
 export async function outsidePilotSpace<T extends { _id: string }>(ctx: ReadCtx, table: TableNames, rows: T[]) {
