@@ -38,10 +38,7 @@ export const reportControlSchema = z.strictObject({
   episodeCount: z.number().int().min(0).max(10_000), claimCount: z.number().int().min(0).max(10_000),
   ownerIndex: z.number().int().min(0).max(10_000), afterSequence: z.number().int().nonnegative(),
   scannedBytes: z.number().int().nonnegative(), emittedBytes: z.number().int().nonnegative(),
-  // Retained v2 controls may still carry syntheticEvidence.
-  publicationSummary: z.strictObject({ populationAdmission: learnReportPopulationAdmissionSchema, syntheticEvidence: z.enum(['synthetic_only', 'contains_synthetic']).optional() }).optional(),
-  // Older summaries were computed before release filtering.
-  populationAdmission: z.unknown().optional(), sourceEvidence: z.unknown().optional(),
+  publicationSummary: z.strictObject({ populationAdmission: learnReportPopulationAdmissionSchema }).optional(),
 })
 export type ReportControl = z.infer<typeof reportControlSchema>
 export function reportControl(run: Doc<'learnMeasurementReportRuns'>) {

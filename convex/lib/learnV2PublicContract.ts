@@ -267,7 +267,7 @@ export const reportDiscoveryValidator = v.object({
   ...reportDiscoveryArgs, status: literals(['available', 'disabled']), isComplete: v.boolean(),
   grants: v.array(v.object({
     viewerGrantId: requestReportArgs.viewerGrantId, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), expiresAt: v.number(),
-    latestRun: v.union(reportRunReference, v.null()),
+    enrollableFrom: v.number(), latestRun: v.union(reportRunReference, v.null()),
   })),
 })
 export const reportReferenceSchema = z.strictObject({ version: z.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), reportRunId: learnIdSchema<'learnMeasurementReportRuns'>() })
