@@ -36,7 +36,6 @@ export const LEARN_V2_REPORT_SENSITIVITY_POLICY_VERSION = 'learn-v2.exclude-obse
 export const LEARN_REPORT_POPULATIONS = ['today', 'today_canvas', 'canvas'] as const
 type LearnReportPopulation = typeof LEARN_REPORT_POPULATIONS[number]
 export const LEARN_REPORT_ADMISSION_STATUSES = ['not_admitted', 'withheld', 'published'] as const
-export const LEARN_REPORT_SYNTHETIC_EVIDENCE = ['synthetic_only', 'contains_synthetic'] as const
 export const learnReportStatusSchema = z.enum(LEARN_V2_REPORT_STATUSES)
 export const learnReportDispositionSchema = z.enum(LEARN_V2_REPORT_DISPOSITIONS)
 export const learnReportOpportunityStatusSchema = z.union([learnAssessmentPhaseSchema, z.enum(['pending', 'eligible', 'blocked'])])
@@ -50,7 +49,6 @@ const populationAdmission = z.union([
 export const learnReportPopulationAdmissionSchema = z.array(populationAdmission).length(LEARN_REPORT_POPULATIONS.length)
   .refine(values => LEARN_REPORT_POPULATIONS.every((population, index) => values[index]?.population === population))
 export type LearnReportPopulationAdmission = z.infer<typeof learnReportPopulationAdmissionSchema>
-type LearnReportSyntheticEvidence = typeof LEARN_REPORT_SYNTHETIC_EVIDENCE[number]
 const masteryState = z.enum(['unseen', 'learning', 'guided', 'independent', 'retained', 'needs_review', 'blocked', 'provisionally_known'])
 export const learnReportCapturedMasteryStateSchema = z.union([masteryState, z.literal('unknown')])
 export const learnReportLegacyIndependentAuditSchema = z.strictObject({
@@ -680,7 +678,6 @@ export function publishLearnReportProvenance(provenance: z.infer<typeof learnRep
 export const learnPublishedMeasurementReportSchema = z.discriminatedUnion('status', [
   learnMeasurementReportSchema.options[0].extend({
     provenance: learnPublishedReportProvenanceSchema, populationAdmission: learnReportPopulationAdmissionSchema.optional(),
-    syntheticEvidence: z.enum(LEARN_REPORT_SYNTHETIC_EVIDENCE).optional(),
   }),
   learnMeasurementReportSchema.options[1].extend({ populationAdmission: learnReportPopulationAdmissionSchema.optional() }),
 ])
@@ -1138,8 +1135,6 @@ function reportPopulation(stratum: Pick<LearnReportMetric['stratum'], 'flow' | '
 }
 type ReportPublicationOptions = {
   excludedPopulations: readonly LearnReportPopulation[]
-  syntheticAssignments: ReadonlySet<string>
-  syntheticClaims: ReadonlySet<string>
 }
 function summarizeReportPublication(released: readonly ReportGroup[], options: ReportPublicationOptions) {
   const publishedGroups = new Set(released.map(group => reportPopulation(group.stratum)))
@@ -1148,16 +1143,10 @@ function summarizeReportPublication(released: readonly ReportGroup[], options: R
     if (options.excludedPopulations.includes(population)) return { population, status: 'not_admitted', considered: null, admitted: 0 }
     return { population, status: 'withheld', considered: null, admitted: null }
   })
-  const evidence = released.flatMap(group => [
-    ...group.assignmentIds.map(id => options.syntheticAssignments.has(id)),
-    ...group.sourceRows.map(row => options.syntheticClaims.has(row.claim.claimKey)),
-  ])
-  const syntheticEvidence: LearnReportSyntheticEvidence | undefined = evidence.some(Boolean)
-    ? evidence.every(Boolean) ? 'synthetic_only' : 'contains_synthetic' : undefined
-  return { populationAdmission, ...(syntheticEvidence ? { syntheticEvidence } : {}) }
+  return { populationAdmission }
 }
 async function computeLearningMeasurementReport(input: LearnReportBuildInput, publication: boolean, options?: ReportPublicationOptions): Promise<{
-  report: LearnMeasurementReport, cells: ComputedReportCell[], populationAdmission?: LearnReportPopulationAdmission, syntheticEvidence?: LearnReportSyntheticEvidence,
+  report: LearnMeasurementReport, cells: ComputedReportCell[], populationAdmission?: LearnReportPopulationAdmission,
 }> {
   const metadata = z.strictObject({ reportRunId: learnIdSchema<'learnMeasurementReportRuns'>(), query: learnReportQuerySchema,
     provenance: learnReportProvenanceSchema, roster: z.array(learnReportOpaqueKeySchema).max(10_000), rows: z.array(z.unknown()).max(40_000) }).parse(input)
@@ -1327,7 +1316,6 @@ export async function buildPublishedLearningMeasurementReport(input: LearnReport
   const metadata = computed.populationAdmission ? { populationAdmission: computed.populationAdmission } : {}
   if (computed.report.status !== 'sealed') return { report: { ...computed.report, ...metadata }, pages: [] }
   const cells = computed.cells.map(({ cell, disclosure }) => publishLearnReportCell(cell, disclosure))
-  return { report: learnPublishedMeasurementReportSchema.parse({ ...computed.report, ...metadata,
-    ...(computed.syntheticEvidence ? { syntheticEvidence: computed.syntheticEvidence } : {}), provenance: publishLearnReportProvenance(computed.report.provenance) }),
+  return { report: learnPublishedMeasurementReportSchema.parse({ ...computed.report, ...metadata, provenance: publishLearnReportProvenance(computed.report.provenance) }),
     pages: reportPages(input.reportRunId, cells, validateLearnPublishedMeasurementReportCells) }
 }
