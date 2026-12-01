@@ -55,7 +55,7 @@ Indexes below omit the common `userId` prefix. Dotted fields use underscores in 
 | `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage | Owner + sequence | M | Owner read-model guard; no growing watermark array |
 | `learnMeasurementDueWork` | Owner-scoped due work, dispatch timestamp/job/generation, processed timestamp/generation, earliest unprocessed dispatch and fault/backoff state | Owner; Void; owner + key; owner + state + due time; state + next attempt; next attempt; in-flight | Withheld | Optional dispatch/outcome fields are additive; receipt expiry cannot clear undelivered work. Void/account deletion remains bounded |
 | `learnMeasurementDueWorkCursors` | Global delayed-check due-work lease: last completed target, rotating lease token and expiry | Key (no owner prefix) | None | One global row; holds no learner data, so export and deletion do not apply |
-| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + status + creation; cohort + epoch + sealed range + code + cutoff | M | Snapshot retained with owner; source-owner invalidation marks dependent runs stale |
+| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease, optional approval digest | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + approval digest + status + range + code + cutoff | M | Snapshot retained with owner; source-owner invalidation marks dependent runs stale |
 | `learnMeasurementReportRows` | Source owner, run/sequence/watermark, typed scalar episode/claim snapshot, private provenance flag | Run + sequence; owner + run + sequence; Void; assignment + horizon; invalidation | M | Source-owner and requester-run descendants; no response/item/scorer payloads |
 | `learnMeasurementReportCells` | Requester/run, report v3, complete typed metric cell including weighting, stratum and aggregate breakdowns | Run + sequence; owner + run + sequence; run + cell key | M | Requester/run descendants; all run/owner indexes and cleanup remain unchanged |
 | `learnMeasurementReportViewerGrants` | Verified principal binding, approved cohort/epoch, grant/revocation/expiry | Cohort + epoch; status + expiry; cohort + epoch + status + expiry; expiry | W | Server-managed, default deny; no provisioning or public self-grant |
@@ -91,7 +91,7 @@ The source v4 `owner_watermark` snapshot requires the same `legacyIndependentAud
 
 The corrected partial fixture follows [#366 §1](https://github.com/wescodess/budds/issues/366#issuecomment-6652156993): one pair goes from 60 to 40 (−20 percentage points), and the other episode has cold score 40 with no delayed score. That missing contribution is [−40, 60], giving all-eligible bounds [(−20−40)/2, (−20+60)/2] = [−30, 20]. Both the replacement and flag-excluding missing episode use [−40, 60]. Both cold scores belong in [40,80); no unknown starting band is implied.
 
-The collection remains metadata-only for personal export: explicit safe fields are `reportVersion`, `sequence`, `metric`, `horizonDays`, `weighting`, `status`, plus common metadata. The legacy audit, counts, strata and detailed aggregate outputs require the report viewer boundary; owner export does not disclose them by spreading the stored cell. Source-row exports retain `sourceVersion`/`rowKind` metadata and withhold the audit snapshot. No collection enumeration, index, owner/run deletion registration or viewer-grant policy changes.
+With reports off, personal export retains cell metadata (`reportVersion`, `sequence`, `metric`, `horizonDays`, `weighting`, `status` and common metadata) and the allowlisted source-row metadata. With reports enabled, personal export withholds both collections before pagination. The legacy audit, counts, strata and detailed aggregate outputs require the report viewer boundary.
 
 ## 517 report source v3
 
@@ -206,12 +206,14 @@ Enabled request/refresh and manifest/page/export/download mutations commit an
 audit before returning their closed result. Each export or download page records
 its own access; repeated calls are separate records. A served fallback manifest
 records the actual returned run. The additive range index
-`by_userId_cohortVersion_epoch_status_range_codeVersion_cutoff` covers
-`[userId, cohortVersion, epoch, status, enrollmentStartAt, enrollmentEndAt, codeVersion, cutoff]`.
-The resolver searches up to eight same-range candidates under the requested
-cutoff and shares one source-validation budget across candidates. The index
-covers retained rows through their existing fields. An unavailable request without a run records a
-null reference. Denied attempts use a structured status-only runtime log, with no
+`by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff` covers
+`[userId, cohortVersion, epoch, approvalDigest, status, enrollmentStartAt, enrollmentEndAt, codeVersion, cutoff]`.
+Sealing writes the validated approval digest together with the sealed state. The
+resolver searches up to eight same-approval, same-range candidates under the
+requested cutoff and shares one source-validation budget across candidates.
+Retained seals without the digest remain eligible for direct reads by ID.
+An unavailable request without a run records a null reference. Denied attempts
+use a structured status-only runtime log, with no
 actor, requested reference or exception text; existing and missing foreign runs
 have the same denial. Legacy queries withhold enabled report data and direct
 callers to these mutations, because cached queries cannot write per-access audits.
@@ -247,8 +249,9 @@ Terminal status and its original reason are preserved: late source, computation,
 cell and seal writes are ignored, and failure recording cannot overwrite a
 sealed, stale or failed run. Continuation IDs and lease timestamps stay internal;
 run diagnostics stay internal. While reports are enabled, personal export
-returns only run identity and cutoff metadata and withholds report cell
-metadata. The capability-off export projection is preserved. Capability defaults,
+withholds report runs, source rows and cells before pagination. Watermark
+metadata omits `updatedAt` because report pinning can advance it. The
+capability-off export projection is preserved. Capability defaults,
 the empty approval catalogue and responses-off learner paths are unchanged.
 
 ## 524 publication policy and pin conflicts

@@ -303,7 +303,7 @@ Scorer alias policy `learn-v2.scorer-identity-policy.v2` permits a verified alia
 
 Call discovery when the authenticated identity becomes available and on dashboard entry. At the earliest returned `expiresAt`, discard the expired grant, its run reference and any cached report data read under that grant before calling discovery again. Recheck expiry on resume and before using a discovery response. Clear the caller's discovery and report state on identity change. The dashboard can show navigation when the grant list contains a current entry. Refresh uses the half-open enrollment range and its grant with `requestReport`, a fresh idempotency key and the current cutoff. An active grant can exist before the first run is requested. With reports off, discovery returns `disabled` with an empty list and `isComplete: true`.
 
-Pass `latestRun.reportRunId` to `readReportManifest`. The requested run is the first choice when readable. Otherwise, the audited resolver checks up to eight sealed candidates, by descending cutoff and creation order, within the same enrollment range and at or before the requested cutoff. Each candidate must match the active approval and current publication policy and pass source validation within the shared revocation budget. The audit records the returned sealed ID or the requested ID on a receipt. Use the returned `reportRunId` and `query.cutoff` for display, cell paging and aggregate export. Pass `exactRun: true` to read the requested run's manifest or receipt directly.
+Pass `latestRun.reportRunId` to `readReportManifest`. The requested run is the first choice when readable. Otherwise, the audited resolver checks up to eight sealed candidates indexed under the current approval, enrollment range and report code version, by descending cutoff and creation order at or before the requested cutoff. It rechecks the approval and validates each candidate's sources within a shared revocation budget. The audit records the returned sealed ID or the requested ID on a receipt. Use the returned `reportRunId` and `query.cutoff` for display, cell paging and aggregate export. Pass `exactRun: true` to read the requested run's manifest or receipt directly. Retained seals predating the approval index remain readable by ID under the same access checks. Fallback uses seals with the indexed digest.
 
 ```text
 readReportManifest({ version, reportRunId, exactRun?: boolean })
@@ -313,19 +313,19 @@ readReportManifest({ version, reportRunId, exactRun?: boolean })
   { version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] }
 ```
 
-The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission`. Terminal build reasons stay on the internal run for diagnosis. `report_building` signals pending work with a fixed reason across all build phases. Completion latency can still vary with asynchronous work.
+The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission`. Terminal build reasons stay on the internal run for diagnosis. `report_building` signals pending work with a fixed reason across all build phases.
 
-Other public operational outcomes depend on server configuration or command metadata:
+Public operational outcomes reflect current configuration, command state and access authority.
 
 | Outcome | Basis |
 | --- | --- |
 | `disabled` with `disabled` and `protocol_not_frozen` | The server capability is off. Discovery uses its fixed disabled envelope. |
 | `unavailable` with `protocol_not_frozen` or `roster_capacity_exceeded` on request | The requested times and the approved configuration determine whether the service can start a build. |
-| `unavailable` with `idempotency_conflict` or `refresh_inventory_overflow` on request | Request keys and run or replay-key inventory determine command admission before source reads. |
+| `unavailable` with `idempotency_conflict` or `refresh_inventory_overflow` on request | Request keys and run or replay-key inventory determine command admission before source reads. See the viewer-grant residuals below. |
 | `unavailable` with `audited_access_required` | Enabled legacy queries cannot record access audits. |
 | Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. |
 
-While reports are enabled, personal export exposes requester-owned run identity and cutoff metadata. Publication status, sealed provenance and cell data require audited report access. Build diagnostics stay internal. The capability-off personal export projection is preserved.
+While reports are enabled, personal export returns an empty terminal page for report runs, source rows and cells before querying those collections. Owner watermark metadata omits the timestamp that report pinning can update. Viewer discovery provides run identity, and audited report access provides publication status, sealed provenance and cells. Build diagnostics stay internal. The capability-off personal export projection is preserved.
 
 Newly computed manifests carry an optional `populationAdmission` array in fixed order `today` (`v2_today` / Today check), `today_canvas` (`v2_today` / Canvas check) and `canvas` (`v2_canvas` / Canvas check). Each entry has `population`, `status`, `considered` and `admitted`.
 
@@ -333,11 +333,20 @@ Newly computed manifests carry an optional `populationAdmission` array in fixed 
 - `not_admitted` means the matching frozen protocol excludes the treatment flow and no group was published. The protocol must match the run's version, cohort, epoch and baseline SHA. `considered` is null and `admitted` is the policy value `0`. Today and Today with Canvas check share the Today treatment flow.
 - `withheld` covers every other non-published population, including empty groups and groups under the publication threshold. Both counts are null. An absent or mismatched frozen protocol supplies no exclusion.
 
-Observed population counts are withheld across all ranges and cutoffs. A five-learner threshold applied to each run separately would allow subtraction of overlapping ranges to isolate a single assignment. The dashboard can show the protocol exclusion and its policy zero. The array accompanies sealed aggregate export manifests. Released Today gain cells still carry exact cohort-wide `counts.notAdmitted`, and the frozen protocol identifies the excluded treatment flow. Comparing other ranges or cutoffs can therefore disclose a change in excluded-flow counts. This remains within the owner-only temporal differencing limit. [Cell publication policy](learn-v2-c1-storage-contract.md#524-publication-policy-and-pin-conflicts)
+Observed population counts are withheld across all ranges and cutoffs. A five-learner threshold applied to each run separately would allow subtraction of overlapping ranges to isolate a single assignment. The dashboard can show the protocol exclusion and its policy zero. The array accompanies sealed aggregate export manifests.
 
 V3 manifests and aggregate exports omit `syntheticEvidence`, including for retained reports with a stored marker. A frozen approval and protocol carry no cohort-wide evidence classification. Item-publication reasons are scoped to individual evidence, so deriving a label from them would let readers infer one learner's provenance across ranges or cutoffs. The dashboard treats provenance as **unknown on every v3 response**. Provisional form or scorer validation describes a separate property.
 
 Builds record provenance alongside each source row and verify it through the bounded page manifest before sealing. A build with untracked pages records `source_provenance_incomplete` internally and returns the fixed failure receipt. A subsequent request can rebuild. Older sealed v3 reports can omit `populationAdmission`. [#614](https://github.com/wescodess/budds/issues/614)
+
+#### Viewer-grant residuals
+
+Learner-facing outputs, including personal exports and errors, must stay independent of other learners' data. The owner accepts the following report channels for trusted internal viewer-grant holders. Reports remain subject to the existing owner-only publication limits and second-viewer guard. Re-review these residuals before issuing any grant outside the core team. [Cell publication policy](learn-v2-c1-storage-contract.md#524-publication-policy-and-pin-conflicts)
+
+- **Command replay.** Reuse or allocation of a run ID can distinguish terminal states behind the uniform read receipt. Allocations count toward the run inventory that can produce `refresh_inventory_overflow`. That outcome also covers the bounded replay-key inventory.
+- **Temporal differencing.** Comparing released snapshots across ranges or cutoffs can reveal population changes. Released Today gain cells carry exact cohort-wide `counts.notAdmitted`, and the frozen protocol identifies the excluded treatment flow. This remains inside the existing owner-only disclosure limit.
+- **Fallback scope.** Recovery can reveal whether another seal is readable within the current approval, enrollment range, cutoff and validation budget. Any returned seal passes current grant and source checks and is recorded in the access audit.
+- **Build timing.** Progress and completion latency can vary with asynchronous work and the source inventory. The fixed failure receipt standardizes the terminal response body.
 
 ## 517 report source v3
 

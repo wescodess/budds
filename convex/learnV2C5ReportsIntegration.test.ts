@@ -4,6 +4,7 @@ import { api, internal } from './_generated/api'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
 import { sealedMeasurementReportInput } from '../tests/fixtures/learn-v2-measurement-report-run'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { enqueueLearnDueWork } from './lib/learnV2DueWorkQueue'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
@@ -291,6 +292,12 @@ test('report pinning leaves coverage unknown for an owner with an unapplied clos
   const lagging = cohort[1]!
   const stuck = (await lagging.opportunities()).find(row => row.horizonDays === 7)!
   await f.t.run(ctx => ctx.db.patch(stuck._id, { phase: 'ready', closeAt: swept.dueWorkThrough! + 1000 }))
+  const authorizationId = await authorizeExport(f.owner)
+  const exportWatermark = () => f.owner.query(api.dataExport.getUserDataPage, { authorizationId,
+    collection: 'learnMeasurementSourceWatermarks', paginationOpts: { cursor: null, numItems: 1 } })
+  const before = await exportWatermark()
+  expect(before.page).toMatchObject([{ _id: swept._id, sequence: swept.sequence, historyCoverage: 'complete' }])
+  expect(before.page[0]).not.toHaveProperty('updatedAt')
   const protocol = syntheticDeliveryProtocol(START)
   LEARN_REPORT_APPROVALS.push({ tokenIdentifier: viewerIdentity.tokenIdentifier, principalBindingVersion: 'integration.binding.v1', grantVersion: 'integration.grant.v1',
     cohortVersion: protocol.cohortVersion, epoch: protocol.epoch, protocolVersion: protocol.version, baselineSha: protocol.baselineSha,
@@ -305,6 +312,8 @@ test('report pinning leaves coverage unknown for an owner with an unapplied clos
   await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: report.reportRunId })
   const coverage = new Map((await f.t.run(ctx => ctx.db.query('learnMeasurementSourceWatermarks').take(16))).map(row => [row.userId, row.dueWorkThrough]))
   for (const learner of cohort) expect(coverage.get(learner.learnerId)).toBe(learner === lagging ? swept.dueWorkThrough : Date.now())
+  expect(await f.t.run(ctx => ctx.db.get(swept._id))).toMatchObject({ updatedAt: Date.now() })
+  expect(await exportWatermark()).toEqual(before)
   const pinned = await f.t.run(ctx => ctx.db.query('learnMeasurementReportRows').withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', report.reportRunId)).take(8))
   expect(pinned.filter(row => row.snapshot.kind === 'owner_watermark' && row.snapshot.dueWorkThrough === swept.dueWorkThrough)).toHaveLength(1)
 }, 30_000)

@@ -391,6 +391,7 @@ export const reportRunFields = {
   reportVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), queryVersion: v.literal('learn-v2.measurement-report-query.v1'),
   adapterVersion: v.string(), codeVersion: v.string(), rosterDigest: v.string(), cutoff: v.number(),
   enrollmentStartAt: v.number(), enrollmentEndAt: v.number(), status: v.union(v.literal('building'), v.literal('sealed'), v.literal('failed'), v.literal('stale')),
+  approvalDigest: v.optional(v.string()),
   inputDigest: v.optional(v.string()), extractionStartedAt: v.number(), extractionEndedAt: v.optional(v.number()),
   continuationId: v.optional(v.id('_scheduled_functions')), progressDeadlineAt: v.optional(v.number()),
   sourceCoverage: v.union(v.literal('complete'), v.literal('unknown')), rowCount: v.number(), inputBytes: v.number(),

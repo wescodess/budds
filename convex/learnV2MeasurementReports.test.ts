@@ -232,7 +232,7 @@ describe('bounded real-table report snapshots', () => {
     await f.t.run(async ctx => {
       const control = reportControl((await ctx.db.get(reportRunId))!)
       const publicationSummary = { ...control.publicationSummary, syntheticEvidence: 'contains_synthetic' }
-      await ctx.db.patch(reportRunId, { cursor: JSON.stringify({ ...control, publicationSummary }) })
+      await ctx.db.patch(reportRunId, { cursor: JSON.stringify({ ...control, publicationSummary }), approvalDigest: undefined })
     })
     const manifest = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })
     expect(manifest).toMatchObject({ status: 'sealed', reportRunId, populationAdmission: expect.any(Array) })
@@ -605,6 +605,27 @@ describe('viewer grants and current revocation', () => {
       .toMatchObject({ reportRunId: lastReadable, cells: expect.any(Array) })
   })
 
+  test('fallback finds a readable seal past nine same-range seals under another approval', async () => {
+    const f = await fixture(6)
+    const lastReadable = await f.begin()
+    expect(await f.complete(lastReadable)).toMatchObject({ status: 'sealed', reportRunId: lastReadable })
+
+    const approval = LEARN_REPORT_APPROVALS[0]!
+    const owners = approval.owners
+    approval.owners = owners.slice(0, 5)
+    for (let index = 1; index <= 9; index++) {
+      vi.setSystemTime(REPORT_NOW + index)
+      const other = await f.begin({ cutoff: Date.now(), idempotencyKey: `other-report-approval-${index}` })
+      expect(await f.complete(other)).toMatchObject({ status: 'sealed', reportRunId: other })
+    }
+
+    approval.owners = owners
+    vi.setSystemTime(REPORT_NOW + 10)
+    const refresh = await f.begin({ cutoff: Date.now(), idempotencyKey: 'refresh-original-approval' })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: refresh }))
+      .toMatchObject({ status: 'sealed', reportRunId: lastReadable, query: { cutoff: REPORT_NOW } })
+  })
+
   test('the failed refresh keeps its own audited receipt beside the recovered report', async () => {
     const f = await fixture()
     const sealed = await f.begin()
@@ -620,7 +641,7 @@ describe('viewer grants and current revocation', () => {
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })).toMatchObject({ status: 'sealed', reportRunId: sealed })
   })
 
-  test('enabled report publication and extraction status are private in personal export', async () => {
+  test('personal export withholds runs and cells even after viewer access expires', async () => {
     const f = await fixture()
     const sealed = await f.begin()
     expect(await f.complete(sealed)).toMatchObject({ status: 'sealed' })
@@ -629,15 +650,50 @@ describe('viewer grants and current revocation', () => {
     const authorizationId = await authorizeExport(f.viewer)
     const exportPage = (collection: 'learnMeasurementReportRuns' | 'learnMeasurementReportCells', numItems: number) =>
       f.viewer.query(api.dataExport.getUserDataPage, { authorizationId, collection, paginationOpts: { cursor: null, numItems } })
-    const { page } = await exportPage('learnMeasurementReportRuns', 2)
-    expect(page).toHaveLength(2)
-    for (const run of page) {
-      expect(Object.keys(run).sort()).toEqual(['_creationTime', '_id', 'createdAt', 'cutoff', 'queryVersion', 'reportVersion'])
+    const emptyPage = { page: [], isDone: true, continueCursor: '' }
+    const expiresAt = REPORT_NOW + 10 * 86_400_000
+    for (const now of [expiresAt - 1, expiresAt]) {
+      vi.setSystemTime(now)
+      expect(await exportPage('learnMeasurementReportRuns', 1)).toEqual(emptyPage)
+      expect(await exportPage('learnMeasurementReportCells', 1)).toEqual(emptyPage)
     }
-    expect(await exportPage('learnMeasurementReportCells', 1)).toEqual({ page: [], isDone: true, continueCursor: '' })
+    await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: sealed }))
+      .rejects.toThrow('Learn access denied')
+
     capabilities.reports = false
     expect((await exportPage('learnMeasurementReportRuns', 2)).page).toMatchObject([{ status: 'sealed' }, { status: 'failed' }])
     expect((await exportPage('learnMeasurementReportCells', 1)).page).toHaveLength(1)
+  })
+
+  test('another learner’s report source changes leave personal export unchanged', async () => {
+    const f = await fixture(2)
+    const learner = f.t.withIdentity({ tokenIdentifier: f.sources[1]!.base.userId })
+    expect(await f.complete(await f.begin())).toEqual(failedReceipt)
+    const authorizationId = await authorizeExport(learner)
+    const exportRows = (numItems: number) => learner.query(api.dataExport.getUserDataPage, {
+      authorizationId, collection: 'learnMeasurementReportRows', paginationOpts: { cursor: null, numItems },
+    })
+    const before = await exportRows(8)
+
+    await f.t.run(ctx => seedOrdinaryReportClaim(ctx, f.sources[0]!))
+    const refresh = await f.begin({ idempotencyKey: 'report-export-other-learner' })
+    expect(await f.complete(refresh)).toEqual(failedReceipt)
+
+    const emptyPage = { page: [], isDone: true, continueCursor: '' }
+    expect(await exportRows(8)).toEqual(before)
+    expect(before).toEqual(emptyPage)
+    expect(await exportRows(1)).toEqual(emptyPage)
+
+    capabilities.reports = false
+    expect(await exportRows(1)).toMatchObject({ isDone: false, page: [{ rowKind: 'owner_watermark', sequence: 2 }] })
+    const off = await exportRows(8)
+    expect(off).toMatchObject({ isDone: true, page: [
+      { rowKind: 'owner_watermark', sequence: 2 }, { rowKind: 'episode', sequence: 4 },
+      { rowKind: 'owner_watermark', sequence: 2 }, { rowKind: 'episode', sequence: 5 },
+    ] })
+    for (const row of off.page) {
+      expect(Object.keys(row).sort()).toEqual(['_creationTime', '_id', 'createdAt', 'rowKind', 'sequence', 'sourceVersion'])
+    }
   })
 
   test('discovery inherits signed-in ownership and hides grant and run metadata while reports are off', async () => {

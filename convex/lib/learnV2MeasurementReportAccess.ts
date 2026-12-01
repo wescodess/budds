@@ -52,6 +52,11 @@ export async function approvalDigest(approval: LearnReportApproval) {
   return privacyDigest({ ...approval, owners: [...approval.owners].sort() })
 }
 function deny(): never { throw new Error('Learn access denied') }
+async function requireConfiguredReportViewer(ctx: QueryCtx | MutationCtx) {
+  const userId = await requireAuth(ctx)
+  if (!LEARN_REPORT_APPROVALS.some(approval => approval.tokenIdentifier === userId)) deny()
+  return userId
+}
 export function approvedReportGrant(grant: Doc<'learnMeasurementReportViewerGrants'>, userId: string) {
   const now = Date.now()
   const approval = LEARN_REPORT_APPROVALS.find(value => value.tokenIdentifier === userId
@@ -63,7 +68,7 @@ export function approvedReportGrant(grant: Doc<'learnMeasurementReportViewerGran
   return approval
 }
 export async function requireReportGrant(ctx: QueryCtx | MutationCtx, grantId: Id<'learnMeasurementReportViewerGrants'>) {
-  const userId = await requireAuth(ctx)
+  const userId = await requireConfiguredReportViewer(ctx)
   const grant = await ctx.db.get(grantId)
   if (!grant) deny()
   const approval = approvedReportGrant(grant, userId)
@@ -81,13 +86,14 @@ export function reportRunMatchesApproval(run: Doc<'learnMeasurementReportRuns'>,
   catch { return false }
 }
 export async function requireReportRun(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>) {
-  const userId = await requireAuth(ctx)
+  const userId = await requireConfiguredReportViewer(ctx)
   const run = await ctx.db.get(reportRunId)
   if (!run || run.userId !== userId) deny()
   for (const grant of await activeReportGrantsForScope(ctx, run)) {
     try {
       const approval = approvedReportGrant(grant, userId)
-      if (reportRunMatchesApproval(run, approval, await approvalDigest(approval))) return { run, approval }
+      const scopeDigest = await approvalDigest(approval)
+      if (reportRunMatchesApproval(run, approval, scopeDigest)) return { run, approval, scopeDigest }
     } catch { /* Another active grant may still authorize this exact scope. */ }
   }
   return deny()

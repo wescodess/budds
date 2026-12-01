@@ -153,6 +153,7 @@ The proof does not establish the owner decisions and environment checks below; s
 - Approve actual flags, Learn/adaptive entitlements and participant enrollment. Defaults remain off. Prospective fixture history establishes no earlier teaching history.
 - Approve the pilot manifest, participant reach, provider/scorer inventory, verified observed identities, form/scorer validation, service accounts and required keys through the established private process.
 - Provision the verified application principal and scoped viewer grant. The production report approval catalogue remains empty; repository ownership grants no application or raw-input access. Resolve #564 before admitting another viewer.
+- Re-review the documented viewer-grant residuals before granting report access to anyone outside the core team. External viewer grants remain on hold pending that review. [Viewer-grant residuals](../plans/learn-v2-c1-public-api-contract.md#viewer-grant-residuals)
 - Separately approve inference spend, quotas and live provider/privacy canaries. This change performs no provider spend, production grant, flag change, deployment or data operation.
 - Run approved privacy/export/deletion/revocation canaries in the intended environment. Verify deployed cron timing, receipt retention and production contention separately.
 - Run the owner's full verification and beta checks and record independent review at the final PR head before the release decision.

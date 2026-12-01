@@ -5,7 +5,7 @@ import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection>, _creationTime: number }
 type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResponseCommandReceipts'>
-const reportIdentityFields = ['reportVersion', 'queryVersion', 'cutoff'] as const
+const sourceWatermarkFields = ['sequence', 'sourceVersion', 'historyCoverage'] as const
 
 const metadataFields = {
   learnMeasurementDueWork: [],
@@ -37,8 +37,8 @@ const metadataFields = {
   learnResponseIntegrityEvents: ['submissionId', 'sequence', 'kind', 'effectiveAt', 'policyVersion'],
   learnScoringExecutions: ['submissionId', 'assessmentOpportunityId', 'outcome', 'committedAt', 'authoritativeAttemptId', 'evidenceStatus'],
   learnMeasurementReportFacts: ['learningVoidId', 'sequence', 'epoch', 'factVersion', 'occurredAt'],
-  learnMeasurementSourceWatermarks: ['sequence', 'sourceVersion', 'historyCoverage', 'updatedAt'],
-  learnMeasurementReportRuns: [...reportIdentityFields, 'status', 'sourceCoverage', 'extractionStartedAt', 'extractionEndedAt'],
+  learnMeasurementSourceWatermarks: [...sourceWatermarkFields, 'updatedAt'],
+  learnMeasurementReportRuns: ['reportVersion', 'queryVersion', 'cutoff', 'status', 'sourceCoverage', 'extractionStartedAt', 'extractionEndedAt'],
   learnMeasurementReportRows: ['sequence', 'sourceVersion', 'rowKind', 'invalidatedAt'],
   learnMeasurementReportCells: ['reportVersion', 'sequence', 'metric', 'horizonDays', 'weighting', 'status'],
   learnMeasurementReportViewerGrants: [],
@@ -116,12 +116,14 @@ export async function exportMeasurementPage(
   ctx: QueryCtx, userId: string, collection: MeasurementQueryCollection,
   paginationOpts: { cursor: string | null, numItems: number },
 ) {
-  if (LEARN_MEASUREMENT_CAPABILITIES.reports && collection === 'learnMeasurementReportCells') {
+  const reportsEnabled = LEARN_MEASUREMENT_CAPABILITIES.reports
+  if (reportsEnabled && (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
+    || collection === 'learnMeasurementReportRuns')) {
     return { page: [], isDone: true, continueCursor: '' }
   }
   const result = await ctx.db.query(collection)
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-  const fields = LEARN_MEASUREMENT_CAPABILITIES.reports && collection === 'learnMeasurementReportRuns' ? reportIdentityFields : metadataFields[collection]
+  const fields = reportsEnabled && collection === 'learnMeasurementSourceWatermarks' ? sourceWatermarkFields : metadataFields[collection]
   const page: ExportRow[] = []
   for (const row of result.page) {
     // Grant provisioning is operational access data, not a personal report.

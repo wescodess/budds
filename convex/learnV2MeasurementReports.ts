@@ -474,7 +474,8 @@ export const sealReport = internalMutation({
     if (reason) { await ctx.db.patch(run._id, { status: 'stale', sourceCoverage: 'unknown', reasonCode: reason }); return null }
     control.phase = 'sealed'
     if (!empty) control.publicationSummary = args.publicationSummary
-    await ctx.db.patch(run._id, { status: empty ? 'failed' : 'sealed', ...(args.emptyReason ? { reasonCode: args.emptyReason } : {}), cursor: controlJson(control) })
+    await ctx.db.patch(run._id, { status: empty ? 'failed' : 'sealed',
+      ...(args.emptyReason ? { reasonCode: args.emptyReason } : { approvalDigest: control.scopeDigest }), cursor: controlJson(control) })
     return null
   },
 })
@@ -556,7 +557,7 @@ async function sealedManifest(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasur
       ...(populationAdmission ? { populationAdmission } : {}) }
   } catch { return null }
 }
-async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval }: AuthorizedReportRun, allowFallback: boolean): Promise<LearnV2Report> {
+async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval, scopeDigest }: AuthorizedReportRun, allowFallback: boolean): Promise<LearnV2Report> {
   if (run.status !== 'sealed' && run.status !== 'building' && !allowFallback) return failedReceipt
   const budget = { ranges: 0, bytes: 0 }
   if (run.status === 'sealed') {
@@ -565,10 +566,9 @@ async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval }: A
   }
   if (allowFallback) {
     const { userId, cohortVersion, epoch, enrollmentStartAt, enrollmentEndAt, cutoff } = run
-    const scopeDigest = reportControl(run).scopeDigest
     const candidates = ctx.db.query('learnMeasurementReportRuns')
-      .withIndex('by_userId_cohortVersion_epoch_status_range_codeVersion_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
-        .eq('epoch', epoch).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
+      .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
+        .eq('epoch', epoch).eq('approvalDigest', scopeDigest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
         .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
     let inspected = 0
     for await (const candidate of candidates) {
