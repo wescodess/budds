@@ -4,7 +4,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
 import { adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
-import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
+import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_CHECK_CAPACITY, LEARN_SYSTEM_DUE_WORK_LATE } from '../../shared/learn-v2-delayed-check'
 import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
@@ -14,7 +14,7 @@ import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWo
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
+import { hadLearnTodayDelayedCheckRoom, hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isLearnTodayDelayedCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
 
 const VERSION = LEARN_DELAYED_DELIVERY_VERSION
 type Binding = { kind: 'ready', sessionId: Id<'studySessions'>, scheduledStartAt: number } | { kind: 'blocked', reasonCode: string }
@@ -45,16 +45,24 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
 export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
   current?: Doc<'studySessions'>): Promise<'completed' | 'missed' | 'cancelled' | null> {
   const now = Date.now()
-  const systemLate = isLearnSystemMissingReason(row.reasonCode)
-  const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
+  let reasonCode = row.reasonCode
+  let systemMissing = isLearnSystemMissingReason(reasonCode)
+  let status: 'completed' | 'missed' | 'cancelled' | null = row.submissionId ? 'completed' : systemMissing || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
   if (!status) return null
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
-  if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
+  if (!binding) return null
+  if (status === 'missed' && row.phase !== 'abandoned' && !row.deliveryGrantId && isLearnTodayDelayedCheck(row)
+    && !await hadLearnTodayDelayedCheckRoom(ctx, row)) {
+    status = 'cancelled'
+    systemMissing = true
+    reasonCode = row.eligibleAt === undefined ? LEARN_SYSTEM_DUE_WORK_LATE : LEARN_SYSTEM_CHECK_CAPACITY
+  }
+  if (!['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemMissing ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   // Operational closure keeps the accepted content and assistance revision pinned.
   await ctx.db.patch(session._id, { status, ...(status === 'missed' ? { missedAt: now, auditReasonCode: 'session_expired' }
-    : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(systemLate ? { missedAt: undefined } : {}) } : {}) })
+    : status === 'cancelled' ? { auditReasonCode: reasonCode ?? 'assessment_unavailable', ...(systemMissing ? { missedAt: undefined } : {}) } : {}) })
   return status
 }
 

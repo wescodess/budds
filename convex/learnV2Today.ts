@@ -10,20 +10,20 @@ import { getScopedMasteryRecord, masteryScopeKey } from './lib/learnV2MasterySco
 import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import { enrollLearnMeasurementForOwner, learnMeasurementInstructionBlock, type AdmittedAssignment } from './lib/learnV2Measurement'
 import { readLessonDisclosureChecks } from './lib/learnV2LessonDisclosure'
-import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
+import { isLearnAssessmentTestOnly, LEARN_SYSTEM_CHECK_CAPACITY } from '../shared/learn-v2-delayed-check'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
-import { learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock } from './lib/learnV2DelayedDelivery'
+import { learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions, MAX_LEARN_DEDICATED_CHECKS, readLearnTodayFixedChecks } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, isLearnTodayDelayedCheck, readLearnOrdinaryStatusSessions, readLearnTodayDelayedChecks } from './lib/learnV2FixedChecks'
 import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
 import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
-import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
+import { privacyRead, remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
@@ -93,6 +93,17 @@ function dueTodayChecks(checks: Doc<'learnAssessmentOpportunities'>[], now: numb
     && row.submissionId === undefined && ['preparing', 'ready', 'test_open'].includes(row.phase) && row.openAt <= now && now < row.closeAt)
 }
 
+function todayDelayedChecks(ctx: QueryCtx | MutationCtx, userId: string, now: number) {
+  return privacyRead(ctx, userId, ['today-delayed-checks', now], { kind: 'overflow' as const, rows: [] }, scoped => readLearnTodayDelayedChecks(scoped, userId, now))
+}
+
+async function todayDelayedCheckOverflow(ctx: QueryCtx | MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>) {
+  const now = Date.now()
+  return isLearnTodayDelayedCheck(row) && !row.deliveryGrantId && !row.submissionId && row.operationalEligibility === 'eligible'
+    && ['ready', 'test_open'].includes(row.phase)
+    && row.openAt <= now && now < row.closeAt && (await todayDelayedChecks(ctx, userId, now)).kind === 'overflow'
+}
+
 type UnplayableCheck = { row: Doc<'learnAssessmentOpportunities'>, assignment: AdmittedAssignment, reasonCode: string }
 export type TodayLesson = { assessment: TodayAssessment, own: TodayAssessment, unplayable: UnplayableCheck[] }
 
@@ -125,7 +136,14 @@ async function firstPlayable(ctx: QueryCtx | MutationCtx, userId: string, sessio
 async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>): Promise<LessonGate | null> {
   const disclosure = await readLessonDisclosureChecks(ctx, userId, session._id)
   if (disclosure.status === 'unscoped') return null
-  if (disclosure.status === 'unknown') return await firstPlayable(ctx, userId, session, disclosure.open) ?? { kind: 'blocked', reasonCode: disclosure.reasonCode }
+  if (disclosure.status === 'unknown') {
+    const playable = await firstPlayable(ctx, userId, session, disclosure.open)
+    if (playable) return playable
+    for (const row of disclosure.open) {
+      if (await todayDelayedCheckOverflow(ctx, userId, row)) return { kind: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY }
+    }
+    return { kind: 'blocked', reasonCode: disclosure.reasonCode }
+  }
   const locked = await firstPlayable(ctx, userId, session, disclosure.checks.filter(check => check.resolved).map(check => check.row))
   if (locked) return locked
   const unplayable: UnplayableCheck[] = []
@@ -134,7 +152,7 @@ async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, sess
     if (assignment?.userId === userId && canvasTodayAssignment(assignment))
       unplayable.push({ row, assignment, reasonCode: await unplayableReason(ctx, assignment, row) })
     else if (!resolved || row.submissionId || row.phase !== 'test_open' || isLearnAssessmentTestOnly(row.purpose))
-      return { kind: 'blocked', reasonCode: 'open_check_unavailable' }
+      return { kind: 'blocked', reasonCode: await todayDelayedCheckOverflow(ctx, userId, row) ? LEARN_SYSTEM_CHECK_CAPACITY : 'open_check_unavailable' }
   }
   return { kind: 'open', unplayable }
 }
@@ -194,6 +212,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
       || opportunity.contextPins.kind === 'session' && opportunity.contextPins.studySessionId !== session._id
       || session.assessmentPurpose !== undefined && opportunity.purpose.kind !== session.assessmentPurpose
       || session.placementKind === 'retained_review' && !['retained_transfer', 'measurement_delayed'].includes(opportunity.purpose.kind)) return blocked('pins_mismatch')
+    if (await todayDelayedCheckOverflow(ctx, userId, opportunity)) return blocked(LEARN_SYSTEM_CHECK_CAPACITY)
     return await assessmentState(ctx, userId, opportunity)
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment || !await measurementCatalogEnabled(ctx, userId)) return { kind: 'ordinary' }
@@ -435,26 +454,28 @@ export const getCheckPointers = query({
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
 async function projectToday(ctx: QueryCtx, userId: string) {
+    const now = Date.now()
+    const delayed: Doc<'studySessions'>[] = []
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const checks = await todayDelayedChecks(ctx, userId, now)
+      for (const check of checks.rows) {
+        const binding = await readLearnDelayedCheckBinding(ctx, userId, check)
+        if (binding?.content.status === 'published' && ['ready', 'in_progress'].includes(binding.session.status)) delayed.push(binding.session)
+      }
+      if (checks.kind === 'overflow' && !delayed.length) return { status: 'blocked' as const, reason: LEARN_SYSTEM_CHECK_CAPACITY }
+    }
     const sessions: Doc<'studySessions'>[] = []
-    const dedicated: Doc<'studySessions'>[] = []
-    let dedicatedOverflow = false
     for (const status of ACTIVE_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
       const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
-      if (rows.length > remaining) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
-      sessions.push(...rows)
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
-        const checks = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-          q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1)
-        if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
-        else dedicated.push(...checks)
+      if (rows.length > remaining) {
+        if (!delayed.length) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
+        sessions.length = 0
+        break
       }
+      sessions.push(...rows)
     }
-    if (dedicatedOverflow) {
-      const fixed = await readLearnTodayFixedChecks(ctx, userId)
-      sessions.push(...fixed.filter(session => ACTIVE_SESSION_STATUSES.includes(session.status)))
-    } else sessions.push(...dedicated.filter(isDedicatedLearnCheck))
-    const now = Date.now()
+    sessions.push(...delayed)
     const candidates: Candidate[] = []
     for (const session of sessions) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
@@ -550,9 +571,10 @@ export const getToday = query({
   args: { pointerVersion: v.optional(v.literal(LEARN_TODAY_CHECK_POINTER_VERSION)) },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx)
-    if (!await surfaceCanvasPointers(ctx, userId)) return await projectToday(ctx, userId)
+    const canvasPointers = await surfaceCanvasPointers(ctx, userId)
     ctx = measurementReadContext(ctx, userId)
     const today = await projectToday(ctx, userId)
+    if (!canvasPointers) return today
     const checks = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6 ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion)
       : { status: 'unavailable' as const, reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null }
     return { ...today, checkPointers: checks }

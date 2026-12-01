@@ -4,12 +4,13 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 const MAX_REFLOWS = 32
+const MAX_TODAY_DELAYED_CHECKS = 8
+const MAX_TODAY_WINDOW_HISTORY = 32
 export const MAX_LEARN_VOIDS = 32
 export const MAX_LEARN_PLAN_SESSIONS = 600
 export const MAX_LEARN_DEDICATED_CHECKS = 128
 type ReadCtx = QueryCtx | MutationCtx
 type Plan = Doc<'studyPlanRevisions'>
-class FixedPlanLineageError extends Error {}
 
 export function isDedicatedLearnCheck(session: Doc<'studySessions'>) {
   return LEARN_MEASUREMENT_CAPABILITIES.responses && ['measurement_cold', 'measurement_delayed'].includes(session.assessmentPurpose ?? '')
@@ -160,7 +161,7 @@ async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan) {
   while (current.changeReason === 'future_incomplete_reflow' && current.parentRevisionId) {
     const parent: Plan | null = await ctx.db.get(current.parentRevisionId)
     if (!parent || parent.status !== 'superseded' || current.revision !== parent.revision + 1 || !samePlanScope(active, parent, userId)
-      || seen.has(parent._id) || plans.length >= MAX_REFLOWS) throw new FixedPlanLineageError('Study plan reflow lineage is unavailable')
+      || seen.has(parent._id) || plans.length >= MAX_REFLOWS) throw new Error('Study plan reflow lineage is unavailable')
     plans.push(parent); seen.add(parent._id); current = parent
   }
   return plans
@@ -197,19 +198,38 @@ async function readFixedPlanRows(ctx: ReadCtx, userId: string, active: Plan, lim
   return checks
 }
 
-export async function readLearnTodayFixedChecks(ctx: QueryCtx, userId: string) {
-  const roots = await ctx.db.query('studyPlans').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_LEARN_VOIDS)
-  const checks: Doc<'studySessions'>[] = []
-  for (const root of roots) {
-    const active = root.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null
-    if (!active || active.status !== 'accepted' || active.userId !== userId || active.studyPlanId !== root._id
-      || active.learningVoidId !== root.learningVoidId) continue
-    try {
-      const rows = await readFixedPlanRows(ctx, userId, active, MAX_LEARN_DEDICATED_CHECKS + 1)
-      if (rows.length <= MAX_LEARN_DEDICATED_CHECKS) checks.push(...rows.filter(isDedicatedLearnCheck))
-    } catch (error) {
-      if (!(error instanceof FixedPlanLineageError)) throw error
-    }
+export function isLearnTodayDelayedCheck(row: Doc<'learnAssessmentOpportunities'>) {
+  return row.purpose.kind === 'measurement_delayed' && row.contextPins.kind === 'session'
+    && row.contextPins.generatorVersion === LEARN_DELAYED_DELIVERY_VERSION && !row.contextPins.canvas
+}
+
+export async function readLearnTodayDelayedChecks(ctx: ReadCtx, userId: string, now: number) {
+  const rows: Doc<'learnAssessmentOpportunities'>[] = []
+  // Due work marks a bound check eligible after it opens. Discovery reads up to nine rows across two ranges.
+  for (const phase of ['test_open', 'ready'] as const) {
+    const candidates = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_user_purpose_gen_canvas_phase_eligibility_submission_closeAt', q =>
+      q.eq('userId', userId).eq('purpose.kind', 'measurement_delayed').eq('contextPins.generatorVersion', LEARN_DELAYED_DELIVERY_VERSION)
+        .eq('contextPins.canvas.planVersion', undefined).eq('phase', phase).eq('operationalEligibility', 'eligible')
+        .eq('submissionId', undefined).gt('closeAt', now)).take(MAX_TODAY_DELAYED_CHECKS + 1 - rows.length)
+    rows.push(...candidates)
+    if (rows.length > MAX_TODAY_DELAYED_CHECKS) return { kind: 'overflow' as const,
+      rows: rows.slice(0, MAX_TODAY_DELAYED_CHECKS).filter(row => row.phase === 'test_open' && row.deliveryGrantId && row.openAt <= now) }
   }
-  return checks
+  return { kind: 'available' as const, rows: rows.filter(row => row.openAt <= now) }
+}
+
+export async function hasLearnTodayDelayedCheckRoom(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>, now: number) {
+  const checks = await readLearnTodayDelayedChecks(ctx, row.userId, now)
+  return checks.kind === 'available' && (checks.rows.length < MAX_TODAY_DELAYED_CHECKS || checks.rows.some(check => check._id === row._id))
+}
+
+export async function hadLearnTodayDelayedCheckRoom(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>) {
+  const at = row.eligibleAt
+  if (at === undefined || at < row.openAt || at >= row.closeAt) return false
+  // Include settled checks so closing one window cannot turn a concurrent system miss into a learner miss.
+  const history = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_user_purpose_generator_canvas_closeAt', q =>
+    q.eq('userId', row.userId).eq('purpose.kind', 'measurement_delayed').eq('contextPins.generatorVersion', LEARN_DELAYED_DELIVERY_VERSION)
+      .eq('contextPins.canvas.planVersion', undefined).gt('closeAt', at)).take(MAX_TODAY_WINDOW_HISTORY + 1)
+  return history.length <= MAX_TODAY_WINDOW_HISTORY && history.filter(check => check.eligibleAt !== undefined && check.eligibleAt <= at
+    && check.openAt <= at).length <= MAX_TODAY_DELAYED_CHECKS
 }

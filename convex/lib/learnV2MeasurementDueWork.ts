@@ -19,6 +19,7 @@ import { parseLearnContract } from '../../shared/learn-v2-responses'
 import { learnMeasurementAllocationSchema, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { learnMeasurementEventInputSchema, LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION } from '../../shared/learn-adaptive-events'
 import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
+import { hadLearnTodayDelayedCheckRoom, hasLearnTodayDelayedCheckRoom, isLearnTodayDelayedCheck } from './learnV2FixedChecks'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 
@@ -111,9 +112,11 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   if (observedAt >= row.closeAt) {
     const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
       && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
+    const capacityMissing = playable && LEARN_MEASUREMENT_CAPABILITIES.responses && !row.deliveryGrantId
+      && isLearnTodayDelayedCheck(row) && !await hadLearnTodayDelayedCheckRoom(ctx, row)
     const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
     const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
-    const reasonCode = !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
+    const reasonCode = capacityMissing ? LEARN_SYSTEM_CHECK_CAPACITY : !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
       : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
     await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
     return
@@ -135,6 +138,10 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
       return
     }
     row = (await ctx.db.get(row._id))!
+    if (!row.deliveryGrantId && isLearnTodayDelayedCheck(row) && !await hasLearnTodayDelayedCheckRoom(ctx, row, observedAt)) {
+      await updateOpportunity(ctx, assignment, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY })
+      return
+    }
   }
   await updateOpportunity(ctx, assignment, row, { phase: row.phase === 'preparing' ? 'ready' : row.phase,
     operationalEligibility: 'eligible', reasonCode: undefined, eligibleAt: row.eligibleAt ?? observedAt })

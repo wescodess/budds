@@ -1876,6 +1876,8 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
+    .index('by_user_purpose_gen_canvas_phase_eligibility_submission_closeAt', ['userId', 'purpose.kind', 'contextPins.generatorVersion', 'contextPins.canvas.planVersion', 'phase', 'operationalEligibility', 'submissionId', 'closeAt'])
+    .index('by_user_purpose_generator_canvas_closeAt', ['userId', 'purpose.kind', 'contextPins.generatorVersion', 'contextPins.canvas.planVersion', 'closeAt'])
     .index('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', ['userId', 'objectiveId', 'firstSlotEpoch', 'openAt'])
     .index('by_userId', ['userId'])
