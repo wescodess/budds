@@ -706,7 +706,8 @@ Exports supported user-owned records as a streamed ZIP archive, including folder
 | Function | Type | Description |
 |---|---|---|
 | `getExportMetadata` | query | Return authenticated export metadata and schema version |
-| `getUserDataPage` | query | Return one capped, owner-filtered page for an export dataset |
+| `getUserDataPage` | query | Return one capped, owner-filtered page for an export dataset. Legacy receipt requests return accepted and terminalized metadata only. |
+| `getResponseReceiptPage` | mutation | Return a capped owner receipt page with a fresh server-side expiry cutoff |
 | `getAttemptAnswersPage` | query | Return a capped answer page scoped through an owned quiz attempt |
 | `getCourseSourceDocsPage` | query | Return a capped source-document page scoped through an owned course |
 | `getDocumentDownloadUrl` | query | Get download URL for a document |

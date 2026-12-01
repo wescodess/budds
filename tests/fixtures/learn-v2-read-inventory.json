@@ -176,6 +176,11 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "dataExport.getResponseReceiptPage",
+    "functionType": "mutation",
+    "handling": "personal_export"
+  },
+  {
     "path": "dataExport.getUserDataPage",
     "handling": "personal_export"
   },

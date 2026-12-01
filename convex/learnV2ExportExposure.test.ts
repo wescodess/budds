@@ -37,8 +37,10 @@ test('every audited content projection is in the inventory and every classified 
   vi.stubEnv('LEARN_V2_ENABLED', 'false')
   const authorizationId = await authorizeExport(owner)
   for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
-    expect(await owner.query(api.dataExport.getUserDataPage, { authorizationId, collection,
-      paginationOpts: { cursor: null, numItems: 1 } })).toMatchObject({ page: [], isDone: true })
+    const args = { authorizationId, paginationOpts: { cursor: null, numItems: 1 } }
+    expect(collection === 'learnResponseCommandReceipts'
+      ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)
+      : await owner.query(api.dataExport.getUserDataPage, { ...args, collection })).toMatchObject({ page: [], isDone: true })
   }
 })
 

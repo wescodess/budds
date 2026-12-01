@@ -77,7 +77,7 @@ export default defineEventHandler(async (event) => {
   }
   let authorizationId = await authorize()
   let reauthorizations = 0
-  const authorizedQuery = async <R>(read: (authorizationId: Id<'learnAssessmentExposures'>) => Promise<R>): Promise<R> => {
+  const authorizedRead = async <R>(read: (authorizationId: Id<'learnAssessmentExposures'>) => Promise<R>): Promise<R> => {
     while (true) {
       try { return await read(authorizationId) }
       catch (error) {
@@ -136,11 +136,10 @@ export default defineEventHandler(async (event) => {
     let cursor: string | null = null
 
     while (true) {
-      const result = await authorizedQuery(authorizationId => client.query(api.dataExport.getUserDataPage, {
-        collection,
-        authorizationId,
-        paginationOpts: { cursor, numItems: EXPORT_PAGE_SIZE },
-      })) as ExportPage
+      const paginationOpts = { cursor, numItems: EXPORT_PAGE_SIZE }
+      const result: ExportPage = await authorizedRead(authorizationId => collection === 'learnResponseCommandReceipts'
+        ? client.mutation(api.dataExport.getResponseReceiptPage, { authorizationId, paginationOpts })
+        : client.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts }))
 
       for (const row of result.page) yield row
       if (result.isDone) return
@@ -155,7 +154,7 @@ export default defineEventHandler(async (event) => {
     for await (const attempt of readCollection('quizAttempts')) {
       let cursor: string | null = null
       while (true) {
-        const result = await authorizedQuery(authorizationId => client.query(api.dataExport.getAttemptAnswersPage, {
+        const result = await authorizedRead(authorizationId => client.query(api.dataExport.getAttemptAnswersPage, {
           attemptId: attempt._id as Id<'quizAttempts'>,
           authorizationId,
           paginationOpts: { cursor, numItems: EXPORT_PAGE_SIZE },
@@ -176,7 +175,7 @@ export default defineEventHandler(async (event) => {
     for await (const course of readCollection('courses')) {
       let cursor: string | null = null
       while (true) {
-        const result = await authorizedQuery(authorizationId => client.query(api.dataExport.getCourseSourceDocsPage, {
+        const result = await authorizedRead(authorizationId => client.query(api.dataExport.getCourseSourceDocsPage, {
           courseId: course._id as Id<'courses'>,
           authorizationId,
           paginationOpts: { cursor, numItems: EXPORT_PAGE_SIZE },
@@ -227,7 +226,7 @@ export default defineEventHandler(async (event) => {
       return
     }
 
-    const urlInfo = await authorizedQuery(authorizationId => client.query(api.dataExport.getDocumentDownloadUrl, { documentId, authorizationId }))
+    const urlInfo = await authorizedRead(authorizationId => client.query(api.dataExport.getDocumentDownloadUrl, { documentId, authorizationId }))
 
     if (!urlInfo?.url) {
       unresolvedDocuments.push(String(documentId))

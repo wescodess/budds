@@ -24,7 +24,7 @@ import {
 import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
-  LEARN_REPORT_ADMISSION_STATUSES, LEARN_REPORT_POPULATIONS, LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_REPORT_SYNTHETIC_EVIDENCE,
+  LEARN_REPORT_POPULATIONS, LEARN_REPORT_PUBLICATION_POLICY_VERSION,
   type learnPublishedMeasurementReportSchema as learnMeasurementReportSchema,
   type learnPublishedMeasurementReportCellsSchema as learnMeasurementReportCellsSchema,
 } from '../../shared/learn-v2-measurement-report'
@@ -259,25 +259,26 @@ export const requestReportSchema = z.strictObject({
   && value.enrollmentEndAt - value.enrollmentStartAt <= 90 * 86_400_000)
 export const reportReferenceArgs = { version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), reportRunId: v.id('learnMeasurementReportRuns') }
 export const reportDiscoveryArgs = { version: reportReferenceArgs.version }
-const reportRunSummary = v.object({
-  reportRunId: reportReferenceArgs.reportRunId, status: literals(['building', 'sealed', 'failed', 'stale']),
+const reportRunReference = v.object({
+  reportRunId: reportReferenceArgs.reportRunId,
   enrollmentStartAt: v.number(), enrollmentEndAt: v.number(), cutoff: v.number(),
 })
 export const reportDiscoveryValidator = v.object({
   ...reportDiscoveryArgs, status: literals(['available', 'disabled']), isComplete: v.boolean(),
   grants: v.array(v.object({
     viewerGrantId: requestReportArgs.viewerGrantId, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), expiresAt: v.number(),
-    latestRun: v.union(reportRunSummary, v.null()), latestSealedRun: v.union(reportRunSummary, v.null()),
+    latestRun: v.union(reportRunReference, v.null()),
   })),
 })
 export const reportReferenceSchema = z.strictObject({ version: z.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), reportRunId: learnIdSchema<'learnMeasurementReportRuns'>() })
 export const reportPageArgs = { ...reportReferenceArgs, cursor: v.union(v.string(), v.null()) }
 export const reportPageSchema = reportReferenceSchema.extend({ cursor: z.string().min(1).max(2000).nullable() })
-export const reportPopulationAdmissionValidator = v.array(v.object({
-  population: literals(LEARN_REPORT_POPULATIONS), status: literals(LEARN_REPORT_ADMISSION_STATUSES), considered: nullableNumber, admitted: nullableNumber,
-}))
+const reportPopulationFields = { population: literals(LEARN_REPORT_POPULATIONS), considered: v.null() }
+export const reportPopulationAdmissionValidator = v.array(v.union(
+  v.object({ ...reportPopulationFields, status: v.literal('not_admitted'), admitted: v.literal(0) }),
+  v.object({ ...reportPopulationFields, status: literals(['withheld', 'published']), admitted: v.null() }),
+))
 const reportAdmissionFields = { populationAdmission: v.optional(reportPopulationAdmissionValidator) }
-const reportSummaryFields = { ...reportAdmissionFields, syntheticEvidence: v.optional(literals(LEARN_REPORT_SYNTHETIC_EVIDENCE)) }
 export const reportUnavailableValidator = v.object({
   version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), status: literals(['disabled', 'unavailable', 'building', 'failed', 'stale']), reasonCodes: v.array(v.string()),
   ...reportAdmissionFields,
@@ -296,7 +297,7 @@ const provenance = v.object({
 })
 export const reportValidator = v.union(reportUnavailableValidator, v.object({
   version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), status: v.literal('sealed'), reportRunId: v.id('learnMeasurementReportRuns'), query: reportQuery, provenance,
-  ...reportSummaryFields,
+  ...reportAdmissionFields,
 })) satisfies Validator<z.infer<typeof learnMeasurementReportSchema>, 'required', string>
 export const requestReportValidator = v.union(reportUnavailableValidator, v.object({
   version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), status: v.literal('requested'), reportRunId: v.id('learnMeasurementReportRuns'),
@@ -308,7 +309,7 @@ const reportCells = v.object({
 export const reportCellsValidator = v.union(reportUnavailableValidator, reportCells)
 export const aggregateExportValidator = v.union(reportUnavailableValidator, v.object({
   version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), status: v.literal('aggregate_page'),
-  manifest: v.object({ reportRunId: v.id('learnMeasurementReportRuns'), query: reportQuery, provenance, ...reportSummaryFields }), page: reportCells,
+  manifest: v.object({ reportRunId: v.id('learnMeasurementReportRuns'), query: reportQuery, provenance, ...reportAdmissionFields }), page: reportCells,
 }))
 
 const capability = v.object({ status: literals(['disabled', 'unavailable', 'available']), reasonCodes: v.array(v.string()) })

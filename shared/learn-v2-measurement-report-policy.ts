@@ -20,8 +20,8 @@ export const LEARN_REPORT_INSUFFICIENT_LEARNERS = 'insufficient_learners'
  *   every band cell, the "all" cell's band attrition, and any nested breakdown that is unsafe in
  *   one band cell is suppressed in all band cells.
  * Groups (metric, horizon, frozen stratum, observed scorer identity, policy) whose "all" cell fails
- * are omitted from the cells. The manifest can distinguish withheld populations with null counts. Observed scorer
- * identities are counted for splitting only when their own group passes, and the considered
+ * are omitted from the cells. The population summary distinguishes released groups and protocol exclusions.
+ * Observed scorer identities are counted for splitting only when their own group passes, and the considered
  * inventory keeps only non-admitted episodes and assignments with a released row. A report with no
  * released group is unavailable with the same reasons as an empty cohort. Every released group
  * emits all fixed starting bands. Suppressed band values are null; status is insufficient_data,

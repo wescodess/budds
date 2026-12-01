@@ -1855,7 +1855,9 @@ export default defineSchema({
     .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_threadId', ['userId', 'threadId'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    .index('by_result_kind_and_expiresAt', ['result.kind', 'expiresAt'])
+    .index('by_userId_and_result_kind_and_expiresAt', ['userId', 'result.kind', 'expiresAt']),
   learnScoringExecutions: defineTable(measurementStorage.scoringExecutionFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_submissionId', ['userId', 'submissionId'])

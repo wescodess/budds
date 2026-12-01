@@ -26,17 +26,20 @@ export const REPORT_REVOCATION_RANGE_LIMIT = 3000
 export const REPORT_REVOCATION_RANGES_PER_OWNER = 5
 export const REPORT_MAX_OWNERS = REPORT_REVOCATION_RANGE_LIMIT / REPORT_REVOCATION_RANGES_PER_OWNER
 export const REPORT_ADAPTER_VERSION = 'learn-v2.report-adapter.v1'
+export const REPORT_BUILD_VERSION = 'learn-v2.report-build.v2'
 export { LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION as REPORT_CODE_VERSION } from '../../shared/learn-v2-measurement-report'
 const pageManifest = z.strictObject({ sequence: z.number().int().nonnegative(), count: z.number().int().min(1).max(8), digest: z.string() })
 export const reportControlSchema = z.strictObject({
-  version: z.literal('learn-v2.report-build.v1'), scopeDigest: z.string(), requestDigest: z.string(), requestKeys: z.array(z.string()).min(1).max(64),
+  version: z.enum(['learn-v2.report-build.v1', REPORT_BUILD_VERSION]), scopeDigest: z.string(), requestDigest: z.string(), requestKeys: z.array(z.string()).min(1).max(64),
   phase: z.enum(['pinning', 'extracting', 'computing', 'sealed']), pinnedOwners: z.number().int().min(0).max(10_000),
   sourcePages: z.array(pageManifest).max(5000), cellPages: z.array(pageManifest).max(10_000),
   episodeCount: z.number().int().min(0).max(10_000), claimCount: z.number().int().min(0).max(10_000),
   ownerIndex: z.number().int().min(0).max(10_000), afterSequence: z.number().int().nonnegative(),
   scannedBytes: z.number().int().nonnegative(), emittedBytes: z.number().int().nonnegative(),
-  populationAdmission: learnReportPopulationAdmissionSchema.optional(),
-  sourceEvidence: z.strictObject({ synthetic: z.boolean(), unmarked: z.boolean() }).optional(),
+  // Retained v2 controls may still carry syntheticEvidence.
+  publicationSummary: z.strictObject({ populationAdmission: learnReportPopulationAdmissionSchema, syntheticEvidence: z.enum(['synthetic_only', 'contains_synthetic']).optional() }).optional(),
+  // Older summaries were computed before release filtering.
+  populationAdmission: z.unknown().optional(), sourceEvidence: z.unknown().optional(),
 })
 export type ReportControl = z.infer<typeof reportControlSchema>
 export function reportControl(run: Doc<'learnMeasurementReportRuns'>) {
