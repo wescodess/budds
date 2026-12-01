@@ -5,7 +5,7 @@ import { assertAudioTeaching, assertInterjectionTeaching, interjectionAnswerAvai
 import { artifactPayloadDigest } from './lib/learnV2ArtifactLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'

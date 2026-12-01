@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { getErrorMessage } from '../../../shared/errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { teachingDeliveryValue, needsTeachingDelivery } from '../../utils/teaching-delivery'
@@ -315,7 +316,7 @@ function makeConvexClient(event: H3Event): ConvexHttpClient {
   return client
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const userId = getConvexTokenIdentifier(event)
 
   const body = await readBody<{

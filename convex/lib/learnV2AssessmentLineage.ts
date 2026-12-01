@@ -2,7 +2,6 @@ import { LearnTeachingUnavailableError, LearnAccessError, LearnBlueprintAuthorit
 import { ConvexError, v } from 'convex/values'
 import { inspectLearnHelpForAudioJob } from './learnV2HelpAdmission'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { hasProspectiveSeparation, hasSeparationReservation } from './learnV2SeparationSurfaces'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import type { LearnArtifactOwnerRecord, LearnArtifactPreparationArgs, LearnArtifactReference } from '../../shared/learn-v2-artifact-lineage'
@@ -96,24 +95,18 @@ export async function publishTeaching(ctx: MutationCtx, userId: string, artifact
   }
 }
 
-export async function readQuizTeaching(ctx: ReadCtx, userId: string, quizId: Id<'quizzes'>) {
+export async function assertQuizTeaching(ctx: ReadCtx, userId: string, quizId: Id<'quizzes'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).take(200)
   const questions = await ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).take(201)
   if (questions.length > 200 || questions.some(question => question.userId !== userId)) teachingUnavailable()
-  if (!questions.length && await hasProspectiveSeparation(ctx, userId)) return null
   await assertTeachingInputs(ctx, userId, questions.map(question => ({ kind: 'quiz_question', id: question._id })))
   return questions
-}
-
-export async function assertQuizTeaching(ctx: ReadCtx, userId: string, quizId: Id<'quizzes'>) {
-  return await readQuizTeaching(ctx, userId, quizId) ?? teachingUnavailable()
 }
 export async function assertSectionTeaching(ctx: ReadCtx, section: Doc<'courseSections'>) {
   if (section.contentBlocks.length) await assertTeachingInputs(ctx, section.userId, [{ kind: 'section_block', id: section._id }])
 }
 export async function assertRoomTeaching(ctx: ReadCtx, userId: string, roomId: Id<'flashcardRooms'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
-  if (await hasSeparationReservation(ctx, userId)) teachingUnavailable()
   const room = await ctx.db.get(roomId)
   if (!room || room.userId !== userId) teachingUnavailable()
   if (room.activeVersionId) await assertTeachingInputs(ctx, userId, [{ kind: 'flashcard_version', id: room.activeVersionId }])
@@ -160,7 +153,6 @@ export async function publishContainingSections(ctx: MutationCtx, userId: string
 
 export async function assertAudioTeaching(ctx: ReadCtx, overview: Doc<'audioOverviews'>, session = true) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
-  if (await hasSeparationReservation(ctx, overview.userId)) teachingUnavailable()
   let record: LearnArtifactOwnerRecord | undefined
   if (!session) {
     const episode = overview.episodeId && await ctx.db.get(overview.episodeId)

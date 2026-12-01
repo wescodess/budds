@@ -1,10 +1,11 @@
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { assertAudioTeaching } from './lib/learnV2AssessmentLineage'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
@@ -12,7 +13,6 @@ import { releaseUploadOwnership } from './audioOverviewUploads'
 import { stageV2OverviewDeletion } from './audioOverviewV2'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 
 const speakerValidator = v.union(v.literal('host_a'), v.literal('host_b'))
 
@@ -214,7 +214,6 @@ export const getInterjectionMetadata = query({
     const userId = await getOptionalAuthUserId(ctx)
     const row = await ctx.db.get(args.id)
     if (!userId || !row || row.userId !== userId) return null
-    if (await hasSeparationReservation(ctx, userId)) return null
     return { _id: row._id, title: row.title, status: row.status, folderId: row.folderId,
       episodeId: row.episodeId, scopeDocIds: row.scopeDocIds, hostNames: row.hostNames, voiceProfile: row.voiceProfile }
   },
@@ -444,6 +443,7 @@ const getByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
 
@@ -490,6 +490,7 @@ const getTurnUrlsByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
 

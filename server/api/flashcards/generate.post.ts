@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { assertTeachingCommand, createTeachingHelpGuard, TeachingSourceError } from '../../utils/teaching-source-scope'
 import { getErrorMessage, getErrorStatusCode } from '../../../shared/errors'
@@ -25,7 +26,7 @@ function makeConvexClient(event: H3Event): ConvexHttpClient | null {
   return client
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   await requireRateLimit(event, 5, 'flashcards.generate')
   const userId = getConvexTokenIdentifier(event)
 
@@ -46,7 +47,7 @@ export default defineEventHandler(async (event) => {
 
   const taskId = body.taskId as Id<'tasks'> | undefined
   const roomId = body.roomId as Id<'flashcardRooms'> | undefined
-  const convexClient = LEARN_MEASUREMENT_CAPABILITIES.responses || taskId ? makeConvexClient(event) : null
+  const convexClient = makeConvexClient(event)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && !convexClient) throw createError({ statusCode: 503, message: 'Flashcard storage unavailable' })
 
   const authorizeTeaching = convexClient ? createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'> }) : async () => undefined

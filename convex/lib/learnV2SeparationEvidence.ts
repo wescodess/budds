@@ -10,6 +10,7 @@ import {
 } from '../../shared/learn-v2-session-content'
 import { EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
+import { readPilotSpace } from './learnV2PilotBoundary'
 import { isPackCheck, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationCheck, type SeparationSource, type SeparationTeaching } from './learnV2SeparationPolicy'
 
 type ReadCtx = Pick<QueryCtx, 'db'>
@@ -60,6 +61,9 @@ export async function readSeparationSession(ctx: ReadCtx, userId: string, conten
   if (content.userId !== userId || content.status !== 'published' || content.generatorVersion !== EQUAL_GROUPS_RENDERER
     || !content.candidateDigest || !content.assessmentRubricSnapshot || content.assessmentRubricSnapshot.length > SEPARATION_LIMITS.textBytes
     || content.assessmentOpportunityId !== undefined || content.assessmentPurpose && content.assessmentPurpose !== 'independent_application') return null
+  const pilot = content.pilotSpaceId && await readPilotSpace(ctx, userId, content.pilotSpaceId)
+  const plan = content.studyPlanRevisionId && await ctx.db.get(content.studyPlanRevisionId)
+  if (!pilot || !plan || plan.userId !== userId || plan.learningVoidId !== pilot.space._id || content.objectiveId !== pilot.objectiveId) return null
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', userId).eq('sessionContentId', content._id)).take(11)
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q =>
@@ -75,7 +79,7 @@ export async function readSeparationSession(ctx: ReadCtx, userId: string, conten
     || support.verifierVersion !== LEARN_V2_ENTAILMENT_VERIFIER_VERSION || (support.confidence ?? 0) < 0.8
     || support.confidence !== claim.confidence || claim.verifierVersion !== support.verifierVersion) return null
   const source = await readSeparationSource(ctx, userId, support.sourceSnapshotId)
-  if (!source || source.excerpt._id !== support.sourceExcerptId) return null
+  if (!source || source.excerpt._id !== support.sourceExcerptId || source.snapshot.learningVoidId !== pilot.space._id) return null
   let candidate
   try {
     candidate = validateLearnV2SessionContentCandidate({
@@ -111,8 +115,11 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
     || item.familyRevision !== staged.familyRevision || item.revision !== staged.itemRevision || item.generationJobId !== staged.generationJobId)) return null
   const family = await ctx.db.get(item.familyId)
   const spec = await ctx.db.get(item.scoringSpecId)
+  const pilot = await readPilotSpace(ctx, userId, item.learningVoidId)
+  if (pilot?.objectiveId !== item.objectiveId || caseRow.pilotSpaceId !== item.learningVoidId) return null
   if (!family || !spec?.payload || !spec.referenceSolution || !spec.derivation || !available(family, userId) || !available(spec, userId)
     || family.coreFormCount !== 3 || family.totalFormCount < 3 || family.totalFormCount > SEPARATION_LIMITS.checks
+    || family.pilotReserve !== (family.totalFormCount === 4)
     || family.revision !== item.familyRevision || spec.revision !== item.scoringSpecRevision || spec.itemId !== item._id
     || [family, spec].some(row => row.learningVoidId !== item.learningVoidId || row.blueprintRevisionId !== item.blueprintRevisionId
       || row.blueprintRecordRevision !== item.blueprintRecordRevision || row.objectiveId !== item.objectiveId
@@ -200,6 +207,17 @@ export async function readSeparationChecks(ctx: ReadCtx, userId: string, cases: 
   return readSeparationInventory(ctx, userId, cases.map(caseRow => ({ caseRow })))
 }
 
+export async function readPilotSeparationChecks(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>) {
+  const [marked, timestamped] = await Promise.all([
+    ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('usageClass', 'measurement_reserved')).take(SEPARATION_LIMITS.checks + 1),
+    ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_reservedAt', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).gt('reservedAt', undefined)).take(SEPARATION_LIMITS.checks + 1),
+  ])
+  const rows = [...new Map([...marked, ...timestamped].map(row => [row._id, row])).values()]
+  return readSeparationChecks(ctx, userId, rows)
+}
+
 export async function readStagedSeparationChecks(ctx: ReadCtx, family: Doc<'learnMeasurementFamilies'>, generationJobId: Id<'learnJobs'>,
   members: readonly { item: Doc<'learnMeasurementItems'>, caseRow: Case }[]) {
   return readSeparationInventory(ctx, family.userId, members.map(({ item, caseRow }) => ({ caseRow, staged: {
@@ -213,7 +231,7 @@ export async function separationTeachingPins(lineage: Doc<'learnArtifactLineages
     teachingInventoryDigest: await privacyDigest(projection), sourceManifestDigest: await privacyDigest(projection.sources) }
 }
 
-export async function writeSeparationProofs(ctx: Pick<MutationCtx, 'db'>, catalog: Catalogue, teaching: SeparationTeachingEvidence[], checks: SeparationCheckEvidence[]) {
+export async function writeSeparationProofs(ctx: Pick<MutationCtx, 'db'>, catalog: Catalogue, pilotSpaceId: Id<'learningVoids'>, teaching: SeparationTeachingEvidence[], checks: SeparationCheckEvidence[]) {
   if (!teaching.length || !checks.length) return
   if (teaching.length > SEPARATION_LIMITS.lineages || checks.length > SEPARATION_LIMITS.checks) throw new SeparationUnavailable()
   const teachingPins = teaching.map(entry => entry.pins).sort((a, b) => a.lineageId.localeCompare(b.lineageId))
@@ -226,7 +244,7 @@ export async function writeSeparationProofs(ctx: Pick<MutationCtx, 'db'>, catalo
       const prior = await ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
         q.eq('userId', catalog.userId).eq('teaching.lineageId', teaching.lineageId).eq('check.itemId', check.itemId)).take(2)
       if (prior.length) {
-        if (prior.length !== 1 || !separationProofMatches(prior[0]!, catalog, teaching, check)) throw new SeparationUnavailable()
+        if (prior.length !== 1 || !separationProofMatches(prior[0]!, catalog, pilotSpaceId, teaching, check)) throw new SeparationUnavailable()
         continue
       }
       pending.push({ teaching, check })
@@ -234,14 +252,14 @@ export async function writeSeparationProofs(ctx: Pick<MutationCtx, 'db'>, catalo
   }
   for (const pair of pending) await ctx.db.insert('learnSeparationProofs', {
     userId: catalog.userId, createdAt: Date.now(), storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-    decision: 'pass', coverage: 'complete', policy: SEPARATION_POLICY, ...pair, inventory,
+    pilotSpaceId, decision: 'pass', coverage: 'complete', policy: SEPARATION_POLICY, ...pair, inventory,
     catalogRevision: catalog.catalogRevision, instrumentationEpoch: catalog.instrumentationEpoch,
     historyBasisVersion: catalog.historyBasisVersion, coverageWatermark: catalog.historyCoverageWatermark,
   })
 }
 
-export function separationProofMatches(row: Proof, catalog: Catalogue, teaching: TeachingPins, check: CheckPins) {
-  return row.decision === 'pass' && row.coverage === 'complete' && row.userId === catalog.userId && row.catalogRevision <= catalog.catalogRevision
+export function separationProofMatches(row: Proof, catalog: Catalogue, pilotSpaceId: Id<'learningVoids'>, teaching: TeachingPins, check: CheckPins) {
+  return row.pilotSpaceId === pilotSpaceId && row.decision === 'pass' && row.coverage === 'complete' && row.userId === catalog.userId && row.catalogRevision <= catalog.catalogRevision
     && catalog.measurementCapability?.enabled === true && catalog.historyCompleteness === 'prospective_complete'
     && row.instrumentationEpoch === catalog.instrumentationEpoch && row.historyBasisVersion === catalog.historyBasisVersion
     && row.coverageWatermark === catalog.historyCoverageWatermark && canonicalPrivacyJson(row.policy) === canonicalPrivacyJson(SEPARATION_POLICY)

@@ -1,3 +1,4 @@
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -5,7 +6,7 @@ import { assertAudioJobSources, assertAudioTeaching, publishTeaching } from './l
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { mainUtteranceVerificationId } from '../shared/audio-overview-grounding'
@@ -904,6 +905,7 @@ const getPlaybackByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || !overview.publishedAt || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
     await assertAudioTeaching(ctx, overview, false)
@@ -1006,6 +1008,7 @@ const resolveMediaByShareTokenRead = defineTeachingRead({
       || !overview.episodeId
       || !overview.finalArtifactId) return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
     await assertAudioTeaching(ctx, overview, false)
     const artifact = await ctx.db.get(overview.finalArtifactId)
     if (!isPublishedFinalArtifact(artifact)

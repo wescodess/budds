@@ -422,8 +422,24 @@ export async function clearOfflineData(): Promise<void> {
   migrationPromise = null
 }
 
-export function useOfflineCache() {
+type SectionReplayAuthority = (sectionId: string) => Promise<Omit<CachedSection, 'cachedAt'> | null>
+
+function sectionReplayAuthority(): SectionReplayAuthority {
+  const router = tryUseNuxtApp()?.$router
+  return async sectionId => {
+    const { id: folderId, courseId, sectionId: currentSectionId } = router?.currentRoute.value.params ?? {}
+    if (typeof folderId !== 'string' || typeof courseId !== 'string' || currentSectionId !== sectionId) return null
+    const current = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+      query: { sectionId, courseId, folderId }, cache: 'no-store', retry: 0,
+    })
+    const params = router?.currentRoute.value.params
+    return params?.id === folderId && params.courseId === courseId && params.sectionId === sectionId ? current : null
+  }
+}
+
+export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
   const cacheStatus = ref<Map<string, boolean>>(new Map())
+  const authorizeReplay = LEARN_MEASUREMENT_CAPABILITIES.responses ? readAuthority ?? sectionReplayAuthority() : null
 
   async function cacheSectionContent(
     sectionId: string,
@@ -446,7 +462,14 @@ export function useOfflineCache() {
   }
 
   async function getCachedSection(sectionId: string): Promise<CachedSection | null> {
-    return await getSection(sectionId)
+    if (!authorizeReplay) return await getSection(sectionId)
+    const revision = cacheRevision
+    const cached = await getSection(sectionId)
+    if (!cached) return null
+    const current = await authorizeReplay(sectionId).catch(() => null)
+    if (!current || revision !== cacheRevision || cached.sectionId !== current.sectionId || cached.courseId !== current.courseId
+      || cached.title !== current.title || JSON.stringify(cached.contentBlocks) !== JSON.stringify(current.contentBlocks)) return null
+    return cached
   }
 
   async function checkCacheStatus(sectionIds: string[]): Promise<Map<string, boolean>> {

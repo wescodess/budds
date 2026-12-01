@@ -7,7 +7,7 @@ import schema from '../../../convex/schema'
 import { MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters } from '../../../convex/lib/learnV2MeasurementItems'
 import type { LearnScorerBinding } from '../../../shared/learn-v2-measurement'
 import { measurementReplacementModules } from '../learn-v2-measurement-replacement'
-import { EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck, renderEqualGroupsSession } from '../../../convex/lib/learnV2EqualGroupsPack'
+import { EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck } from '../../../convex/lib/learnV2EqualGroupsPack'
 
 const modules = import.meta.glob('../../../convex/**/*.ts')
 const commands = (anyApi as unknown as ApiFromModules<{ learnV2MeasurementItems: typeof import('../../../convex/learnV2MeasurementItems') }>).learnV2MeasurementItems
@@ -28,15 +28,29 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
   const owner = t.withIdentity(identity)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  const catalog = async (ctx: import('../../../convex/_generated/server').MutationCtx) =>
+    (await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique())?._id
+      ?? await ctx.db.insert('learnAssessmentCatalogs', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
+      catalogRevision: 1, instrumentationEpoch: 'synthetic.epoch.v1', historyCompleteness: 'prospective_complete', historyBasisVersion: 'synthetic.history.v1',
+      historyCoverageWatermark: 'synthetic.coverage.v1', measurementCapability: { enabled: true } })
+  if (options.equalGroups) await t.run(catalog)
+  const pilotSpaceId = options.equalGroups ? await t.mutation(internal.learnV2PilotSpaces.create, {
+    tokenIdentifier: userId, idempotencyKey: `equal-groups-fixture-${options.fixtureKey ?? 'primary'}`,
+  }) : null
+  if (options.equalGroups && !pilotSpaceId) throw new Error('Expected a dedicated pilot space')
   const graph = await t.run(async ctx => {
     const now = Date.now()
-    const folderId = await ctx.db.insert('folders', { userId, name: 'Synthetic rules', documentCount: 0 })
-    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Synthetic capability', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now })
-    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
-    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now })
-    await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
-    const assessmentContract = options.equalGroups ? renderEqualGroupsSession('pending').assessmentRubric : rubric
-    const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Apply a rule', depth: 'working', assessmentContract })
+    const existing = pilotSpaceId ? await ctx.db.get(pilotSpaceId) : null
+    const folderId = existing?.folderId ?? await ctx.db.insert('folders', { userId, name: 'Synthetic rules', documentCount: 0 })
+    const learningVoidId = existing?._id ?? await ctx.db.insert('learningVoids', { userId, folderId, title: 'Synthetic capability', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now })
+    const pilotObjective = existing?.pilotObjectiveId ? await ctx.db.get(existing.pilotObjectiveId) : null
+    const blueprintId = pilotObjective ? null : await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+    const blueprintRevisionId = pilotObjective?.blueprintRevisionId
+      ?? await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId: blueprintId!, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now })
+    if (pilotObjective) await ctx.db.patch(blueprintRevisionId, { status: 'accepted', acceptedAt: now })
+    await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId, status: 'scheduled', revision: 2 })
+    const objectiveId = pilotObjective?._id
+      ?? await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Apply a rule', depth: 'working', assessmentContract: rubric })
     const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
     const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1,
       blueprintRevisionId, blueprintRecordRevision: 1, status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now })
@@ -53,10 +67,7 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
     const excerpt = options.equalGroups ? EQUAL_GROUPS_SOURCE.text : 'Synthetic rule: total equals groups multiplied by members per group. Source worked example: 2 groups of 3 yield 6.'
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId, locator, excerpt, rightsStatus: 'permitted' })
     await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
-    const catalogId = (await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique())?._id
-      ?? await ctx.db.insert('learnAssessmentCatalogs', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
-      catalogRevision: 1, instrumentationEpoch: 'synthetic.epoch.v1', historyCompleteness: 'prospective_complete', historyBasisVersion: 'synthetic.history.v1',
-      historyCoverageWatermark: 'synthetic.coverage.v1', measurementCapability: { enabled: true } })
+    const catalogId = await catalog(ctx)
     const support = { sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, sourceContentHash, sourceRevision,
       sourceExcerptId, excerptDigest: await measurementDigest(excerpt), locatorDigest: await measurementDigest(locator), supportRevision: 1,
       rightsStatus: 'permitted' as const, accessStatus: 'available' as const, conflictStatus: 'none' as const, entailment: 'entailed' as const,
@@ -138,7 +149,8 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
   const begin = async (expectedSessionRevision = 1, revision = 1) => {
     const idempotencyKey = `fixture-generation${options.fixtureKey ?? ''}${revision === 1 ? '' : `-r${revision}`}`
     const begun = await t.mutation(commands.beginFamilyGeneration, { tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision,
-      familyKey: `synthetic.family.v1${options.fixtureKey ?? ''}`, revision, coreFormCount: core, equivalenceVersion: 'equivalence.v1', equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey })
+      familyKey: `synthetic.family.v1${options.fixtureKey ?? ''}`, revision, coreFormCount: core, equivalenceVersion: 'equivalence.v1', equivalenceDescriptorJson: JSON.stringify(descriptor), idempotencyKey,
+      ...(options.equalGroups ? { pilotReserve: options.reserve === true } : {}) })
     if (!begun.leaseToken) throw new Error('Expected an active lease')
     const args = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken, expectedRevision: begun.revision }
     return { begun, args }

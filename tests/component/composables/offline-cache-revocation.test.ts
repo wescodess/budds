@@ -76,7 +76,8 @@ describe('offline cache operations racing teaching revocation', () => {
   })
 
   it('allows a fresh authorized cache write after deletion and preserves other courses', async () => {
-    const writer = useOfflineCache()
+    const writer = useOfflineCache(async id => ({ ...section, sectionId: id, courseId: id === 's2' ? 'c2' : 'c1',
+      title: id === 's1' ? 'Fresh authorized teaching' : section.title }))
     await cache(writer)
     await cache(writer, { ...section, sectionId: 's2', courseId: 'c2' })
     const gate = Promise.withResolvers<undefined>()
@@ -91,6 +92,12 @@ describe('offline cache operations racing teaching revocation', () => {
     await write
     expect((await writer.getCachedSection('s1'))?.title).toBe('Fresh authorized teaching')
     expect((await writer.getCachedSection('s2'))?.courseId).toBe('c2')
+  })
+
+  it('withholds an old cached section when live replay authority is unavailable', async () => {
+    const reader = useOfflineCache(async () => null)
+    await cache(reader)
+    expect(await reader.getCachedSection('s1')).toBeNull()
   })
 
   it('does not recreate cleared offline data from an in-flight write', async () => {

@@ -9,7 +9,6 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import { requireAuth } from './auth'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
-import { hasSeparationReservation } from './learnV2SeparationSurfaces'
 import { canonicalPrivacyJson, legacyResponseAvailable, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import {
   LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAssessmentDisclosureContextSchema,
@@ -23,6 +22,8 @@ import { adaptiveActivityFallbackForReason } from '../../shared/learn-adaptive-a
 import { adaptiveFixedNextPlanValidator, adaptiveOverrideOptionValidator } from '../../shared/learn-adaptive-controls'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
+import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { readPilotSpace } from './learnV2PilotBoundary'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -230,7 +231,9 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
   const sealedCancellation = postSeal && row.phase === 'cancelled' && submission?.userId === userId && submission.scopeKind === 'v2'
     && 'assessmentOpportunityId' in submission && submission.assessmentOpportunityId === row._id
     && row.deliveryGrantId !== undefined && submission.deliveryGrantId === row.deliveryGrantId
-  let accessAvailable = Boolean(owned && (await ctx.db.get(voidRow!.folderId))?.userId === userId)
+  const folder = owned ? await ctx.db.get(voidRow!.folderId) : null
+  const inPilot = voidRow?.pilotPack !== undefined || folder?.pilotSpaceId !== undefined
+  let accessAvailable = Boolean(owned && folder?.userId === userId)
   let pinsMatch = Boolean(owned && blueprint!.recordRevision === row.blueprintRecordRevision
     && objective!.depth === row.depth && (row.phase !== 'cancelled' || sealedCancellation)
     && (row.phase !== 'invalid' || postSeal && row.submissionId !== undefined) && row.invalidatedAt === undefined)
@@ -283,6 +286,13 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
       && item.publicationValidationId === p.publicationValidationId && ['published', 'retired'].includes(item.status))
     evidenceAvailable &&= item?.evidenceStatus === 'available' && item.invalidatedAt === undefined
     const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+    if (inPilot || assignment?.pilotSpaceId !== undefined || item && isEqualGroupsRenderer(item.generatorVersion)) {
+      const pilot = await readPilotSpace(ctx, userId, row.learningVoidId)
+      const reservedCase = await ctx.db.get(p.caseId)
+      pinsMatch &&= Boolean(pilot && pilot.objectiveId === row.objectiveId && assignment?.pilotSpaceId === pilot.space._id
+        && reservedCase?.userId === userId && reservedCase.pilotSpaceId === pilot.space._id
+        && reservedCase.usageClass === 'measurement_reserved' && reservedCase.reservedAt !== undefined && item && isEqualGroupsRenderer(item.generatorVersion))
+    }
     const measurementPurpose = row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed' ? row.purpose : null
     pinsMatch &&= Boolean(measurementPurpose && measurementPurpose.assignmentId === row.assignmentId
       && assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId
@@ -314,6 +324,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
     identity = { kind: 'measurement', itemId: p.itemId, itemRevision: p.itemRevision, promptDigest: p.promptDigest }
   }
   else {
+    if (inPilot) pinsMatch = false
     const expectedKind = row.purpose.kind === 'calibration' ? 'calibration' : 'session_application'
     pinsMatch &&= row.assessmentPins.kind === expectedKind
     const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', row.objectiveId)).take(65)
@@ -358,7 +369,6 @@ export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id
   const voidRow = await ctx.db.get(learningVoidId)
   if (!voidRow || voidRow.userId !== userId || (await ctx.db.get(voidRow.folderId))?.userId !== userId) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
-  if (await hasSeparationReservation(ctx, userId)) return false
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return false
   for (const row of rows) {
@@ -513,7 +523,6 @@ export async function canReadActivityTeaching(ctx: ReadCtx, thread: Doc<'learnin
     const opportunity = content?.assessmentOpportunityId ? await ctx.db.get(content.assessmentOpportunityId) : null
     return !opportunity || opportunity.userId === userId && opportunity.purpose.kind === 'independent_application'
   }
-  if (await hasSeparationReservation(ctx, userId)) return false
   if (activity.learningVoidId && activity.learningVoidId !== thread.learningVoidId) return false
   if (activity.sessionContentId) {
     const content = await ctx.db.get(activity.sessionContentId)

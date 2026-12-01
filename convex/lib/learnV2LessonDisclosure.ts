@@ -7,7 +7,7 @@ import { teachingReadScope } from './learnV2TeachingReadScope'
 type ReadCtx = QueryCtx | MutationCtx
 
 export async function lessonTeachingScope(ctx: QueryCtx, userId: string, studySessionId: Id<'studySessions'>) {
-  return await teachingReadScope(ctx, userId, [{ kind: 'session', id: studySessionId }])
+  return await teachingReadScope(ctx, userId, [{ kind: 'session', id: studySessionId }], true)
 }
 
 export async function lessonBaselineSessionContent(ctx: ReadCtx, userId: string, studySessionId: Id<'studySessions'>) {

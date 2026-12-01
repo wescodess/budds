@@ -1,4 +1,5 @@
-import { mutation } from './_generated/server'
+import { mutation } from './lib/pilotSpaceFunctions'
+import { mutation as pilotMutation } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import {
   authorizeAssistanceArgs, authorizeAssistanceSchema, assistanceAuthorizationValidator, parsePublicLearnRequest,
@@ -7,18 +8,33 @@ import {
   type LearnV2PracticeAssistanceAuthorization,
 } from './lib/learnV2PublicContract'
 import { authorizePostSealPracticeForOwner } from './lib/learnV2PostSealTeaching'
-import { admitHelpArgs, helpAdmissionValidator, type LearnHelpAdmission } from './lib/learnV2HelpContract'
+import { admitHelpArgs, scopedHelpAdmissionValidator, helpReference, LEARN_HELP_ADMISSION_VERSION, type ScopedHelpAdmission, type LearnHelpRequest, type LearnHelpReference } from './lib/learnV2HelpContract'
+import { isPilotTarget, pilotTargets } from './lib/learnV2PilotBoundary'
+import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
+import type { MutationCtx } from './_generated/server'
+import { v } from 'convex/values'
 import { admitLearnHelpForOwner } from './lib/learnV2HelpAdmission'
 import { authorizeLearnResponseAssistanceForOwner } from './lib/learnV2Responses'
 
-export const admitHelp = mutation({
-  args: admitHelpArgs, returns: helpAdmissionValidator,
-  handler: async (ctx, args): Promise<LearnHelpAdmission> => await admitLearnHelpForOwner(ctx, await requireAuth(ctx), args),
+const boundaryHelpArgs = { ...admitHelpArgs, pilotTarget: v.optional(helpReference) }
+
+async function admitScopedHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference }, delivery = false): Promise<ScopedHelpAdmission> {
+  const userId = await requireAuth(ctx)
+  const { pilotTarget, ...request } = args
+  const references = [...(request.scope?.references ?? []), ...(pilotTarget ? [pilotTarget] : [])]
+  if (await isPilotTarget(ctx, references.flatMap(reference => [...pilotTargets(helpReference, reference)])))
+    return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
+  return await admitLearnHelpForOwner(ctx, userId, request, delivery)
+}
+
+export const admitHelp = pilotMutation({
+  args: boundaryHelpArgs, returns: scopedHelpAdmissionValidator,
+  handler: async (ctx, args) => await admitScopedHelp(ctx, args),
 })
 
-export const deliverHelp = mutation({
-  args: admitHelpArgs, returns: helpAdmissionValidator,
-  handler: async (ctx, args): Promise<LearnHelpAdmission> => await admitLearnHelpForOwner(ctx, await requireAuth(ctx), args, true),
+export const deliverHelp = pilotMutation({
+  args: boundaryHelpArgs, returns: scopedHelpAdmissionValidator,
+  handler: async (ctx, args) => await admitScopedHelp(ctx, args, true),
 })
 
 export const authorizeAssistance = mutation({
@@ -30,7 +46,7 @@ export const authorizeAssistance = mutation({
   },
 })
 
-export const authorizePracticeAssistance = mutation({
+export const authorizePracticeAssistance = pilotMutation({
   args: authorizePracticeAssistanceArgs, returns: practiceAssistanceAuthorizationValidator,
   handler: async (ctx, args): Promise<LearnV2PracticeAssistanceAuthorization> => {
     const userId = await requireAuth(ctx)

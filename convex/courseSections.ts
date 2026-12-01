@@ -5,7 +5,7 @@ import { teachingSourcePinsValidator, admitTeachingSourcePins, assertSectionTeac
 import { v } from 'convex/values'
 import { quizGradingCriterionValidator } from '../shared/quiz-grading'
 import { validatedQuestionGradingCriteria } from './lib/quizQuestionGrading'
-import { mutation, query, internalMutation, internalQuery } from './_generated/server'
+import { mutation, query, internalMutation, internalQuery } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { internal } from './_generated/api'
 import { requireAuth } from './lib/auth'
@@ -780,12 +780,16 @@ const getOfflineCachePayloadRead = defineTeachingRead({
   name: 'courseSections.getOfflineCachePayload',
   scope: async (ctx, userId, args) => await teachingReadScope(ctx, userId, [{ kind: 'section', id: args.sectionId }]),
 
-  args: { sectionId: v.id('courseSections') },
+  args: { sectionId: v.id('courseSections'), courseId: v.optional(v.id('courses')), folderId: v.optional(v.id('folders')) },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     const section = await ctx.db.get(args.sectionId)
     if (!section || section.userId !== userId) return null
     if (section.status !== 'completed') return null
+    if (args.folderId || args.courseId) {
+      const course = await ctx.db.get(section.courseId)
+      if (!args.folderId || !args.courseId || course?.userId !== userId || course._id !== args.courseId || course.folderId !== args.folderId) return null
+    }
     await assertSectionTeaching(ctx, section)
 
     const blocks: Array<{

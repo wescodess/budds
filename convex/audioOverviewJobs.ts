@@ -1,7 +1,7 @@
 import { assertAudioJobSources, teachingDocuments } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, internalQuery, mutation, query } from './_generated/server'
+import { internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'

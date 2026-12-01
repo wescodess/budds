@@ -6,7 +6,7 @@ import {
   type ActionCtx,
   type MutationCtx,
   type QueryCtx,
-} from './_generated/server'
+} from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'

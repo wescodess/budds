@@ -3,7 +3,7 @@
 import { v } from 'convex/values'
 import type { Id } from './_generated/dataModel'
 import { internal } from './_generated/api'
-import { action, internalAction, type ActionCtx } from './_generated/server'
+import { action, internalAction, type ActionCtx } from './lib/pilotSpaceFunctions'
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
 import { admitActionHelp } from './lib/learnV2HelpActions'
 import {

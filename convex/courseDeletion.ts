@@ -5,7 +5,7 @@ import {
   internalQuery,
   type ActionCtx,
   type MutationCtx,
-} from './_generated/server'
+} from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'

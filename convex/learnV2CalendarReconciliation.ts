@@ -1,6 +1,6 @@
 import { v } from 'convex/values'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
-import { internalAction, internalMutation, internalQuery, mutation, query } from './_generated/server'
+import { internalAction, internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'

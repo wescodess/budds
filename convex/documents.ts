@@ -7,7 +7,7 @@ import {
   query,
   internalMutation,
   internalQuery,
-} from "./_generated/server";
+} from "./lib/pilotSpaceFunctions";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { enqueueDocumentCleanup } from "./accountDeletion";

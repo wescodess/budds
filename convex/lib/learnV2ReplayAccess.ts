@@ -8,13 +8,12 @@ import { responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { projectStoredMessage, inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { hasSeparationReservation } from './learnV2SeparationSurfaces'
+import { isPilotTarget } from './learnV2PilotBoundary'
 
 export async function messageReplayAccess(ctx: QueryCtx | MutationCtx, userId: string, row: Doc<'messages'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { proof: { state: 'unknown' as const }, available: true, unavailable: false, ownText: row.role === 'user' }
   const proof = await inspectStoredMessageProof(userId, row)
-  const available = (proof.state === 'independent' || proof.state === 'known' && await currentMessageSourceAccess(ctx, userId, proof.references))
-    && !await hasSeparationReservation(ctx, userId)
+  const available = proof.state === 'independent' || proof.state === 'known' && await currentMessageSourceAccess(ctx, userId, proof.references)
   const teaching = row.role === 'assistant' || Boolean(row.sources?.length || row.model || row.interjectionContext)
   return { proof, available, unavailable: teaching && !available, ownText: row.role === 'user' && proof.state !== 'invalid' }
 }
@@ -27,6 +26,7 @@ export async function exportRetainedMessage(ctx: QueryCtx, userId: string, row: 
 
 export async function currentMessageSourceAccess(ctx: QueryCtx | MutationCtx, userId: string, references: MessageScopeReference[] | null | undefined) {
   if (!references?.some(reference => reference.kind === 'document') || references.length > LEARN_HELP_LIMITS.references) return false
+  if (await isPilotTarget(ctx, references.map(({ kind, id }) => ({ table: kind === 'folder' ? 'folders' : 'documents', id })))) return false
   ctx = responsePrivacyReadContext(ctx, userId)
   const folders = new Set<string>()
   const documents = new Set<Id<'documents'>>()

@@ -2,16 +2,18 @@ import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection } from '../shared/learn-v2-measurement-storage-manifest'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
-import { mutation, query } from './_generated/server'
+import { mutation, query } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
-import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
+import { createResponsePrivacyReadContext, RESPONSE_PRIVACY_READ_BUDGET } from './lib/learnV2PrivacyReadContext'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { personalResponsePage } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
-import { hasProspectiveSeparation } from './lib/learnV2SeparationSurfaces'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
+import { outsidePilotSpace, ownerHasPilotSpace, PILOT_SCOPE_READ_LIMIT } from './lib/learnV2PilotBoundary'
+import type { QueryCtx } from './_generated/server'
+import type { TableNames } from './_generated/dataModel'
 
 // A single Convex document can approach 1 MiB. Keep pages comfortably below
 // the 16 MiB transaction and return-value ceilings even at the per-row limit.
@@ -24,6 +26,10 @@ function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: strin
     cursor: paginationOpts.cursor,
     numItems: Math.min(MAX_EXPORT_PAGE_SIZE, Math.max(1, Math.floor(paginationOpts.numItems))),
   }
+}
+
+async function exportOutsidePilot<T extends { page: { _id: string }[] }>(ctx: QueryCtx | null, collection: TableNames, result: T): Promise<T> {
+  return ctx ? { ...result, page: await outsidePilotSpace(ctx, collection, result.page) } : result
 }
 
 function exportPublicLocator(value: string | undefined) {
@@ -84,12 +90,14 @@ export const getUserDataPage = query({
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
+    const boundary = await ownerHasPilotSpace(ctx, userId) ? ctx : null
+    ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId,
+      boundary ? RESPONSE_PRIVACY_READ_BUDGET - PILOT_SCOPE_READ_LIMIT - 32 : undefined).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
 
-    if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row))
-    if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row))
+    if (args.collection === 'masteryAttempts') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row)))
+    if (args.collection === 'learningThreadActivities') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row)))
     if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
     if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row))
     // Keep older ZIP handlers working during rollout without caching expiring rejections.
@@ -99,17 +107,22 @@ export const getUserDataPage = query({
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')
       return result
     }
+    if (args.collection === 'messages') {
+      const page = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('messages')
+        .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      return { ...page, page: await Promise.all(page.page.map(row => exportRetainedMessage(ctx, userId, row))) }
+    }
     if (args.collection === 'learningThreads') {
-      const result = await ctx.db.query('learningThreads').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      const result = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('learningThreads').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
       return { ...result, page: result.page.map(exportThread) }
     }
     if (args.collection === 'learnActivityDecisions') {
-      const result = await ctx.db.query('learnActivityDecisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      const result = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('learnActivityDecisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
       return { ...result, page: result.page.map(exportDecision) }
     }
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
-      const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      const result = await exportOutsidePilot(boundary, collection, await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
       return { ...result, page: result.page.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
         ...(collection === 'learningThreadArtifacts' && 'status' in row && row.status === 'deleted' ? { title: '[deleted]', summary: '' } : {}) })) }
     }
@@ -122,10 +135,6 @@ export const getUserDataPage = query({
         return await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'conversations':
         return await ctx.db.query('conversations').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'messages': {
-        const result = await ctx.db.query('messages').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-        return { ...result, page: await Promise.all(result.page.map(row => exportRetainedMessage(ctx, userId, row))) }
-      }
       case 'quizzes':
         return await ctx.db.query('quizzes').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'quizQuestions':
@@ -138,12 +147,8 @@ export const getUserDataPage = query({
         return await ctx.db.query('flashcardSets').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'flashcards':
         return await ctx.db.query('flashcards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'flashcardRooms': {
-        const result = await ctx.db.query('flashcardRooms').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-        return await hasProspectiveSeparation(ctx, userId)
-          ? { ...result, page: result.page.map(({ title: _title, ...row }) => row) }
-          : result
-      }
+      case 'flashcardRooms':
+        return await ctx.db.query('flashcardRooms').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'flashcardRoomCards':
         return await ctx.db.query('flashcardRoomCards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'flashcardRoomVersions':
@@ -374,7 +379,9 @@ export const getUserDataPage = query({
     })()
     if (!result) throw new Error('Export unavailable')
     const page = []
-    for (const row of result.page) page.push(await exportTeachingCopy(ctx, userId, args.collection, row))
+    const returnedRows: (typeof result.page)[number][] = result.page
+    const rows = boundary ? await outsidePilotSpace(boundary, args.collection, returnedRows) : returnedRows
+    for (const row of rows) page.push(await exportTeachingCopy(ctx, userId, args.collection, row))
     return { ...result, page }
   },
 })
@@ -391,13 +398,10 @@ export const getAttemptAnswersPage = query({
     if (!attempt || attempt.userId !== userId) return null
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
 
-    const result = await ctx.db
+    return await ctx.db
       .query('attemptAnswers')
       .withIndex('by_attemptId', q => q.eq('attemptId', args.attemptId))
       .paginate(boundedPaginationOpts(args.paginationOpts))
-    return await hasProspectiveSeparation(ctx, userId)
-      ? { ...result, page: result.page.map(({ feedback: _feedback, ...row }) => row) }
-      : result
   },
 })
 

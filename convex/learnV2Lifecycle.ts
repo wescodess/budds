@@ -1,6 +1,7 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
-import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
+import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { isLearnV2TransitionAllowed } from '../shared/learn-v2-contract'
@@ -305,7 +306,7 @@ export const listLearningVoids = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     const page = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).paginate({ cursor: args.paginationOpts.cursor, numItems: Math.min(MAX_LIST_PAGE_SIZE, Math.max(1, Math.floor(args.paginationOpts.numItems))) })
     const live = []
-    for (const row of page.page) if (await isLiveOwnedVoid(ctx, userId, row._id)) live.push(projectFields(voidSummary.fields, row))
+    for (const row of await outsidePilotSpace(ctx, 'learningVoids', page.page)) if (await isLiveOwnedVoid(ctx, userId, row._id)) live.push(projectFields(voidSummary.fields, row))
     return { page: live, isDone: page.isDone, continueCursor: page.continueCursor, splitCursor: page.splitCursor, pageStatus: page.pageStatus }
   },
 })

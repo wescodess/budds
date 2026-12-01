@@ -1,6 +1,6 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from 'convex/values'
-import { query } from './_generated/server'
+import { query } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 
 export const listByCourse = query({

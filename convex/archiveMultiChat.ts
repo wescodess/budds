@@ -1,4 +1,4 @@
-import { internalMutation } from './_generated/server'
+import { internalMutation } from './lib/pilotSpaceFunctions'
 
 export const archiveStaleConversations = internalMutation({
   args: {},

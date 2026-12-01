@@ -1,4 +1,5 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
+import { outsidePilotSpace } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -9,7 +10,6 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
-import { hasSeparationReservation } from './learnV2SeparationSurfaces'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference } from './learnV2HelpContract'
 
@@ -324,7 +324,6 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const now = Date.now()
   const request = parsePublicLearnRequest(admitHelpSchema, input)
   const deny = (reasonCode: 'test_open' | 'disclosure_unknown' | 'unavailable'): LearnHelpAdmission => ({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode })
-  if (request.kind !== 'replay' && await hasSeparationReservation(ctx, userId)) return deny('unavailable')
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
@@ -333,9 +332,10 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const { open, future } = collected
   if (!open.length && !future.length) return ordinary
   if (!request.scope) {
-    if (!open.length) return ordinary
+    const unscopedOpen = await outsidePilotSpace(ctx, 'learnAssessmentOpportunities', open)
+    if (!unscopedOpen.length) return ordinary
     const scopeDigest = await privacyDigest({ kind: request.kind, scope: null })
-    for (const row of open) await record(row, 'disclosure_unknown', scopeDigest)
+    for (const row of unscopedOpen) await record(row, 'disclosure_unknown', scopeDigest)
     return deny('disclosure_unknown')
   }
   const matches: Doc<'learnAssessmentOpportunities'>[] = []

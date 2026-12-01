@@ -1,6 +1,6 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from 'convex/values'
-import { mutation, query, type MutationCtx } from './_generated/server'
+import { mutation, query, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'

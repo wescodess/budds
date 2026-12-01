@@ -29,6 +29,9 @@ import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2
 import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
+import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { isPilotTarget, readPilotSpace } from './learnV2PilotBoundary'
+import { readPilotSeparationChecks } from './learnV2SeparationEvidence'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -137,6 +140,11 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     ctx.db.get(pins.itemId), ctx.db.get(pins.familyId), ctx.db.get(pins.scoringSpecId), ctx.db.get(pins.caseId), ctx.db.get(pins.publicationValidationId),
   ])
   if (!item || !family || !spec || !caseRow || !validation || [item, family, spec, caseRow, validation].some(row => row.userId !== userId)) return 'novel_item_unavailable'
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && (isEqualGroupsRenderer(item.generatorVersion) || caseRow.pilotSpaceId !== undefined)) {
+    const pilot = await readPilotSpace(ctx, userId, scope.learningVoidId)
+    if (!isEqualGroupsRenderer(item.generatorVersion) || pilot?.objectiveId !== scope.objectiveId
+      || caseRow.pilotSpaceId !== scope.learningVoidId) return 'novel_item_unavailable'
+  }
   if (family.status === 'quarantined' || family.status === 'retired') return 'family_quarantined'
   if (item.status !== 'published' || caseRow.usageClass !== 'measurement_reserved' || !caseRow.identityValidationId
     || validation.decision !== 'pass' || validation.check !== 'publication' || !validation.coverageWatermark
@@ -314,9 +322,16 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const protocol = parseLearnContract(learnMeasurementProtocolSchema, supplied)
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return { status: 'disabled' as const, assignmentId: null, reasonCodes: ['disabled'] }
   const { session, revision, plan, learningVoid, objective, blueprint } = authority
+  const inPilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: learningVoid._id }])
+  const pilot = inPilot ? await readPilotSpace(ctx, userId, learningVoid._id) : null
+  if (inPilot && pilot?.objectiveId !== objective._id)
+    return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
+  const pilotSpaceId = pilot?.space._id
   const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, blueprint._id, objective._id), protocol.epoch])
   const existing = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()
   if (existing) {
+    if (existing.pilotSpaceId !== pilotSpaceId || existing.learningVoidId !== learningVoid._id)
+      return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
     if (existing.checkSurface && request.entryPoint === 'canvas' && existing.flow !== 'v2_canvas')
       return { status: 'not_admitted' as const, assignmentId: existing._id, reasonCodes: ['flow_mismatch'] }
     if (existing.status === 'admitted' && (existing.flow === 'v2_canvas' || request.entryPoint === 'canvas' || request.canvasActivityId)) {
@@ -345,6 +360,15 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const family = request.familyId ? await ctx.db.get(request.familyId) : null
   if (family && (family.userId !== userId || family.learningVoidId !== learningVoid._id || family.objectiveId !== objective._id || family.blueprintRevisionId !== blueprint._id)) throw new Error('Learn measurement family unavailable')
   const items = family ? await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7) : []
+  if (pilotSpaceId) {
+    const prior = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', pilotSpaceId)).first()
+    const checks = await readPilotSeparationChecks(ctx, userId, pilotSpaceId)
+    if (prior || !family || checks?.length !== items.length || !checks?.length || checks.some(check => check.pins.familyId !== family._id))
+      return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
+  } else if (items.some(item => isEqualGroupsRenderer(item.generatorVersion))) {
+    return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
+  }
   const core = items.filter(item => !item.reserve)
   const pins: LearnMeasurementItemPins[] = []
   const reasons = new Set<string>(request.exclusionReason ? [request.exclusionReason] : [])
@@ -386,7 +410,8 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     baselineSha: protocol.baselineSha, flow, entryPoint: request.entryPoint, cohortVersion: protocol.cohortVersion,
     historyStatus: history.status, historyBasisVersion: history.catalog?.historyBasisVersion ?? 'unknown',
     instrumentationEpoch: history.catalog?.instrumentationEpoch ?? 'unknown', exclusionReasons: [...reasons],
-    ...(family ? { familyId: family._id, familyRevision: family.revision } : {}), ...(checkSurface ? { checkSurface } : {}) }
+    ...(family ? { familyId: family._id, familyRevision: family.revision } : {}), ...(checkSurface ? { checkSurface } : {}),
+    ...(pilotSpaceId ? { pilotSpaceId } : {}) }
   const timezone = learnTimezoneSchema.safeParse(revision.timezone)
   if (!timezone.success) reasons.add('timezone_unavailable')
   if (reasons.size || !family || !timezone.success) {

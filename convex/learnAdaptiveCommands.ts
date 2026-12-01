@@ -2,7 +2,7 @@ import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetent
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { internalMutation, type MutationCtx } from './_generated/server'
+import { internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { requireAdaptiveMutationAccess } from './lib/adaptiveLearnAccess'
 import { queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'

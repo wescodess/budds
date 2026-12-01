@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { internalMutation } from './_generated/server'
+import { internalMutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 
 const RETENTION_MS = 90 * 24 * 60 * 60 * 1000

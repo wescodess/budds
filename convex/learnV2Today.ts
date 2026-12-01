@@ -1,8 +1,8 @@
+import { PILOT_SPACE_TITLE } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc } from './_generated/dataModel'
 import { v } from 'convex/values'
-import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
-import { query } from './_generated/server'
+import { query } from './lib/pilotSpaceFunctions'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { localDateAt } from '../shared/learn-v2-mastery'
@@ -54,7 +54,7 @@ function rank(session: { assessmentPurpose?: string, placementKind?: string, sch
   return 3
 }
 
-type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null }
+type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null, pilot: boolean }
 
 export type TodayAssessment =
   | { kind: 'ordinary' }
@@ -478,7 +478,9 @@ async function projectToday(ctx: QueryCtx, userId: string) {
         continue
       }
       const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
-      candidates.push({ session, plan, blueprint, objective, record })
+      const pilot = voidRow.pilotPack !== undefined || folder.pilotSpaceId !== undefined
+      if (pilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
+      candidates.push({ session, plan, blueprint, objective, record, pilot })
     }
     const nextScheduledAt = candidates.filter(row => row.session.status !== 'in_progress' && row.session.scheduledStartAt > now).map(row => row.session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null
     const selectable = candidates.filter(row => {
@@ -497,7 +499,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',
       sessionId: candidate.session._id,
       sessionRevision: candidate.session.revision,
-      canRetryGeneration: !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session)),
+      canRetryGeneration: !candidate.pilot && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session)),
       nextScheduledAt,
     }
     if (candidate.session.status === 'planned') return { status: 'pending' as const, sessionId: candidate.session._id, scheduledStartAt: candidate.session.scheduledStartAt, nextScheduledAt }
@@ -510,13 +512,10 @@ async function projectToday(ctx: QueryCtx, userId: string) {
     const assessment = (await resolveTodayLesson(ctx, userId, candidate.session)).assessment
     if (assessment.kind === 'blocked') return { status: 'blocked' as const, reason: assessment.reasonCode,
       sessionId: candidate.session._id, sessionRevision: candidate.session.revision, canRetryGeneration: false, nextScheduledAt }
-    const withholdObjectiveText = await hasSeparationReservation(ctx, userId)
-    const objective = { id: candidate.objective._id, title: withholdObjectiveText ? '' : candidate.objective.title,
-      capability: withholdObjectiveText ? null : candidate.objective.capability ?? null, estimatedMinutes: candidate.objective.estimatedMinutes ?? null }
     if (assessment.kind === 'check') return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
       scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null,
       timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning',
-      objective,
+      objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: candidate.objective.estimatedMinutes ?? null },
       mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null },
       content: { id: content._id, revision: content.revision, assessmentRubricVersion: null },
       plan: { revisionId: candidate.plan._id, recordRevision: candidate.plan.recordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision },
@@ -541,7 +540,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       }
     }
     if (!Number.isSafeInteger(candidate.plan.recordRevision)) return { status: 'blocked' as const, reason: 'plan_revision_unavailable', nextScheduledAt }
-    return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: withholdObjectiveText ? null : (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
+    return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision, scheduledStartAt: candidate.session.scheduledStartAt, scheduledEndAt: candidate.session.scheduledEndAt ?? null, timezone: candidate.session.timezone ?? candidate.plan.timezone ?? 'UTC', placementKind: candidate.session.placementKind ?? 'learning', objective: { id: candidate.objective._id, title: candidate.pilot ? PILOT_SPACE_TITLE : candidate.objective.title, capability: candidate.pilot ? null : candidate.objective.capability ?? null, estimatedMinutes: candidate.objective.estimatedMinutes ?? null }, mastery: { state: candidate.record?.state ?? 'unseen', nextReviewAt: candidate.record?.nextReviewAt ?? null }, content: { id: content._id, revision: content.revision, assessmentRubricVersion: (() => { try { return JSON.parse(content.assessmentRubricSnapshot ?? '{}').version ?? null } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
       return null
     } })() }, plan: { revisionId: candidate.plan._id, recordRevision: candidate.plan.recordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision }, ...(assessment.kind === 'ordinary' ? {} : { assessment: todayAssessmentSummary(assessment) }), nextScheduledAt }

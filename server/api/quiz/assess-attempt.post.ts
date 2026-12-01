@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import type { H3Event } from 'h3'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -36,7 +37,7 @@ type PendingAssessment = {
 const MAX_EVALUATOR_REQUEST_BYTES = 30_000
 const MAX_ASSESSMENT_DRAIN_PASSES = 26
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   await requireRateLimit(event, 5, 'quiz.assess-attempt')
   const runtimeConfig = useRuntimeConfig(event)
   const mode = readConfiguredRuntimeValue(runtimeConfig.learningDecisionMode, 'NUXT_LEARNING_DECISION_MODE')
@@ -66,7 +67,8 @@ export default defineEventHandler(async (event) => {
     return { status: 'completed' as const }
   }
 
-  const task = processPendingAssessments(event, client, attemptId, evaluatorSecret)
+  const pending = await client.query(api.quizAnswerAssessments.listPendingForAttempt, { attemptId }) as PendingAssessment[]
+  const task = processPendingAssessments(event, client, attemptId, evaluatorSecret, pending)
   const waitUntil = event.context.waitUntil as ((promise: Promise<unknown>) => void) | undefined
   if (typeof waitUntil === 'function') {
     waitUntil(task)
@@ -138,10 +140,11 @@ async function processPendingAssessments(
   client: NonNullable<ReturnType<typeof makeConvexClient>>,
   attemptId: Id<'quizAttempts'>,
   evaluatorSecret: string,
+  initial: PendingAssessment[],
 ) {
   const seenAssessmentIds = new Set<string>()
   for (let pass = 0; pass < MAX_ASSESSMENT_DRAIN_PASSES; pass++) {
-    const pending = (await client.query(api.quizAnswerAssessments.listPendingForAttempt, { attemptId }) as PendingAssessment[])
+    const pending = (pass === 0 ? initial : await client.query(api.quizAnswerAssessments.listPendingForAttempt, { attemptId }) as PendingAssessment[])
       .filter(row => !seenAssessmentIds.has(String(row.assessmentId)))
     if (pending.length === 0) break
     for (const row of pending) seenAssessmentIds.add(String(row.assessmentId))

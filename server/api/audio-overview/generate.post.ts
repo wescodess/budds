@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { assertTeachingCommand, createTeachingHelpGuard } from '../../utils/teaching-source-scope'
 import { createHelpAdmissionGuard } from '../../utils/learn-v2-help-admission'
 import { api } from "../../../convex/_generated/api";
@@ -294,7 +295,7 @@ async function startDeterministicWorkflow(
   );
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const userId = getConvexTokenIdentifier(event);
   const body = await readBody<AudioOverviewRequestBody>(event);
   assertTeachingCommand(body, { taskId: 'string', folderId: 'string', roomId: 'string', scope: 'object', preferences: 'object', voiceProfile: 'object', hostNames: 'object', idempotencyKey: 'string' });

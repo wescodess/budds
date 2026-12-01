@@ -1,9 +1,10 @@
+import { definePilotRoute } from '../../../../utils/pilot-space-route'
 import { api } from '../../../../../convex/_generated/api'
 import type { Id } from '../../../../../convex/_generated/dataModel'
 import { makeConvexClient } from '../../../../utils/convex-client'
 import { requestInterjectionWorker } from '../../../../utils/audio-overview-interjection-worker'
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const interjectionId = getRouterParam(event, 'interjectionId')?.trim()
   if (!interjectionId) throw createError({ statusCode: 400, message: 'Interjection ID is required' })
   const client = makeConvexClient(event)

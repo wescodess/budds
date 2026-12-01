@@ -1,12 +1,13 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { v, type Infer } from 'convex/values'
 import { paginationOptsValidator } from 'convex/server'
 import { api, internal } from './_generated/api'
-import { action, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
+import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { action as pilotAction } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { AdaptiveCommandRejection, executeAdaptiveThreadCommand, initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess, CURRENT_V2_FALLBACK_ROUTE, CLASSIC_LEARN_FALLBACK_ROUTE, type AdaptiveLearnFallbackRoute, type AdaptiveLearnPublicStatus } from './lib/adaptiveLearnAccess'
@@ -544,8 +545,7 @@ export const getMemory = query({
     }))
     const continuation: { nextAction: { label: string } | null } | null = await ctx.runQuery(api.learnAdaptive.getThread, { threadId: thread._id })
     const current = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
-    const withholdTeaching = await hasSeparationReservation(ctx, userId)
-    const currentCompletion = !withholdTeaching && current && current.userId === userId && current.threadId === thread._id
+    const currentCompletion = current && current.userId === userId && current.threadId === thread._id
       && !await artifactEvidenceUnavailable(ctx, thread, current)
       ? await representativeCompletion(ctx, userId, current) : null
     const promotionCandidates: MemoryProjection['promotionCandidates'] = [
@@ -555,13 +555,13 @@ export const getMemory = query({
       ...(current && currentCompletion ? [{ basis: 'representative_performance' as const,
         sourceId: String(current._id), label: current.purpose,
         allowedKinds: currentCompletion.status === 'passed' ? ['review', 'mastery'] as Array<'review' | 'mastery'> : ['review'] as Array<'review' | 'mastery'> }] : []),
-      ...history.filter(row => !withholdTeaching && row.completionStatus && row.evidenceStatus === 'ready')
+      ...history.filter(row => row.completionStatus && row.evidenceStatus === 'ready')
         .map(row => ({ basis: 'representative_performance' as const, sourceId: String(row.sourceActivityId),
           label: row.purpose,
           allowedKinds: row.completionStatus === 'passed' ? ['review', 'mastery'] as Array<'review' | 'mastery'> : ['review'] as Array<'review' | 'mastery'> })),
     ]
     const artifactLabels = new Map(artifacts.map(row => [String(row.id), row]))
-    const activityLabels = new Map([...(current && !withholdTeaching ? [[String(current._id), current.purpose] as const] : []),
+    const activityLabels = new Map([...(current ? [[String(current._id), current.purpose] as const] : []),
       ...history.map(row => [String(row.sourceActivityId), row.purpose] as const)])
     return {
       ownerId: owner._id,
@@ -730,7 +730,6 @@ export const listThreadArtifacts = query({
     const userId = await requireAdaptiveQueryAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
     if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) throw new Error('Thread not found')
-    if (await hasSeparationReservation(ctx, userId)) return []
     const [drafts, saved] = await Promise.all([
       ctx.db.query('learningThreadArtifacts')
         .withIndex('by_userId_and_threadId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('threadId', thread._id).eq('status', 'draft'))
@@ -1254,7 +1253,7 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const reflectionDecisionValid = Boolean(activity && reflectionPrimitive
     && await validPersistedReflectionDecision(ctx, thread, activity, reflectionPrimitive))
   const artifactActionValid = await validArtifactNextAction(ctx, thread)
-  const liveArtifact = await hasSeparationReservation(ctx, userId) ? null : await latestLiveThreadArtifact(ctx, thread)
+  const liveArtifact = await latestLiveThreadArtifact(ctx, thread)
   const artifactActivity = liveArtifact ? await ctx.db.get(liveArtifact.activityId) : null
   const artifactHistorical = !artifactActivity || artifactActivity.userId !== userId || artifactActivity.threadId !== thread._id
     || await artifactEvidenceUnavailable(ctx, thread, artifactActivity)
@@ -1363,7 +1362,7 @@ export const listResumeCandidates = query({
       }
     }
     const candidates = []
-    for (const thread of threads.values()) {
+    for (const thread of await outsidePilotSpace(ctx, 'learningThreads', [...threads.values()])) {
       if (thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)) continue
       const projectionFallback = unavailableThreadProjection(thread, owner._id)
       const fallback = { ownerId: owner._id, threadId: thread._id, outcome: projectionFallback.thread.outcome, intent: thread.intent,
@@ -1417,7 +1416,7 @@ export const listThreadHistory = query({
       .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
       .order('desc').paginate({ cursor: args.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
     return {
-      page: result.page.filter(thread => thread.deletionStartedAt === undefined).map(thread => ({
+      page: (await outsidePilotSpace(ctx, 'learningThreads', result.page)).filter(thread => thread.deletionStartedAt === undefined).map(thread => ({
         threadId: thread._id,
         outcome: thread.outcome ?? thread.originalNeed,
         lifecycle: thread.lifecycle,
@@ -1458,7 +1457,7 @@ export function toAdaptiveSubmissionAdmission(result: MasteryAttemptActionResult
 // the exact V2 submitMasteryAttempt orchestration helper. Story 1.7 owns the
 // adaptive command receipt/revision and feedback projection; Slice 1.6 returns
 // only bounded admission status and an opaque completed-attempt reference.
-export const submitResponse = action({
+export const submitResponse = pilotAction({
   args: {
     threadId: v.id('learningThreads'), activityId: v.string(), submissionId: v.optional(v.id('learnResponses')),
     studySessionId: v.optional(masteryAttemptArgs.studySessionId), expectedSessionRevision: v.optional(masteryAttemptArgs.expectedSessionRevision),

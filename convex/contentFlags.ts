@@ -1,6 +1,6 @@
 import { assertTeachingInputs, assertRoomTeaching, publishContainingSections, publishCorrectedCardRoom } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
-import { mutation, query } from './_generated/server'
+import { mutation, query } from './lib/pilotSpaceFunctions'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 
 export const flagQuizQuestion = mutation({

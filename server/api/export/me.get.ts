@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
@@ -49,7 +50,7 @@ function encodeJson(value: unknown) {
   ))
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const token = event.context.convexToken as string | undefined
   if (!token) {
     throw createError({ statusCode: 401, statusMessage: 'Unauthorized' })

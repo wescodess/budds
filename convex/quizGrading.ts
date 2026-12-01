@@ -1,11 +1,10 @@
 import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
-import { internalAction, internalMutation, mutation } from './_generated/server'
+import { internalAction, internalMutation, mutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { requireAuth } from './lib/auth'
 import { isRubricAssessment } from './lib/quizAnswerAssessment'
-import { hasProspectiveSeparation } from './lib/learnV2SeparationSurfaces'
 import { getQuizGradingAnswer, getQuizGradingAttempt, getQuizGradingRows, quizGradingInput, quizGradingInputDigest, recomputeQuizGradingScore, scheduleQuizGrading } from './lib/quizGrading'
 import { admitQuizGradingAttempt, extendQuizGradingCooldown, quizGradingAdmissionRetryAt, quizGradingBudgetRetryAt, quizGradingCooldownUntil, reserveQuizGradingDispatch } from './lib/quizGradingLimits'
 import { quizCriterionResultValidator, scoreQuizCriteria } from '../shared/quiz-grading'
@@ -174,7 +173,6 @@ export const commitBatch = internalMutation({
   handler: async (ctx, args) => {
     const scope = await getQuizGradingAttempt(ctx, args.attemptId)
     if (!scope || args.results.length < 1 || args.results.length > QUIZ_GRADING_BATCH_SIZE || new Set(args.results.map(result => result.assessmentId)).size !== args.results.length) return 0
-    const withholdFeedback = await hasProspectiveSeparation(ctx, scope.attempt.userId)
     let committed = 0
     for (const result of args.results) {
       const row = await ctx.db.get(result.assessmentId)
@@ -183,7 +181,7 @@ export const commitBatch = internalMutation({
       const feedback = result.feedback.trim().slice(0, QUIZ_GRADING_FEEDBACK_LIMIT)
       if (!feedback) continue
       await ctx.db.patch(row!._id, {
-        ...claimFields, ...grade, status: 'available', gradeSource: 'model', feedback: withholdFeedback ? undefined : feedback, criterionResults: result.criterionResults,
+        ...claimFields, ...grade, status: 'available', gradeSource: 'model', feedback, criterionResults: result.criterionResults,
         provider: QUIZ_GRADER_POLICY.upstreamProvider, modelRevision: revision, completedAt: Date.now(),
         nextAttemptAt: undefined, unavailableReason: undefined, retryable: undefined,
       })

@@ -1,7 +1,7 @@
 import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
-import { mutation, query, internalAction, internalMutation, internalQuery } from './_generated/server'
+import { mutation, query, internalAction, internalMutation, internalQuery } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import {
   aggregateExportValidator, parsePublicLearnRequest, reportCellsValidator, reportPageArgs, reportPageSchema,

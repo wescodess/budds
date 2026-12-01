@@ -1,0 +1,47 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`all registered Convex generators and reads use the shared boundary or a reviewed authority path 1`] = `
+"accountDeletion: beginAccountDeletionForAuthUser, cancelActiveAudioJobs, deleteAccountCascade, deleteCurrentUser, drainPendingCleanup, getDeletionTombstone, getPendingCleanup, listPendingCleanupForUser, listPendingCleanupSweep, performConvexStorageCleanup, recordCleanupProgress, recordRetry, removePendingCleanup, resumeStaleDeletionJobs, retryPendingCleanupRow, runDeletionBatch, stageUserEpisodesForDeletion, sweepPendingCleanup
+archiveMultiChat: archiveStaleConversations
+audioOverviewJobs: cleanupTerminalJobs, reconcileStale
+audioOverviewUploads: cleanupExpired, cleanupUserClaims
+audioOverviewV2: getPlaybackByShareToken, getPlaybackByShareTokenDelivery, resolveMediaByShareToken, resolveMediaByShareTokenDelivery, resolveMediaByShareTokenPreparation
+audioOverviews: deleteUserOverviews, getByShareToken, getByShareTokenDelivery, getTurnUrlsByShareToken, getTurnUrlsByShareTokenDelivery
+calendarConnections: beginDisconnectForUser, beginOAuthRevoke, disconnect, expireAccessTokenForCleanup, finalizeOAuthRevocation, getByUser, getConnectedUserPage, getConnectionByIdForCleanup, getConnectionByUser, getConnectionForDisconnectByUser, getTokens, hasConnectionForUser, updatePreferences, updateTokens, upsertConnection
+calendarEventCleanup: purgeTerminal, sweepDue
+calendarEvents: checkMissedSessions, checkMissedSessionsForUser, continueDisconnect, continueSyncCalendar, deleteByUser, disconnectCalendar, getAllByUserPage, getDisconnectBatch, getMissedCandidatesPage, getProjectionDisconnectBatch, listByUser, listScheduled, startDisconnectForUser, syncCalendar
+conversations: listRecentForUser
+courseDeletion: resumeStale
+courses: getCalendarSyncPage, listByUser, listByUserDelivery
+dataExport: getExportMetadata
+documentActions: performCleanupAttempt
+documents: countsByFolder, enqueueFailedDocumentCleanup, generateUploadUrl
+folders: backfillFolderDefaults, createFolder, listAllFolders, listTopLevelFolders
+learnActivityEventRetention: purgeExpiredLearnActivityEvents
+learnAdaptive: listResumeCandidates, listThreadHistory
+learnAdaptiveAccess: adaptiveStatus, setCohortEntitlement, setLocalE2eEntitlement
+learnAdaptiveActivities: replayActivityPlan
+learnAdaptiveCanvas: listDueChecks
+learnAdaptiveCommands: redactExpiredReceiptResults
+learnAdaptiveContributionRetention: purgeUnavailableContributions
+learnAdaptiveEvidence: getActivityEvidence
+learnAdaptiveExperiment: evaluateGuardrails, freezeAnalysisPlan, getRollbackSignal, recordApproval
+learnProfile: getProfile, setTimezone, updateDailyReviewCap
+learnV2Access: setCohortEntitlement, status
+learnV2Blueprints: recoverExpiredBlueprintJobs
+learnV2Calendar: getStatus, listProjections
+learnV2CalendarReconciliation: acceptWebhookHint, checkpointSyncPage, clearStoppedWatch, commitSyncToken, commitWatch, expireProposals, getConnectionForSync, getMaintenanceCandidates, getWatchStopBatch, listProposals, maintainConnections, markAttention, markWatchStopped, purgeStoppedWatches, purgeWebhookReceipts, recordExternalChange, rejectProposal, releaseSync, renewWatch, reserveSync, stopPendingWatches, syncConnection
+learnV2Journey: getCurrentMission, getCurrentMissionDelivery, listHub
+learnV2Lifecycle: listLearningVoids
+learnV2Mastery: cleanupExpiredMasteryScoringRateEvents, recoverExpiredMasteryScoringJobs
+learnV2MeasurementReports: beginReportSnapshot, buildReportBatch, dailyRefresh, downloadReportPage, exportAggregateReport, exportReportPage, failReport, finalizeReport, getReport, getReportCells, pinReportOwners, prepareComputedReport, purgeExpiredAccessAudits, readBuildState, readInventoryPage, readReportCells, readReportManifest, readSourcePage, requestReport, saveCellPage, sealReport
+learnV2Search: cleanupExpiredUndispatched
+learnV2SessionContent: recoverExpiredSessionContentJobs
+learnV2Today: getCheckPointers, getToday
+lib/adaptiveLearnAccess: checkAdaptiveJobAdmission
+migrations: migrateLegacyFlashcards
+rateLimits: cleanupExpired, consume
+reviewItems: completeReviewSession, getReviewBacklogCount, listDueForUser, listDueForUserDelivery, listDueWithContext, listDueWithContextDelivery
+tasks: cleanupTerminalTasks
+users: getDailyQuota, getUser, incrementDailyQuota, upsertUser"
+`;

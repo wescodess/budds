@@ -1,11 +1,11 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
-import { query, mutation } from './_generated/server'
+import { query, mutation } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -186,9 +186,8 @@ function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCoun
 
 async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow, folder: Doc<'folders'>) {
   const blueprint = await currentBlueprint(ctx, userId, voidRow)
-  const withholdTeaching = await hasSeparationReservation(ctx, userId)
-  const sources = await sourceProjection(ctx, userId, blueprint, withholdTeaching)
-  const map = withholdTeaching ? null : await mapProjection(ctx, userId, blueprint)
+  const sources = await sourceProjection(ctx, userId, blueprint)
+  const map = await mapProjection(ctx, userId, blueprint)
   const generation = await blueprintGenerationProjection(ctx, userId, blueprint)
   const calibrationAttempts = blueprint ? await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(8) : []
   const plan = await planProjection(ctx, userId, voidRow)
@@ -249,7 +248,7 @@ export const listHub = query({
     const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
     if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
     const items = []
-    for (const row of rows) {
+    for (const row of await outsidePilotSpace(ctx, 'learningVoids', rows)) {
       const owned = await ownedVoid(ctx, userId, row._id)
       if (!owned) continue
       const blueprint = await currentBlueprint(ctx, userId, row)
@@ -272,11 +271,11 @@ const getMissionTeaching = defineTeachingRead({name:'learnV2Journey.getMission',
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
     return owned ? await journey(ctx, userId, owned.row, owned.folder) : null
   },
-},{projectsReservedMetadata:true,hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
+},{hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
 export const getMission = query(getMissionTeaching.query)
 export const getMissionDelivery = mutation(getMissionTeaching.delivery)
 
-const getCurrentMissionTeaching = defineTeachingRead({name:'learnV2Journey.getCurrentMission',scope:async(ctx,userId)=>{const rows=await ctx.db.query('learningVoids').withIndex('by_userId',q=>q.eq('userId',userId)).order('desc').take(33);if(rows.length>32)return null;const row=rows.find(row=>!['completed','archived'].includes(row.status));return row?await teachingReadScope(ctx,userId,[{kind:'learning_void',id:row._id}]):null},
+const getCurrentMissionTeaching = defineTeachingRead({name:'learnV2Journey.getCurrentMission',scope:async(ctx,userId)=>{const rows=await ctx.db.query('learningVoids').withIndex('by_userId',q=>q.eq('userId',userId)).order('desc').take(33);if(rows.length>32)return null;const row=(await outsidePilotSpace(ctx, 'learningVoids', rows)).find(row=>!['completed','archived'].includes(row.status));return row?await teachingReadScope(ctx,userId,[{kind:'learning_void',id:row._id}]):null},
   args: {},
   returns: v.union(journeyValidator, v.null()),
   handler: async (ctx) => {
@@ -284,12 +283,12 @@ const getCurrentMissionTeaching = defineTeachingRead({name:'learnV2Journey.getCu
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
     if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
-    const current = rows.find(row => !['completed', 'archived'].includes(row.status))
+    const current = (await outsidePilotSpace(ctx, 'learningVoids', rows)).find(row => !['completed', 'archived'].includes(row.status))
     if (!current) return null
     const owned = await ownedVoid(ctx, userId, current._id)
     return owned ? await journey(ctx, userId, owned.row, owned.folder) : null
   },
-},{projectsReservedMetadata:true,hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
+},{hasContent:value=>Boolean(value?.sources.items.some(row=>row.excerpt))})
 export const getCurrentMission = query(getCurrentMissionTeaching.query)
 export const getCurrentMissionDelivery = mutation(getCurrentMissionTeaching.delivery)
 

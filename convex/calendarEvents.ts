@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx } from './_generated/server'
+import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx } from './lib/pilotSpaceFunctions'
 import { api, internal } from './_generated/api'
 import { requireAuth } from './lib/auth'
 import { buildV1CoursePath } from '../shared/learn-v1-routes'

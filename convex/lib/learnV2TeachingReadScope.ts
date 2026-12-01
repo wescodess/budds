@@ -6,7 +6,8 @@ import type { LearnHelpReference, LearnHelpRequest } from './learnV2HelpContract
 import { responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { messageReplayAccess, currentMessageSourceAccess } from './learnV2ReplayAccess'
 import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
-import { admitArtifactInputsForOwner, admitArtifactInputsForRecord, admitArtifactInputsByIdentityForOwner, admitArtifactInputsByIdentityForRecord } from './learnV2ArtifactLineage'
+import { admitArtifactInputsForOwner, admitArtifactInputsForRecord, admitArtifactInputsByIdentityForOwner, admitArtifactInputsByIdentityForRecord, readPilotSessionProofs } from './learnV2ArtifactLineage'
+import { isPilotTarget } from './learnV2PilotBoundary'
 import { getQuizAttemptAnswers, getQuizAttemptAssessments } from './quizGrading'
 import { getOptionalAuthUserId } from './auth'
 import { replayAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
@@ -37,7 +38,7 @@ export type TeachingReadTarget = LearnHelpReference
   | { kind: 'card', id: Id<'flashcardRoomCards'> }
 type Artifact = LearnArtifactReference['artifact']
 
-export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: TeachingReadTarget[]): Promise<LearnHelpRequest['scope']> {
+export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: TeachingReadTarget[], pilotLesson = false): Promise<LearnHelpRequest['scope']> {
   const authenticated = await getOptionalAuthUserId(ctx)
   if (targets.length === 1 && targets[0]!.kind === 'share') {
     const row = await ctx.db.query('audioOverviews').withIndex('by_shareToken', q => q.eq('shareToken', targets[0]!.kind === 'share' ? targets[0]!.token : '')).unique()
@@ -408,6 +409,13 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
       case 'session_content': {
         const row = await ctx.db.get(value.id)
         if (!row || row.userId !== userId) unavailable()
+        if (await isPilotTarget(ctx, [{ table: 'sessionContent', id: row._id }])) {
+          const evidence = pilotLesson && await readPilotSessionProofs(ctx, userId, row)
+          if (!evidence) unavailable()
+          add({ kind: 'source_snapshot', id: evidence.session.source.snapshot._id })
+          proofs++
+          return
+        }
         const blocks = bounded(await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', row._id)).take(17))
         const claims = bounded(await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', row._id)).take(33))
         if (blocks.length > 16 || claims.length > 32) unavailable()

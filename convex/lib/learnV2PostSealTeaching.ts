@@ -5,10 +5,9 @@ import { requireOwnedResponseTarget } from './learnV2PublicAccess'
 import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './learnV2AssessmentDisclosure'
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { learnCheckUsesCanvasSurface } from './learnV2DelayedDelivery'
-import { createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
+import { normalizedInstructionalCaseFingerprints, readPilotSessionProofs, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
 import { measurementItemAdapters } from './learnV2MeasurementItems'
 import { EQUAL_GROUPS_RENDERER, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { readSeparationCheck, readSeparationSession, separationProofMatches, separationTeachingPins } from './learnV2SeparationEvidence'
 import { compareLearnSeparation, type SeparationComparison } from './learnV2SeparationPolicy'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
@@ -199,7 +198,7 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
   const checkCaseId = authority.row.assessmentPins.kind === 'measurement' ? authority.row.assessmentPins.itemPins.caseId : authority.row.assessmentPins.caseId
   const checkCase = await ctx.db.get(checkCaseId)
   const checkItem = authority.row.assessmentPins.kind === 'measurement' ? await ctx.db.get(authority.row.assessmentPins.itemPins.itemId) : null
-  const pack = content.generatorVersion === EQUAL_GROUPS_RENDERER || !!checkItem && isEqualGroupsRenderer(checkItem.generatorVersion)
+  const pack = content.pilotSpaceId !== undefined || content.generatorVersion === EQUAL_GROUPS_RENDERER || !!checkItem && isEqualGroupsRenderer(checkItem.generatorVersion)
   const candidate = bound.cases[0]!
   const checkValidation = checkCase?.identityValidationId ? await ctx.db.get(checkCase.identityValidationId) : null
   const preparation = bound.validation.preparation
@@ -248,30 +247,23 @@ async function equalGroupsCaseProof(ctx: ReadCtx, userId: string, authority: Aut
   validate: boolean, delivery: CaseDelivery) {
   const pins = authority.row.assessmentPins
   if (pins.kind !== 'measurement' || teaching.bound.originLineageIds.length) deny()
-  const bounded = createArtifactLineageReadContext(ctx).ctx
-  const caseRow = await bounded.db.get(teaching.checkCaseId)
-  const check = caseRow && await readSeparationCheck(bounded, userId, caseRow)
-  const session = await readSeparationSession(bounded, userId, teaching.content)
-  if (!check || !session || !session.blocks.some(block => block._id === teaching.block._id)
+  if (teaching.content.pilotSpaceId !== authority.row.learningVoidId) deny()
+  const proof = await readPilotSessionProofs(ctx, userId, teaching.content)
+  const check = proof?.checks.find(entry => entry.caseRow._id === teaching.checkCaseId)
+  if (!proof || !check || !proof.session.blocks.some(block => block._id === teaching.block._id)
     || check.pins.itemId !== pins.itemPins.itemId || check.pins.itemRevision !== pins.itemPins.itemRevision
     || check.pins.familyId !== pins.itemPins.familyId || check.pins.familyRevision !== pins.itemPins.familyRevision
     || check.pins.publicationValidationId !== pins.itemPins.publicationValidationId
     || check.pins.promptDigest !== pins.itemPins.promptDigest || check.pins.scoringSpecId !== pins.itemPins.scoringSpecId
     || check.pins.scoringSpecRevision !== pins.itemPins.scoringSpecRevision || check.pins.scoringDigest !== pins.itemPins.scoringSpecDigest
     || check.pins.supportManifestDigest !== pins.itemPins.supportManifestDigest) deny()
-  const catalogs = await bounded.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
-  const proofs = await bounded.db.query('learnSeparationProofs').withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
-    q.eq('userId', userId).eq('teaching.lineageId', teaching.lineage._id).eq('check.itemId', check.pins.itemId)).take(2)
-  const proof = proofs[0]
-  const teachingPins = await separationTeachingPins(teaching.lineage, session.projection)
-  if (catalogs.length !== 1 || proofs.length !== 1 || !proof || !separationProofMatches(proof, catalogs[0]!, teachingPins, check.pins)) deny()
   const citations = delivery.citations ?? []
   const allowedSources = await instructionalSourceRefs(teaching.instructionalDependencies)
   if (citations.some(citation => !allowedSources.includes(citation.sourceRef)) || new Set(citations.map(citation => citation.sourceRef)).size !== citations.length) deny()
-  const separation: SeparationComparison = { teaching: [session.projection], checks: [check.projection], delivery: { texts: delivery.texts, citations } }
-  const corpusDigest = await privacyDigest([separationPolicy, proof._id, proof.inventory.digest, teachingPins, check.pins, delivery])
+  const separation: SeparationComparison = { teaching: [proof.session.projection], checks: proof.checks.map(entry => entry.projection), delivery: { texts: delivery.texts, citations } }
+  const corpusDigest = await privacyDigest([separationPolicy, proof.proofIds, proof.inventoryDigest, check.pins, delivery])
   const decision = validate
-    ? await measurementItemAdapters.compare({ purpose: 'instructional', content: { delivery }, corpus: [check.caseRow], sources: [session.source.excerpt], corpusDigest, separation })
+    ? await measurementItemAdapters.compare({ purpose: 'instructional', content: { delivery }, corpus: proof.checks.map(entry => entry.caseRow), sources: [proof.session.source.excerpt], corpusDigest, separation })
     : compareLearnSeparation(separation)
   if (decision.decision !== 'pass' || decision.coverage !== 'complete') deny()
   return { ...teaching, validationDigest: corpusDigest }

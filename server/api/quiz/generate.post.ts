@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { assertTeachingCommand, createTeachingHelpGuard, TeachingSourceError } from '../../utils/teaching-source-scope'
 import { getErrorMessage, getErrorStatusCode } from '../../../shared/errors'
@@ -26,7 +27,7 @@ function makeConvexClient(event: H3Event): ConvexHttpClient | null {
   return client
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   await requireRateLimit(event, 5, 'quiz.generate')
   const userId = getConvexTokenIdentifier(event)
 

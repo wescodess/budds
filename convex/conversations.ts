@@ -1,6 +1,7 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { mutation, query } from './_generated/server'
+import { mutation, query } from './lib/pilotSpaceFunctions'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
 
@@ -17,7 +18,7 @@ export const listRecentForUser = query({
       .take(20)
 
     return await Promise.all(
-      conversations.map(async (convo) => {
+      (await outsidePilotSpace(ctx, 'conversations', conversations)).map(async (convo) => {
         const folder = await ctx.db.get(convo.folderId)
         return {
           ...convo,

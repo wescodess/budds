@@ -1,7 +1,8 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
-import { action, internalQuery, mutation, query } from './_generated/server'
+import { action, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
@@ -94,20 +95,21 @@ export const create = mutation({
   },
 })
 
+async function ordinaryCourses(ctx: QueryCtx, userId: string) {
+  const rows = await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(100)
+  return await outsidePilotSpace(ctx, 'courses', rows)
+}
+
 const listByUserRead = defineTeachingRead({
   name: 'courses.listByUser',
-  scope: async (ctx, userId) => { const rows = await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(100); return await teachingReadScope(ctx, userId, rows.map(row => ({ kind: 'course' as const, id: row._id }))) },
+  scope: async (ctx, userId) => { const rows = await ordinaryCourses(ctx, userId); return await teachingReadScope(ctx, userId, rows.map(row => ({ kind: 'course' as const, id: row._id }))) },
 
   args: {},
   handler: async (ctx) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    return await ctx.db
-      .query('courses')
-      .withIndex('by_userId', (q) => q.eq('userId', userId))
-      .order('desc')
-      .take(100)
+    return await ordinaryCourses(ctx, userId)
   },
 
 }, { hasContent: value => value.some(row => row.outlineSections.length > 0) })
@@ -120,11 +122,11 @@ export const getCalendarSyncPage = internalQuery({
     userId: v.string(),
     cursor: v.union(v.string(), v.null()),
   },
-  handler: async (ctx, args) => await ctx.db
-    .query('courses')
-    .withIndex('by_userId', q => q.eq('userId', args.userId))
-    .order('desc')
-    .paginate({ cursor: args.cursor, numItems: 25 }),
+  handler: async (ctx, args) => {
+    const result = await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', args.userId)).order('desc')
+      .paginate({ cursor: args.cursor, numItems: 25 })
+    return { ...result, page: await outsidePilotSpace(ctx, 'courses', result.page) }
+  },
 })
 
 const listByFolderRead = defineTeachingRead({

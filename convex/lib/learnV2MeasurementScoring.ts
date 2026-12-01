@@ -17,6 +17,7 @@ import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../share
 import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult } from '../../server/utils/learn-v2-mastery-scorer'
 import { LEARN_V2_PUBLIC_API_VERSION, disabledLearnV2Result, type LearnV2SubmissionScore } from './learnV2PublicContract'
 import { learnSafeAssessmentResultSchema } from '../../shared/learn-v2-assessment-disclosure'
+import { assertPilotGenerationAllowed } from './learnV2PilotBoundary'
 
 type ReadCtx = QueryCtx | MutationCtx
 const limits = ADAPTIVE_V2_PILOT_MANIFEST.limits
@@ -26,6 +27,8 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
   if (await requireAuth(ctx) !== userId || !await hasLearnV2Access(ctx, userId)) throw new LearnScoringInputError('Learn scoring access denied')
   const response = await ctx.db.get(submissionId)
   if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) throw new LearnScoringInputError('Learn scoring submission unavailable')
+  if (response.scoringBinding.kind === 'model' && process.env.NODE_ENV !== 'test')
+    await assertPilotGenerationAllowed(ctx, [{ table: 'learningVoids', id: response.learningVoidId }])
   if (!response.masteryAtAcceptance) throw new LearnScoringInputError('Learn acceptance-time mastery snapshot unavailable')
   const opportunity = await ctx.db.get(response.assessmentOpportunityId)
   const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null

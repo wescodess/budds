@@ -1,6 +1,6 @@
 "use node";
 import { v } from 'convex/values'
-import { internalAction, type ActionCtx } from './_generated/server'
+import { internalAction, type ActionCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand } from '@aws-sdk/client-s3'

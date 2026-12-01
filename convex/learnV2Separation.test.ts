@@ -9,12 +9,13 @@ import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessme
 import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
-import { MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
+import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { instructionalReservationSemanticAdapter } from './lib/learnV2ArtifactLineage'
 import {
-  EQUAL_GROUPS_LOSS_RENDERER, EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck, renderEqualGroupsQuiz, renderEqualGroupsSession,
+  EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck, renderEqualGroupsSession,
 } from './lib/learnV2EqualGroupsPack'
 import { compareLearnSeparation, SEPARATION_POLICY, type SeparationCheck, type SeparationSource } from './lib/learnV2SeparationPolicy'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
 const policy = vi.hoisted(() => ({ enabled: true, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -76,18 +77,20 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false) {
       rollback: { ...manifest.rollback, ownerSubjectHash: await measurementDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', userId]) } })
   }
   policy.protocol = learnMeasurementProtocolSchema.parse({ ...syntheticDeliveryProtocol(now, lossFixture), scoringBinding })
-  const f = await prepareMeasurementFamilyFixture(scoringBinding, { identity, adapters: false, equalGroups: true, rubric: lossFixture })
-  const { t, owner, graph } = f
+  const f = await prepareMeasurementFamilyFixture(scoringBinding, { identity, adapters: false, equalGroups: true, rubric: lossFixture, reserve: labels.includes('D') })
+  const { t, graph } = f
   const candidate = renderEqualGroupsSession(graph.sourceSnapshotId)
-  const publish = (teaching = candidate, studySessionId = graph.studySessionId) =>
-    publishDeliveryTeaching({ t, graph: { ...graph, studySessionId } }, undefined, teaching)
+  const publish = async (teaching?: typeof candidate, studySessionId = graph.studySessionId) => {
+    if (teaching) return await publishDeliveryTeaching({ t, graph: { ...graph, studySessionId } }, undefined, teaching)
+    const result = await t.mutation(internal.learnV2SessionContent.publishPilotLesson, { tokenIdentifier: userId, studySessionId, expectedSessionRevision: 1 })
+    return result.sessionContentId
+  }
   if (teachFirst) await publish()
   const { begun, args } = await f.begin(teachFirst ? 2 : 1)
   const members = [...labels].map(label => {
     const form = renderEqualGroupsCheck(label, lossFixture)!
     return { ...form, scoringBinding, claims: form.claims.map(claim => ({ ...claim, supports: [graph.support] })) }
   })
-  vi.spyOn(measurementItemAdapters, 'generate').mockResolvedValue({ generatorVersion: lossFixture ? EQUAL_GROUPS_LOSS_RENDERER : EQUAL_GROUPS_RENDERER, members })
   vi.spyOn(measurementItemAdapters, 'sourceKey').mockImplementation(async ({ member }) => ({
     decision: 'pass', coverage: 'complete', coveredParts: member.claims.map(claim => claim.part),
   }))
@@ -110,16 +113,11 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false) {
   }
   const proofs = () => t.run(ctx => ctx.db.query('learnSeparationProofs').withIndex('by_userId', q => q.eq('userId', userId)).take(129))
   const practiceBindings = () => t.run(ctx => ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', userId)).take(3))
-  const quiz = async () => {
-    const folderId = (await t.run(ctx => ctx.db.get(graph.learningVoidId)))!.folderId
-    const { title, ...question } = renderEqualGroupsQuiz()
-    return owner.mutation(api.quizzes.createWithQuestions, { folderId, title, creationMethod: 'manual', questions: [question] })
-  }
-  return { ...f, begun, args, candidate, members, stage, validate, reserve, publish, proofs, practiceBindings, quiz }
+  return { ...f, begun, args, candidate, members, stage, validate, reserve, publish, proofs, practiceBindings }
 }
 
 type Pilot = Awaited<ReturnType<typeof pilot>>
-async function openTodayCold(f: Pilot, studySessionId = f.graph.studySessionId) {
+async function openTodayCold(f: Pilot, studySessionId = f.graph.studySessionId, seal = true) {
   const enrolled = await f.owner.mutation(measurement.enrollProspect, { studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
   expect(enrolled).toMatchObject({ status: 'admitted' })
   const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
@@ -128,6 +126,7 @@ async function openTodayCold(f: Pilot, studySessionId = f.graph.studySessionId) 
   const opened = await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId,
     expectedSessionRevision: 2, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: 'equal_groups_cold_start_123456' })
   if (opened.status !== 'assessment' || opened.deliveryGrant?.status !== 'granted') throw new Error(JSON.stringify(opened))
+  if (!seal) return { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: cold._id }
   const receipt = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
     submission: {
       version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'equal_groups_cold_answer_123456',
@@ -139,45 +138,25 @@ async function openTodayCold(f: Pilot, studySessionId = f.graph.studySessionId) 
   return { assessmentOpportunityId: cold._id, version: LEARN_V2_POST_SEAL_TEACHING_VERSION }
 }
 
-test('reserve first publishes Quiz and the whole session atomically, then opens its first practice', async () => {
+test('reserve first publishes exact proofs for the whole pack lesson and opens its first practice', async () => {
   const f = await pilot(false, 'ABCD')
   expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
   expect(vi.isMockFunction(instructionalReservationSemanticAdapter.compare)).toBe(false)
   await f.reserve()
   expect(await f.proofs()).toEqual([])
-  await f.quiz()
-  expect(await f.proofs()).toHaveLength(4)
   const contentId = await f.publish()
-  const proof = await f.proofs()
-  expect(proof).toHaveLength(44)
-  expect(proof.every(row => row.decision === 'pass' && row.coverage === 'complete' && row.inventory.items.length === 4)).toBe(true)
-  expect(proof.every(row => row.policy.policyVersion === SEPARATION_POLICY.policyVersion)).toBe(true)
-  const application = await f.t.run(async ctx => {
-    const block = (await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
-      q.eq('userId', userId).eq('sessionContentId', contentId).eq('order', 6)).unique())!
-    const lineage = (await ctx.db.query('learnArtifactLineages').withIndex('by_artifact_kind_and_artifact_id_and_nextId', q =>
-      q.eq('artifact.kind', 'session_block').eq('artifact.id', block._id).eq('nextId', undefined)).unique())!
-    const pin = (await ctx.db.query('learnArtifactCaseBindings').withIndex('by_userId_and_lineageId', q => q.eq('userId', userId).eq('lineageId', lineage._id)).unique())!
-    const quizLineage = (await ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_classification', q =>
-      q.eq('userId', userId).eq('classification', 'teaching')).take(12)).find(row => row.artifact.kind === 'quiz_question')!
-    const quizPin = (await ctx.db.query('learnArtifactCaseBindings').withIndex('by_userId_and_lineageId', q => q.eq('userId', userId).eq('lineageId', quizLineage._id)).unique())!
-    return { lineage, caseId: pin.caseId, quizCaseId: quizPin.caseId }
-  })
-  expect(application.caseId).toBe(application.quizCaseId)
-  expect(proof.find(row => row.teaching.lineageId === application.lineage._id)).toMatchObject({
-    teaching: { artifactRevision: '1', payloadDigest: application.lineage.payloadDigest, lineageManifestDigest: application.lineage.manifestDigest },
-  })
+  expect(await f.publish()).toBe(contentId)
+  const proofs = await f.proofs()
+  expect(proofs).toHaveLength(40)
+  expect(proofs.every(row => row.pilotSpaceId === f.graph.learningVoidId && row.coverage === 'complete'
+    && row.inventory.items.length === 4 && row.policy.policyVersion === SEPARATION_POLICY.policyVersion)).toBe(true)
   const reference = await openTodayCold(f)
   expect(await f.practiceBindings()).toEqual([])
   const result = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)
   expect(result).toMatchObject({ status: 'available', feedback: null, lesson: null, practice: { tier: 'T0', prompt: f.candidate.blocks[5]!.content } })
   expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)).toEqual(result)
   expect(await f.practiceBindings()).toHaveLength(1)
-  expect(await f.proofs()).toEqual(proof)
-  const mission = await f.owner.mutation(api.learnV2Journey.getMissionDelivery, { learningVoidId: f.graph.learningVoidId,
-    idempotencyKey: 'equal_groups_mission_123456' })
-  expect(mission.value).toMatchObject({ map: null, sources: { items: [], counts: { accepted: 1 } },
-    plan: { sessions: [expect.objectContaining({ _id: f.graph.studySessionId })] } })
+  expect(await f.proofs()).toEqual(proofs)
   expect(fetch).not.toHaveBeenCalled()
 })
 
@@ -203,13 +182,15 @@ test('Canvas can open its first practice after a lost scoring response before at
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
   })
   await f.reserve()
-  await f.publish()
+  await f.publish(f.candidate)
   const request = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2 }
   expect(await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, { ...request,
     idempotencyKey: 'equal_groups_prepare_canvas_123456' })).toMatchObject({ kind: 'prepared' })
   const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...request, idempotencyKey: 'equal_groups_attach_canvas_123456' })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
   const thread = { threadId: attached.threadId, activityId: attached.activityId }
+  await expect(f.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, { activityId: thread.activityId })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.query(internal.learnAdaptiveEvidence.getActivityEvidence, { activityId: thread.activityId })).rejects.toThrow('pilot_space_generation_off')
   const cold = await f.t.run(async ctx => (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(4))
     .find(row => row.purpose.kind === 'measurement_cold'))
   if (cold?.contextPins.kind !== 'session') throw new Error('Expected Canvas-bound cold check')
@@ -246,8 +227,9 @@ test.each(['prompt', 'stimulus', 'key', 'renamed', 'addition', 'subtotal', 'spli
     const check = f.members[0]!
     const content = { prompt: check.prompt, stimulus: check.declaredStimulus, key: 'Twenty-seven items', renamed: 'Nine bowls hold three pebbles apiece.',
       addition: '9 plus 9 plus 9', subtotal: 'The subtotal is 27 items.', split: 'There are 9 per group.', unreviewed: 'An additional unreviewed instruction.' }
-    f.candidate.blocks[kind === 'split' ? 9 : 4]!.content = content[kind]
-    await expect(f.publish()).rejects.toThrow(/instructional_case_reserved|instructional_holdout_unknown/)
+    const candidate = structuredClone(f.candidate)
+    candidate.blocks[kind === 'split' ? 9 : 4]!.content = content[kind]
+    await expect(f.publish(candidate)).rejects.toThrow(/instructional_case_reserved|instructional_holdout_unknown/)
     expect(await f.proofs()).toEqual([])
     expect(await f.t.run(ctx => ctx.db.query('sessionContent').take(1))).toEqual([])
     expect(await f.t.run(ctx => ctx.db.query('learnArtifactLineages').take(1))).toEqual([])
@@ -255,54 +237,46 @@ test.each(['prompt', 'stimulus', 'key', 'renamed', 'addition', 'subtotal', 'spli
   },
 )
 
-test('an earlier published unsupported lesson prevents reservation with no proof or reserved cases', async () => {
+test('the inherited content writer refuses a non-pack lesson in the pilot', async () => {
   const f = await pilot()
-  const studySessionId = await f.t.run(ctx => ctx.db.insert('studySessions', { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId,
-    primaryObjectiveId: f.graph.objectiveId, status: 'planned', revision: 1, scheduledStartAt: now }))
-  await f.publish({ ...f.candidate, generatorVersion: 'unreviewed.fixture.v1' }, studySessionId)
-  expect(await f.validate()).toMatchObject({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
+  await expect(f.publish({ ...f.candidate, generatorVersion: 'unreviewed.fixture.v1' })).rejects.toThrow('pilot_space_generation_off')
+  expect(await f.t.run(ctx => ctx.db.query('sessionContent').take(1))).toEqual([])
+  await f.reserve()
   expect(await f.proofs()).toEqual([])
-  expect(await f.t.run(ctx => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_usageClass', q => q.eq('userId', userId).eq('usageClass', 'measurement_reserved')).take(1))).toEqual([])
 })
 
 test('a rendered sample with fixture source acceptance cannot reserve outside the test runtime', async () => {
   const f = await pilot()
   vi.stubEnv('NODE_ENV', 'production')
-  expect(await f.validate()).toMatchObject({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
+  expect(await f.t.mutation(commands.generateFamilyCandidates, f.args)).toMatchObject({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
   expect(await f.proofs()).toEqual([])
 })
 
-test.each(['Quiz', 'lesson'] as const)('a fresh family revision reserves the same cases after a %s publication race', async side => {
+test('Equal Groups cannot reserve its forms in an ordinary Void', async () => {
   const f = await pilot()
-  const staged = await f.stage()
-  if (side === 'Quiz') {
-    const validated = await f.t.mutation(commands.validateFamily, staged)
-    if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
-    await f.quiz()
-    expect(await f.t.mutation(commands.publishFamily, { ...staged, expectedRevision: validated.revision })).toMatchObject({
-      status: 'quarantined', reasonCode: 'catalog_revision_conflict',
-    })
-  } else {
-    await f.publish()
-    await expect(f.t.mutation(commands.validateFamily, staged)).rejects.toThrow('pins_mismatch')
-  }
-  expect(await f.proofs()).toEqual([])
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, adapters: false, fixtureKey: '-ordinary', test: f.t })
+  const { args } = await ordinary.begin()
+  vi.spyOn(measurementItemAdapters, 'generate').mockResolvedValue({ generatorVersion: EQUAL_GROUPS_RENDERER, members: f.members })
+  expect(await f.t.mutation(commands.generateFamilyCandidates, args)).toMatchObject({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
   expect(await f.t.run(ctx => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_usageClass', q =>
     q.eq('userId', userId).eq('usageClass', 'measurement_reserved')).take(1))).toEqual([])
+})
 
-  const retry = await f.begin(side === 'lesson' ? 2 : 1, 2)
+test('a fresh family revision reserves the same cases after lesson publication supersedes its lease', async () => {
+  const f = await pilot()
+  const staged = await f.stage()
+  await f.publish()
+  await expect(f.t.mutation(commands.validateFamily, staged)).rejects.toThrow('pins_mismatch')
+  expect(await f.proofs()).toEqual([])
+  const retry = await f.begin(2, 2)
   await f.reserve(retry.args)
   const manifest = await f.t.query(commands.getValidatedFamily, { tokenIdentifier: userId, familyId: retry.begun.familyId })
   const previousItems = await f.t.run(ctx => ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
     q.eq('userId', userId).eq('familyId', f.begun.familyId).eq('familyRevision', 1)).take(4))
   expect(manifest.members.map(member => member.pins.caseId)).toEqual(previousItems.map(item => item.caseId))
   expect(previousItems.every(item => item.status !== 'published')).toBe(true)
-  expect(await f.proofs()).toHaveLength(side === 'Quiz' ? 3 : 30)
-
-  if (side === 'Quiz') await f.publish()
-  else await f.quiz()
   const proofs = await f.proofs()
-  expect(proofs).toHaveLength(33)
+  expect(proofs).toHaveLength(30)
   expect(proofs.every(proof => proof.check.familyId === retry.begun.familyId && proof.check.familyRevision === 2)).toBe(true)
   expect(fetch).not.toHaveBeenCalled()
 })
@@ -335,167 +309,141 @@ test('a staged row exceeding the write cap blocks generation before it writes an
   })
 })
 
-test('the artifact adapter covers Quiz headings and learner-visible citation labels', async () => {
-  const f = await pilot()
-  await f.reserve()
-  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
-  const { title, ...question } = renderEqualGroupsQuiz()
-  for (const inputs of [{ title: 'The check subtotal is twenty-seven items.', questions: [question] },
-    { title, questions: [{ ...question, sourceFilename: 'The answer is 27 items' }] }]) {
-    await expect(f.owner.mutation(api.quizzes.createWithQuestions, { ...inputs, folderId, creationMethod: 'manual' }))
-      .rejects.toThrow('Instructional reservation check rejected')
-  }
-  expect(await f.t.run(ctx => ctx.db.query('quizzes').take(1))).toEqual([])
-  expect(await f.proofs()).toEqual([])
-})
-
-test('empty Quiz metadata stays withheld before and after reservation', async () => {
-  const f = await pilot()
-  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
-  const title = 'The check subtotal is twenty-seven items'
-  const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title, questions: [] })
-  const checkVisibility = async () => {
-    expect(await f.owner.query(api.quizzes.listByFolder, { folderId })).toEqual([])
-    expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toBeNull()
-    expect(await f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: quizId, idempotencyKey: 'empty_quiz_delivery_123456' }))
-      .toMatchObject({ value: null })
-  }
-  await checkVisibility()
-  await f.reserve()
-  await checkVisibility()
-  policy.enabled = false
-  expect(await f.owner.query(api.quizzes.listByFolder, { folderId })).toMatchObject([{ _id: quizId, title }])
-})
-
-test('graded Quiz results withhold provider prose and retain the grade after reservation', async () => {
-  vi.stubEnv('QUIZ_GRADING_MODE', 'graded')
-  const f = await pilot()
-  await f.reserve()
-  const { quizId } = await f.quiz()
-  const quiz = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
-  const { attemptId } = await f.owner.mutation(api.quizzes.submitAttempt, { quizId,
-    answers: [{ questionId: quiz!.questions[0]!._id, response: 'Seventy-seven items' }] })
-  const { claimId, items } = (await f.t.mutation(internal.quizGrading.claimBatch, { attemptId }))!
-  const [input] = (await f.t.mutation(internal.quizGrading.markDispatched, { attemptId, claimId, items }))!
-  const feedback = 'The check subtotal is twenty-seven items'
-  expect(await f.t.mutation(internal.quizGrading.commitBatch, { attemptId, claimId,
-    results: [{ ...items[0]!, criterionResults: input!.criteria.map(({ key }) => ({ key, verdict: 'met' as const })), feedback }] })).toBe(1)
-  const checkResults = async () => {
-    const read = await f.owner.query(api.quizzes.getAttemptResults, { attemptId })
-    const delivered = await f.owner.mutation(api.quizzes.getAttemptResultsDelivery, { attemptId, idempotencyKey: 'graded_quiz_delivery_123456' })
-    expect(read?.results[0]?.grade).toEqual({ status: 'graded', credit: 1, label: 'fully_correct', source: 'model' })
-    expect(delivered.value).toEqual(read)
-    expect(JSON.stringify(read)).not.toContain(feedback)
-  }
-  await checkResults()
-  const answer = (await f.t.run(ctx => ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
-  const storedGrade = (await f.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptAnswerId', q => q.eq('attemptAnswerId', answer._id)).unique()))!
-  expect(storedGrade).not.toHaveProperty('feedback')
-  await f.t.run(async (ctx) => {
-    // Exercise pre-existing feedback on both storage paths.
-    await ctx.db.patch(storedGrade._id, { feedback, questionSnapshot: { ...storedGrade.questionSnapshot, explanation: feedback } })
-    await ctx.db.patch(answer._id, { feedback })
-  })
-  await checkResults()
-  expect(fetch).not.toHaveBeenCalled()
-})
-
-test('Quiz read, delivery and edit projections omit free-form model metadata', async () => {
-  const f = await pilot()
-  await f.reserve()
-  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
-  const { title, ...question } = renderEqualGroupsQuiz()
-  const model = 'The check subtotal is twenty-seven items'
-  const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title, model, questions: [question] })
-  const read = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
-  expect(read?.quiz).toMatchObject({ title })
-  expect(read?.quiz).not.toHaveProperty('model')
-  expect((await f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: quizId, idempotencyKey: 'quiz_model_delivery_123456' })).value).toEqual(read)
-  expect(await f.owner.mutation(api.quizzes.updateQuiz, { quizId })).not.toHaveProperty('model')
-  policy.enabled = false
-  expect((await f.owner.query(api.quizzes.getWithQuestions, { id: quizId }))?.quiz.model).toBe(model)
-})
-
 test('check key drift takes precedence over an apparent collision at family validation', async () => {
   const f = await pilot(false, 'ABC', true)
   const key = f.members[0]!.privateScoring
   if (key.kind !== 'numeric') throw new Error('Expected a numeric key')
   key.expected = 6
+  vi.spyOn(equalGroupsFamilyRenderer, 'render').mockResolvedValue({ generatorVersion: EQUAL_GROUPS_RENDERER, members: f.members })
   expect(await f.validate()).toEqual({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
   expect(await f.proofs()).toEqual([])
 })
 
-test('reservation withholds unsupported Flashcard metadata and live generated help before the first check opens', async () => {
-  const f = await pilot()
-  const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
-  const { roomId } = await f.owner.mutation(api.flashcardRooms.createRoom, { folderId, title: 'The check subtotal is twenty-seven items' })
-  expect(await f.owner.query(api.flashcardRooms.listRoomsByFolder, { folderId })).toEqual([])
+test('direct lesson delivery requires the current publication and all pairs, including hidden blocks', async () => {
+  const f = await pilot(false, 'ABCD')
   await f.reserve()
-  expect(await f.owner.query(api.flashcardRooms.listRoomsByFolder, { folderId })).toEqual([])
-  expect(await f.owner.mutation(api.flashcardRooms.getRoomDelivery, { roomId, idempotencyKey: 'room_delivery_123456' }))
-    .toMatchObject({ admission: { status: 'denied', reasonCode: 'unavailable' }, value: null })
-  expect(await f.owner.mutation(api.learnV2Assistance.admitHelp, { version: 'learn-v2.help-admission.v1',
-    kind: 'chat', scope: null, idempotencyKey: 'unreviewed_generated_help_123456' })).toMatchObject({ status: 'denied' })
+  const contentId = await f.publish()
+  await openTodayCold(f)
+  const args = { studySessionId: f.graph.studySessionId }
+  const delivery = { ...args, idempotencyKey: 'pilot_lesson_delivery_123456' }
+  const lesson = (await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, delivery)).value
+  expect(lesson).toMatchObject({ blocks: expect.arrayContaining([expect.objectContaining({ content: f.candidate.blocks[1]!.content })]) })
+  await expect(f.owner.query(api.learnV2SessionContent.getSessionContent, args)).rejects.toThrow('help_delivery_required')
+  const hidden = await f.t.run(async ctx => {
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', contentId)).take(11)
+    return blocks.find(block => block.kind === 'worked_example')!._id
+  })
+  const proof = (await f.proofs()).find(row => row.teaching.artifactId === hidden)!
+  await f.t.run(ctx => ctx.db.delete(proof._id))
+  expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, args)).toMatchObject({ blocks: [] })
+  expect(await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, delivery)).toMatchObject({ value: { blocks: [] } })
   expect(fetch).not.toHaveBeenCalled()
 })
 
-test('both Quiz read modes require a live proof for every reserved item', async () => {
-  const f = await pilot()
-  const { quizId } = await f.quiz()
+test('post-seal teaching, citation, practice and help recheck an unused form', async () => {
+  const f = await pilot(false, 'ABCD')
   await f.reserve()
-  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toMatchObject({ quiz: { title: renderEqualGroupsQuiz().title } })
-  const [proof] = await f.proofs()
-  await f.t.run(ctx => ctx.db.delete(proof!._id))
-  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).rejects.toThrow(/unavailable/i)
-  await expect(f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: quizId,
-    idempotencyKey: 'quiz_proof_delivery_123456' })).rejects.toThrow(/unavailable/i)
+  await f.publish()
+  const reference = await openTodayCold(f)
+  const cold = (await f.t.run(ctx => ctx.db.get(reference.assessmentOpportunityId)))!
+  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+    version: 'learn-v2.public-api.v1', submissionId: cold.submissionId!, idempotencyKey: 'pilot_exact_score_123456',
+  })).toMatchObject({ status: 'scored' })
+  const first = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)
+  expect(first).toMatchObject({ status: 'available', feedback: expect.any(Object), lesson: expect.any(Object), practice: expect.any(Object) })
+  if (first.status !== 'available' || !first.practice || !first.lesson?.citations[0]) throw new Error('Expected proof-bound practice and a citation')
+  const citation = { postSealReference: reference, sourceRef: first.lesson.citations[0].sourceRef }
+  const help = { ...reference, kind: 'hint' as const, target: { responseSlotId: first.practice.responseSlotId },
+    expectedRevision: first.practice.revision, idempotencyKey: 'pilot_postseal_hint_123456' }
+  expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, citation)).toMatchObject({ status: 'available' })
+  expect(await f.owner.mutation(api.learnV2Assistance.authorizePracticeAssistance, help)).toMatchObject({ status: 'authorized' })
+  const reserve = await f.t.run(ctx => ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+    q.eq('userId', userId).eq('familyId', f.begun.familyId).eq('familyRevision', 1).eq('formLabel', 'D')).unique())
+  const unused = (await f.proofs()).find(row => row.check.itemId === reserve?._id)!
+  await f.t.run(ctx => ctx.db.delete(unused._id))
+  const replay = await f.owner.query(api.learnV2Assessments.getPostSealTeaching, reference)
+  expect(replay).toMatchObject({ status: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, reference)).toMatchObject({ status: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2PostSealTeaching.publishFeedback, reference)).toMatchObject({ status: 'unavailable' })
+  expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, citation)).toMatchObject({ status: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2Assistance.authorizePracticeAssistance, help)).toMatchObject({ status: 'denied' })
+  expect(fetch).not.toHaveBeenCalled()
 })
 
-test('Quiz metadata edits require a fresh passing comparison and roll back on rejection or abstention', async () => {
+test('legacy previews, course starts and offline copies are refused at the pilot boundary', async () => {
   const f = await pilot()
   await f.reserve()
-  const { quizId } = await f.quiz()
-  const original = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
-  expect(original?.quiz.title).toBe(renderEqualGroupsQuiz().title)
-  const proofs = await f.proofs()
-  expect(proofs).toHaveLength(3)
-  for (const field of ['title', 'description', 'language', 'difficulty'] as const) {
-    await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId, [field]: 'The answer is twenty-seven items.' }))
-      .rejects.toThrow('Instructional reservation check rejected')
+  await f.publish()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  expect(space).toMatchObject({ objectiveId: f.graph.objectiveId, reasonCode: 'pilot_space_generation_off', offlineReplay: false })
+  const outsideFolder = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const { courseId } = await f.owner.mutation(api.courses.create, { folderId: outsideFolder, title: 'Ordinary course', sourceType: 'web-only' })
+  const { first, cached } = await f.t.run(async ctx => {
+    await ctx.db.patch(courseId, { status: 'ready', folderId: space.folderId })
+    await ctx.db.patch(f.graph.studyPlanRevisionId, { inputSnapshot: 'PRIVATE-PILOT-PLAN' })
+    const section = { courseId, userId, title: 'PRIVATE-PILOT-COURSE', knowledgeType: 'factual' as const, masteryLevel: 'new' as const, contentBlocks: [] }
+    const first = await ctx.db.insert('courseSections', { ...section, order: 0, status: 'locked' })
+    const cached = await ctx.db.insert('courseSections', { ...section, order: 1, status: 'completed', offlineAvailable: true,
+      contentBlocks: [{ type: 'text', order: 0, content: 'PRIVATE-PILOT-CACHE' }] })
+    await ctx.db.insert('reviewItems', { userId, courseId, sectionId: cached, prompt: 'PRIVATE-PILOT-REVIEW', answer: 'Private answer',
+      easeFactor: 2.5, interval: 1, repetitions: 0, nextReviewDate: '2000-01-01', flagged: false, createdAt: now })
+    return { first, cached }
+  })
+  const denied = 'pilot_space_generation_off'
+  await expect(f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId })).rejects.toThrow(denied)
+  await expect(f.owner.query(api.learnV2Journey.getMission, { learningVoidId: space.learningVoidId })).rejects.toThrow(denied)
+  expect(await f.owner.query(api.learnV2Journey.getCurrentMission, {})).toBeNull()
+  await expect(f.owner.mutation(api.courses.startCourse, { courseId })).rejects.toThrow(denied)
+  expect(await f.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'locked' })
+  expect(await f.t.run(ctx => ctx.db.query('tasks').withIndex('by_userId_and_folderId', q => q.eq('userId', userId).eq('folderId', space.folderId)).take(1))).toEqual([])
+  await expect(f.owner.query(api.courseSections.getOfflineCachePayload, { sectionId: cached })).rejects.toThrow(denied)
+  await expect(f.owner.mutation(api.courseSections.getOfflineCachePayloadDelivery, { sectionId: cached, idempotencyKey: 'stale_pilot_cache_123456' })).rejects.toThrow(denied)
+  expect(await f.owner.query(api.reviewItems.listDueWithContext, {})).toEqual([])
+  policy.enabled = false
+  expect(await f.owner.query(api.reviewItems.listDueForUser, {})).toEqual([])
+  policy.enabled = true
+  const authorizationId = await authorizeExport(f.owner)
+  for (const collection of ['studyPlanRevisions', 'sessionContent', 'sessionContentBlocks', 'courseSections'] as const) {
+    const page = await f.owner.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts: { cursor: null, numItems: 8 } })
+    expect(page.page).toEqual([])
   }
-  await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId, title: 'An unreviewed heading' }))
-    .rejects.toThrow('Instructional reservation check unknown')
-  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toEqual(original)
-  expect(await f.proofs()).toEqual(proofs)
-
-  const questionId = original!.questions[0]!._id
-  await expect(f.owner.mutation(api.quizzes.updateQuestion, { questionId, explanation: 'The answer is 27 items.' }))
-    .rejects.toThrow('Instructional reservation check rejected')
-  await expect(f.owner.mutation(api.contentFlags.flagQuizQuestion, { questionId, correctedAnswer: '27 items' }))
-    .rejects.toThrow('Instructional reservation check rejected')
-  await f.owner.mutation(api.quizzes.deleteQuestion, { questionId })
-  await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId, title: 'The answer is 27 items.' }))
-    .rejects.toThrow('Instructional reservation check unknown')
-  expect(await f.t.run(ctx => ctx.db.get(quizId))).toEqual({ ...original!.quiz, questionCount: 0 })
-  expect(await f.proofs()).toEqual(proofs)
+  const proofPage = await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learnSeparationProofs', authorizationId, paginationOpts: { cursor: null, numItems: 1 } })
+  expect(proofPage.page).toMatchObject([{ decision: 'pass', coverage: 'complete' }])
+  expect(proofPage.page[0]).not.toHaveProperty('teaching')
+  expect(fetch).not.toHaveBeenCalled()
 })
 
-test('a Quiz with drifted metadata or citation text cannot use the old publication on read', async () => {
+test('an active pilot rejects generation, notes and uploads in its folder while ordinary generation works', async () => {
   const f = await pilot()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
   await f.reserve()
-  const { quizId } = await f.quiz()
-  const quiz = await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
-  const questionId = quiz!.questions[0]!._id
-
-  await f.t.run(ctx => ctx.db.patch(quizId, { title: 'The answer is 27 items.' }))
-  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).rejects.toThrow(/unavailable/i)
-  await expect(f.owner.mutation(api.quizzes.updateQuiz, { quizId })).rejects.toThrow(/unavailable/i)
-  await f.owner.mutation(api.quizzes.updateQuiz, { quizId, title: quiz!.quiz.title })
-  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toEqual(quiz)
-
-  await f.t.run(ctx => ctx.db.patch(questionId, { sourceFilename: 'The answer is 27 items.' }))
-  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).rejects.toThrow(/unavailable/i)
-  expect(await f.proofs()).toHaveLength(3)
+  const contentId = await f.publish()
+  await openTodayCold(f, f.graph.studySessionId, false)
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const quiz = { title: 'Ordinary science', questions: [{ order: 0, type: 'free-response' as const, question: 'What is evaporation?', correctAnswer: 'Liquid changes into a gas.' }] }
+  const help = { version: 'learn-v2.help-admission.v1' as const, kind: 'chat' as const, idempotencyKey: 'pilot_chat_123456' }
+  const publicationJob = await f.t.run(async ctx => (await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q =>
+    q.eq('userId', userId).eq('idempotencyKey', `pilot-lesson:${f.graph.studySessionId}`)).unique())!)
+  await expect(f.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+    tokenIdentifier: userId, jobId: publicationJob._id, expectedRevision: publicationJob.revision,
+  })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(api.quizzes.createWithQuestions, { ...quiz, folderId: space.folderId })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(api.flashcardRooms.createRoom, { title: 'Blocked cards', folderId: space.folderId })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(api.conversations.createConversation, { folderId: space.folderId, title: 'Blocked conversation' })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(api.documents.createDocumentFromText, { folderId: space.folderId, filename: 'note.txt', text: 'Learner note' })).rejects.toThrow('pilot_space_generation_off')
+  expect(await f.owner.mutation(api.learnV2Assistance.admitHelp, { ...help, scope: { references: [{ kind: 'folder', id: space.folderId }] } }))
+    .toMatchObject({ status: 'denied', reasonCode: 'pilot_space_generation_off' })
+  expect(await f.owner.mutation(api.learnV2Assistance.admitHelp, { ...help, scope: { references: [{ kind: 'folder', id: folderId }] } }))
+    .toMatchObject({ status: 'ordinary' })
+  const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { ...quiz, folderId })
+  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toMatchObject({ quiz: { title: quiz.title } })
+  policy.enabled = false
+  expect(await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: space.learningVoidId })).toBeNull()
+  expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.studySessionId })).toBeNull()
+  expect(await f.t.run(ctx => ctx.db.get(contentId))).toMatchObject({ status: 'published' })
+  expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toMatchObject({ quiz: { title: quiz.title } })
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 test.each(['missing', 'superseded', 'purged', 'disabled'] as const)('first practice fails closed when its proof is %s', async failure => {

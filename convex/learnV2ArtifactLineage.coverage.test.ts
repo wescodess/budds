@@ -19,6 +19,7 @@ const coverage = {
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
+      pilotSpaceId: 'The pack proof pins this scope separately from the lesson payload.',
       providerModel: 'Provider diagnostics are not teaching content.',
       providerRequestId: 'Provider diagnostics are not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
@@ -197,6 +198,7 @@ const coverage = {
       invalidatedAt: 'Revocation marker is checked separately from the immutable pin.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       reasonCode: 'Lifecycle diagnostics are separate from immutable content.',
+      pilotReserve: 'Selects the optional form before staging. Published form membership is validated separately.',
     },
   },
   learnMeasurementScoringSpecs: {

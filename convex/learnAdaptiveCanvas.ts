@@ -4,11 +4,12 @@ import { ZodError } from 'zod'
 import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib/learnV2MeasurementItems'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { hasSeparationReservation } from './lib/learnV2SeparationSurfaces'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { v } from 'convex/values'
-import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
+import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { internalMutation as pilotInternalMutation, internalQuery as pilotInternalQuery, mutation as pilotMutation, query as pilotQuery } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAdaptiveExperienceAccess, requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -243,7 +244,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   return await complete(threadId, opportunity._id, sessionContentId)
 }
 
-export const prepareCanvasSession = mutation({
+export const prepareCanvasSession = pilotMutation({
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },
   returns: v.union(v.object({ kind: v.literal('not_admitted'), reasonCode: v.string(), observations: v.literal('no_observations') }),
     v.object({ kind: v.literal('prepared'), assessmentOpportunityId: v.id('learnAssessmentOpportunities'), sessionContentId: v.id('sessionContent') })),
@@ -540,7 +541,7 @@ function referencedClaimOrders(raw: string | undefined): number[] {
 // thread from an owned ready session; need-first draft promotion is a separate
 // continuation and must not be inferred from the matching title or folder.
 // The client chooses a session, never a plan, evidence reference, provider, or score.
-export const attachReadySession = mutation({
+export const attachReadySession = pilotMutation({
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
@@ -556,6 +557,7 @@ export const attachReadySession = mutation({
       }
       return await attachAssessmentCanvas(ctx, args)
     }
+    await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: args.studySessionId }])
     const userId = await requireAdaptiveMutationAccess(ctx)
     const prepared = await prepareAdaptiveCommand({
       userId, commandName: 'attachReadySession', targetId: String(args.studySessionId),
@@ -1263,7 +1265,7 @@ export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: strin
     if (scope?.opportunity.delayedCheckId !== options.checkReference) return null
   }
   if (await hasCanvasAssessment(ctx, userId, threadId)) return await loadAssessmentCanvas(ctx, userId, threadId, options)
-  if (await hasSeparationReservation(ctx, userId)) return null
+  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: threadId }])
   return await loadLegacyReadyCanvas(ctx, userId, threadId, options)
 }
 
@@ -1280,17 +1282,17 @@ const getCanvasRead = defineTeachingRead({name:'learnAdaptiveCanvas.getCanvas',s
     return await loadReadyCanvas(createResponsePrivacyReadContext(ctx, userId).ctx, userId, args.threadId, args)
   },
 }, {hasContent:value=>Boolean(value?.activity.primitive)})
-export const getCanvas = query({ ...getCanvasRead.query, handler: async (ctx, args) => {
+export const getCanvas = pilotQuery({ ...getCanvasRead.query, handler: async (ctx, args) => {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await getCanvasRead.query.handler(ctx, args)
   const ownerId = await savedCanvasOwner(ctx)
   const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, args) : null
   if (saved) return saved
   const userId = await requireAdaptiveQueryAccess(ctx)
   if (await hasCanvasAssessment(ctx, userId, args.threadId)) return await loadReadyCanvas(ctx, userId, args.threadId, args)
-  if (await hasSeparationReservation(ctx, userId)) return null
+  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }])
   return await getCanvasRead.query.handler(ctx, args)
 } })
-export const getCanvasDelivery = mutation({ ...getCanvasRead.delivery, handler: async (ctx, args) => {
+export const getCanvasDelivery = pilotMutation({ ...getCanvasRead.delivery, handler: async (ctx, args) => {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await getCanvasRead.delivery.handler(ctx, args)
   const ownerId = await savedCanvasOwner(ctx)
   const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, args) : null
@@ -1300,7 +1302,7 @@ export const getCanvasDelivery = mutation({ ...getCanvasRead.delivery, handler: 
     admission: { version: 'learn-v2.help-admission.v1' as const, status: 'ordinary' as const },
     value: await loadReadyCanvas(ctx, userId, args.threadId, args),
   }
-  if (await hasSeparationReservation(ctx, userId)) return { admission: { version: 'learn-v2.help-admission.v1' as const, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null }
+  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }])
   return await getCanvasRead.delivery.handler(ctx, args)
 } })
 
@@ -1336,7 +1338,7 @@ export const reportRenderFailure = mutation({
   },
 })
 
-export const submitCanvasResponse = mutation({
+export const submitCanvasResponse = pilotMutation({
   args: { threadId: v.id('learningThreads'), activityId: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedRevision: v.number(), response: v.string(), confidence: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await acceptCanvasSubmission(ctx, args)
@@ -1464,7 +1466,7 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
 
 const canvasSubmissionArgs = { threadId: v.id('learningThreads'), activityId: v.string(), submissionId: v.id('learnResponses') }
 
-export const getCanvasSubmissionAuthority = internalQuery({
+export const getCanvasSubmissionAuthority = pilotInternalQuery({
   args: canvasSubmissionArgs,
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
@@ -1476,7 +1478,7 @@ export const getCanvasSubmissionAuthority = internalQuery({
   },
 })
 
-export const recordCanvasSubmissionOutcome = internalMutation({
+export const recordCanvasSubmissionOutcome = pilotInternalMutation({
   args: canvasSubmissionArgs,
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)

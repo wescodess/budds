@@ -2,7 +2,8 @@ import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
 import type { QueryCtx, MutationCtx } from './_generated/server'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
+import { mutation as pilotMutation } from './_generated/server'
 import { internal } from './_generated/api'
 import { enqueueDocumentCleanup } from './accountDeletion'
 import { cancelActiveAudioOverviewTasksForFolders } from './tasks'
@@ -327,7 +328,7 @@ export const setReferenceScope = mutation({
   },
 })
 
-export const deleteFolder = mutation({
+export const deleteFolder = pilotMutation({
   args: { id: v.id('folders') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)

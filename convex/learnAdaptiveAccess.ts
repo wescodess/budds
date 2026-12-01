@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { internalMutation, mutation, query } from './_generated/server'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getAdaptiveLearnPublicStatus } from './lib/adaptiveLearnAccess'
 import { canBootstrapLearnV2E2e, type LearnV2E2eEnvironment } from './lib/learnV2E2e'

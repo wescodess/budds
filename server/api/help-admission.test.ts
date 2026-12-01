@@ -108,7 +108,7 @@ test('capability-off streaming forwards large legacy answers without the new pro
   await rag(event)
   expect(emitted).toContain(new TextDecoder().decode(output))
   expect(mutation).not.toHaveBeenCalled()
-  expect(query).not.toHaveBeenCalled()
+  expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, { references: [{ kind: 'folder', id: s.f.folderId }] })
   expect(await s.exposures()).toEqual(before)
 })
 

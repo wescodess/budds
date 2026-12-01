@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { mutation, type MutationCtx } from './_generated/server'
+import { mutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2MutationAccess } from './lib/learnV2Access'
 

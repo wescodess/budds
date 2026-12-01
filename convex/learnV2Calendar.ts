@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { action, internalMutation, internalQuery, query } from './_generated/server'
+import { action, internalMutation, internalQuery, query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'

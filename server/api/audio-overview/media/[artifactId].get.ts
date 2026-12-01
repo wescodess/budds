@@ -1,3 +1,4 @@
+import { definePilotRoute } from '../../../utils/pilot-space-route'
 import { getAudioOverviewWorkerToken } from '../../../utils/audio-overview-interjection-worker'
 import { teachingDeliveryValue, needsTeachingDelivery } from '../../../utils/teaching-delivery'
 import { api } from '../../../../convex/_generated/api'
@@ -5,7 +6,7 @@ import type { Id } from '../../../../convex/_generated/dataModel'
 import { makeConvexClient } from '../../../utils/convex-client'
 import { privateAudioResponse } from '../../../utils/audio-overview-media'
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const artifactId = getRouterParam(event, 'artifactId')?.trim()
   if (!artifactId) throw createError({ statusCode: 400, message: 'Audio artifact ID is required' })
   const client = makeConvexClient(event)

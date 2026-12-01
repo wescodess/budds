@@ -49,6 +49,7 @@ export const artifactValidationFields = {
   preparation: v.optional(preparationEvidence),
 }
 export const artifactLineageFields = {
+  pilotSpaceId: v.optional(v.id('learningVoids')),
   ...base, ...evidence, ...artifactReferenceFields, lineageVersion: v.literal(LEARN_ARTIFACT_LINEAGE_VERSION), manifestDigest: v.string(), classification: artifactClassificationValidator,
   authority: v.union(v.literal('server_producer'), v.literal('personal_authorship'), v.literal('legacy_record')), authorityVersion: v.string(),
   derivation: v.union(v.literal('original'), v.literal('derived')), originCount: v.number(), caseCount: v.number(), sourceCount: v.number(),

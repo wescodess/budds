@@ -26,8 +26,8 @@ export function createTeachingHelpGuard(event: H3Event, client: ConvexHttpClient
   const authorize = createHelpAdmissionGuard(event, { kind, ordinaryOnly: true, scope: references.length ? { references } : null }, client)
   let frozen: TeachingSource[] | undefined
   return async () => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return undefined
     await authorize()
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return undefined
     const current = await loadTeachingScope(client, scope)
     if (frozen) for (const source of frozen) assertTeachingSourcePins(current, source)
     frozen ??= current

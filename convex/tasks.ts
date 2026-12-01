@@ -1,7 +1,7 @@
 import { publicTask } from './lib/publicTask'
 import { ConvexError, v } from 'convex/values'
 import { internal } from './_generated/api'
-import { mutation, query, internalMutation } from './_generated/server'
+import { mutation, query, internalMutation } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import {

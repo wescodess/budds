@@ -1,5 +1,7 @@
+import { definePilotRoute } from '../../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../../shared/learn-v2-measurement-storage-manifest'
 import { assertTeachingCommand } from '../../../utils/teaching-source-scope'
+import { isPilotGenerationError, PILOT_GENERATION_OFF } from '../../../../shared/learn-v2-pilot-space'
 import { assertHelpAdmission } from '../../../utils/learn-v2-help-admission'
 import { getErrorMessage } from '../../../../shared/errors'
 import { ConvexHttpClient } from 'convex/browser'
@@ -932,7 +934,7 @@ async function align(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, c
   }
 }
 
-export default defineEventHandler(async (event) => {
+export default definePilotRoute(async (event) => {
   const capability = getRequestHeader(event, 'x-budds-job-capability')?.trim()
   const body = await readBody<StepBody>(event)
   if (!capability || !body?.jobId || !body.stage) throw createError({ statusCode: 400, message: 'Job capability, ID, and stage are required' })
@@ -974,6 +976,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, message: 'Invalid audio overview job stage' })
   }
   catch (error: unknown) {
+    if (isPilotGenerationError(error)) return { ok: false, retryable: false, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
     const denial = (error as { data?: { status?: string, reasonCode?: string } }).data
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && denial?.status === 'denied') return { ok: false, retryable: false, ...denial }
     console.error('[audio-overview/jobs/step] failed', body.stage, error)

@@ -1,6 +1,6 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, type MutationCtx } from './_generated/server'
+import { internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc } from './_generated/dataModel'
 import { loadContributionSource, type ContributionSource } from './learnAdaptive'
 

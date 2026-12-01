@@ -123,7 +123,7 @@ export const assessmentCatalogFields = {
   measurementCapability: v.optional(v.object({ enabled: v.boolean() })),
 }
 export const assessmentCaseFields = {
-  ...base, caseKey: v.string(), scenarioFingerprint: v.string(), solutionFingerprint: v.string(),
+  ...base, pilotSpaceId: v.optional(v.id('learningVoids')), caseKey: v.string(), scenarioFingerprint: v.string(), solutionFingerprint: v.string(),
   identityPolicyVersion: v.string(), identityValidationId: v.optional(v.id('learnMeasurementValidations')),
   artifactIdentityValidationId: v.optional(v.id('learnArtifactValidations')),
   usageClass: v.union(v.literal('instructional'), v.literal('measurement_reserved'), v.literal('unknown')),
@@ -131,6 +131,7 @@ export const assessmentCaseFields = {
 }
 export const measurementFamilyFields = {
   ...base, ...capability, ...evidenceState, familyKey: v.string(), revision: v.number(), recordRevision: v.number(),
+  pilotReserve: v.optional(v.boolean()),
   equivalenceVersion: v.string(), equivalenceDescriptor: v.object({ operation: v.string(), contentCoverage: v.string(), transferDemand: v.string(), responseModality: v.string(), scoreScale: v.literal('percent_0_100'), criteriaDigest: v.string(), thresholdVersion: v.string(), rationale: v.string(), difficultyPrior: v.string() }),
   coreFormCount: v.union(v.literal(2), v.literal(3)), totalFormCount: v.number(),
   validationId: v.optional(v.id('learnMeasurementValidations')), validationArtifactDigest: v.string(),
@@ -203,7 +204,7 @@ export const measurementValidationFields = {
   harnessArtifactDigest: v.string(), comparedCatalogRevision: v.number(), corpusDigest: v.string(), coverageWatermark: v.string(),
 }
 const assignmentBase = {
-  ...base, ...capability, ...evidenceState, assignmentKey: v.string(), epoch: v.string(), baselineSha: v.string(),
+  ...base, ...capability, ...evidenceState, pilotSpaceId: v.optional(v.id('learningVoids')), assignmentKey: v.string(), epoch: v.string(), baselineSha: v.string(),
   flow: v.union(v.literal('v2_today'), v.literal('v2_canvas')), entryPoint: v.string(), cohortVersion: v.string(),
   checkSurface: v.optional(checkSurface),
   historyStatus: v.union(v.literal('prospectively_unexposed'), v.literal('returning'), v.literal('unknown')),

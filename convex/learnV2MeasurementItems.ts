@@ -30,7 +30,7 @@ async function rejectFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc
 export const beginFamilyGeneration = internalMutation({
   args: { tokenIdentifier: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(),
     familyKey: v.string(), revision: v.number(), coreFormCount: v.union(v.literal(2), v.literal(3)),
-    equivalenceVersion: v.string(), equivalenceDescriptorJson: v.string(), idempotencyKey: v.string() },
+    equivalenceVersion: v.string(), equivalenceDescriptorJson: v.string(), idempotencyKey: v.string(), pilotReserve: v.optional(v.boolean()) },
   handler: async (ctx, args) => beginMeasurementFamily(measurementReadContext(ctx, args.tokenIdentifier), args.tokenIdentifier, args),
 })
 

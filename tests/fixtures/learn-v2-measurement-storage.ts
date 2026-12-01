@@ -148,7 +148,7 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
     dueAt: f.base.createdAt, nextAttemptAt: f.base.createdAt, attempts: 0, generation: 0, updatedAt: f.base.createdAt })
   const { learnArtifactLineages: lineageId, learnAssessmentCases: caseId, learnMeasurementFamilies: familyId,
     learnMeasurementItems: itemId, learnMeasurementScoringSpecs: scoringSpecId } = f.rows
-  const proofId = await ctx.db.insert('learnSeparationProofs', { ...f.base, decision: 'pass', coverage: 'complete',
+  const proofId = await ctx.db.insert('learnSeparationProofs', { ...f.base, pilotSpaceId: f.learningVoidId, decision: 'pass', coverage: 'complete',
     policy: { policyVersion: 'policy.v1', extractorVersion: 'extractor.v1', thresholdVersion: 'threshold.v1',
       packVersion: 'pack.v1', teachingRendererVersion: 'renderer.v1' },
     teaching: { lineageId, artifactId: 'private-proof-artifact', artifactRevision: '1', payloadDigest: 'private-payload-pin',

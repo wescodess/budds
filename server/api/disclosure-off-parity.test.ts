@@ -101,6 +101,18 @@ test('off-state section cache uses the registered dev query and retains deleted-
   expect(await s.exposures()).toEqual(before)
 })
 
+test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
+  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, folderId: s.f.folderId })
+  for (const handler of [rag, search, topics, flashcards, quiz]) {
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  }
+  vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, target: { kind: 'folder', id: s.f.folderId } })
+  await expect(general(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(searchDocuments).not.toHaveBeenCalled()
+  expect(generateCompletion).not.toHaveBeenCalled()
+})
+
 async function outcome(run: () => Promise<unknown>) {
   try { return { value: await run() } }
   catch (error) { const e = error as { message: string, statusCode?: number, data?: unknown }; return { error: { message: e.message, statusCode: e.statusCode, data: e.data } } }

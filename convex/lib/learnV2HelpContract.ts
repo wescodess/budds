@@ -2,6 +2,7 @@ import { v, type Infer } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema, learnResponseIdempotencyKeySchema } from '../../shared/learn-v2-responses'
 import { MESSAGE_PROVENANCE_VERSION, LEGACY_MESSAGE_PROVENANCE_VERSION } from '../../shared/learn-v2-message-provenance'
+import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 
 export const messageScopeReference = v.union(
   v.object({ kind: v.literal('document'), id: v.id('documents') }),
@@ -57,7 +58,11 @@ export const helpAdmissionValidator = v.union(
   v.object({ version: v.literal(LEARN_HELP_ADMISSION_VERSION), status: v.literal('denied'),
     reasonCode: v.union(v.literal('test_open'), v.literal('disclosure_unknown'), v.literal('unavailable')) }),
 )
+export const scopedHelpAdmissionValidator = v.union(...helpAdmissionValidator.members, v.object({
+  version: v.literal(LEARN_HELP_ADMISSION_VERSION), status: v.literal('denied'), reasonCode: v.literal(PILOT_GENERATION_OFF),
+}))
 export type LearnHelpAdmission = Infer<typeof helpAdmissionValidator>
+export type ScopedHelpAdmission = Infer<typeof scopedHelpAdmissionValidator>
 export type LearnHelpRequest = z.infer<typeof admitHelpSchema>
 export type LearnHelpReference = Infer<typeof helpReference>
 
