@@ -1,3 +1,4 @@
+import { insertBoundedLearn } from './learnV2StorageBounds'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_V2_BLUEPRINT_LIMITS } from '../../shared/learn-v2-blueprint'
@@ -52,7 +53,7 @@ export async function cloneBlueprintChildren(
   const sourceIds = new Map<string, Id<'learnSourceSnapshots'>>()
   for (const sourceSnapshot of sourceRows.values()) {
     const { folderManifestId: _folderManifestId, ...sourceValue } = stored(sourceSnapshot)
-    const cloneId = await ctx.db.insert('learnSourceSnapshots', {
+    const cloneId = await insertBoundedLearn(ctx.db, 'learnSourceSnapshots', {
       ...sourceValue,
       blueprintRevisionId: targetId,
       createdAt: Date.now(),
@@ -64,7 +65,7 @@ export async function cloneBlueprintChildren(
       .take(2)
     if (excerpts.length > 1) throw new Error('Source excerpt set exceeds its bounded contract')
     for (const excerpt of excerpts) {
-      await ctx.db.insert('learnSourceExcerpts', { ...stored(excerpt), sourceSnapshotId: cloneId })
+      await insertBoundedLearn(ctx.db, 'learnSourceExcerpts', { ...stored(excerpt), sourceSnapshotId: cloneId })
     }
   }
 
@@ -78,7 +79,7 @@ export async function cloneBlueprintChildren(
   for (const objective of objectives) {
     const milestoneId = objective.milestoneId && milestoneIds.get(String(objective.milestoneId))
     if (objective.milestoneId && !milestoneId) throw new Error('Blueprint objective milestone scope mismatch')
-    const cloneId = await ctx.db.insert('learnObjectives', {
+    const cloneId = await insertBoundedLearn(ctx.db, 'learnObjectives', {
       ...stored(objective),
       blueprintRevisionId: targetId,
       milestoneId,
@@ -95,12 +96,12 @@ export async function cloneBlueprintChildren(
     for (const edge of prerequisites) {
       const prerequisiteObjectiveId = objectiveIds.get(String(edge.prerequisiteObjectiveId))
       if (!prerequisiteObjectiveId) throw new Error('Blueprint prerequisite scope mismatch')
-      await ctx.db.insert('learnObjectivePrerequisites', { userId, blueprintRevisionId: targetId, objectiveId, prerequisiteObjectiveId })
+      await insertBoundedLearn(ctx.db, 'learnObjectivePrerequisites', { userId, blueprintRevisionId: targetId, objectiveId, prerequisiteObjectiveId })
     }
     for (const link of objectiveLinks.get(String(objective._id)) ?? []) {
       const sourceSnapshotId = sourceIds.get(String(link.sourceSnapshotId))
       if (!sourceSnapshotId) throw new Error('Blueprint objective source scope mismatch')
-      await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: link.coverage })
+      await insertBoundedLearn(ctx.db, 'learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: link.coverage })
     }
   }
 

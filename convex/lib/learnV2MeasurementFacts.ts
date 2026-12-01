@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import {
@@ -56,7 +57,7 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     await validateFirstIndependentFact(ctx, userId, value, input.learningVoidId)
   }
   const now = Date.now()
-  await ctx.db.insert('learnMeasurementReportFacts', {
+  await insertBoundedLearn(ctx.db, 'learnMeasurementReportFacts', {
     ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...(input.learningVoidId ? { learningVoidId: input.learningVoidId } : {}),
   })
@@ -64,9 +65,9 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, sequence, updatedAt: now,
     dueWorkThrough: watermark?.dueWorkThrough ?? null, historyCoverage: watermark?.historyCoverage ?? 'unknown',
   })
-  if (watermark) await ctx.db.patch(watermark._id, state)
+  if (watermark) await patchBoundedLearn(ctx.db, 'learnMeasurementSourceWatermarks', watermark._id, state)
   else {
-    await ctx.db.insert('learnMeasurementSourceWatermarks', {
+    await insertBoundedLearn(ctx.db, 'learnMeasurementSourceWatermarks', {
       ...state, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     })
     await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: now })

@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from 'convex/values'
 import { mutation, query } from './_generated/server'
@@ -263,7 +264,7 @@ export const decideNextActivity = mutation({
         targetRevision: thread.revision, resultRevision: revision, idempotencyKeyHash: command.idempotencyKeyHash, createdAt: now,
       })
       if (applicableOverride) await commandCtx.db.patch(applicableOverride._id, { consumedDecisionId: decisionId })
-      await commandCtx.db.patch(thread._id, { revision, updatedAt: now,
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { revision, updatedAt: now,
         ...(application?.outcome === 'applied' && applicableOverride?.option.startsWith('time_')
           ? { availableTime: application.effectiveAvailableTime } : {}) })
       await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id,

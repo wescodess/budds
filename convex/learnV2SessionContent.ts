@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
   generateCompletion } from '../server/utils/ai-gateway'
@@ -292,7 +293,7 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
 }
 
 async function block(ctx: MutationCtx, job: Doc<"learnJobs">, reason: string) {
-  await ctx.db.patch(job._id, {
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
     status: "blocked",
     terminalReason: reason,
     revision: job.revision + 1,
@@ -409,7 +410,7 @@ export const leaseSessionContentGeneration = internalMutation({
     )
       throw new LearnSessionContentInputError("Session-content job is not leaseable");
     if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
-      await ctx.db.patch(job._id, {
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
         status: "failed",
         terminalReason: "attempt_limit_exhausted",
         revision: job.revision + 1,
@@ -419,7 +420,7 @@ export const leaseSessionContentGeneration = internalMutation({
     }
     const leaseToken = crypto.randomUUID();
     const revision = job.revision + 1;
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: "leased",
       attempts: (job.attempts ?? 0) + 1,
       leaseToken,
@@ -457,7 +458,7 @@ export const beginSessionContentGeneration = internalMutation({
       await block(ctx, job, "input_revision_conflict");
       return { status: "blocked" as const, revision: job.revision + 1 };
     }
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: "running",
       checkpoint: "preparing_input",
       revision: job.revision + 1,
@@ -583,7 +584,7 @@ export const markSessionContentDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= Date.now()
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       checkpoint: "provider_dispatch_started",
       updatedAt: Date.now(),
     });
@@ -610,7 +611,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= Date.now()
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       checkpoint: "verifier_dispatch_started",
       updatedAt: Date.now(),
     });
@@ -641,7 +642,7 @@ export const recordSessionContentProviderResponse = internalMutation({
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     if (!args.providerResponseId.trim() || !args.providerResponseModel.trim())
       throw new LearnSessionContentInputError("Provider response identity is required");
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       providerResponseId: args.providerResponseId,
       providerResponseModel: args.providerResponseModel,
       checkpoint: "provider_response_received",
@@ -676,13 +677,13 @@ export const terminalizeSessionContentGeneration = internalMutation({
     if (job.studySessionId) {
       const session = await ctx.db.get(job.studySessionId);
       if (session?.status === "planned")
-        await ctx.db.patch(session._id, {
+        await patchBoundedLearn(ctx.db, 'studySessions', session._id, {
           status: args.sessionStatus,
           revision: session.revision + 1,
           auditReasonCode: args.reason,
         });
     }
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: args.sessionStatus === "blocked" ? "blocked" : "failed",
       terminalReason: args.reason,
       revision: job.revision + 1,
@@ -707,7 +708,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       .take(16);
     for (const job of jobs) {
       if ((job.attempts ?? 0) >= MAX_ATTEMPTS)
-        await ctx.db.patch(job._id, {
+        await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
           status: "failed",
           terminalReason: "attempt_limit_exhausted",
           revision: job.revision + 1,
@@ -716,7 +717,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
           updatedAt: now,
         });
       else {
-        await ctx.db.patch(job._id, {
+        await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
           status: "queued",
           revision: job.revision + 1,
           leaseToken: undefined,
@@ -745,9 +746,9 @@ export const recoverExpiredSessionContentJobs = internalMutation({
     for (const job of running) {
       if (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started") {
         if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
-          await ctx.db.patch(job._id, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
+          await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
         } else {
-          await ctx.db.patch(job._id, { status: "queued", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
+          await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: "queued", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
           await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: job.userId, jobId: job._id, expectedRevision: job.revision + 1 });
           requeued++;
         }
@@ -756,13 +757,13 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       if (job.studySessionId) {
         const session = await ctx.db.get(job.studySessionId);
         if (session?.status === "planned")
-          await ctx.db.patch(session._id, {
+          await patchBoundedLearn(ctx.db, 'studySessions', session._id, {
             status: "blocked",
             revision: session.revision + 1,
             auditReasonCode: "provider_outcome_unknown",
           });
       }
-      await ctx.db.patch(job._id, {
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
         status: "blocked",
         terminalReason: "provider_outcome_unknown",
         revision: job.revision + 1,
@@ -813,15 +814,15 @@ export const commitSessionContentCandidate = internalMutation({
         .withIndex("by_userId_and_studySessionId_and_revision", q => q.eq("userId", args.tokenIdentifier).eq("studySessionId", sessionId)).take(1);
       if (existing.length) throw new LearnSessionContentInputError("Session content revision already exists");
       const now = Date.now();
-      const contentId = await ctx.db.insert("sessionContent", {
+      const contentId = await insertBoundedLearn(ctx.db, "sessionContent", {
         userId: args.tokenIdentifier, studySessionId: input.session._id, studyPlanRevisionId: input.plan._id,
         blueprintRevisionId: input.blueprint._id, objectiveId: input.session.primaryObjectiveId, revision: 1, status: "published",
         assessmentPurpose: input.session.assessmentPurpose, assessmentOpportunityId: input.assessment.assessmentOpportunityId,
         inputDigest: job.inputDigest, candidateDigest: await digest(input.assessment.itemPins), generatorVersion: "learn-v2.validated-item.v1",
         createdAt: now, publishedAt: now,
       });
-      await ctx.db.patch(input.session._id, { status: "ready", revision: input.session.revision + 1 });
-      await ctx.db.patch(job._id, { status: "succeeded", revision: job.revision + 1, leaseToken: undefined,
+      await patchBoundedLearn(ctx.db, 'studySessions', input.session._id, { status: "ready", revision: input.session.revision + 1 });
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: "succeeded", revision: job.revision + 1, leaseToken: undefined,
         leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
       return { status: "ready" as const, sessionContentId: contentId };
     }
@@ -837,12 +838,12 @@ export const commitSessionContentCandidate = internalMutation({
         ? await ctx.db.get(job.studySessionId)
         : null;
       if (session?.status === "planned")
-        await ctx.db.patch(session._id, {
+        await patchBoundedLearn(ctx.db, 'studySessions', session._id, {
           status: "generation_failed",
           revision: session.revision + 1,
           auditReasonCode: "candidate_validation_failed",
         });
-      await ctx.db.patch(job._id, {
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
         status: "failed",
         terminalReason: "candidate_validation_failed",
         revision: job.revision + 1,
@@ -903,11 +904,11 @@ export const commitSessionContentCandidate = internalMutation({
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError || error instanceof SyntaxError)) throw error
       const session = job.studySessionId ? await ctx.db.get(job.studySessionId) : null;
-      if (session?.status === "planned") await ctx.db.patch(session._id, {
+      if (session?.status === "planned") await patchBoundedLearn(ctx.db, 'studySessions', session._id, {
         status: "generation_failed", revision: session.revision + 1,
         auditReasonCode: "entailment_verification_failed",
       });
-      await ctx.db.patch(job._id, {
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
         status: "failed", terminalReason: "entailment_verification_failed",
         revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined,
         checkpoint: undefined, updatedAt: Date.now(),
@@ -951,7 +952,7 @@ export const commitSessionContentCandidate = internalMutation({
       }
     }
     const now = Date.now();
-    const contentId = await ctx.db.insert("sessionContent", {
+    const contentId = await insertBoundedLearn(ctx.db, "sessionContent", {
       userId: args.tokenIdentifier,
       studySessionId: input.session._id,
       studyPlanRevisionId: input.plan._id,
@@ -969,7 +970,7 @@ export const commitSessionContentCandidate = internalMutation({
       publishedAt: now,
     });
     for (const item of candidate.blocks)
-      await ctx.db.insert("sessionContentBlocks", {
+      await insertBoundedLearn(ctx.db, "sessionContentBlocks", {
         userId: args.tokenIdentifier,
         sessionContentId: contentId,
         order: item.order,
@@ -982,7 +983,7 @@ export const commitSessionContentCandidate = internalMutation({
       // The claim record is a conservative projection of independent decisions,
       // never a generator-provided assertion.
       const confidence = Math.min(...decisions.map((decision) => decision.confidence));
-      const claimId = await ctx.db.insert("sessionContentClaims", {
+      const claimId = await insertBoundedLearn(ctx.db, "sessionContentClaims", {
         userId: args.tokenIdentifier,
         sessionContentId: contentId,
         order: item.order,
@@ -995,7 +996,7 @@ export const commitSessionContentCandidate = internalMutation({
         if (!excerptId) throw new LearnSessionContentInputError("Candidate support disappeared");
         const decision = verifierDecisions.find((value) => value.claimOrder === item.order && value.sourceSnapshotId === sourceId);
         if (!decision) throw new LearnSessionContentInputError("Entailment verification disappeared");
-        await ctx.db.insert("learnClaimSupports", {
+        await insertBoundedLearn(ctx.db, "learnClaimSupports", {
           userId: args.tokenIdentifier,
           sessionContentClaimId: claimId,
           sourceExcerptId: excerptId,
@@ -1008,11 +1009,11 @@ export const commitSessionContentCandidate = internalMutation({
         });
       }
     }
-    await ctx.db.patch(input.session._id, {
+    await patchBoundedLearn(ctx.db, 'studySessions', input.session._id, {
       status: "ready",
       revision: input.session.revision + 1,
     });
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: "succeeded",
       revision: job.revision + 1,
       leaseToken: undefined,
@@ -1376,18 +1377,18 @@ export const retrySessionContentGeneration = mutation({
       objectiveId: String(session.primaryObjectiveId),
       sourceIds: priorJob.dispatchSupportingSourceSnapshotIds.map(String).sort(),
     });
-    if (priorJob.status === "blocked") await ctx.db.patch(priorJob._id, {
+    if (priorJob.status === "blocked") await patchBoundedLearn(ctx.db, 'learnJobs', priorJob._id, {
       status: "failed",
       terminalReason: "provider_outcome_reviewed_no_candidate",
       revision: priorJob.revision + 1,
       updatedAt: now,
     });
-    await ctx.db.patch(session._id, {
+    await patchBoundedLearn(ctx.db, 'studySessions', session._id, {
       status: "planned",
       revision: sessionRevision,
       auditReasonCode: undefined,
     });
-    const jobId = await ctx.db.insert("learnJobs", {
+    const jobId = await insertBoundedLearn(ctx.db, "learnJobs", {
       userId,
       learningVoidId: learningVoid._id,
       blueprintRevisionId: blueprint._id,
@@ -1412,7 +1413,7 @@ export const retrySessionContentGeneration = mutation({
     });
     await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 });
     const response = { status: "pending" as const, sessionRevision, jobId };
-    await ctx.db.insert("learnPlanCommandReceipts", {
+    await insertBoundedLearn(ctx.db, "learnPlanCommandReceipts", {
       userId,
       learningVoidId: learningVoid._id,
       idempotencyKey: args.idempotencyKey,
@@ -1495,9 +1496,9 @@ export const startStudySession = mutation({
             expectedRevision: opportunity.revision, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7), flow: 'today' });
         if (grant.status === 'granted' && session.status === 'ready' && opportunity.contextPins.kind === 'session'
           && opportunity.contextPins.studySessionId === session._id) {
-          await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,
+          await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'in_progress', revision: session.revision + 1,
             startedSessionContentId: content._id, startedSessionContentRevision: content.revision });
-          await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } });
+          await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } });
         }
         const current = await resolveTodayAssessment(ctx, userId, session);
         if (current.kind !== 'check' && grant.status === 'granted') throw new LearnSessionContentInputError('Learn assessment delivery authority changed');
@@ -1563,7 +1564,7 @@ export const startStudySession = mutation({
     const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
       : null;
-    await ctx.db.patch(session._id, {
+    await patchBoundedLearn(ctx.db, 'studySessions', session._id, {
       status: "in_progress",
       revision: session.revision + 1,
       startedSessionContentId: content._id,
@@ -1606,7 +1607,7 @@ export const startStudySession = mutation({
       });
     }
     if (meaningfulAdaptive) {
-      await ctx.db.patch(meaningfulAdaptive.activity._id, { status: "started", updatedAt: now });
+      await patchBoundedLearn(ctx.db, 'learningThreadActivities', meaningfulAdaptive.activity._id, { status: "started", updatedAt: now });
       const metadata = {
         activityClass: meaningfulAdaptive.activity.activityClass,
         boundaryOrdinal: meaningfulAdaptive.activity.boundaryOrdinal,
@@ -1627,7 +1628,7 @@ export const startStudySession = mutation({
         metadata,
       });
     }
-    await ctx.db.insert("learnPlanCommandReceipts", {
+    await insertBoundedLearn(ctx.db, "learnPlanCommandReceipts", {
       userId,
       learningVoidId: plan.learningVoidId,
       idempotencyKey: args.idempotencyKey,

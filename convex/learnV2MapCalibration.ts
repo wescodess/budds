@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { v, type Infer } from 'convex/values'
@@ -194,19 +195,19 @@ export const replaceDraftMap = mutation({
     for (const objective of candidate.objectives) {
       const milestoneId = milestoneIds.get(objective.milestoneKey)
       if (!milestoneId) throw new Error('Blueprint objective milestone disappeared')
-      const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId: blueprint._id, stableKey: objective.key, milestoneId, order: objective.order, title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes, depth: objective.depth, coverage: objective.coverage, gapReason: objective.gapReason, assessmentContract: objective.assessmentContract })
+      const objectiveId = await insertBoundedLearn(ctx.db, 'learnObjectives', { userId, blueprintRevisionId: blueprint._id, stableKey: objective.key, milestoneId, order: objective.order, title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes, depth: objective.depth, coverage: objective.coverage, gapReason: objective.gapReason, assessmentContract: objective.assessmentContract })
       objectiveIds.set(objective.key, objectiveId)
-      for (const sourceSnapshotId of objective.sourceSnapshotIds) await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: objective.coverage })
-      for (const sourceSnapshotId of objective.gapSourceSnapshotIds) await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: 'gap' })
+      for (const sourceSnapshotId of objective.sourceSnapshotIds) await insertBoundedLearn(ctx.db, 'learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: objective.coverage })
+      for (const sourceSnapshotId of objective.gapSourceSnapshotIds) await insertBoundedLearn(ctx.db, 'learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, coverage: 'gap' })
     }
     for (const objective of candidate.objectives) {
       const objectiveId = objectiveIds.get(objective.key)!
-      for (const key of objective.prerequisiteObjectiveKeys) await ctx.db.insert('learnObjectivePrerequisites', { userId, blueprintRevisionId: blueprint._id, objectiveId, prerequisiteObjectiveId: objectiveIds.get(key)! })
+      for (const key of objective.prerequisiteObjectiveKeys) await insertBoundedLearn(ctx.db, 'learnObjectivePrerequisites', { userId, blueprintRevisionId: blueprint._id, objectiveId, prerequisiteObjectiveId: objectiveIds.get(key)! })
     }
     const now = Date.now()
     const recordRevision = blueprint.recordRevision + 1
-    await ctx.db.patch(blueprint._id, { status: 'map_review', recordRevision, generatorVersion: candidate.generatorVersion, updatedAt: now })
-    await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', blueprint._id, { status: 'map_review', recordRevision, generatorVersion: candidate.generatorVersion, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'replaceDraftMap', requestFingerprint, revision: recordRevision, status: 'map_review', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, createdAt: now })
     return { _id: blueprint._id, status: 'map_review' as const, revision: blueprint.revision, recordRevision }
   },
@@ -284,10 +285,10 @@ export const acceptBlueprintMap = mutation({
     }
     if (previousActive && previousActive._id !== blueprint._id) {
       if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
-      await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
     }
-    await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
-    await ctx.db.patch(learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { status: 'calibration', activeBlueprintRevisionId: blueprint._id, revision: voidRevision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'acceptBlueprintMap', requestFingerprint, revision: voidRevision, status: 'accepted', blueprintRevisionId: blueprint._id, blueprintRevisionOrdinal: blueprint.revision, blueprintRecordRevision: recordRevision, createdAt: now })
     return { _id: blueprint._id, status: 'accepted' as const, revision: blueprint.revision, recordRevision }
   },
@@ -325,16 +326,16 @@ export const reserveCalibrationScoring = internalMutation({
       if (existing.status === 'blocked') return { kind: 'pending' as const, status: 'blocked' as const }
       if ((existing.status === 'running' || existing.status === 'leased' || existing.status === 'queued') && (existing.leaseExpiresAt ?? 0) > now) return { kind: 'pending' as const, status: 'in_progress' as const }
       if (existing.status === 'running') {
-        await ctx.db.patch(existing._id, { status: 'blocked', leaseToken: undefined, leaseExpiresAt: undefined, terminalReason: 'provider_outcome_requires_reconciliation', revision: existing.revision + 1, updatedAt: now })
+        await patchBoundedLearn(ctx.db, 'learnJobs', existing._id, { status: 'blocked', leaseToken: undefined, leaseExpiresAt: undefined, terminalReason: 'provider_outcome_requires_reconciliation', revision: existing.revision + 1, updatedAt: now })
         return { kind: 'pending' as const, status: 'blocked' as const }
       }
       const leaseToken = crypto.randomUUID()
-      await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, revision: existing.revision + 1, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learnJobs', existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, revision: existing.revision + 1, updatedAt: now })
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken, revision: existing.revision + 1 }
     }
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
-    const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision, expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, providerEnabled: true, providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken: crypto.randomUUID(), leaseExpiresAt: now + CALIBRATION_LEASE_MS, createdAt: now, updatedAt: now })
+    const jobId = await insertBoundedLearn(ctx.db, 'learnJobs', { userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision, expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, providerEnabled: true, providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken: crypto.randomUUID(), leaseExpiresAt: now + CALIBRATION_LEASE_MS, createdAt: now, updatedAt: now })
     const job = await ctx.db.get(jobId)
     if (!job || !job.leaseToken) throw new Error('Unable to reserve calibration scoring')
     return { kind: 'acquired' as const, jobId, leaseToken: job.leaseToken, revision: job.revision }
@@ -354,7 +355,7 @@ export const markCalibrationScoringDispatched = internalMutation({
     const objective = await ctx.db.get(calibrationJobObjective(ctx, job))
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
     await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)
-    await ctx.db.patch(job._id, { status: 'running', checkpoint: JSON.stringify({ objectiveId: objective._id, phase: 'provider_dispatched' }), attempts: (job.attempts ?? 0) + 1, revision: job.revision + 1, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'running', checkpoint: JSON.stringify({ objectiveId: objective._id, phase: 'provider_dispatched' }), attempts: (job.attempts ?? 0) + 1, revision: job.revision + 1, updatedAt: Date.now() })
     return { revision: job.revision + 1 }
   },
 })
@@ -364,7 +365,7 @@ export const finishCalibrationScoringFailure = internalMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== CALIBRATION_JOB_TYPE || job.leaseToken !== args.leaseToken || (job.status !== 'leased' && job.status !== 'running')) return
-    await ctx.db.patch(job._id, { status: args.outcome === 'not_dispatched' ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: args.outcome === 'not_dispatched' ? 'provider_not_dispatched' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: args.outcome === 'not_dispatched' ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: args.outcome === 'not_dispatched' ? 'provider_not_dispatched' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
   },
 })
 
@@ -460,9 +461,9 @@ export async function recordLegacyCalibrationAttemptForOwner(ctx: MutationCtx, a
     const result = outcome.state
     const schedulingPriority = result === 'provisionally_known' ? 'deprioritized' as const : outcome.remediation ? 'remediation' as const : 'standard' as const
     const masteryRecordRevision = (record?.recordRevision ?? 0) + 1
-    const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, kind: 'calibration', activityContractVersion: 'learn-v2.calibration-attempt.v1', providerVersion: args.scorerModel ? 'openrouter-via-cloudflare-ai-gateway.v1' : undefined, attemptedAt: now, idempotencyKey: args.idempotencyKey, requestFingerprint, serverScorePercent: args.serverScorePercent, usedHint: args.usedHint, usedReveal: args.usedReveal, confidence: args.confidence, rubricVersion: args.rubricVersion, response: args.response, scorerVersion: args.scorerVersion, scorerModel: args.scorerModel, criterionResultsJson: args.criterionResultsJson, rubricSnapshot: args.rubricSnapshot, verifierVersionsJson: JSON.stringify(evidencePins.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(evidencePins.sourceSnapshotIds), contentRevisionPinsJson: JSON.stringify(evidencePins.contentRevisionPins), blueprintRecordRevision: blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result })
+    const attemptId = await insertBoundedLearn(ctx.db, 'masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, kind: 'calibration', activityContractVersion: 'learn-v2.calibration-attempt.v1', providerVersion: args.scorerModel ? 'openrouter-via-cloudflare-ai-gateway.v1' : undefined, attemptedAt: now, idempotencyKey: args.idempotencyKey, requestFingerprint, serverScorePercent: args.serverScorePercent, usedHint: args.usedHint, usedReveal: args.usedReveal, confidence: args.confidence, rubricVersion: args.rubricVersion, response: args.response, scorerVersion: args.scorerVersion, scorerModel: args.scorerModel, criterionResultsJson: args.criterionResultsJson, rubricSnapshot: args.rubricSnapshot, verifierVersionsJson: JSON.stringify(evidencePins.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(evidencePins.sourceSnapshotIds), contentRevisionPinsJson: JSON.stringify(evidencePins.contentRevisionPins), blueprintRecordRevision: blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result })
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
-    if (scoringJob && args.scoringLeaseToken) await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
+    if (scoringJob && args.scoringLeaseToken) await patchBoundedLearn(ctx.db, 'learnJobs', scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
     return { attemptId, result, schedulingPriority, replayed: false }
 }
 
@@ -635,7 +636,7 @@ export const completeCalibration = mutation({
     if (new Set(attempts.map(row => String(row.objectiveId))).size !== attempts.length) throw new Error('Calibration objectives must be unique')
     const now = Date.now()
     const revision = learningVoid.revision + 1
-    await ctx.db.patch(learningVoid._id, { status: 'plan_review', revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { status: 'plan_review', revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await ctx.db.insert('learnLifecycleReceipts', { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'completeCalibration', requestFingerprint, revision, status: 'plan_review', blueprintRevisionId: blueprint._id, createdAt: now })
     return { _id: learningVoid._id, status: 'plan_review' as const, revision, activeBlueprintRevisionId: blueprint._id }
   },

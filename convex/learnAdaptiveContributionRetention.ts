@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import { internalMutation, type MutationCtx } from './_generated/server'
@@ -40,7 +41,7 @@ export const purgeUnavailableContributions = internalMutation({
       // A live source may have a newer revision; its historical contribution
       // still keeps the original origin. Only lost access/deletion purges it.
       if (current) continue
-      await ctx.db.patch(row._id, {
+      await patchBoundedLearn(ctx.db, 'learningThreadContributions', row._id, {
         sourceIdentity: '[purged]', sourceRevision: '[purged]', evidenceSnapshotId: undefined,
         metadata: {}, sourceStatus: 'source_unavailable',
       })

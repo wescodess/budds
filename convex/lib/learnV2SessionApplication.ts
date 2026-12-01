@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -38,7 +39,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const supports = []
   for (const claim of claims) supports.push(...await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))
   const now = Date.now()
-  const id = await ctx.db.insert('learnAssessmentOpportunities', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+  const id = await insertBoundedLearn(ctx.db, 'learnAssessmentOpportunities', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     contextPins: { kind: 'session', studyPlanId: plan.studyPlanId, studyPlanRevisionId: plan._id, planRevision: plan.revision,
       planRecordRevision: plan.recordRevision!, studySessionId: session._id, sessionRevision: session.revision,
@@ -49,7 +50,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
     checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } })
-  await ctx.db.patch(session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
+  await patchBoundedLearn(ctx.db, 'studySessions', session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
     assistanceRevision: session.assistanceRevision ?? (historyKnown ? 0 : undefined) })
   if (surface === 'canvas') return id
   const grant = await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: id, expectedRevision: 1,

@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { ConvexError } from 'convex/values'
@@ -41,7 +42,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
     const reusable = previous.find(row => row.policyVersion === PERSONAL_EXPORT_POLICY && row.provenanceVersion === PERSONAL_EXPORT_POLICY
       && row.status === 'granted' && row.projectionDigest === inventory.digest)
     if (reusable) return { authorizationId: reusable._id, cursor: null, done: true }
-    authorizationId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+    authorizationId = await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: Date.now(), purpose: 'imported', status: 'possible', projectionDigest: inventory.digest,
       deliveryReceiptHash: await privacyDigest(null), serverTime: Date.now(), policyVersion: PERSONAL_EXPORT_POLICY, provenanceVersion: PENDING })
   }
@@ -65,7 +66,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
     if (!mayHelp) continue
     const receiptHash = await privacyDigest(['personal-export', opportunity._id])
     const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).first()
-    if (!previous) await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+    if (!previous) await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: Date.now(), learningVoidId: opportunity.learningVoidId, blueprintRevisionId: opportunity.blueprintRevisionId,
       objectiveId: opportunity.objectiveId, assessmentOpportunityId: opportunity._id, purpose: 'imported', status: 'unknown',
       projectionDigest: receiptHash, deliveryReceiptHash: receiptHash, serverTime: Date.now(),
@@ -73,7 +74,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
     // The opportunity read above conflicts with a concurrent seal; the
     // exposure range read during acceptance conflicts with this insert.
   }
-  await ctx.db.patch(authorizationId, { deliveryReceiptHash: page.isDone ? completeReceiptHash : await privacyDigest(page.continueCursor),
+  await patchBoundedLearn(ctx.db, 'learnAssessmentExposures', authorizationId, { deliveryReceiptHash: page.isDone ? completeReceiptHash : await privacyDigest(page.continueCursor),
     ...(page.isDone ? { status: 'granted' as const, provenanceVersion: PERSONAL_EXPORT_POLICY } : {}) })
   return { authorizationId, cursor: page.isDone ? null : page.continueCursor, done: page.isDone }
 }

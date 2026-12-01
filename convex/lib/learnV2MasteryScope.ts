@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 
@@ -54,10 +55,10 @@ export async function transitionScopedMasteryRecord(
   }
   const transition = { ...input.transition, recordRevision }
   if (record) {
-    await ctx.db.patch(record._id, transition)
+    await patchBoundedLearn(ctx.db, 'masteryRecords', record._id, transition)
     return record._id
   }
-  return await ctx.db.insert('masteryRecords', {
+  return await insertBoundedLearn(ctx.db, 'masteryRecords', {
     userId: input.userId,
     blueprintRevisionId: input.blueprintRevisionId,
     objectiveId: input.objectiveId,

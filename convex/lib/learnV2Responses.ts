@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -39,7 +40,7 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } fro
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
+import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, learnTodayAdmissionBlock } from './learnV2FixedChecks'
 import {
   appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readLearnFirstCheckFact, writeLearnMeasurementEnrollmentFact, writeLearnResponseAcceptanceFact,
 } from './learnV2MeasurementFacts'
@@ -561,33 +562,33 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
       assistanceSnapshot: value.assistance, validitySnapshot: value.validity, bodyAvailability: 'available' as const,
       currentEligibility: value.validity.status === 'valid' ? 'eligible' as const : value.validity.status === 'excluded' ? 'excluded' as const : 'unknown' as const,
       responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, receiptId }
-    if ('stage' in value.row) submissionId = await ctx.db.insert('learnResponses', { ...base, ...value.pins, responseSlotId: value.row._id })
+    if ('stage' in value.row) submissionId = await insertBoundedLearn(ctx.db, 'learnResponses', { ...base, ...value.pins, responseSlotId: value.row._id })
     else {
       if (value.pins.scopeKind !== 'v2' || !value.context) throw new Error('Learn assessment scope unavailable')
       const fields = { ...base, ...value.pins, assessmentOpportunityId: value.row._id, assessmentPins: value.row.assessmentPins,
         scoringBinding: value.row.scoringBinding, deliveryGrantId: value.row.deliveryGrantId!, ...value.context }
       if (value.pins.contextPins.kind === 'planned_measurement') {
         if (value.context.measurementContext.status !== 'admitted') throw new Error('Learn measurement context unavailable')
-        submissionId = await ctx.db.insert('learnResponses', { ...fields, contextPins: value.pins.contextPins, measurementContext: value.context.measurementContext })
+        submissionId = await insertBoundedLearn(ctx.db, 'learnResponses', { ...fields, contextPins: value.pins.contextPins, measurementContext: value.context.measurementContext })
       } else {
         const contextPins = value.pins.contextPins.kind === 'calibration' ? { ...value.pins.contextPins, origin: value.context.flow } : value.pins.contextPins
-        submissionId = await ctx.db.insert('learnResponses', { ...fields, contextPins })
+        submissionId = await insertBoundedLearn(ctx.db, 'learnResponses', { ...fields, contextPins })
       }
-      const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: value.row.learningVoidId, blueprintRevisionId: value.row.blueprintRevisionId,
+      const jobId = await insertBoundedLearn(ctx.db, 'learnJobs', { userId, learningVoidId: value.row.learningVoidId, blueprintRevisionId: value.row.blueprintRevisionId,
         assessmentOpportunityId: value.row._id, assessmentPurpose: value.row.purpose.kind, submissionId,
         scoringBinding: value.row.scoringBinding, type: 'sealed_response_scoring', status: 'queued', revision: 1,
         idempotencyKey: `submission:${submissionId}`, requestFingerprint: value.payloadDigest, providerEnabled: false, attempts: 0, createdAt: now, updatedAt: now })
-      await ctx.db.patch(value.row._id, { phase: 'submitted_sealed', submissionId, scoringJobId: jobId, revision: value.row.revision + 1 })
+      await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', value.row._id, { phase: 'submitted_sealed', submissionId, scoringJobId: jobId, revision: value.row.revision + 1 })
       if (value.row.purpose.kind === 'measurement_delayed' || value.row.purpose.kind === 'measurement_cold')
         await finalizeLearnDelayedCheckSession(ctx, userId, (await ctx.db.get(value.row._id))!)
     }
-    await ctx.db.insert('learnResponseBodies', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+    await insertBoundedLearn(ctx.db, 'learnResponseBodies', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       ...aggregate(value.row), submissionId, payload: value.entry.payload, payloadBytes: value.payloadBytes, payloadDigest: value.payloadDigest })
-    for (const dependency of value.dependencies) await ctx.db.insert('learnResponseEvidenceLinks', {
+    for (const dependency of value.dependencies) await insertBoundedLearn(ctx.db, 'learnResponseEvidenceLinks', {
       userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, evidenceStatus: 'available', submissionId,
       aggregate: aggregate(value.row), ...aggregate(value.row), dependency,
     })
-    if ('stage' in value.row) await ctx.db.patch(value.row._id, { status: 'accepted', submissionId, revision: value.row.revision + 1 })
+    if ('stage' in value.row) await patchBoundedLearn(ctx.db, 'learnResponseSlots', value.row._id, { status: 'accepted', submissionId, revision: value.row.revision + 1 })
     const firstCheck = 'assessmentPins' in value.row ? await readLearnFirstCheckFact(ctx, userId, value.row) : null
     if (value.assignment && firstCheck && value.assignment.epoch !== firstCheck.epoch) throw new Error('Learn first-check epoch mismatch')
     if (value.assignment) await writeLearnMeasurementEnrollmentFact(ctx, userId, value.assignment)
@@ -677,14 +678,16 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (row.submissionId) return unavailable('already_accepted')
   if (request.expectedRevision !== row.revision) return unavailable('stale_revision')
   if ('stage' in row ? row.status !== 'open' : !['preparing', 'ready', 'test_open'].includes(row.phase)) return unavailable('unavailable')
+  const admissionBlock = 'purpose' in row ? learnTodayAdmissionBlock(row) : null
+  if (admissionBlock) return unavailable(admissionBlock)
   const result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
     revision: row.revision + 1, reasonCode: request.reason, terminalizedAt: Date.now() })
   await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: result.terminalizedAt, ...anchors(row), idempotencyKeyHash, requestDigest: await digest(request),
     commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION, target: result.target, result })
-  if ('stage' in row) await ctx.db.patch(row._id, { status: 'terminal', terminalReason: result.reasonCode, revision: result.revision })
+  if ('stage' in row) await patchBoundedLearn(ctx.db, 'learnResponseSlots', row._id, { status: 'terminal', terminalReason: result.reasonCode, revision: result.revision })
   else {
-    await ctx.db.patch(row._id, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', row._id, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     const assignment = await matchingAssignment(ctx, userId, row)
     const firstCheck = await readLearnFirstCheckFact(ctx, userId, row)
@@ -727,7 +730,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
       .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
     if (existing) return denied ? deny('test_open') : { version: LEARN_V2_PUBLIC_API_VERSION, status: 'authorized', authorizationId: existing._id, assessmentOpportunityId: row._id }
     const now = Date.now()
-    const id = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+    const id = await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       ...anchors(row), blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
       ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId } : {}),
       purpose: denied ? 'assistance_requested_denied' : 'teaching', status: denied ? 'requested_denied' : 'granted',
@@ -735,7 +738,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
       policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION, provenanceVersion: 'learn-v2.assistance-authorization.v1' })
     if (!denied && !row.submissionId && row.contextPins.kind === 'session') {
       const session = (await ctx.db.get(row.contextPins.studySessionId))!
-      await ctx.db.patch(session._id, { assistanceRevision: (session.assistanceRevision ?? 0) + 1,
+      await patchBoundedLearn(ctx.db, 'studySessions', session._id, { assistanceRevision: (session.assistanceRevision ?? 0) + 1,
         ...(request.kind === 'reveal' ? { answerRevealedAt: session.answerRevealedAt ?? now } : { substantiveHintUsedAt: session.substantiveHintUsedAt ?? now }) })
     }
     return denied ? deny('test_open') : { version: LEARN_V2_PUBLIC_API_VERSION, status: 'authorized', authorizationId: id, assessmentOpportunityId: row._id }
@@ -772,12 +775,12 @@ export async function recordLearnResponseIntegrityForOwner(ctx: MutationCtx, use
   const sequence = (previous?.sequence ?? 0) + 1
   if (!Number.isSafeInteger(sequence) || value.effectiveAt > Date.now()
     || (value.kind === 'pre_seal_contamination' && value.effectiveAt > response.acceptedAt)) throw new Error('Invalid Learn integrity fact')
-  const id = await ctx.db.insert('learnResponseIntegrityEvents', { ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+  const id = await insertBoundedLearn(ctx.db, 'learnResponseIntegrityEvents', { ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: Date.now(), ...anchors(response), sequence, sourceFactSequence })
   const patch = { currentEligibility: 'excluded' as const,
     ...(value.kind !== 'pre_seal_contamination' ? { evidenceStatus: 'evidence_unavailable' as const, invalidatedAt: Date.now() } : {}),
     ...(value.kind === 'body_purged' ? { bodyAvailability: 'purged' as const, bodyUnavailableReason: 'evidence_unavailable' as const, bodyPurgedAt: Date.now() } : {}) }
-  await ctx.db.patch(response._id, patch)
+  await patchBoundedLearn(ctx.db, 'learnResponses', response._id, patch)
   if (value.kind === 'body_purged') {
     const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id)).take(2)
     for (const body of bodies) await ctx.db.delete(body._id)

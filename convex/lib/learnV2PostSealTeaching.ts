@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { z } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -530,11 +531,11 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     }
     const row = authority.row
     writing = true
-    const exposureId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+    const exposureId = await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       caseId: proof.caseId, purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
       deliveryReceiptHash: await privacyDigest([policy, authority.response._id, 'prompt']), policyVersion: policy, provenanceVersion: policy })
-    const responseSlotId = await ctx.db.insert('learnResponseSlots', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+    const responseSlotId = await insertBoundedLearn(ctx.db, 'learnResponseSlots', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       scopeKind: 'v2', learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       blueprintRecordRevision: row.blueprintRecordRevision, assessmentContractVersion: row.assessmentContractVersion, assessmentContractDigest: row.assessmentContractDigest,
       depth: row.depth, contextPins: authority.response.contextPins, stage: 'practice', slotKey: `post-seal:${authority.response._id}`, blockId,
@@ -767,7 +768,7 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
     const now = Date.now()
     const publicationPins = await publication(payload, dependencies, validationDigest, now)
     writing = true
-    const authorizationId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+    const authorizationId = await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: authority.row.learningVoidId, blueprintRevisionId: authority.row.blueprintRevisionId,
       objectiveId: authority.row.objectiveId, caseId: binding.practiceCaseId, purpose: 'practice', status: 'granted',
       projectionDigest: await privacyDigest(payload), deliveryReceiptHash: fingerprint.requestDigest, policyVersion: assistancePolicy, provenanceVersion: policy,
@@ -787,7 +788,7 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
     const result = projectPracticeAssistanceAuthorization({ request, result: { version: request.version, status: 'authorized', assessmentOpportunityId: authority.row._id,
       target: request.target, revision: slot.revision, authorizationId, deliveredAt: now, content: payload } }, request, authority.context)
     if (result.status !== 'authorized') throw new Error('Practice authorization changed during delivery')
-    await ctx.db.patch(slot._id, { practiceAssistance: assistance })
+    await patchBoundedLearn(ctx.db, 'learnResponseSlots', slot._id, { practiceAssistance: assistance })
     return result
   } catch (error) {
     if (writing) throw error

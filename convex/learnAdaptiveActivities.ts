@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { v, type Infer } from 'convex/values'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
 import type { Doc } from './_generated/dataModel'
@@ -167,7 +168,7 @@ export const commitActivityPlan = internalMutation({
       replacesActivityId: args.replacesActivityId,
     })
     const now = Date.now()
-    const activityDocumentId = await commandCtx.db.insert('learningThreadActivities', {
+    const activityDocumentId = await insertBoundedLearn(commandCtx.db, 'learningThreadActivities', {
       userId,
       threadId: thread._id,
       activityId: composed.activityId,
@@ -218,13 +219,13 @@ export const commitActivityPlan = internalMutation({
       updatedAt: now,
     })
     const revision = thread.revision + 1
-    await commandCtx.db.patch(thread._id, { currentActivityId: activityDocumentId,
+    await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { currentActivityId: activityDocumentId,
       unresolvedPoint: (thread.unresolvedPoint ?? thread.originalNeed).slice(0, 240),
       nextAction: { kind: composed.requiredAction.kind, label: composed.requiredAction.label,
         reasonCode: composed.reasonCode, activityId: composed.activityId },
       revision, updatedAt: now })
     for (const sourceSnapshotId of new Set(args.evidenceReferences.map(reference => reference.sourceSnapshotId))) {
-      await commandCtx.db.insert('learnActivityEvidenceLinks', {
+      await insertBoundedLearn(commandCtx.db, 'learnActivityEvidenceLinks', {
         userId,
         threadId: thread._id,
         activityId: activityDocumentId,

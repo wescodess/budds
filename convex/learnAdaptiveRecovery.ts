@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { v } from 'convex/values'
@@ -106,7 +107,7 @@ export const continueDraft = mutation({
           priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
       })
       const now = Date.now()
-      const activityDocumentId = await commandCtx.db.insert('learningThreadActivities', {
+      const activityDocumentId = await insertBoundedLearn(commandCtx.db, 'learningThreadActivities', {
         userId, threadId: thread._id, activityId, boundaryOrdinal: 1, planRevision: 1,
         activityClass: 'non_factual', status: 'eligible', planVersion: composed.planVersion,
         replayVersion: composed.replayVersion, contractVersion: composed.contractVersion,
@@ -123,7 +124,7 @@ export const continueDraft = mutation({
         createdAt: now, updatedAt: now,
       })
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { currentActivityId: activityDocumentId,
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { currentActivityId: activityDocumentId,
         lifecycle: sourceState === 'preparing' ? 'preparing' : 'active', revision, updatedAt: now })
       const readyOpportunity = sourceState === 'none' || sourceState === 'ready'
       const preparingOpportunity = sourceState === 'preparing'
@@ -166,7 +167,7 @@ export const recordDiagnosticRendered = mutation({
       || activity.requiredAction.label !== 'Save response' || activity.evaluationContract.kind !== 'learner_response'
       || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) throw new Error('Operable diagnostic is unavailable')
     const now = Date.now()
-    if (activity.status === 'eligible') await ctx.db.patch(activity._id, { status: 'started', updatedAt: now })
+    if (activity.status === 'eligible') await patchBoundedLearn(ctx.db, 'learningThreadActivities', activity._id, { status: 'started', updatedAt: now })
     const result = await recordDiagnosticStartEvents(ctx, userId, thread, activity, now)
     return { status: 'recorded' as const, replayed: result.replayed }
   },
@@ -232,9 +233,9 @@ export const submitDiagnosticResponse = mutation({
         // A valid saved response proves this registered activity was operable,
         // even if its earlier nonblocking render acknowledgement was delayed.
         await recordDiagnosticStartEvents(commandCtx, userId, thread, activity, now)
-        await commandCtx.db.patch(activity._id, { status: 'submitted', submittedResponse: response, updatedAt: now })
+        await patchBoundedLearn(commandCtx.db, 'learningThreadActivities', activity._id, { status: 'submitted', submittedResponse: response, updatedAt: now })
         const revision = thread.revision + 1
-        await commandCtx.db.patch(thread._id, { lifecycle: 'active', unresolvedPoint: thread.originalNeed.slice(0, 240),
+        await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { lifecycle: 'active', unresolvedPoint: thread.originalNeed.slice(0, 240),
           nextAction: { kind: 'review_saved_response', label: 'Your response is saved', reasonCode: 'diagnostic_response_saved', activityId: activity.activityId },
           revision, updatedAt: now })
         await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id, activityId: activity._id,

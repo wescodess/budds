@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -232,7 +233,7 @@ export const reserve = mutation({
       createdAt: now,
       updatedAt: now,
     })
-    await ctx.db.patch(user._id, {
+    await patchBoundedLearn(ctx.db, 'users', user._id, {
       audioOverviewInterjectionQuota: { date: quotaDate, count: quotaUsed + 1 },
     })
     return {

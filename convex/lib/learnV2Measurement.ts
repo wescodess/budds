@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
@@ -10,7 +11,8 @@ import { enqueueLearnOpportunityEdges, learnDueWorkEnabled, learnOpeningWorkFaul
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
-import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
+import { hasLearnCarriedSessionAuthority, hasLearnDedicatedCheckCapacity, hasLegacyLearnReflowSnapshot,
+  readLearnOrdinaryPlanSessions, readLearnReflowPlanAuthority } from './learnV2FixedChecks'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { getScopedMasteryRecord, masteryScopeKey } from './learnV2MasteryScope'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readEarliestLearnFirstSlot, readLearnFirstSlotInventory, writeLearnMeasurementEnrollmentFact } from './learnV2MeasurementFacts'
@@ -24,7 +26,7 @@ import {
 } from '../../shared/learn-v2-measurement'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION, LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION, learnTimezoneSchema, parseLearnContract } from '../../shared/learn-v2-responses'
-import { learnFirstCheckClaimSchema, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
+import { isLearnSystemMissingReason, learnFirstCheckClaimSchema, LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2Schema, resolveLearnReportFirstSlotV2, type LearnReportIndependentClaimV2 } from '../../shared/learn-v2-measurement-report'
 import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
@@ -76,9 +78,12 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
   const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
     ? await ctx.db.get(pins.studySessionId) : null
-  const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
-    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision)
-    || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
+  const measurementPlan = LEARN_MEASUREMENT_CAPABILITIES.responses && revision?.userId === userId
+    && (scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
+  const reflowAuthority = measurementPlan ? await readLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision) : false
+  if (measurementPlan && (hasLegacyLearnReflowSnapshot(revision) || reflowAuthority === LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT)) return LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT
+  const frozenPlan = reflowAuthority === true || carriedSession && revision
+    && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision)
   if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
     || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id
     || revision.studyPlanId !== plan._id || !frozenPlan && (plan.activeRevisionId !== revision._id
@@ -251,9 +256,9 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
   if (faulted && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
-    && (row.phase !== 'abandoned' || row.reasonCode !== LEARN_SYSTEM_DUE_WORK_LATE) && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY) {
+    && !isLearnSystemMissingReason(row.reasonCode)) {
     row = { ...row, phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-    await ctx.db.patch(row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, row)
   }
   const previous = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q => q.eq('userId', assignment.userId).eq('fact.assessmentOpportunityId', row._id)).order('desc').first()
@@ -289,11 +294,11 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
     if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
-      && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
+      && !isLearnSystemMissingReason(row.reasonCode)
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {
       const closed = { ...row, phase: 'abandoned' as const, operationalEligibility: 'blocked' as const, reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-      await ctx.db.patch(row._id, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
+      await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', row._id, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
       await finalizeLearnDelayedCheckSession(ctx, work.userId, closed)
       const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
       if (assignment?.userId === work.userId && assignment.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, closed)
@@ -390,19 +395,19 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const timezone = learnTimezoneSchema.safeParse(revision.timezone)
   if (!timezone.success) reasons.add('timezone_unavailable')
   if (reasons.size || !family || !timezone.success) {
-    const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...common, exclusionReasons: [...reasons], status: 'not_admitted', protocolStatus: 'blocked', reasonCode: [...reasons][0] ?? 'not_admitted' })
+    const assignmentId = await insertBoundedLearn(ctx.db, 'learnMeasurementAssignments', { ...common, exclusionReasons: [...reasons], status: 'not_admitted', protocolStatus: 'blocked', reasonCode: [...reasons][0] ?? 'not_admitted' })
     await writeLearnMeasurementEnrollmentFact(ctx, userId, (await ctx.db.get(assignmentId))!)
     return { status: 'not_admitted' as const, assignmentId, reasonCodes: [...reasons] }
   }
   const randomized = allocateLearnMeasurementItems(pins, protocol.windows.length === 1 ? protocol.windows[0]!.horizonDays : undefined)
-  const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...common, familyId: family._id, familyRevision: family.revision,
+  const assignmentId = await insertBoundedLearn(ctx.db, 'learnMeasurementAssignments', { ...common, familyId: family._id, familyRevision: family.revision,
     ...randomized, status: 'admitted', protocolStatus: 'frozen', responseKind: core[0]!.responseSpec.kind,
     protocolVersion: protocol.version, schedulingPolicyVersion: protocol.schedulingPolicyVersion, enrollmentAt: Date.now(), enrollmentTimezone: timezone.data,
     anchorKind: protocol.anchorKind, anchorEventId: protocol.anchorKind === 'enrollment' ? assignmentKey : null,
     anchorAt: protocol.anchorKind === 'enrollment' ? Date.now() : null, windowPolicyDigest: await measurementWindowPolicyDigest(protocol), scoringBinding: protocol.scoringBinding })
   const assignment = (await ctx.db.get(assignmentId))! as AdmittedAssignment
   await writeLearnMeasurementEnrollmentFact(ctx, userId, assignment)
-  const id = await ctx.db.insert('learnAssessmentOpportunities', { ...base, ...scope, scopeKind: 'v2', evidenceStatus: 'available',
+  const id = await insertBoundedLearn(ctx.db, 'learnAssessmentOpportunities', { ...base, ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     delayedCheckId: await privacyDigest([assignmentId, 'cold']), purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: protocol.version },
     assessmentPins: { kind: 'measurement', itemPins: randomized.allocation.cold }, scoringBinding: protocol.scoringBinding, assignmentId,
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
@@ -453,12 +458,12 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
     return previous._id
   }
   const mixed = input.flow !== assignment.flow
-  if (mixed && !assignment.exclusionReasons.includes('mixed_flow')) await ctx.db.patch(assignment._id, { exclusionReasons: [...assignment.exclusionReasons, 'mixed_flow'] })
+  if (mixed && !assignment.exclusionReasons.includes('mixed_flow')) await patchBoundedLearn(ctx.db, 'learnMeasurementAssignments', assignment._id, { exclusionReasons: [...assignment.exclusionReasons, 'mixed_flow'] })
   if ((mixed || !cold.submissionId) && cold.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY) {
-    await ctx.db.patch(cold._id, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', cold._id, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
     await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(cold._id))!)
   }
-  return await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
+  return await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
     learningVoidId: assignment.learningVoidId, blueprintRevisionId: assignment.blueprintRevisionId, objectiveId: assignment.objectiveId,
     studySessionId: input.studySessionId, assignmentId: assignment._id, purpose: 'teaching', status: 'granted',
     projectionDigest: input.projectionDigest, deliveryReceiptHash: input.deliveryReceiptHash, serverTime: Date.now(),
@@ -536,7 +541,7 @@ async function fixFirstSlotProjection(ctx: MutationCtx, userId: string, claim: L
     firstIndependentLocalDate: claim.firstIndependentLocalDate, firstIndependentTimezone: claim.firstIndependentTimezone,
     transitionVersion: claim.transitionVersion, claimFactSequence: claim.claimFactSequence,
   })
-  await ctx.db.patch(id, { firstCheckClaim: basis, checkSequence: 1, revision: row.revision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', id, { firstCheckClaim: basis, checkSequence: 1, revision: row.revision + 1 })
   await writeMeasurementOpportunityFact(ctx, { userId, epoch: claim.stratum.epoch, learningVoidId: row.learningVoidId }, (await ctx.db.get(id))!)
 }
 
@@ -568,7 +573,7 @@ export async function linkFirstIndependentClaimForOwner(ctx: MutationCtx, userId
 
 export async function registerLearnFirstSlotForOwner(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, epoch: string, linkNow = true) {
   if (!row.originalSlot || row.replacesOpportunityId !== undefined || !('clock' in row.purpose)) throw new Error('Learn original slot required')
-  if (row.firstSlotEpoch !== epoch) await ctx.db.patch(row._id, { firstSlotEpoch: epoch })
+  if (row.firstSlotEpoch !== epoch) await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', row._id, { firstSlotEpoch: epoch })
   await readLearnFirstSlotInventory(ctx, row.userId, row.blueprintRevisionId, row.objectiveId, epoch)
   if (linkNow) await linkFirstIndependentClaimForOwner(ctx, row.userId, row.blueprintRevisionId, row.objectiveId, epoch)
 }

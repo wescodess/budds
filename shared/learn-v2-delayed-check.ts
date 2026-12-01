@@ -167,6 +167,10 @@ export function evaluateLearnAssessmentEligibility(input: z.infer<typeof learnAs
 }
 export const LEARN_SYSTEM_DUE_WORK_LATE = 'system_due_work_late' as const
 export const LEARN_SYSTEM_CHECK_CAPACITY = 'system_check_capacity' as const
+export const LEARN_SYSTEM_DELIVERY_GRANT_UNAVAILABLE = 'system_delivery_grant_unavailable' as const
+export const LEARN_LEGACY_TODAY_ADMISSION_MISSING = 'legacy_today_admission_missing' as const
+export const LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT = 'legacy_inline_reflow_snapshot' as const
 export function isLearnSystemMissingReason(reason: string | null | undefined) {
-  return reason === LEARN_SYSTEM_DUE_WORK_LATE || reason === LEARN_SYSTEM_CHECK_CAPACITY
+  return reason === LEARN_SYSTEM_DUE_WORK_LATE || reason === LEARN_SYSTEM_CHECK_CAPACITY || reason === LEARN_SYSTEM_DELIVERY_GRANT_UNAVAILABLE
+    || reason === LEARN_LEGACY_TODAY_ADMISSION_MISSING || reason === LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT
 }

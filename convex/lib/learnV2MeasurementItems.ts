@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
@@ -19,7 +20,8 @@ import {
 } from '../../shared/learn-v2-measurement'
 import { learnTextSchema, learnVersionSchema, parseLearnContract, learnSerializedBytes } from '../../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
-import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
+import { learnTodayFamilyReadUnits, requireLearnActiveWorkPlan } from './learnV2FixedChecks'
+import { releaseLearnTodayFamilyReservations } from './learnV2MeasurementDueWork'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
@@ -190,12 +192,12 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
   }
   const existing = await ctx.db.query('learnMeasurementFamilies').withIndex('by_userId_and_familyKey_and_revision', q => q.eq('userId', userId).eq('familyKey', args.familyKey).eq('revision', args.revision)).unique()
   if (existing) fail('family_revision_exists')
-  const familyId = await ctx.db.insert('learnMeasurementFamilies', { ...base(userId, scope), familyKey: args.familyKey, revision: args.revision,
+  const familyId = await insertBoundedLearn(ctx.db, 'learnMeasurementFamilies', { ...base(userId, scope), familyKey: args.familyKey, revision: args.revision,
     recordRevision: 1, equivalenceVersion: args.equivalenceVersion, equivalenceDescriptor: descriptor, coreFormCount: args.coreFormCount,
     totalFormCount: 0, validationArtifactDigest: inputDigest, status: 'quarantined', reasonCode: 'candidate_pending' })
   const now = Date.now()
   const leaseToken = crypto.randomUUID()
-  const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: scope.learningVoidId, blueprintRevisionId: scope.blueprintRevisionId,
+  const jobId = await insertBoundedLearn(ctx.db, 'learnJobs', { userId, learningVoidId: scope.learningVoidId, blueprintRevisionId: scope.blueprintRevisionId,
     studyPlanRevisionId: plan._id, studySessionId: session._id, familyId, type: MEASUREMENT_JOB_TYPE, status: 'leased', revision: 1,
     idempotencyKey: args.idempotencyKey, inputDigest, requestFingerprint: measurementCanonical({ catalogRevision: catalog.catalogRevision, adapter: measurementItemAdapters.version }),
     expectedSessionRevision: session.revision, expectedBlueprintRecordRevision: scope.blueprintRecordRevision, attempts: 1,
@@ -210,7 +212,7 @@ async function findCase(ctx: MutationCtx, userId: string, prompt: string, soluti
   const matches = new Map([...scenario, ...solutions].map(row => [row._id, row]))
   if (matches.size > 1) fail('case_collision')
   if (matches.size) return [...matches.values()][0]!._id
-  return ctx.db.insert('learnAssessmentCases', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, ...fingerprints,
+  return insertBoundedLearn(ctx.db, 'learnAssessmentCases', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, ...fingerprints,
     identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION, caseKey: `measurement:${await measurementDigest(fingerprints)}`, usageClass: 'unknown', createdAt: Date.now() })
 }
 export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>) {
@@ -231,22 +233,22 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
     const promptDigest = await measurementDigest({ prompt: member.prompt, declaredStimulus: member.declaredStimulus, responseSpec: member.responseSpec })
     const scoringSpecDigest = await measurementDigest({ payload: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding })
     const supportManifestDigest = await measurementDigest(claimManifest)
-    const itemId = await ctx.db.insert('learnMeasurementItems', { ...base(job.userId, family), familyId: family._id, familyRevision: family.revision,
+    const itemId = await insertBoundedLearn(ctx.db, 'learnMeasurementItems', { ...base(job.userId, family), familyId: family._id, familyRevision: family.revision,
       itemKey: `${family.familyKey}:${member.formLabel}`, revision: family.revision, caseId, formLabel: member.formLabel, reserve: member.reserve,
       prompt: member.prompt, ...(member.declaredStimulus === null ? {} : { declaredStimulus: member.declaredStimulus }), promptDigest, responseSpec: member.responseSpec,
       scoringSpecRevision: family.revision, scoringSpecDigest, generatorVersion: generated.generatorVersion, generationJobId: job._id,
       inputDigest: job.inputDigest ?? fail('pins_mismatch'), catalogRevision: 0, supportManifestDigest, status: 'candidate' })
-    const scoringSpecId = await ctx.db.insert('learnMeasurementScoringSpecs', { ...base(job.userId, family), itemId, revision: family.revision,
+    const scoringSpecId = await insertBoundedLearn(ctx.db, 'learnMeasurementScoringSpecs', { ...base(job.userId, family), itemId, revision: family.revision,
       digest: scoringSpecDigest, payload: member.privateScoring, referenceSolution: member.referenceSolution, derivation: member.derivation, scoringBinding: member.scoringBinding })
-    await ctx.db.patch(itemId, { scoringSpecId })
+    await patchBoundedLearn(ctx.db, 'learnMeasurementItems', itemId, { scoringSpecId })
     for (const claim of claimManifest) {
       const { supports, ...fields } = claim
-      const claimId = await ctx.db.insert('learnMeasurementClaims', { ...base(job.userId, family), itemId, scoringSpecId, ...fields })
-      for (const support of supports) await ctx.db.insert('learnMeasurementSupports', { ...base(job.userId, family), claimId, itemId, scoringSpecId, ...support })
+      const claimId = await insertBoundedLearn(ctx.db, 'learnMeasurementClaims', { ...base(job.userId, family), itemId, scoringSpecId, ...fields })
+      for (const support of supports) await insertBoundedLearn(ctx.db, 'learnMeasurementSupports', { ...base(job.userId, family), claimId, itemId, scoringSpecId, ...support })
     }
   }
-  await ctx.db.patch(family._id, { totalFormCount: generated.members.length, reasonCode: 'validation_pending', recordRevision: family.recordRevision + 1 })
-  await ctx.db.patch(job._id, { status: 'running', checkpoint: 'family_validation_pending', revision: job.revision + 1, updatedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'learnMeasurementFamilies', family._id, { totalFormCount: generated.members.length, reasonCode: 'validation_pending', recordRevision: family.recordRevision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'running', checkpoint: 'family_validation_pending', revision: job.revision + 1, updatedAt: Date.now() })
   return { status: 'quarantined' as const, revision: job.revision + 1 }
 }
 type Loaded = Awaited<ReturnType<typeof loadFamily>>
@@ -269,11 +271,15 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
       || [family, item, spec].some(row => row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined || measurementCanonical(capability(row)) !== measurementCanonical(capability(family)))
       || spec.revision !== item.scoringSpecRevision || !item.prompt || !spec.payload || !spec.referenceSolution || !spec.derivation) fail('evidence_unavailable')
     const claims = await readMeasurementClaims(ctx, userId, item._id, itemLimits.claims)
+    if (claims.length > itemLimits.claims) throw new MeasurementItemBoundsError('item_evidence_limit')
     const claimManifest = []
+    let supportCount = 0
     for (const claim of claims) {
       if (claim.evidenceStatus !== 'available' || claim.invalidatedAt !== undefined || !claim.claim || claim.scoringSpecId !== spec._id
         || await measurementDigest(claim.claim) !== claim.claimDigest) fail('claim_pins_mismatch')
       const rows = await readMeasurementSupports(ctx, userId, claim._id, itemLimits.supportsPerClaim)
+      supportCount += rows.length
+      if (rows.length > itemLimits.supportsPerClaim || supportCount > itemLimits.evidenceRows) throw new MeasurementItemBoundsError('item_evidence_limit')
       const supports: Support[] = []
       for (const row of rows) {
         if (row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined || row.itemId !== item._id || row.scoringSpecId !== spec._id) fail('evidence_unavailable')
@@ -384,7 +390,7 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
   }
   const artifactDigest = await measurementDigest({ manifest: loaded.manifestDigest, artifacts })
   const reasonCode = artifacts.some(artifact => artifact.evidenceStatus === 'offline_contract_only') ? 'offline_contract_only' : 'validated_inventory'
-  const insertValidation = (subject: Doc<'learnMeasurementValidations'>['subject'], check: Doc<'learnMeasurementValidations'>['check']) => ctx.db.insert('learnMeasurementValidations', {
+  const insertValidation = (subject: Doc<'learnMeasurementValidations'>['subject'], check: Doc<'learnMeasurementValidations'>['check']) => insertBoundedLearn(ctx.db, 'learnMeasurementValidations', {
     ...base(job.userId, family), subject, subjectRevision: family.revision, subjectDigest: loaded.manifestDigest, check, decision: 'pass', reasonCode,
     validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,
     harnessArtifactDigest: artifactDigest, comparedCatalogRevision: catalog.catalogRevision, corpusDigest: compared.digest, coverageWatermark: catalog.historyCoverageWatermark,
@@ -394,12 +400,12 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
     await insertValidation({ kind: 'item', itemId: item._id }, 'source_key_correctness')
     await insertValidation({ kind: 'scoring_spec', scoringSpecId: spec._id }, 'source_key_correctness')
     const identityValidationId = await insertValidation({ kind: 'case', caseId: caseRow._id }, 'same_case_novelty')
-    await ctx.db.patch(caseRow._id, { identityValidationId })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentCases', caseRow._id, { identityValidationId })
     const publicationValidationId = await insertValidation({ kind: 'item', itemId: item._id }, 'publication')
-    await ctx.db.patch(item._id, { publicationValidationId, catalogRevision: catalog.catalogRevision, status: 'quarantined' })
+    await patchBoundedLearn(ctx.db, 'learnMeasurementItems', item._id, { publicationValidationId, catalogRevision: catalog.catalogRevision, status: 'quarantined' })
   }
-  await ctx.db.patch(family._id, { validationId, validationArtifactDigest: artifactDigest, reasonCode, recordRevision: family.recordRevision + 1 })
-  await ctx.db.patch(job._id, { checkpoint: 'family_publication_pending', publicationValidationId: validationId, revision: job.revision + 1, updatedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'learnMeasurementFamilies', family._id, { validationId, validationArtifactDigest: artifactDigest, reasonCode, recordRevision: family.recordRevision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { checkpoint: 'family_publication_pending', publicationValidationId: validationId, revision: job.revision + 1, updatedAt: Date.now() })
   return { status: 'validated' as const, revision: job.revision + 1, evidenceStatus: reasonCode }
 }
 async function requireValidation(ctx: ReadCtx, family: Doc<'learnMeasurementFamilies'>, loaded: Loaded) {
@@ -425,8 +431,10 @@ async function requireValidation(ctx: ReadCtx, family: Doc<'learnMeasurementFami
 export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>) {
   if (job.checkpoint !== 'family_publication_pending' || family.status !== 'quarantined'
     || !['offline_contract_only', 'validated_inventory'].includes(family.reasonCode) || family.validationId !== job.publicationValidationId) fail('publication_not_validated')
+  const before = LEARN_MEASUREMENT_CAPABILITIES.responses ? await ctx.meta.getTransactionMetrics() : null
   const loaded = await loadFamily(ctx, family)
   const validation = await requireValidation(ctx, family, loaded)
+  const todayReadUnits = before ? learnTodayFamilyReadUnits(before, await ctx.meta.getTransactionMetrics(), loaded.excerpts.length) : undefined
   const catalog = await requireMeasurementCapability(ctx, job.userId)
   const compared = await corpus(ctx, job.userId, catalog, new Set(loaded.members.map(row => row.item.caseId)))
   if (catalog.catalogRevision !== validation.comparedCatalogRevision || compared.digest !== validation.corpusDigest
@@ -434,19 +442,21 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
   if (loaded.members.some(({ item, caseRow }) => caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined || item.status !== 'quarantined')) fail('case_collision')
   const now = Date.now()
   for (const { item, caseRow } of loaded.members) {
-    await ctx.db.patch(caseRow._id, { usageClass: 'measurement_reserved', reservedAt: now })
-    await ctx.db.patch(item._id, { status: 'published' })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentCases', caseRow._id, { usageClass: 'measurement_reserved', reservedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnMeasurementItems', item._id, { status: 'published' })
   }
-  await ctx.db.patch(catalog._id, { catalogRevision: catalog.catalogRevision + 1 })
-  await ctx.db.patch(family._id, { status: 'provisional_equivalent', recordRevision: family.recordRevision + 1 })
-  await ctx.db.patch(job._id, { status: 'succeeded', checkpoint: undefined, leaseToken: undefined, leaseExpiresAt: undefined,
+  await patchBoundedLearn(ctx.db, 'learnAssessmentCatalogs', catalog._id, { catalogRevision: catalog.catalogRevision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnMeasurementFamilies', family._id, { status: 'provisional_equivalent', recordRevision: family.recordRevision + 1,
+    ...(todayReadUnits !== undefined ? { todayReadUnits } : {}) })
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'succeeded', checkpoint: undefined, leaseToken: undefined, leaseExpiresAt: undefined,
     revision: job.revision + 1, updatedAt: now })
   return { status: 'published' as const, familyId: family._id, catalogRevision: catalog.catalogRevision + 1, evidenceStatus: validation.reasonCode }
 }
 export async function quarantineMeasurementFamily(ctx: MutationCtx, family: Doc<'learnMeasurementFamilies'>, reason: string, retire = false) {
-  await ctx.db.patch(family._id, { status: retire ? 'retired' : 'quarantined', reasonCode: reason, recordRevision: family.recordRevision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnMeasurementFamilies', family._id, { status: retire ? 'retired' : 'quarantined', reasonCode: reason, recordRevision: family.recordRevision + 1 })
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', family.userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7)
-  for (const item of items) await ctx.db.patch(item._id, { status: retire ? 'retired' : 'quarantined' })
+  for (const item of items) await patchBoundedLearn(ctx.db, 'learnMeasurementItems', item._id, { status: retire ? 'retired' : 'quarantined' })
+  await releaseLearnTodayFamilyReservations(ctx, family)
 }
 export async function getValidatedMeasurementFamily(ctx: QueryCtx | MutationCtx, userId: string, familyId: Id<'learnMeasurementFamilies'>) {
   await requireMeasurementCapability(ctx, userId)
@@ -458,6 +468,20 @@ export async function getValidatedMeasurementFamily(ctx: QueryCtx | MutationCtx,
   return parseLearnContract(learnMeasurementFamilyManifestSchema, { version: LEARN_V2_MEASUREMENT_VERSION, ...capability(family), familyId: family._id,
     revision: family.revision, equivalenceVersion: family.equivalenceVersion, equivalenceDescriptor: family.equivalenceDescriptor, status: family.status,
     coreFormCount: family.coreFormCount, members: loaded.members.map(({ item }) => ({ pins: itemPins(item, family, item.publicationValidationId!), reserve: item.reserve })) })
+}
+
+export async function readPublishedMeasurementPinsBlock(ctx: QueryCtx | MutationCtx, userId: string, itemPins: LearnMeasurementItemPins) {
+  try {
+    const manifest = await getValidatedMeasurementFamily(ctx, userId, itemPins.familyId)
+    const caseRow = await ctx.db.get(itemPins.caseId)
+    return manifest.members.some(member => (itemPins.noveltyPolicyVersion === member.pins.noveltyPolicyVersion
+      || itemPins.noveltyPolicyVersion === caseRow?.identityPolicyVersion)
+      && measurementCanonical({ ...member.pins, noveltyPolicyVersion: itemPins.noveltyPolicyVersion }) === measurementCanonical(itemPins))
+      ? null : 'pins_mismatch'
+  } catch (error) {
+    if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof z.ZodError)) throw error
+    return error instanceof MeasurementItemBoundsError ? error.code : 'evidence_unavailable'
+  }
 }
 export async function selectUnusedMeasurementReserve(ctx: QueryCtx, userId: string, familyId: Id<'learnMeasurementFamilies'>, excludedCaseIds: string[]) {
   const manifest = await getValidatedMeasurementFamily(ctx, userId, familyId)
@@ -517,12 +541,12 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
     const row = await ctx.db.get(caseId)
     if (!row || row.usageClass === 'measurement_reserved' || row.reservedAt !== undefined) fail('instructional_case_reserved')
     if (row.usageClass === 'instructional') continue
-    const identityValidationId = await ctx.db.insert('learnMeasurementValidations', { ...base(userId, scope), subject: { kind: 'case', caseId }, subjectRevision: 1,
+    const identityValidationId = await insertBoundedLearn(ctx.db, 'learnMeasurementValidations', { ...base(userId, scope), subject: { kind: 'case', caseId }, subjectRevision: 1,
       subjectDigest: await measurementDigest(fingerprints[index]), check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked',
       validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,
       harnessArtifactDigest: await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: compared.digest }),
       comparedCatalogRevision: catalog.catalogRevision, corpusDigest: compared.digest, coverageWatermark: catalog.historyCoverageWatermark })
-    await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentCases', caseId, { usageClass: 'instructional', identityValidationId })
   }
-  await ctx.db.patch(catalog._id, { catalogRevision: catalog.catalogRevision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnAssessmentCatalogs', catalog._id, { catalogRevision: catalog.catalogRevision + 1 })
 }

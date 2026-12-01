@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -38,7 +39,7 @@ export const detachV2CanvasHistory = internalMutation({
       const done: boolean = await ctx.runMutation(internal.learnAdaptiveCommands.detachV2CanvasHistory, { ...args, table: nextTable, cursor: undefined })
       return done
     }
-    await ctx.db.patch(thread._id, { nextAction: { kind: 'deleted', label: '', reasonCode: 'canvas_history_detached', activityId: '' } })
+    await patchBoundedLearn(ctx.db, 'learningThreads', thread._id, { nextAction: { kind: 'deleted', label: '', reasonCode: 'canvas_history_detached', activityId: '' } })
     return true
   },
 })
@@ -55,7 +56,7 @@ async function deleteOwnedThreadResponses(ctx: MutationCtx, userId: string, thre
     if (references.length) return true
   }
   const exposures = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_threadId', q => q.eq('userId', userId).eq('threadId', threadId)).take(THREAD_DELETION_BATCH_SIZE)
-  for (const exposure of exposures) await ctx.db.patch(exposure._id, { threadId: undefined, activityId: undefined })
+  for (const exposure of exposures) await patchBoundedLearn(ctx.db, 'learnAssessmentExposures', exposure._id, { threadId: undefined, activityId: undefined })
   return exposures.length > 0
 }
 
@@ -109,7 +110,7 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
   if (!thread || thread.userId !== userId) throw new Error('Thread not found')
   const now = Date.now()
   const persistConflict = async (code: 'stale_revision' | 'activity_boundary_changed', actualRevision: number): Promise<AdaptiveResult<T>> => {
-    const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
+    const receiptId = await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', {
       userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
       requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
       targetRevision: input.expectedRevision, resultKind: 'conflict', resultReference: null,
@@ -117,12 +118,12 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
       createdAt: now, resultExpiresAt: now + RECEIPT_DETAIL_TTL_MS, redactionStatus: 'pending',
     })
     const result = { kind: 'conflict' as const, code, expectedRevision: input.expectedRevision, actualRevision, authority: 'convex' as const }
-    await ctx.db.patch(receiptId, { resultReference: boundedAdaptiveCommandReference(result) })
+    await patchBoundedLearn(ctx.db, 'learnActivityCommandReceipts', receiptId, { resultReference: boundedAdaptiveCommandReference(result) })
     return result
   }
   const persistRejection = async (rejection: AdaptiveCommandRejection): Promise<AdaptiveResult<T>> => {
     const result = { kind: rejection.kind, code: rejection.code, message: rejection.message, retryable: false }
-    await ctx.db.insert('learnActivityCommandReceipts', {
+    await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', {
       userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
       requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
       targetRevision: input.expectedRevision, resultKind: rejection.kind,
@@ -155,14 +156,14 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
   if (!authoritativeThread || authoritativeThread.userId !== userId || committed.revision < input.expectedRevision || (!input.allowNoop && committed.revision === input.expectedRevision) || authoritativeThread.revision !== committed.revision) {
     throw new Error('Adaptive command reported a non-authoritative revision')
   }
-  const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
+  const receiptId = await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', {
     userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
     targetRevision: input.expectedRevision, resultKind: 'ok', resultReference: null,
     errorReference: null, createdAt: now, resultExpiresAt: now + RECEIPT_DETAIL_TTL_MS, redactionStatus: 'pending',
   })
   const result = { kind: 'ok' as const, value: committed.value, revision: committed.revision, receiptId: String(receiptId) }
-  await ctx.db.patch(receiptId, { resultReference: boundedAdaptiveCommandReference(result) })
+  await patchBoundedLearn(ctx.db, 'learnActivityCommandReceipts', receiptId, { resultReference: boundedAdaptiveCommandReference(result) })
   return result
 }
 
@@ -174,7 +175,7 @@ export const redactExpiredReceiptResults = internalMutation({
       .take(32)
     let redacted = 0
     for (const receipt of expired) {
-      await ctx.db.patch(receipt._id, { resultReference: null, errorReference: null, resultRedactedAt: args.now, redactionStatus: 'redacted' })
+      await patchBoundedLearn(ctx.db, 'learnActivityCommandReceipts', receipt._id, { resultReference: null, errorReference: null, resultRedactedAt: args.now, redactionStatus: 'redacted' })
       redacted++
     }
     return { scanned: expired.length, redacted }
@@ -186,7 +187,7 @@ export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: 
   const thread = await ctx.db.get(threadId)
   if (thread && thread.userId !== userId) throw new Error('Thread deletion authority mismatch')
 
-  if (thread && thread.deletionStartedAt === undefined) await ctx.db.patch(threadId, { deletionStartedAt: Date.now() })
+  if (thread && thread.deletionStartedAt === undefined) await patchBoundedLearn(ctx.db, 'learningThreads', threadId, { deletionStartedAt: Date.now() })
   if (thread?.authorityKind === 'v2_mission' && thread.nextAction?.reasonCode !== 'canvas_history_detached') {
     const detached: boolean = await ctx.runMutation(internal.learnAdaptiveCommands.detachV2CanvasHistory, { userId, threadId, table: 'learnResponses' })
     if (!detached) return { phase: 'responses' as const, deleted: 0, done: false, waitingExternal: true, jobId: job._id }
@@ -302,7 +303,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
   const jobId = await ctx.db.insert('learnAdaptiveThreadDeletionJobs', {
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })
-  await ctx.db.patch(thread._id, { deletionStartedAt: now })
+  await patchBoundedLearn(ctx.db, 'learningThreads', thread._id, { deletionStartedAt: now })
   await ctx.scheduler.runAfter(0, internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
   return { jobId, status: 'queued' as const }
 }

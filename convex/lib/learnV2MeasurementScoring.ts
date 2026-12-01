@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
@@ -126,18 +127,18 @@ export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string,
   if (job.status === 'blocked' || opportunity.phase === 'invalid') return { kind: 'blocked' as const }
   if (job.status === 'running') {
     if ((job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
-    await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   if (job.status === 'leased' && (job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
   if ((job.attempts ?? 0) >= limits.maxDispatchAttemptsPerJob) {
-    await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'scoring_attempt_limit', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'failed', terminalReason: 'scoring_attempt_limit', revision: job.revision + 1, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   const leaseToken = crypto.randomUUID()
-  await ctx.db.patch(job._id, { status: 'leased', leaseToken, leaseExpiresAt: Date.now() + limits.leaseMs, revision: job.revision + 1, updatedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'leased', leaseToken, leaseExpiresAt: Date.now() + limits.leaseMs, revision: job.revision + 1, updatedAt: Date.now() })
   return { kind: 'acquired' as const, leaseToken }
 }
 
@@ -161,14 +162,14 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
     if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn scoring request conflicts')
   } else if (scorerCanonicalJson(await deterministicLearnScoringReceipt(input, receipt)) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn deterministic result conflicts')
   const { scopeKind: _kind, contextPins: _pins, ...capability } = response
-  const executionId = await ctx.db.insert('learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
+  const executionId = await insertBoundedLearn(ctx.db, 'learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
     evidenceStatus: 'available', learningVoidId: capability.learningVoidId, blueprintRevisionId: capability.blueprintRevisionId,
     objectiveId: capability.objectiveId, blueprintRecordRevision: capability.blueprintRecordRevision,
     assessmentContractVersion: capability.assessmentContractVersion, assessmentContractDigest: capability.assessmentContractDigest, depth: capability.depth, ...receipt })
   if (response.scoringBinding.kind === 'model') await ctx.db.insert('learnMasteryScoringRateEvents', { userId, jobId: job._id,
     createdAt: Date.now(), expiresAt: Date.now() + limits.dailyQuotaWindowMs })
-  await ctx.db.patch(job._id, { status: 'running', attempts: receipt.dispatchOrdinal, revision: job.revision + 1, updatedAt: Date.now() })
-  await ctx.db.patch(opportunity._id, { phase: 'scoring_pending', revision: opportunity.revision + 1 })
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'running', attempts: receipt.dispatchOrdinal, revision: job.revision + 1, updatedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { phase: 'scoring_pending', revision: opportunity.revision + 1 })
   return executionId
 }
 
@@ -185,12 +186,12 @@ export async function saveLearnModelScoringResult(ctx: MutationCtx, userId: stri
   const { observedIdentity: _identity, outcome: _outcome, verdict: _verdict, usage: _usage, integrityResult: _integrity, ...request } = receipt
   const { observedIdentity: _oldIdentity, outcome: _oldOutcome, verdict: _oldVerdict, usage: _oldUsage, integrityResult: _oldIntegrity, ...savedRequest } = prepared.receipt
   if (scorerCanonicalJson(request) !== scorerCanonicalJson(savedRequest)) throw new LearnScoringInputError('Learn scoring result pins mismatch')
-  await ctx.db.patch(executionId, { observedIdentity: receipt.observedIdentity, outcome: receipt.outcome, verdict: receipt.verdict, usage: receipt.usage, integrityResult: receipt.integrityResult })
+  await patchBoundedLearn(ctx.db, 'learnScoringExecutions', executionId, { observedIdentity: receipt.observedIdentity, outcome: receipt.outcome, verdict: receipt.verdict, usage: receipt.usage, integrityResult: receipt.integrityResult })
   if (receipt.outcome !== 'validated') {
     const retryable = receipt.outcome === 'error' && ['not_dispatched', 'definitive_failure'].includes(result.terminal.failure ?? '')
-    await ctx.db.patch(job._id, { status: retryable ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined,
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: retryable ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined,
       terminalReason: retryable ? 'provider_definitive_failure' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
   }
   return receipt.outcome === 'validated'
 }

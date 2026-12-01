@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { mutation, query } from './_generated/server'
 import { AUDIO_OVERVIEW_DAILY_CAP, todayUtcYmd } from './lib/audioOverviewPolicy'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
@@ -28,7 +29,7 @@ export const upsertUser = mutation({
 
     if (existing) {
       if (bootstrapLearnV2 && existing.learnAdaptiveExperienceEntitlement === undefined) requireAdaptiveActivationApproval(localEnvironment)
-      await ctx.db.patch(existing._id, {
+      await patchBoundedLearn(ctx.db, 'users', existing._id, {
         name: identity.name ?? existing.name,
         email: identity.email ?? existing.email,
         avatarUrl: identity.pictureUrl ?? existing.avatarUrl,
@@ -43,7 +44,7 @@ export const upsertUser = mutation({
     }
 
     if (bootstrapLearnV2) requireAdaptiveActivationApproval(localEnvironment)
-    return await ctx.db.insert('users', {
+    return await insertBoundedLearn(ctx.db, 'users', {
       tokenIdentifier: identity.tokenIdentifier,
       name: identity.name ?? 'Unknown',
       email: identity.email ?? undefined,
@@ -126,7 +127,7 @@ export const incrementDailyQuota = mutation({
       throw new Error('Daily audio overview quota reached')
     }
     const nextCount = used + 1
-    await ctx.db.patch(user._id, {
+    await patchBoundedLearn(ctx.db, 'users', user._id, {
       audioOverviewQuota: { date: today, count: nextCount },
     })
     return { used: nextCount, cap: AUDIO_OVERVIEW_DAILY_CAP, date: today }

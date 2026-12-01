@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './learnV2StorageBounds'
 import { v } from 'convex/values'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -84,21 +85,21 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
       const link = await ctx.db.get(reference.id as Id<'learnArtifactSourceLinks'>)
       if (!link || link.userId !== userId) continue
       const lineage = await ctx.db.get(link.lineageId)
-      if (lineage?.userId === userId) await ctx.db.patch(lineage._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
-      await ctx.db.patch(link._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), dependency: undefined })
+      if (lineage?.userId === userId) await patchBoundedLearn(ctx.db, 'learnArtifactLineages', lineage._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'learnArtifactSourceLinks', link._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), dependency: undefined })
     }
     else if (reference.collection === 'learnMeasurementSupports') {
       const support = await ctx.db.get(reference.id as Id<'learnMeasurementSupports'>)
       if (!support || support.userId !== userId) continue
       const [item, spec, claim] = await Promise.all([ctx.db.get(support.itemId), ctx.db.get(support.scoringSpecId), ctx.db.get(support.claimId)])
       if (item?.userId === userId) {
-        await ctx.db.patch(item._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), prompt: undefined, declaredStimulus: undefined })
+        await patchBoundedLearn(ctx.db, 'learnMeasurementItems', item._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), prompt: undefined, declaredStimulus: undefined })
         const family = await ctx.db.get(item.familyId)
-        if (family?.userId === userId) await ctx.db.patch(family._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+        if (family?.userId === userId) await patchBoundedLearn(ctx.db, 'learnMeasurementFamilies', family._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
       }
-      if (spec?.userId === userId) await ctx.db.patch(spec._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), payload: undefined, referenceSolution: undefined, derivation: undefined })
-      if (claim?.userId === userId) await ctx.db.patch(claim._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), claim: undefined })
-      await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+      if (spec?.userId === userId) await patchBoundedLearn(ctx.db, 'learnMeasurementScoringSpecs', spec._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), payload: undefined, referenceSolution: undefined, derivation: undefined })
+      if (claim?.userId === userId) await patchBoundedLearn(ctx.db, 'learnMeasurementClaims', claim._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), claim: undefined })
+      await patchBoundedLearn(ctx.db, 'learnMeasurementSupports', support._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
     }
     else {
       const link = await ctx.db.get(reference.id as Id<'learnResponseEvidenceLinks'>)
@@ -106,12 +107,12 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
       const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', link.submissionId)).take(BATCH_SIZE)
       for (const body of bodies) await ctx.db.delete(body._id)
       const response = await ctx.db.get(link.submissionId)
-      if (response?.userId === userId) await ctx.db.patch(response._id, {
+      if (response?.userId === userId) await patchBoundedLearn(ctx.db, 'learnResponses', response._id, {
         evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), currentEligibility: 'excluded',
         bodyAvailability: 'purged', bodyUnavailableReason: 'evidence_unavailable', bodyPurgedAt: Date.now(),
       })
       // Drain even malformed duplicate bodies before consuming the dependency.
-      if (bodies.length < BATCH_SIZE) await ctx.db.patch(link._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+      if (bodies.length < BATCH_SIZE) await patchBoundedLearn(ctx.db, 'learnResponseEvidenceLinks', link._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
     }
   }
   return references.length > 0
@@ -171,7 +172,7 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
   const exposures = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   for (const exposure of exposures) {
     const detached = { learningVoidId: undefined, blueprintRevisionId: undefined, objectiveId: undefined, studySessionId: undefined, assignmentId: undefined }
-    await ctx.db.patch(exposure._id, exposure.practiceHelp ? detached : { ...detached, assessmentOpportunityId: undefined })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentExposures', exposure._id, exposure.practiceHelp ? detached : { ...detached, assessmentOpportunityId: undefined })
   }
   return exposures.length > 0
 }
@@ -195,6 +196,6 @@ export async function deleteMeasurementThreadBatch(ctx: MutationCtx, userId: str
     if (rows.length) return true
   }
   const exposures = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_threadId', q => q.eq('userId', userId).eq('threadId', threadId)).take(BATCH_SIZE)
-  for (const exposure of exposures) await ctx.db.patch(exposure._id, { threadId: undefined, activityId: undefined })
+  for (const exposure of exposures) await patchBoundedLearn(ctx.db, 'learnAssessmentExposures', exposure._id, { threadId: undefined, activityId: undefined })
   return exposures.length > 0
 }

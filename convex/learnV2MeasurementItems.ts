@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { ZodError } from 'zod'
 import { LearnInputValidationError, LearnBlueprintAuthorityError, LearnAccessError } from '../shared/learn-v2-errors'
@@ -18,7 +19,7 @@ async function rejectFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc
   if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof LearnInputValidationError) && !(error instanceof ZodError) && !(error instanceof LearnBlueprintAuthorityError) && !(error instanceof LearnAccessError)) throw error
   const reasonCode = error instanceof MeasurementItemBoundsError ? error.code : error instanceof Error && reasons.has(error.message) ? error.message : 'validation_unavailable'
   await quarantineMeasurementFamily(ctx, family, reasonCode)
-  await ctx.db.patch(job._id, { status: 'blocked', terminalReason: reasonCode, checkpoint: undefined,
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: reasonCode, checkpoint: undefined,
     leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: Date.now() })
   return { status: 'quarantined' as const, reasonCode }
 }

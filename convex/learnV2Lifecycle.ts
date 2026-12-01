@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
@@ -117,7 +118,7 @@ export const createLearningVoid = mutation({
     const folder = await ctx.db.get(args.folderId)
     if (!folder || folder.userId !== userId) throw new Error('Learning Void folder not found')
     const now = Date.now()
-    const id = await ctx.db.insert('learningVoids', { userId, folderId: args.folderId, title: args.title, status: 'draft', revision: 1, lastIdempotencyKey: args.idempotencyKey, createdAt: now, updatedAt: now })
+    const id = await insertBoundedLearn(ctx.db, 'learningVoids', { userId, folderId: args.folderId, title: args.title, status: 'draft', revision: 1, lastIdempotencyKey: args.idempotencyKey, createdAt: now, updatedAt: now })
     await persistReceipt(ctx, { userId, learningVoidId: id, idempotencyKey: args.idempotencyKey, command: 'createLearningVoid', requestFingerprint, revision: 1, status: 'draft' })
     return learningVoidOutcome({ learningVoidId: id, status: 'draft', revision: 1 })
   },
@@ -137,7 +138,7 @@ export const updateLearningVoidDraft = mutation({
     const row = await requireLiveOwnedVoid(ctx, userId, args.learningVoidId)
     if (row.status !== 'draft' || row.revision !== args.expectedRevision) throw new Error('Learning Void draft is no longer editable')
     const revision = row.revision + 1
-    await ctx.db.patch(row._id, { title: args.title.trim(), revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learningVoids', row._id, { title: args.title.trim(), revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
     await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'updateLearningVoidDraft', requestFingerprint, revision, status: 'draft', blueprintRevisionId: row.activeBlueprintRevisionId })
     return learningVoidOutcome({ learningVoidId: row._id, status: 'draft', revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
   },
@@ -159,7 +160,7 @@ export const transitionLearningVoid = mutation({
     }
     assertUnguardedTransition('learningVoid', row.status, args.status)
     const revision = row.revision + 1
-    await ctx.db.patch(row._id, { status: args.status, revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learningVoids', row._id, { status: args.status, revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
     await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'transitionLearningVoid', requestFingerprint, revision, status: args.status, blueprintRevisionId: row.activeBlueprintRevisionId })
     return learningVoidOutcome({ learningVoidId: row._id, status: args.status, revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
   },
@@ -180,9 +181,9 @@ export const createBlueprintDraft = mutation({
       .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).first()
     if (existingBlueprint) throw new Error('Learning Void already has a stable Blueprint')
     const now = Date.now()
-    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId: learningVoid._id, revision: 1, createdAt: now })
-    const id = await ctx.db.insert('learnBlueprintRevisions', { userId, blueprintId, learningVoidId: learningVoid._id, revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
-    await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, updatedAt: now })
+    const blueprintId = await insertBoundedLearn(ctx.db, 'learnBlueprints', { userId, learningVoidId: learningVoid._id, revision: 1, createdAt: now })
+    const id = await insertBoundedLearn(ctx.db, 'learnBlueprintRevisions', { userId, blueprintId, learningVoidId: learningVoid._id, revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { revision: learningVoid.revision + 1, updatedAt: now })
     await persistReceipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'createBlueprintDraft', requestFingerprint, revision: 1, status: 'draft', blueprintRevisionId: id, blueprintRevisionOrdinal: 1, blueprintRecordRevision: 1 })
     return blueprintRevisionOutcome({ blueprintRevisionId: id, status: 'draft', blueprintRevisionOrdinal: 1, blueprintRecordRevision: 1 })
   },
@@ -211,7 +212,7 @@ export const forkBlueprintDraft = mutation({
     if (!['draft', 'source_review', 'map_review', 'calibration'].includes(learningVoid.status)) throw new Error('Learning Void is not ready for a Blueprint edit')
     const now = Date.now()
     const ordinal = latest.revision + 1
-    const id = await ctx.db.insert('learnBlueprintRevisions', {
+    const id = await insertBoundedLearn(ctx.db, 'learnBlueprintRevisions', {
       userId,
       blueprintId: source.blueprintId,
       learningVoidId: source.learningVoidId,
@@ -236,8 +237,8 @@ export const forkBlueprintDraft = mutation({
       if (!cloneId) throw new Error('Blueprint supporting source scope mismatch')
       return cloneId
     }) : undefined
-    if (generationSupportingSourceSnapshotIds) await ctx.db.patch(id, { generationSupportingSourceSnapshotIds })
-    await ctx.db.patch(learningVoid._id, {
+    if (generationSupportingSourceSnapshotIds) await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', id, { generationSupportingSourceSnapshotIds })
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, {
       status: learningVoid.status === 'calibration' ? 'map_review' : learningVoid.status,
       revision: learningVoid.revision + 1,
       updatedAt: now,
@@ -278,11 +279,11 @@ export const transitionBlueprintRevision = mutation({
       const current = learningVoid.activeBlueprintRevisionId && await ctx.db.get(learningVoid.activeBlueprintRevisionId)
       if (current && current.userId === userId && current._id !== row._id) {
         if (!isLearnV2TransitionAllowed('blueprintRevision', current.status, 'superseded', 'replacement_revision_activated')) throw new Error('Active blueprint cannot be superseded')
-        await ctx.db.patch(current._id, { status: 'superseded', recordRevision: current.recordRevision + 1, updatedAt: now })
+        await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', current._id, { status: 'superseded', recordRevision: current.recordRevision + 1, updatedAt: now })
       }
-      await ctx.db.patch(learningVoid._id, { activeBlueprintRevisionId: row._id, revision: learningVoid.revision + 1, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { activeBlueprintRevisionId: row._id, revision: learningVoid.revision + 1, updatedAt: now })
     }
-    await ctx.db.patch(row._id, { status: args.status, recordRevision, acceptedAt: args.status === 'accepted' ? now : row.acceptedAt, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', row._id, { status: args.status, recordRevision, acceptedAt: args.status === 'accepted' ? now : row.acceptedAt, updatedAt: now })
     await persistReceipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'transitionBlueprintRevision', requestFingerprint, revision: recordRevision, status: args.status, blueprintRevisionId: row._id, blueprintRevisionOrdinal: row.revision, blueprintRecordRevision: recordRevision })
     return blueprintRevisionOutcome({ blueprintRevisionId: row._id, status: args.status, blueprintRevisionOrdinal: row.revision, blueprintRecordRevision: recordRevision })
   },

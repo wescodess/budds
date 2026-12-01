@@ -1,6 +1,7 @@
+import { insertBoundedLearn, needsLearnPlanSnapshotRecord, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
-import { hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit } from './lib/learnV2FixedChecks'
+import { hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit, MAX_LEARN_PLAN_SESSIONS as MAX_SESSIONS } from './lib/learnV2FixedChecks'
 import { v } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
@@ -14,10 +15,10 @@ import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { disclosureLiterals, planSummary, projectFields, projectPlan } from './lib/learnV2AssessmentDisclosure'
+import { readLearnPlanSnapshots } from './lib/learnV2SchedulingProjection'
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128
 const MAX_OBJECTIVES = 15
-const MAX_SESSIONS = 600
 const MAX_AVAILABILITY_WINDOWS = 28
 const MAX_BLACKOUT_DATES = 90
 const MAX_REVIEW_INTERVALS = 4
@@ -100,10 +101,11 @@ async function replay(ctx: MutationCtx, userId: string, key: string, requestFing
   }
 }
 async function receipt(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, idempotencyKey: string, command: string, requestFingerprint: string, response: Record<string, unknown>, nowUtcMs: number }) {
-  await ctx.db.insert('learnPlanCommandReceipts', { userId: data.userId, learningVoidId: data.learningVoidId, idempotencyKey: data.idempotencyKey, command: data.command, requestFingerprint: data.requestFingerprint, response: JSON.stringify(data.response), createdAt: data.nowUtcMs })
+  await insertBoundedLearn(ctx.db, 'learnPlanCommandReceipts', { userId: data.userId, learningVoidId: data.learningVoidId, idempotencyKey: data.idempotencyKey, command: data.command, requestFingerprint: data.requestFingerprint, response: JSON.stringify(data.response), createdAt: data.nowUtcMs })
 }
-async function audit(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, studyPlanRevisionId?: Id<'studyPlanRevisions'>, studySessionId?: Id<'studySessions'>, reasonCode: string, details: Record<string, unknown>, nowUtcMs: number }) {
-  await ctx.db.insert('learnPlanAuditEvents', { userId: data.userId, learningVoidId: data.learningVoidId, studyPlanRevisionId: data.studyPlanRevisionId, studySessionId: data.studySessionId, reasonCode: data.reasonCode, details: JSON.stringify(data.details), createdAt: data.nowUtcMs })
+async function audit(ctx: MutationCtx, data: { userId: string, learningVoidId: Id<'learningVoids'>, studyPlanRevisionId?: Id<'studyPlanRevisions'>, studySessionId?: Id<'studySessions'>, reasonCode: string, details: Record<string, unknown>, nowUtcMs: number,
+  schedulingSnapshot?: Doc<'learnPlanAuditEvents'>['schedulingSnapshot'] }) {
+  return await insertBoundedLearn(ctx.db, 'learnPlanAuditEvents', { userId: data.userId, learningVoidId: data.learningVoidId, studyPlanRevisionId: data.studyPlanRevisionId, studySessionId: data.studySessionId, reasonCode: data.reasonCode, details: JSON.stringify(data.details), schedulingSnapshot: data.schedulingSnapshot, createdAt: data.nowUtcMs })
 }
 async function currentBlueprint(ctx: MutationCtx, userId: string, blueprintRevisionId: Id<'learnBlueprintRevisions'>, learningVoidId: Id<'learningVoids'>) {
   const blueprint = await ctx.db.get(blueprintRevisionId)
@@ -115,7 +117,7 @@ async function currentBlueprint(ctx: MutationCtx, userId: string, blueprintRevis
 async function planForVoid(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, now: number) {
   const existing = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(2)
   if (existing.length > 1) throw new Error('Study plan identity is ambiguous')
-  return existing[0] ?? { _id: await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now }) }
+  return existing[0] ?? { _id: await insertBoundedLearn(ctx.db, 'studyPlans', { userId, learningVoidId, revision: 1, createdAt: now }) }
 }
 async function buildSchedulingInput(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>, input: Omit<StudyPlanSchedulingInput, 'objectives'>): Promise<StudyPlanSchedulingInput> {
   const objectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(MAX_OBJECTIVES + 1)
@@ -159,9 +161,13 @@ export const createPlanPreview = mutation({
     const plan = await planForVoid(ctx, userId, learningVoid._id, now)
     const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).order('desc').first()
     const revision = (latest?.revision ?? 0) + 1
-    const id = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan._id, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft', blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result), feasibility: result.status, createdAt: now, updatedAt: now })
+    const snapshot = { inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result) }
+    const compact = needsLearnPlanSnapshotRecord(snapshot)
+    const id = await insertBoundedLearn(ctx.db, 'studyPlanRevisions', { userId, studyPlanId: plan._id, learningVoidId: learningVoid._id, revision, recordRevision: 1, status: 'draft', blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, ...(compact ? {} : snapshot), feasibility: result.status, createdAt: now, updatedAt: now })
     const response = { _id: id, status: 'draft' as const, revision, recordRevision: 1, feasibility: result.status, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, reasonCodes: result.reasonCodes }
-    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes }, nowUtcMs: now })
+    const snapshotId = await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: result.status === 'feasible' ? 'preview_feasible' : 'preview_infeasible', details: { schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, offsetPolicy: 'placement_pinned', reasonCodes: result.reasonCodes },
+      schedulingSnapshot: compact ? snapshot : undefined, nowUtcMs: now })
+    if (compact) await patchBoundedLearn(ctx.db, 'studyPlanRevisions', id, { schedulingSnapshotId: snapshotId })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'createPlanPreview', requestFingerprint, response, nowUtcMs: now })
     return response
   },
@@ -184,10 +190,14 @@ export const editPlanPreview = mutation({
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
     assertSchedulingPreferences(args.schedulingInput)
     const now = Date.now(); const schedulingInput = await buildSchedulingInput(ctx, userId, blueprint, { ...args.schedulingInput, nowUtcMs: now, retainedReviews: [] }); const result = scheduleStudyPlan(schedulingInput)
-    await ctx.db.patch(source._id, { status: 'superseded', recordRevision: (source.recordRevision ?? 0) + 1, updatedAt: now })
-    const id = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: source.studyPlanId, learningVoidId: learningVoid._id, revision: source.revision + 1, recordRevision: 1, status: 'draft', parentRevisionId: source._id, changeReason: args.changeReason, blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result), feasibility: result.status, createdAt: now, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'studyPlanRevisions', source._id, { status: 'superseded', recordRevision: (source.recordRevision ?? 0) + 1, updatedAt: now })
+    const snapshot = { inputSnapshot: JSON.stringify(schedulingInput), resultSnapshot: JSON.stringify(result) }
+    const compact = needsLearnPlanSnapshotRecord(snapshot)
+    const id = await insertBoundedLearn(ctx.db, 'studyPlanRevisions', { userId, studyPlanId: source.studyPlanId, learningVoidId: learningVoid._id, revision: source.revision + 1, recordRevision: 1, status: 'draft', parentRevisionId: source._id, changeReason: args.changeReason, blueprintRevisionId: blueprint._id, blueprintRecordRevision: blueprint.recordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: schedulingInput.timezone, ...(compact ? {} : snapshot), feasibility: result.status, createdAt: now, updatedAt: now })
     const response = { _id: id, status: 'draft' as const, revision: source.revision + 1, recordRevision: 1, feasibility: result.status, parentRevisionId: source._id }
-    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: 'preview_edited', details: { parentRevisionId: source._id, changeReason: args.changeReason, schedulerVersion: LEARN_V2_SCHEDULER_VERSION }, nowUtcMs: now })
+    const snapshotId = await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: id, reasonCode: 'preview_edited', details: { parentRevisionId: source._id, changeReason: args.changeReason, schedulerVersion: LEARN_V2_SCHEDULER_VERSION },
+      schedulingSnapshot: compact ? snapshot : undefined, nowUtcMs: now })
+    if (compact) await patchBoundedLearn(ctx.db, 'studyPlanRevisions', id, { schedulingSnapshotId: snapshotId })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'editPlanPreview', requestFingerprint, response, nowUtcMs: now })
     return response
   },
@@ -209,25 +219,27 @@ export const acceptPlanPreview = mutation({
     if (!planRevision.blueprintRevisionId) throw new Error('Plan preview is missing its Blueprint pin')
     const blueprint = await currentBlueprint(ctx, userId, planRevision.blueprintRevisionId, learningVoid._id)
     if (blueprint.recordRevision !== planRevision.blueprintRecordRevision) throw new Error('Blueprint revision conflict')
-    const pinnedInput = JSON.parse(planRevision.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
+    const snapshot = await readLearnPlanSnapshots(ctx, planRevision)
+    if (!snapshot) throw new Error('Study-plan scheduling snapshot is unavailable')
+    const pinnedInput = JSON.parse(snapshot.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
     const currentObjectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(MAX_OBJECTIVES + 1)
     if (currentObjectives.length === 0 || currentObjectives.length > MAX_OBJECTIVES || new Set(pinnedInput.objectives?.map(row => row.id)).size !== currentObjectives.length || currentObjectives.some(row => !pinnedInput.objectives?.some(pinned => pinned.id === String(row._id)))) throw new Error('Plan preview objective scope conflict')
-    const result = JSON.parse(planRevision.resultSnapshot ?? '{}') as ReturnType<typeof scheduleStudyPlan>
+    const result = JSON.parse(snapshot.resultSnapshot ?? '{}') as ReturnType<typeof scheduleStudyPlan>
     if (result.status !== 'feasible' || !Array.isArray(result.placements) || result.placements.length > MAX_SESSIONS) throw new Error('Plan preview result is invalid')
     const now = Date.now()
     if (result.placements.some(placement => placement.startUtcMs <= now)) throw new Error('Plan preview contains a past placement')
-    await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
-    await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
-    await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'studyPlanRevisions', planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'studyPlans', planRevision.studyPlanId, { activeRevisionId: planRevision._id, updatedAt: now })
     const initialSessionIds: Id<'studySessions'>[] = []
-    for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
+    for (const placement of result.placements) initialSessionIds.push(await insertBoundedLearn(ctx.db, 'studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
     const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
     for (const [index, item] of firstTwo.entries()) {
       const session = await ctx.db.get(item.id)
       if (!session) throw new Error('Session shell disappeared')
       const supportIds = await supportedSourceIds(ctx, userId, session.primaryObjectiveId)
       const inputDigest = await digest({ planRevisionId: String(planRevision._id), sessionId: String(session._id), sessionRevision: session.revision, objectiveId: String(session.primaryObjectiveId), sourceIds: supportIds.map(String).sort() })
-      const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, studyPlanRevisionId: planRevision._id, studySessionId: session._id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${planRevision._id}:${index}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision + 1, expectedBlueprintRecordRevision: blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: supportIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
+      const jobId = await insertBoundedLearn(ctx.db, 'learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, studyPlanRevisionId: planRevision._id, studySessionId: session._id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${planRevision._id}:${index}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision + 1, expectedBlueprintRecordRevision: blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: supportIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
       await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 })
     }
     const response = { _id: planRevision._id, status: 'accepted' as const, voidStatus: 'scheduled' as const, sessionCount: result.placements.length, recordRevision: (planRevision.recordRevision ?? 0) + 1 }
@@ -270,7 +282,7 @@ export const markExpiredSessionsMissed = mutation({
         }
       }
       if ((session.status === 'planned' || session.status === 'ready') && (session.scheduledEndAt ?? session.scheduledStartAt) < now) {
-        await ctx.db.patch(session._id, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' }); missedSessionIds.push(session._id)
+        await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' }); missedSessionIds.push(session._id)
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
     }
@@ -300,7 +312,7 @@ export const markStudySessionMissed = mutation({
       const opportunity = await ctx.db.get(session.assessmentOpportunityId!)
       if (!opportunity || await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session) !== 'missed') throw new Error('Fixed check window is unavailable')
       revision = session.revision
-    } else await ctx.db.patch(session._id, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
+    } else await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
     const response = { _id: session._id, status: 'missed' as const, revision }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: 'session_expired', details: { scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
@@ -327,7 +339,9 @@ export const reflowFutureIncomplete = mutation({
     const carried = await readLearnCarriedSessions(ctx, userId, plan, MAX_SESSIONS - currentSessions.length)
     const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, plan) : []
     const sessions = [...currentSessions, ...carried]
-    const storedInput = JSON.parse(plan.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
+    const snapshots = await readLearnPlanSnapshots(ctx, plan)
+    if (!snapshots) throw new Error('Study-plan scheduling snapshot is unavailable')
+    const storedInput = JSON.parse(snapshots.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
     const reflow = rescheduleStudySessions({
       version: 'learn-v2.session-reflow-input.v1',
@@ -341,17 +355,20 @@ export const reflowFutureIncomplete = mutation({
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
-      if (session.status !== 'missed') await ctx.db.patch(session._id, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
+      if (session.status !== 'missed') await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
       await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: session.status === 'missed' ? 'missed_session_replacement' : 'future_incomplete_reflow', details: { priorStatus: session.status, scheduledStartAt: session.scheduledStartAt }, nowUtcMs: now })
     }
-    const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone, inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
+    const schedulingSnapshot = { inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow) }
+    const compact = LEARN_MEASUREMENT_CAPABILITIES.responses || !!plan.reflowSnapshotId || needsLearnPlanSnapshotRecord(schedulingSnapshot)
+    const successorId = await insertBoundedLearn(ctx.db, 'studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone,
+      ...(compact ? {} : schedulingSnapshot), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
     const generationCandidates: Array<{ id: Id<'studySessions'>, objectiveId: Id<'learnObjectives'>, revision: number, scheduledStartAt: number }> = []
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
       const placement = reflow.replacements.find(row => row.id === session.placementId)
       if (!placement) throw new Error('Future incomplete session has no replacement placement')
-      const successorSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: storedInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, auditReasonCode: 'future_incomplete_reflow' })
+      const successorSessionId = await insertBoundedLearn(ctx.db, 'studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: storedInput.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, auditReasonCode: 'future_incomplete_reflow' })
       generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: 1, scheduledStartAt: placement.startUtcMs })
     }
     const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
@@ -360,7 +377,7 @@ export const reflowFutureIncomplete = mutation({
       if (session?.status === 'in_progress' && isLearnCanvasColdContinuation(session)) {
         const sourcePlan = await ctx.db.get(session.studyPlanRevisionId)
         if (!sourcePlan || !await hasLearnStartedSessionBinding(ctx, userId, session, sourcePlan)) throw new Error('Started session binding is unavailable')
-        await ctx.db.patch(session._id, { carriedPlanRevisionId: successorId })
+        await patchBoundedLearn(ctx.db, 'studySessions', session._id, { carriedPlanRevisionId: successorId })
         continue
       }
       if (!session || session.scheduledEndAt === undefined || session.scheduledEndAt <= now || !carriedStatuses.has(session.status)) continue
@@ -368,7 +385,7 @@ export const reflowFutureIncomplete = mutation({
       // shell must regenerate rather than exposing `ready` without content.
       const retainedBlock = LEARN_MEASUREMENT_CAPABILITIES.responses && session.status === 'blocked'
         && session.assessmentPurpose === 'retained_transfer' && !session.assessmentOpportunityId
-      const successorSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: session.placementId, status: session.status === 'ready' ? 'planned' : session.status, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, offsetMinutes: session.offsetMinutes, placementKind: session.placementKind, schedulingPriority: session.schedulingPriority, schedulerVersion: session.schedulerVersion, auditReasonCode: session.status === 'ready' ? 'ready_content_regeneration_required' : retainedBlock ? session.auditReasonCode : 'preserved_during_reflow',
+      const successorSessionId = await insertBoundedLearn(ctx.db, 'studySessions', { userId, studyPlanRevisionId: successorId, primaryObjectiveId: session.primaryObjectiveId, placementId: session.placementId, status: session.status === 'ready' ? 'planned' : session.status, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, offsetMinutes: session.offsetMinutes, placementKind: session.placementKind, schedulingPriority: session.schedulingPriority, schedulerVersion: session.schedulerVersion, auditReasonCode: session.status === 'ready' ? 'ready_content_regeneration_required' : retainedBlock ? session.auditReasonCode : 'preserved_during_reflow',
         ...(retainedBlock ? { assessmentPurpose: session.assessmentPurpose } : {}) })
       if (session.status === 'ready' || session.status === 'planned') generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: session.status === 'ready' ? 1 : session.revision, scheduledStartAt: session.scheduledStartAt })
     }
@@ -376,15 +393,17 @@ export const reflowFutureIncomplete = mutation({
       for (const session of generationCandidates.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a.id).localeCompare(String(b.id))).slice(0, 2)) {
         const sourceIds = await supportedSourceIds(ctx, userId, session.objectiveId)
         const inputDigest = await digest({ planRevisionId: String(successorId), sessionId: String(session.id), sessionRevision: session.revision, objectiveId: String(session.objectiveId), sourceIds: sourceIds.map(String).sort() })
-        const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: plan.blueprintRevisionId, studyPlanRevisionId: successorId, studySessionId: session.id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${successorId}:${session.id}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision, expectedBlueprintRecordRevision: plan.blueprintRecordRevision, expectedSessionRevision: session.revision, attempts: 0, dispatchSupportingSourceSnapshotIds: sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
+        const jobId = await insertBoundedLearn(ctx.db, 'learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: plan.blueprintRevisionId, studyPlanRevisionId: successorId, studySessionId: session.id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${successorId}:${session.id}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision, expectedBlueprintRecordRevision: plan.blueprintRecordRevision, expectedSessionRevision: session.revision, attempts: 0, dispatchSupportingSourceSnapshotIds: sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
         await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 })
       }
     }
-    await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
-    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'studyPlanRevisions', plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'studyPlans', planRoot._id, { activeRevisionId: successorId, updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: [...reflow.preservedSessionIds, ...fixed.map(row => String(row._id))], recordRevision: 1 }
-    await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted', details: { ...response, parentRevisionId: plan._id }, nowUtcMs: now })
+    const reflowAudit = await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted',
+      details: { ...response, parentRevisionId: plan._id }, schedulingSnapshot: compact ? schedulingSnapshot : undefined, nowUtcMs: now })
+    if (compact) await patchBoundedLearn(ctx.db, 'studyPlanRevisions', successorId, { reflowSnapshotId: reflowAudit })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'reflowFutureIncomplete', requestFingerprint, response, nowUtcMs: now })
     return response
   },
@@ -397,6 +416,6 @@ export const getPlanPreview = query({
     const userId = await requireLearnV2QueryAccess(ctx); const row = await ctx.db.get(args.studyPlanRevisionId)
     if (!row || row.userId !== userId) return null
     const voidRow = await ctx.db.get(row.learningVoidId); const folder = voidRow && await ctx.db.get(voidRow.folderId)
-    return voidRow?.userId === userId && folder?.userId === userId ? projectPlan(row) : null
+    return voidRow?.userId === userId && folder?.userId === userId ? await projectPlan(ctx, row) : null
   },
 })

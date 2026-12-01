@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from 'convex/values'
 import { mutation, query, type MutationCtx } from './_generated/server'
@@ -97,7 +98,7 @@ export const prepareInitialDecision = mutation({
         preparedAt: now,
       }
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { initialDecision, revision, updatedAt: now })
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { initialDecision, revision, updatedAt: now })
       return { value: projectDecision(initialDecision), revision }
     },
   }),
@@ -130,7 +131,7 @@ export const resolveClarification = mutation({
         resolvedAt: now,
       }
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, {
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, {
         initialDecision,
         ...(answer === undefined ? {} : { outcome: answer, outcomeProvenance: 'clarification' as const }),
         revision,

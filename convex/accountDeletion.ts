@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { v } from 'convex/values'
 import {
   internalAction,
@@ -201,7 +202,7 @@ async function beginAccountDeletion(ctx: MutationCtx, userId: string) {
   }
 
   const now = Date.now()
-  await ctx.db.insert('accountDeletionJobs', {
+  await insertBoundedLearn(ctx.db, 'accountDeletionJobs', {
     userId,
     status: 'active',
     phase: 'documents',
@@ -309,12 +310,12 @@ async function scheduleDeletionBatch(ctx: MutationCtx, userId: string, delayMs =
 }
 
 async function updatePhase(ctx: MutationCtx, job: AccountDeletionJob, phase: DeletionPhase) {
-  await ctx.db.patch(job._id, { phase, updatedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { phase, updatedAt: Date.now() })
   await scheduleDeletionBatch(ctx, job.userId)
 }
 
 async function continuePhase(ctx: MutationCtx, job: AccountDeletionJob) {
-  await ctx.db.patch(job._id, { updatedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { updatedAt: Date.now() })
   await scheduleDeletionBatch(ctx, job.userId)
 }
 
@@ -399,7 +400,7 @@ async function deleteLearnV2Batch(ctx: MutationCtx, job: AccountDeletionJob) {
   if (artifacts.length > 0) {
     let awaitingRemote = false
     for (const artifact of artifacts) if (!await queueAdaptiveArtifactDeletion(ctx, artifact)) awaitingRemote = true
-    await ctx.db.patch(job._id, { updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId, awaitingRemote ? 60_000 : 0)
     return
   }
@@ -420,7 +421,7 @@ async function waitForCalendarCleanup(ctx: MutationCtx, job: AccountDeletionJob)
     await ctx.scheduler.runAfter(0, internal.calendarEvents.startDisconnectForUser, { userId: job.userId })
   }
   if (connection || event || cleanupJob) {
-    await ctx.db.patch(job._id, { updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId, 30_000)
     return
   }
@@ -497,7 +498,7 @@ async function deleteOrphanAudioMetadataBatch(ctx: MutationCtx, job: AccountDele
       userId: job.userId,
       cursor: null,
     })
-    await ctx.db.patch(job._id, { updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId, 1_000)
     return
   }
@@ -583,7 +584,7 @@ async function deleteOrphanAudioMetadataBatch(ctx: MutationCtx, job: AccountDele
     if (waitingForExternal) {
       await ctx.scheduler.runAfter(0, internal.accountDeletion.drainPendingCleanup, { userId: job.userId })
     }
-    await ctx.db.patch(job._id, { updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId, waitingForExternal ? 30_000 : 0)
     return
   }
@@ -673,18 +674,18 @@ async function waitForExternalCleanup(ctx: MutationCtx, job: AccountDeletionJob)
     await ctx.scheduler.runAfter(0, internal.accountDeletion.drainPendingCleanup, { userId: job.userId })
   }
   if (uploadClaim) {
-    await ctx.db.patch(job._id, { phase: 'audioJobTurns', updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { phase: 'audioJobTurns', updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId)
     return
   }
   if (pending || overview || episode) {
-    await ctx.db.patch(job._id, { updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, { updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId, 60_000)
     return
   }
 
   const now = Date.now()
-  await ctx.db.patch(job._id, {
+  await patchBoundedLearn(ctx.db, 'accountDeletionJobs', job._id, {
     status: 'complete',
     phase: 'complete',
     updatedAt: now,
