@@ -3,7 +3,8 @@ import { api } from '#convex/api'
 import { getErrorMessage } from '~~/shared/errors'
 import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft'
 import { useAdaptiveComparisonDraft } from '~/composables/useAdaptiveComparisonDraft'
-import { canvasCheckBinding, useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
+import { useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
+import { canvasCheckBinding, type CanvasCheckProjection } from '~/utils/learn-canvas-check'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
 import { adaptiveActivityFallbackForReason, type AdaptiveActivityValidationReason, type ValidatedAdaptiveActivityPrimitive } from '~~/shared/learn-adaptive-activity-registry'
 import { resolveAdaptiveActivityRenderer } from '~~/shared/learn-adaptive-renderer-contract'
@@ -28,7 +29,9 @@ type Canvas = {
   recoveryEvidenceIssue?: 'conflict' | 'gap' | null
   recovery?: { title: string, body: string, action: string } | null
   savedResponse?: { response: string, confidence: number } | null
-  assessment?: { assessmentOpportunityId: string } | null
+  declaredStimulus?: string | null
+  responseSpec?: { kind: string } | null
+  assessment?: NonNullable<CanvasCheckProjection>['assessment']
   checkReceipt?: unknown
 }
 

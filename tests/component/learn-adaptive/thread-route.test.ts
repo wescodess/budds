@@ -22,7 +22,6 @@ const memory = ref<Record<string, unknown> | null>(null)
 const contributions = ref({ page: [], isDone: true, continueCursor: '' })
 const projection = ref<Record<string, unknown> | null>(null)
 const canvasPending = ref(false)
-const checkState = shallowRef<Record<string, unknown> | null>(null)
 const checkWork = shallowRef<Record<string, unknown> | null>(null)
 const checkTeaching = shallowRef<Record<string, unknown> | null>(null)
 const citationSource = shallowRef<Record<string, unknown> | null>(null)
@@ -65,7 +64,7 @@ mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
 mockNuxtImport('useConvexQuery', () => (reference: never, args: unknown) => {
   const name = getFunctionName(reference)
   calls(name, args)
-  return { data: name === 'learnV2PostSealTeaching:getPostSealCitationSource' ? citationSource : name === 'learnV2Assessments:getAssessmentState' ? checkState : name.endsWith(':getResponseState') ? checkWork : name.endsWith(':getPostSealTeaching') ? checkTeaching : name === 'users:getUser' ? user : name === 'learnAdaptive:getThread' ? projection : name === 'learnAdaptive:getMemory' ? memory : name === 'learnAdaptive:listThreadContributions' ? contributions : name === 'learnAdaptiveRecovery:getDiagnosticCanvas' ? diagnostic : name === 'learnAdaptiveEvidence:getThreadActivityEvidence' ? evidence : name === 'learnAdaptive:getArtifactCanvas' ? artifact : name === 'learnAdaptive:getReflectionCanvas' ? reflection : name === 'learnAdaptive:listThreadArtifacts' ? ref([]) : canvas,
+  return { data: name === 'learnV2PostSealTeaching:getPostSealCitationSource' ? citationSource : name.endsWith(':getResponseState') ? checkWork : name.endsWith(':getPostSealTeaching') ? checkTeaching : name === 'users:getUser' ? user : name === 'learnAdaptive:getThread' ? projection : name === 'learnAdaptive:getMemory' ? memory : name === 'learnAdaptive:listThreadContributions' ? contributions : name === 'learnAdaptiveRecovery:getDiagnosticCanvas' ? diagnostic : name === 'learnAdaptiveEvidence:getThreadActivityEvidence' ? evidence : name === 'learnAdaptive:getArtifactCanvas' ? artifact : name === 'learnAdaptive:getReflectionCanvas' ? reflection : name === 'learnAdaptive:listThreadArtifacts' ? ref([]) : canvas,
     pending: name === 'learnAdaptiveRecovery:getDiagnosticCanvas' ? diagnosticPending : name === 'learnAdaptiveCanvas:getCanvas' ? canvasPending : ref(false),
     error: name === 'learnAdaptiveCanvas:getCanvas' ? canvasError : ref(null) }
 })
@@ -78,7 +77,7 @@ beforeAll(async () => {
 
 describe('adaptive thread route isolation', () => {
   beforeEach(() => { citationSource.value = null })
-  beforeEach(() => { allowed.value = true; isOnline.value = true; canvas.value = null; diagnostic.value = null; artifact.value = null; reflection.value = null; evidence.value = null; memory.value = null; projection.value = null; checkState.value = null; checkWork.value = null; checkTeaching.value = null; canvasPending.value = false; diagnosticPending.value = false; user.value = { _id: 'owner_1' }; requestedRoute.params.threadId = 'thread_1'; requestedRoute.query.activity = undefined; calls.mockClear(); documentSubscriptions.mockClear(); mutationCalls.mockClear(); memoryMutationCalls.mockReset().mockResolvedValue({ kind: 'ok', revision: 4 }); canvasError.value = null; sessionStorage.clear() })
+  beforeEach(() => { allowed.value = true; isOnline.value = true; canvas.value = null; diagnostic.value = null; artifact.value = null; reflection.value = null; evidence.value = null; memory.value = null; projection.value = null; checkWork.value = null; checkTeaching.value = null; canvasPending.value = false; diagnosticPending.value = false; user.value = { _id: 'owner_1' }; requestedRoute.params.threadId = 'thread_1'; requestedRoute.query.activity = undefined; calls.mockClear(); documentSubscriptions.mockClear(); mutationCalls.mockClear(); memoryMutationCalls.mockReset().mockResolvedValue({ kind: 'ok', revision: 4 }); canvasError.value = null; sessionStorage.clear() })
 
   it('does not subscribe to folder documents for a no-source thread', async () => {
     const Page = await import(path)
@@ -612,9 +611,16 @@ describe('adaptive thread route isolation', () => {
       session: { studySessionId: 'session_1', revision: 2, contentRevision: 1, planRecordRevision: 5, blueprintRecordRevision: 3, scheduledStartAt: 0, scheduledEndAt: null, timezone: 'UTC' }, responsePrompt: null })
     const checkCanvas = (bound: null | true = true) => bound ? serverAssessmentCanvas({ opportunityId: 'opportunity_1', phase: 'test_open' }) : ordinaryCanvas()
     beforeEach(() => { capabilities.responses = true })
-    afterEach(() => { capabilities.responses = false; requestedRoute.query.check = undefined })
-    const assessment = (phase: string, submissionId: string | null = null) => ({ version: 'learn-v2.public-api.v1', status: 'available', assessmentOpportunityId: 'opportunity_1', revision: 2, phase, submissionId,
-      capabilities: { version: 'learn-v2.assessment-capabilities.v1', status: 'available', canDeliver: false, canSubmit: false, canRequestAssistance: false, canTeachSeparateCase: false, canReadFeedback: false, reasonCodes: [] } })
+    afterEach(() => {
+      capabilities.responses = false
+      requestedRoute.query.check = undefined
+      expect(calls.mock.calls.map(([name]) => String(name)).filter(name => /^learnV2Assessments:(getAssessmentState|getAssessment)$/.test(name))).toEqual([])
+    })
+    const liveCheck = (phase: string, submissionId: string | null = null, options: { awaitingStart?: boolean, prompt?: string | null, result?: string[] } = {}) => options.result
+      ? serverSavedCheckCanvas({ opportunityId: 'opportunity_1', phase: phase as never, receipt: serverCheckReceipt({ reference: 'check_ref_1', state: 'result_ready', submissionId: submissionId ?? 'submission_1',
+        answer: 'My sealed answer.', confidence: 3, postSealOpportunityId: 'opportunity_1',
+        result: { attemptId: 'attempt_1', scorePercent: 40, thresholdPercent: 80, scoreCommittedAt: 1_800_000_100_000, feedbackCodes: options.result } }) })
+      : serverAssessmentCanvas({ opportunityId: 'opportunity_1', phase: phase as never, submissionId, awaitingStart: options.awaitingStart, prompt: options.prompt })
 
     function expectToolsHidden(wrapper: Awaited<ReturnType<typeof mountSuspended>>) {
       expect(wrapper.find('[data-testid="learn-memory-open"]').exists()).toBe(false)
@@ -645,16 +651,14 @@ describe('adaptive thread route isolation', () => {
     }
 
     it.each([
-      ['preparing', () => assessment('preparing')],
-      ['ready', () => assessment('ready')],
-      ['test_open', () => assessment('test_open')],
-      ['an unknown server state', () => null],
-      ['a denied server state', () => ({ version: 'learn-v2.public-api.v1', status: 'disabled', reasonCodes: ['disabled'] })],
+      ['ready', () => liveCheck('ready', null, { awaitingStart: true })],
+      ['test_open', () => liveCheck('test_open')],
+      ['a question the projection cannot deliver', () => liveCheck('test_open', null, { prompt: null })],
+      ['cancelled', () => liveCheck('cancelled')],
     ])('hides Evidence, Memory, contributions and history in %s', async (_name, state) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = state()
+      canvas.value = state()
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expectToolsHidden(wrapper)
       expect(wrapper.find('[data-testid="learn-canvas-check"]').exists()).toBe(true)
@@ -669,8 +673,7 @@ describe('adaptive thread route isolation', () => {
       const Page = await import(path)
       requestedRoute.query.activity = 'activity_0'
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment(phase!, submissionId)
+      canvas.value = liveCheck(phase!, submissionId)
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1?activity=activity_0' })
       expect(wrapper.find('[data-testid="learn-selected-history"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="learn-canvas-check"]').exists()).toBe(true)
@@ -693,12 +696,11 @@ describe('adaptive thread route isolation', () => {
       const Page = await import(path)
       const { default: EvidenceDrawer } = await import('~/components/learn-adaptive/EvidenceDrawer.vue')
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment('test_open')
+      canvas.value = liveCheck('test_open')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expectToolsHidden(wrapper)
       expect(wrapper.findComponent(EvidenceDrawer).exists()).toBe(false)
-      checkState.value = assessment('scoring_pending', 'submission_1')
+      canvas.value = liveCheck('scoring_pending', 'submission_1')
       await nextTick()
       await nextTick()
       expectToolsHidden(wrapper)
@@ -709,8 +711,7 @@ describe('adaptive thread route isolation', () => {
     it.each(['submitted_sealed', 'scoring_pending', 'retryable_failure', 'reconciliation_required', 'scored_pass', 'scored_fail'])('shows only the check in sealed phase %s', async (phase) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment(phase, 'submission_1')
+      canvas.value = liveCheck(phase, 'submission_1')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expectToolsHidden(wrapper)
       wrapper.unmount()
@@ -719,8 +720,7 @@ describe('adaptive thread route isolation', () => {
     it.each(['invalid', 'cancelled', 'abandoned'])('shows only the check once it has ended as %s', async (phase) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment(phase)
+      canvas.value = liveCheck(phase)
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expectToolsHidden(wrapper)
       wrapper.unmount()
@@ -733,8 +733,7 @@ describe('adaptive thread route isolation', () => {
     ])('leaves only the header, the check and one way out in %s', async (phase, submissionId) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment(phase!, submissionId)
+      canvas.value = liveCheck(phase!, submissionId)
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const shell = wrapper.get('[data-testid="learn-adaptive-thread-shell"]')
       const header = shell.get('header')
@@ -751,11 +750,10 @@ describe('adaptive thread route isolation', () => {
     it('keeps the same check element when the answer seals', async () => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment('test_open')
+      canvas.value = liveCheck('test_open')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const check = wrapper.get('[data-testid="learn-canvas-check"]').element
-      checkState.value = assessment('scoring_pending', 'submission_1')
+      canvas.value = liveCheck('scoring_pending', 'submission_1')
       await nextTick()
       await nextTick()
       expect(wrapper.get('[data-testid="learn-canvas-check"]').element).toBe(check)
@@ -777,9 +775,7 @@ describe('adaptive thread route isolation', () => {
     ])('resolves a %s citation through its post-seal source and returns focus on close', async (_name, phase, code, container) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = { ...assessment(phase!, 'submission_1'), capabilities: { ...assessment(phase!).capabilities, canReadFeedback: true } }
-      checkWork.value = { status: 'available', work: { acceptedAt: 1, validitySnapshot: { status: 'valid', exclusionReasons: [] }, currentEligibility: 'eligible', body: { bodyAvailability: 'available', payload: { kind: 'text', text: 'My sealed answer.' } }, result: { feedbackCodes: [code] } } }
+      canvas.value = liveCheck(phase!, 'submission_1', { result: [code!] })
       const citations = [{ sourceRef: 'source_1', label: 'Biology notes' }]
       checkTeaching.value = { status: 'available', feedback: { tier: 'T0', text: 'You explained it.', citations }, lesson: { tier: 'T0', paragraphs: ['Every enzyme has a range.'], citations }, practice: null }
       evidence.value = genericCanary()
@@ -811,16 +807,13 @@ describe('adaptive thread route isolation', () => {
       checkTeaching.value = { status: 'available', feedback: null, lesson: { tier: 'T0', paragraphs: ['Every enzyme has a range.'], citations }, practice: null,
         availability: { feedback: 'available', practice: { status: 'not_opened' }, help: null } }
       citationSource.value = resolvedSource('opportunity_old', 'page:12')
-      checkState.value = null
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1?check=older_ref', attachTo: document.body })
       expect(wrapper.get('[data-testid="learn-canvas-check-receipt"]').attributes('data-receipt')).toBe('unconfirmed')
       wrapper.unmount()
       requestedRoute.query.check = 'older_ref'
-      checkState.value = { ...assessment('scored_fail', 'submission_1'), capabilities: { ...assessment('scored_fail').capabilities, canReadFeedback: true } }
       const scored = serverCheckReceipt({ reference: 'older_ref', state: 'result_ready', answer: 'Older answer', confidence: 3, postSealOpportunityId: 'opportunity_old',
         result: { attemptId: 'attempt_1', scorePercent: 40, thresholdPercent: 80, scoreCommittedAt: 1_800_000_100_000, feedbackCodes: ['needs_review'] } })
       canvas.value = serverSavedCheckCanvas({ opportunityId: 'opportunity_old', phase: 'scored_fail', activityId: 'activity_0', receipt: scored })
-      checkWork.value = { status: 'available', work: { acceptedAt: 1, validitySnapshot: { status: 'valid', exclusionReasons: [] }, currentEligibility: 'eligible', body: { bodyAvailability: 'available', payload: { kind: 'text', text: 'Older answer' } }, result: { feedbackCodes: ['needs_review'] } } }
       const addressed = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1?check=older_ref', attachTo: document.body })
       await vi.waitFor(() => expect(addressed.find('[data-testid="learn-canvas-check-lesson"] [aria-label="Source 1: Biology notes"]').exists()).toBe(true))
       await addressed.get('[data-testid="learn-canvas-check-lesson"] [aria-label="Source 1: Biology notes"]').trigger('click')
@@ -834,9 +827,7 @@ describe('adaptive thread route isolation', () => {
     it.each(['unavailable', 'disabled'] as const)('shows the drawer’s existing unavailable state when the citation source is %s', async (reasonCode) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = { ...assessment('scored_pass', 'submission_1'), capabilities: { ...assessment('scored_pass').capabilities, canReadFeedback: true } }
-      checkWork.value = { status: 'available', work: { acceptedAt: 1, validitySnapshot: { status: 'valid', exclusionReasons: [] }, currentEligibility: 'eligible', body: { bodyAvailability: 'available', payload: { kind: 'text', text: 'My sealed answer.' } }, result: { feedbackCodes: ['pass'] } } }
+      canvas.value = liveCheck('scored_pass', 'submission_1', { result: ['pass'] })
       checkTeaching.value = { status: 'available', feedback: { tier: 'T0', text: 'You explained it.', citations: [{ sourceRef: 'source_1', label: 'Biology notes' }] }, lesson: null, practice: null }
       evidence.value = genericCanary()
       citationSource.value = { version: 'learn-v2.post-seal-teaching.v1', status: 'unavailable', reasonCode }
@@ -856,8 +847,7 @@ describe('adaptive thread route isolation', () => {
     it('renders the check on the page with the approved header', async () => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment('scored_fail', 'submission_1')
+      canvas.value = liveCheck('scored_fail', 'submission_1')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const shell = wrapper.get('[data-testid="learn-adaptive-thread-shell"]')
       expect(shell.get('[data-testid="learn-adaptive-canvas-frame"]').classes()).toEqual([])
@@ -872,8 +862,8 @@ describe('adaptive thread route isolation', () => {
     })
 
     it.each([
-      ['preparing', null, 'Void'],
-      ['ready', null, 'Void'],
+      ['cancelled', null, 'Void'],
+      ['ready', null, 'Void', true],
       ['test_open', null, 'Check'],
       ['submitted_sealed', 'submission_1', 'Void'],
       ['scoring_pending', 'submission_1', 'Void'],
@@ -882,12 +872,10 @@ describe('adaptive thread route isolation', () => {
       ['invalid', 'submission_1', 'Void'],
       ['scored_pass', 'submission_1', 'Void'],
       ['scored_fail', 'submission_1', 'Void'],
-    ])('names the header from the server phase in %s', async (phase, submissionId, name) => {
+    ] as Array<[string, string | null, string, boolean?]>)('names the header from the server phase in %s', async (phase, submissionId, name, awaitingStart) => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      const state = assessment(phase!, submissionId)
-      checkState.value = { ...state, capabilities: { ...state.capabilities, canSubmit: phase === 'test_open' } }
+      canvas.value = liveCheck(phase, submissionId, { awaitingStart })
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const eyebrow = wrapper.get('[data-testid="learn-adaptive-thread-shell"] header p')
       expect(eyebrow.text()).toBe(`${name} · understand`)
@@ -899,13 +887,11 @@ describe('adaptive thread route isolation', () => {
     it('updates the header when the server seals the open check', async () => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      const open = assessment('test_open')
-      checkState.value = { ...open, capabilities: { ...open.capabilities, canSubmit: true } }
+      canvas.value = liveCheck('test_open')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const eyebrow = wrapper.get('[data-testid="learn-adaptive-thread-shell"] header p')
       expect(eyebrow.text()).toBe('Check · understand')
-      checkState.value = assessment('submitted_sealed', 'submission_1')
+      canvas.value = liveCheck('submitted_sealed', 'submission_1')
       await vi.waitFor(() => expect(eyebrow.text()).toBe('Void · understand'))
       wrapper.unmount()
     })
@@ -913,14 +899,12 @@ describe('adaptive thread route isolation', () => {
     it('stays Void while the question cannot be answered or the check is not on screen', async () => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment('test_open')
+      canvas.value = liveCheck('test_open', null, { prompt: null })
       const unanswerable = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(unanswerable.get('[data-testid="learn-adaptive-thread-shell"] header p').text()).toBe('Void · understand')
       unanswerable.unmount()
 
-      const open = assessment('test_open')
-      checkState.value = { ...open, capabilities: { ...open.capabilities, canSubmit: true } }
+      canvas.value = liveCheck('test_open')
       projection.value = { ...missionThread(), thread: { ...missionThread().thread, evidenceState: 'stale' } }
       const recovering = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(recovering.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(true)
@@ -931,8 +915,7 @@ describe('adaptive thread route isolation', () => {
     it('keeps the activity surface when a recovery state replaces the check', async () => {
       const Page = await import(path)
       projection.value = { ...missionThread(), thread: { ...missionThread().thread, evidenceState: 'stale' } }
-      canvas.value = checkCanvas()
-      checkState.value = assessment('scoring_pending', 'submission_1')
+      canvas.value = liveCheck('scoring_pending', 'submission_1')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(wrapper.find('[data-testid="learn-current-source-recovery"]').exists()).toBe(true)
       expect(wrapper.get('[data-testid="learn-adaptive-canvas-frame"]').classes()).toEqual(expect.arrayContaining(['mt-6', 'rounded-xl', 'p-4', 'bg-[var(--learn-activity-surface)]']))
@@ -972,8 +955,7 @@ describe('adaptive thread route isolation', () => {
     it('forwards the addressed check reference to the Canvas read, and only when one is addressed', async () => {
       const Page = await import(path)
       projection.value = missionThread()
-      canvas.value = checkCanvas()
-      checkState.value = assessment('test_open')
+      canvas.value = liveCheck('test_open')
       const plain = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(recordedArgs('learnAdaptiveCanvas:getCanvas')).toEqual({ threadId: 'thread_1' })
       plain.unmount()
@@ -1032,7 +1014,7 @@ describe('adaptive thread route isolation', () => {
       const Page = await import(path)
       projection.value = missionThread()
       canvas.value = serverAssessmentCanvas({ opportunityId: 'opportunity_1', phase: 'test_open', timing: null, purpose: 'measurement_delayed' })
-      checkState.value = assessment('test_open')
+      canvas.value = liveCheck('test_open')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(wrapper.find('[data-testid="learn-canvas-check"]').exists()).toBe(true)
       expectToolsHidden(wrapper)
@@ -1043,7 +1025,6 @@ describe('adaptive thread route isolation', () => {
       const Page = await import(path)
       projection.value = missionThread()
       canvas.value = serverAssessmentCanvas({ opportunityId: 'opportunity_1', phase: 'ready', timing: null, awaitingStart: true })
-      checkState.value = { ...assessment('ready'), capabilities: { ...assessment('ready').capabilities, canDeliver: true } }
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(wrapper.get('[data-testid="learn-canvas-check-entry"] h2').text()).toBe('A check on an earlier topic')
       expectToolsHidden(wrapper)
@@ -1106,8 +1087,7 @@ describe('adaptive thread route isolation', () => {
     it('keeps an ended thread’s open check hidden behind the lifecycle recovery', async () => {
       const Page = await import(path)
       projection.value = { ...missionThread(), thread: { ...missionThread().thread, lifecycle: 'ended' } }
-      canvas.value = checkCanvas()
-      checkState.value = assessment('test_open')
+      canvas.value = liveCheck('test_open')
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       expect(wrapper.get('[data-testid="learn-thread-ended-history"]').exists()).toBe(true)
       expect(hiddenByShow(wrapper.get('[data-testid="learn-canvas-check"]').element)).toBe(true)
@@ -1118,21 +1098,19 @@ describe('adaptive thread route isolation', () => {
       const Page = await import(path)
       projection.value = missionThread()
       checkTeaching.value = null
-      canvas.value = checkCanvas()
-      checkState.value = { ...assessment('scored_pass', 'submission_1'), capabilities: { ...assessment('scored_pass').capabilities, canReadFeedback: true } }
+      canvas.value = liveCheck('scored_pass', 'submission_1', { result: ['pass'] })
       checkWork.value = { version: 'learn-v2.public-api.v1', status: 'available', target: { assessmentOpportunityId: 'opportunity_1' }, revision: 3, state: 'accepted',
         work: { version: 'learn-v2.assessment-disclosure.v1', submissionId: 'submission_1', acceptedAt: 1_800_000_000_000, confidence: 4,
           assistanceSnapshot: { policyVersion: 'learn-v2.assistance.session-wide.v1', state: 'unassisted', assistanceRevision: 0, substantiveHintUsedAt: null, answerRevealedAt: null, priorExposure: 'prospectively_unexposed', outsideHelp: 'unknown', pasteObserved: 'unknown', focusLossObserved: 'unknown', instrumentationVersion: 'learn-v2.instrumentation.unknown.v1', instrumentationProvenance: 'test' },
           validitySnapshot: { policyVersion: 'learn-v2.assessment-validity.v1', status: 'valid', measurementEligible: true, masteryEligible: true, exclusionReasons: [] },
           currentEligibility: 'eligible', body: { bodyAvailability: 'available', payload: { kind: 'text', text: 'Saved answer' } },
-          result: { attemptId: 'attempt_1', scorePercent: 90, thresholdPercent: 80, scoreCommittedAt: 1_800_000_100_000, feedbackCodes: ['pass'] } } }
+          result: null } }
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const push = vi.spyOn(wrapper.vm.$router, 'push').mockResolvedValue(undefined)
       await wrapper.get('[data-testid="learn-canvas-check-continue"]').trigger('click')
       expect(push).toHaveBeenLastCalledWith('/app/learn/today')
       wrapper.unmount()
 
-      checkState.value = { ...assessment('ready'), capabilities: { ...assessment('ready').capabilities, canDeliver: true } }
       canvas.value = serverAssessmentCanvas({ opportunityId: 'opportunity_1', phase: 'ready', awaitingStart: true })
       const entry = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1' })
       const entryPush = vi.spyOn(entry.vm.$router, 'push').mockResolvedValue(undefined)
@@ -1145,7 +1123,7 @@ describe('adaptive thread route isolation', () => {
       const Page = await import(path)
       projection.value = missionThread()
       requestedRoute.query.check = 'shape_ref'
-      checkState.value = assessment('scoring_pending', 'submission_1')
+      canvas.value = liveCheck('scoring_pending', 'submission_1')
       const saved = serverCheckReceipt({ reference: 'shape_ref', state: 'saved_scoring', answer: 'My saved answer', confidence: 3 })
       canvas.value = serverSavedCheckCanvas({ opportunityId: 'opportunity_1', phase: 'scoring_pending', activityId: 'activity_1', receipt: saved })
       const wrapper = await mountSuspended(Page.default, { route: '/app/learn/void/thread_1?check=shape_ref' })

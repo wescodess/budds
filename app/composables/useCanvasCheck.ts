@@ -1,67 +1,16 @@
 import type { Ref } from 'vue'
-import type { LEARN_V2_PUBLIC_API_VERSION, LearnV2AssessmentDelivery, LearnV2AssessmentState, LearnV2PracticeAssistanceAuthorization, LearnV2ResponseState } from '~~/convex/lib/learnV2PublicContract'
-import { learnV2CanvasMeasurementApi as checkApi } from '~~/convex/learnV2ApiAdapters'
-import { api } from '#convex/api'
-import { LEARN_V2_RESPONSE_CONTRACT_VERSION, type LearnResponsePayload } from '~~/shared/learn-v2-responses'
+import type { LearnV2PracticeAssistanceAuthorization, LearnV2ResponseState } from '~~/convex/lib/learnV2PublicContract'
+import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '~~/shared/learn-v2-responses'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '~~/shared/learn-v2-assessment-disclosure'
-import type { LearnAssessmentPhase } from '~~/shared/learn-v2-delayed-check'
-import { LEARN_CANVAS_ASSESSMENT_PURPOSES, LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_TIMINGS, learnCanvasCheckReceiptSchema, type LearnCanvasCheckReceipt } from '~~/shared/learn-v2-today-check'
-import { LEARN_MEASUREMENT_CAPABILITIES } from '~~/shared/learn-v2-measurement-storage-manifest'
+import type { LearnCanvasCheckReceipt } from '~~/shared/learn-v2-today-check'
 import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft'
+import {
+  LEARN_CANVAS_CHECK_API_VERSION, canvasCheckEndpoints as endpoints, canvasCheckLocked, canvasCheckPostSealId, canvasCheckResponseTarget, canvasCheckScoreArgs,
+  canvasCheckStage, canvasCheckStartArgs, canvasCheckSubmitArgs, canvasCheckTeachingReference,
+  type CanvasCheckBinding, type CanvasCheckReceiptKind,
+} from '~/utils/learn-canvas-check'
 
-const PUBLIC_API_VERSION: typeof LEARN_V2_PUBLIC_API_VERSION = 'learn-v2.public-api.v1'
 const MAX_ANSWER_LENGTH = 12_000
-const PRE_SEAL_PHASES: readonly LearnAssessmentPhase[] = ['preparing', 'ready', 'test_open']
-
-export type CanvasCheckTiming = typeof LEARN_TODAY_CHECK_TIMINGS[number]
-export type CanvasCheckStart = { studySessionId: string, expectedSessionRevision: number }
-export type CanvasCheckBinding = {
-  assessmentOpportunityId: string | null
-  submissionId: string | null
-  receipt: LearnCanvasCheckReceipt | null
-  timing: CanvasCheckTiming | null
-  start: CanvasCheckStart | null
-}
-type CanvasCheckProjection = {
-  assessment?: { assessmentOpportunityId: string, submissionId?: string | null, checkTiming?: unknown, assessmentPurpose?: unknown, reasonCode?: string | null, observations?: unknown } | null
-  checkReceipt?: unknown
-  session?: { studySessionId: string, revision: number } | null
-} | null | undefined
-
-function measurementPurpose(value: unknown) {
-  return typeof value === 'string' && (LEARN_CANVAS_ASSESSMENT_PURPOSES as readonly string[]).includes(value)
-}
-
-function checkTiming(value: unknown): CanvasCheckTiming | null {
-  if (!value || typeof value !== 'object') return null
-  const { version, timing } = value as { version?: unknown, timing?: unknown }
-  if (version !== LEARN_CANVAS_CHECK_TIMING_VERSION || typeof timing !== 'string') return null
-  return (LEARN_TODAY_CHECK_TIMINGS as readonly string[]).includes(timing) ? timing as CanvasCheckTiming : 'earlier'
-}
-
-function parseReceipt(value: unknown) {
-  if (!value || typeof value !== 'object') return null
-  const raw = value as { checkTiming?: unknown }
-  const timing = checkTiming(raw.checkTiming)
-  const parsed = learnCanvasCheckReceiptSchema.safeParse(timing ? { ...raw, checkTiming: { version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing } } : raw)
-  return parsed.success ? parsed.data : null
-}
-
-export function canvasCheckBinding(canvas: CanvasCheckProjection): CanvasCheckBinding | null {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !canvas) return null
-  const receipt = canvas.checkReceipt === undefined ? null : parseReceipt(canvas.checkReceipt)
-  if (canvas.checkReceipt !== undefined && !receipt) return null
-  const assessment = canvas.assessment ?? null
-  if (!measurementPurpose(assessment?.assessmentPurpose ?? receipt?.assessmentPurpose)) return null
-  const awaitingStart = !receipt && assessment?.reasonCode === 'awaiting_start' && assessment.observations === undefined
-  const delivered = Boolean(receipt) || (assessment !== null && !awaitingStart && assessment.reasonCode !== 'not_admitted' && assessment.observations === undefined)
-  if (!delivered && !awaitingStart) return null
-  const timing = checkTiming(assessment?.checkTiming) ?? receipt?.checkTiming?.timing ?? null
-  const assessmentOpportunityId = assessment?.assessmentOpportunityId ?? null
-  const start = awaitingStart && canvas.session ? { studySessionId: canvas.session.studySessionId, expectedSessionRevision: canvas.session.revision } : null
-  const submissionId = receipt?.submissionId ?? assessment?.submissionId ?? null
-  return assessmentOpportunityId || receipt ? { assessmentOpportunityId, submissionId, receipt, timing, start } : null
-}
 
 function checkAliases(binding: CanvasCheckBinding) {
   const postSeal = binding.receipt?.postSealReference?.assessmentOpportunityId
@@ -92,7 +41,6 @@ export function useStableCheckIdentity(binding: () => CanvasCheckBinding | null 
 }
 export type CanvasCheckHelpKind = 'hint' | 'worked_example'
 export type CanvasCheckCitationRequest = { postSealReference: { version: typeof LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: string }, sourceRef: string }
-export type CanvasCheckReceiptKind = 'saved' | 'scoring_failed' | 'unconfirmed' | 'invalid' | 'passed' | 'not_yet'
 export type CanvasCheckView =
   | { kind: 'loading' }
   | { kind: 'unavailable' }
@@ -100,7 +48,6 @@ export type CanvasCheckView =
   | { kind: 'open', question: string | null }
   | { kind: 'receipt', receipt: CanvasCheckReceiptKind, answer: string | null, acceptedAt: number | null }
 
-type AvailableState = Extract<LearnV2AssessmentState, { status: 'available' }>
 type AvailableWork = NonNullable<Extract<LearnV2ResponseState, { status: 'available' }>['work']>
 type LocalReceipt = { submissionId: string, acceptedAt: number, answer: string }
 type SubmitFailure = 'offline' | 'request' | null
@@ -110,42 +57,16 @@ function commandKey(prefix: string) {
   return `${prefix}-${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`
 }
 
-function bodyText(work: { body: AvailableWork['body'] } | null) {
+function bodyText(work: { body: AvailableWork['body'] | LearnCanvasCheckReceipt['body'] } | null) {
   return work?.body.bodyAvailability === 'available' && work.body.payload.kind === 'text' ? work.body.payload.text : null
 }
 
-function receiptOnlyKind(receipt: LearnCanvasCheckReceipt): CanvasCheckReceiptKind {
-  if (receipt.state === 'closed') return 'invalid'
-  if (receipt.state === 'saved_scoring') return 'saved'
-  if (receipt.state === 'result_ready' && receipt.result.feedbackCodes.includes('pass')) return 'passed'
-  if (receipt.state === 'result_ready' && receipt.result.feedbackCodes.includes('needs_review')) return 'not_yet'
-  return 'unconfirmed'
-}
-
-function scoredReceipt(state: AvailableState, work: AvailableWork | null): CanvasCheckReceiptKind {
-  const result = work?.result
-  if (!state.capabilities.canReadFeedback || !result) return 'unconfirmed'
-  if (work.validitySnapshot.status === 'excluded' || work.currentEligibility === 'excluded') return 'invalid'
-  if (result.feedbackCodes.some(code => code === 'assisted_result' || code === 'excluded_result')) return 'invalid'
-  if (work.validitySnapshot.status !== 'valid' || work.currentEligibility !== 'eligible') return 'unconfirmed'
-  if (state.phase === 'scored_pass' && result.feedbackCodes.includes('pass')) return 'passed'
-  if (state.phase === 'scored_fail' && result.feedbackCodes.includes('needs_review')) return 'not_yet'
-  return 'unconfirmed'
-}
-
-function questionText(delivery: LearnV2AssessmentDelivery | null | undefined) {
-  if (delivery?.status !== 'delivered' || delivery.responseSpec.kind !== 'bounded_rubric') return null
-  return [delivery.declaredStimulus, delivery.prompt].filter(Boolean).join('\n\n')
-}
-
 export function useCanvasCheckLock(binding: () => CanvasCheckBinding | null | undefined) {
-  const stateQuery = useSkippableConvexQuery(checkApi.getAssessmentState, () => {
-    const opportunityId = binding()?.assessmentOpportunityId
-    return import.meta.client && opportunityId ? { version: PUBLIC_API_VERSION, assessmentOpportunityId: opportunityId as never } : 'skip'
+  const locked = computed(() => canvasCheckLocked(binding()))
+  const open = computed(() => {
+    const value = binding()
+    return Boolean(value && !value.receipt && value.phase === 'test_open' && value.question && value.submit)
   })
-  const state = computed(() => binding()?.assessmentOpportunityId ? stateQuery.data.value : null)
-  const locked = computed(() => Boolean(binding()?.assessmentOpportunityId) && (state.value?.status !== 'available' || PRE_SEAL_PHASES.includes(state.value.phase)))
-  const open = computed(() => state.value?.status === 'available' && state.value.phase === 'test_open' && state.value.capabilities.canSubmit)
   return { locked, open }
 }
 
@@ -155,38 +76,34 @@ export function useCanvasCheck(options: {
   binding: () => CanvasCheckBinding
   isOnline: Readonly<Ref<boolean>>
 }) {
-  const opportunityId = computed(() => options.binding().assessmentOpportunityId)
-  const postSealId = computed(() => opportunityId.value ?? options.binding().receipt?.postSealReference?.assessmentOpportunityId ?? null)
+  const postSealId = computed(() => canvasCheckPostSealId(options.binding()))
   const draftIdentity = postSealId.value
   const serverReceipt = computed(() => options.binding().receipt)
-  const reference = computed(() => ({ version: PUBLIC_API_VERSION, assessmentOpportunityId: opportunityId.value as never }))
-  const stateQuery = useSkippableConvexQuery(checkApi.getAssessmentState, () => import.meta.client && opportunityId.value ? reference.value : 'skip')
-  const state = computed(() => stateQuery.data.value)
-  const available = computed(() => state.value?.status === 'available' ? state.value : null)
 
   const local = shallowRef<LocalReceipt | null>(null)
-  const submissionId = computed(() => available.value?.submissionId ?? serverReceipt.value?.submissionId ?? local.value?.submissionId ?? null)
-  const deliveryQuery = useSkippableConvexQuery(checkApi.getAssessment, () => import.meta.client && opportunityId.value && available.value?.phase === 'test_open' ? reference.value : 'skip')
-  const workQuery = useSkippableConvexQuery(checkApi.getResponseState, () => import.meta.client && opportunityId.value && submissionId.value
-    ? { version: PUBLIC_API_VERSION, target: { assessmentOpportunityId: opportunityId.value as never } }
-    : 'skip')
-  const work = computed(() => {
+  const submissionId = computed(() => options.binding().submissionId ?? local.value?.submissionId ?? null)
+  const workQuery = useSkippableConvexQuery(endpoints.responseState, () => {
+    const id = options.binding().assessmentOpportunityId
+    return import.meta.client && id && submissionId.value ? canvasCheckResponseTarget(id) : 'skip'
+  })
+  const canonicalWork = computed(() => {
     const value = workQuery.data.value
     return value?.status === 'available' ? value.work : null
   })
+  const work = computed(() => canonicalWork.value?.submissionId === submissionId.value ? canonicalWork.value : null)
   const canonicalAnswer = computed(() => {
     if (workQuery.data.value) return { text: bodyText(work.value) }
     if (serverReceipt.value) return { text: bodyText(serverReceipt.value) }
     return null
   })
 
-  const attachMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.attachReadySession) : { mutate: async () => undefined }
-  const acceptMutation = import.meta.client ? useConvexMutation(checkApi.acceptMasterySubmission) : { mutate: async () => undefined }
-  const acceptPracticeMutation = import.meta.client ? useConvexMutation(checkApi.acceptResponse) : { mutate: async () => undefined }
-  const scoreAction = import.meta.client ? useConvexAction(checkApi.scoreMasterySubmission) : { mutate: async () => undefined }
-  const authorizePracticeMutation = import.meta.client ? useConvexMutation(checkApi.authorizePracticeAssistance) : { mutate: async () => undefined }
-  const openPracticeMutation = import.meta.client ? useConvexMutation(checkApi.openPostSealPractice) : { mutate: async () => undefined }
-  const publishFeedbackMutation = import.meta.client ? useConvexMutation(checkApi.publishPostSealFeedback) : { mutate: async () => undefined }
+  const attachMutation = import.meta.client ? useConvexMutation(endpoints.start) : { mutate: async () => undefined }
+  const submitMutation = import.meta.client ? useConvexMutation(endpoints.submit) : { mutate: async () => undefined }
+  const acceptPracticeMutation = import.meta.client ? useConvexMutation(endpoints.submitPractice) : { mutate: async () => undefined }
+  const scoreAction = import.meta.client ? useConvexAction(endpoints.score) : { mutate: async () => undefined }
+  const authorizePracticeMutation = import.meta.client ? useConvexMutation(endpoints.authorizeHelp) : { mutate: async () => undefined }
+  const openPracticeMutation = import.meta.client ? useConvexMutation(endpoints.openPractice) : { mutate: async () => undefined }
+  const publishFeedbackMutation = import.meta.client ? useConvexMutation(endpoints.publishFeedback) : { mutate: async () => undefined }
 
   const answer = ref('')
   const confidence = ref<number | null>(null)
@@ -204,34 +121,12 @@ export function useCanvasCheck(options: {
   let scoreRequestedFor: string | null = null
 
   const view = computed<CanvasCheckView>(() => {
-    const receipt = (kind: CanvasCheckReceiptKind): CanvasCheckView => ({
-      kind: 'receipt', receipt: kind,
+    const stage = canvasCheckStage(options.binding(), { work: canonicalWork.value, localSubmissionId: local.value?.submissionId ?? null, scoreFailed: scoreFailed.value })
+    if (stage.kind !== 'receipt') return stage
+    return {
+      kind: 'receipt', receipt: stage.receipt,
       answer: canonicalAnswer.value ? canonicalAnswer.value.text : local.value?.answer ?? null,
       acceptedAt: work.value?.acceptedAt ?? serverReceipt.value?.acceptedAt ?? local.value?.acceptedAt ?? null,
-    })
-    if (!opportunityId.value) return serverReceipt.value ? receipt(receiptOnlyKind(serverReceipt.value)) : { kind: 'unavailable' }
-    if (state.value === null) return { kind: 'loading' }
-    if (!available.value) return { kind: 'unavailable' }
-    const { phase, capabilities } = available.value
-    if (local.value && (phase === 'test_open' || phase === 'ready')) return receipt('saved')
-    switch (phase) {
-      case 'ready': return capabilities.canDeliver ? { kind: 'entry' } : { kind: 'unavailable' }
-      case 'test_open': {
-        if (!capabilities.canSubmit) return { kind: 'unavailable' }
-        const delivery = deliveryQuery.data.value
-        if (!delivery) return { kind: 'loading' }
-        if (delivery.status !== 'delivered') return { kind: 'unavailable' }
-        const question = questionText(delivery)
-        return question ? { kind: 'open', question } : { kind: 'unavailable' }
-      }
-      case 'submitted_sealed':
-      case 'scoring_pending': return submissionId.value ? receipt(scoreFailed.value ? 'scoring_failed' : 'saved') : { kind: 'loading' }
-      case 'retryable_failure': return submissionId.value ? receipt('scoring_failed') : { kind: 'loading' }
-      case 'reconciliation_required': return submissionId.value ? receipt('unconfirmed') : { kind: 'loading' }
-      case 'invalid': return receipt('invalid')
-      case 'scored_pass':
-      case 'scored_fail': return submissionId.value ? (work.value ? receipt(scoredReceipt(available.value, work.value)) : { kind: 'loading' }) : { kind: 'loading' }
-      default: return { kind: 'unavailable' }
     }
   })
 
@@ -252,25 +147,25 @@ export function useCanvasCheck(options: {
   onScopeDispose(() => {
     if (!draftKey || !draftIdentity || !convex || !storedDraft(draftKey)) return
     const key = draftKey
-    if (available.value?.submissionId || serverReceipt.value) return dropDraft(key)
-    void Promise.resolve(convex.query(checkApi.getAssessmentState, { version: PUBLIC_API_VERSION, assessmentOpportunityId: draftIdentity as never }))
-      .then((state) => { if (state?.status === 'available' && state.submissionId) dropDraft(key) })
+    if (submissionId.value || serverReceipt.value) return dropDraft(key)
+    void Promise.resolve(convex.query(endpoints.responseState, canvasCheckResponseTarget(draftIdentity)))
+      .then((state) => { if (state?.status === 'available' && state.state === 'accepted') dropDraft(key) })
       .catch(() => undefined)
   })
 
-  const canTeachSeparateCase = computed(() => opportunityId.value ? available.value?.capabilities.canTeachSeparateCase === true : Boolean(postSealId.value))
+  const hasSealedReceipt = computed(() => Boolean(postSealId.value) && view.value.kind === 'receipt' && submissionId.value !== null)
+  const teachingReference = computed(() => canvasCheckTeachingReference(postSealId.value ?? ''))
+  const teachingQuery = useSkippableConvexQuery(endpoints.teaching, () => import.meta.client && hasSealedReceipt.value ? teachingReference.value : 'skip')
+  const teaching = computed(() => {
+    const value = teachingQuery.data.value
+    return hasSealedReceipt.value && value?.status === 'available' ? value : null
+  })
+  const canTeachSeparateCase = computed(() => Boolean(teaching.value))
   const invalidBySource = computed(() => {
     const current = work.value
     if (!current) return serverReceipt.value?.body.bodyAvailability === 'unavailable' && serverReceipt.value.body.reasonCode === 'evidence_unavailable'
     return current.body.bodyAvailability !== 'available'
       || current.validitySnapshot.exclusionReasons.some(reason => reason === 'evidence_unavailable' || reason === 'pins_mismatch')
-  })
-  const hasSealedReceipt = computed(() => Boolean(postSealId.value) && view.value.kind === 'receipt' && submissionId.value !== null)
-  const teachingReference = computed(() => ({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: postSealId.value as never }))
-  const teachingQuery = useSkippableConvexQuery(checkApi.getPostSealTeaching, () => import.meta.client && hasSealedReceipt.value ? teachingReference.value : 'skip')
-  const teaching = computed(() => {
-    const value = teachingQuery.data.value
-    return hasSealedReceipt.value && value?.status === 'available' ? value : null
   })
   const availability = computed(() => teaching.value?.availability ?? null)
   const feedbackPublishing = computed(() => availability.value?.feedback === 'feedback_publishing')
@@ -294,23 +189,23 @@ export function useCanvasCheck(options: {
   const help = computed(() => practice.value ? availability.value?.help ?? null : null)
 
   async function start() {
-    const current = available.value
-    const attach = options.binding().start
-    if (!current || !current.capabilities.canDeliver || busy.value || startRefused.value || !options.isOnline.value) return
+    const binding = options.binding()
+    const attach = binding.start
+    if (view.value.kind !== 'entry' || busy.value || startRefused.value || !options.isOnline.value) return
     startFailed.value = false
-    if (!attach) {
+    const args = canvasCheckStartArgs(binding, startKey ??= commandKey('adaptive-canvas-check-start'))
+    if (!attach || !args) {
       startFailed.value = true
       startRefused.value = true
       return
     }
     busy.value = true
-    startKey ??= commandKey('adaptive-canvas-check-start')
     const stillCurrent = () => {
       const latest = options.binding().start
       return latest?.studySessionId === attach.studySessionId && latest.expectedSessionRevision === attach.expectedSessionRevision
     }
     try {
-      const result = await attachMutation.mutate({ studySessionId: attach.studySessionId as never, expectedSessionRevision: attach.expectedSessionRevision, idempotencyKey: startKey })
+      const result = await attachMutation.mutate(args)
       if (result?.kind !== 'attached') {
         startKey = null
         if (stillCurrent()) {
@@ -335,19 +230,19 @@ export function useCanvasCheck(options: {
     busy.value = true
     scoreFailed.value = false
     scoreRequestedFor = id
-    const requestedPhase = available.value?.phase
-    const stillCurrent = () => available.value?.phase === requestedPhase && submissionId.value === id
+    const binding = options.binding()
+    const requestedPhase = binding.phase
+    const stillCurrent = () => options.binding().phase === requestedPhase && submissionId.value === id
     try {
-      const result = await scoreAction.mutate({ version: PUBLIC_API_VERSION, submissionId: id as never, idempotencyKey: `adaptive-canvas-check-score-${id}` })
-      if ((result?.status === 'disabled' || result?.status === 'unavailable') && stillCurrent()) scoreFailed.value = true
+      const result = await scoreAction.mutate(canvasCheckScoreArgs(binding, id))
+      if (result?.kind !== 'accepted' && stillCurrent()) scoreFailed.value = true
     }
     catch { if (stillCurrent()) scoreFailed.value = true }
     finally { busy.value = false }
   }
 
   async function submit() {
-    const current = available.value
-    if (!current || busy.value) return { sealed: false }
+    if (view.value.kind !== 'open' || busy.value) return { sealed: false }
     if (!validate()) return { sealed: false }
     const text = answer.value.trim()
     submitFailure.value = null
@@ -363,30 +258,22 @@ export function useCanvasCheck(options: {
     busy.value = true
     let id: string | null = null
     try {
-      const receipt = await acceptMutation.mutate(checkApi.masterySubmissionArgs({
-        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
-        idempotencyKey: submitKey!,
-        response: {
-          target: { assessmentOpportunityId: opportunityId.value as never },
-          expectedRevision: current.revision,
-          payload: { kind: 'text', text } satisfies LearnResponsePayload,
-          confidence: confidence.value ?? undefined,
-        },
-      }))
-      if (receipt?.kind === 'accepted' && receipt.phase === 'submitted_sealed') {
+      const args = canvasCheckSubmitArgs(options.binding(), { response: text, confidence: confidence.value!, idempotencyKey: submitKey! })
+      const receipt = args ? await submitMutation.mutate(args) : undefined
+      if (receipt?.kind === 'accepted' && 'phase' in receipt && receipt.phase === 'submitted_sealed' && receipt.version === LEARN_V2_RESPONSE_CONTRACT_VERSION) {
         local.value = { submissionId: receipt.submissionId, acceptedAt: receipt.acceptedAt, answer: text }
         id = receipt.submissionId
       }
       else {
         submitKey = null
         submitPayload = null
-        if (available.value?.submissionId) return { sealed: false }
+        if (options.binding().submissionId) return { sealed: false }
         if (receipt?.kind === 'rejected' && receipt.reasonCode === 'empty_response') answerMissing.value = true
         else if (receipt?.kind === 'rejected' && receipt.reasonCode === 'confidence_required') confidenceMissing.value = true
         else if (receipt?.kind !== 'rejected' || (receipt.reasonCode !== 'already_accepted' && receipt.reasonCode !== 'idempotency_conflict')) submitFailure.value = 'request'
       }
     }
-    catch { if (!available.value?.submissionId) submitFailure.value = 'request' }
+    catch { if (!options.binding().submissionId) submitFailure.value = 'request' }
     finally { busy.value = false }
     if (id) void score(id)
     return { sealed: id !== null }
@@ -397,7 +284,7 @@ export function useCanvasCheck(options: {
     if (id) void score(id)
   }
 
-  watch([() => available.value?.phase, submissionId, options.isOnline, busy], ([phase, id, online, working]) => {
+  watch([() => options.binding().phase, submissionId, options.isOnline, busy], ([phase, id, online, working]) => {
     if (phase === 'submitted_sealed' && id && online && !working && scoreRequestedFor !== id) void score(id)
   }, { flush: 'post', immediate: true })
 
@@ -444,8 +331,8 @@ export function useCanvasCheck(options: {
   const practiceBusy = ref(false)
   const practiceFailed = ref(false)
   const practiceAcceptedHere = ref(false)
-  const practiceStateQuery = useSkippableConvexQuery(checkApi.getResponseState, () => import.meta.client && practice.value
-    ? { version: PUBLIC_API_VERSION, target: { responseSlotId: practice.value.responseSlotId as never } }
+  const practiceStateQuery = useSkippableConvexQuery(endpoints.responseState, () => import.meta.client && practice.value
+    ? { version: LEARN_CANVAS_CHECK_API_VERSION, target: { responseSlotId: practice.value.responseSlotId as never } }
     : 'skip')
   const practiceAcceptedOnServer = computed(() => {
     const value = practiceStateQuery.data.value

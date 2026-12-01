@@ -4,8 +4,8 @@ import { flushPromises, type VueWrapper } from '@vue/test-utils'
 import { getFunctionName } from 'convex/server'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, learnAcceptResponseRequestSchema, learnResponseIdempotencyKeySchema, learnResponseReceiptSchema } from '~~/shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, LEARN_V2_POST_SEAL_TEACHING_VERSION, learnAttemptHistorySchema, learnAuthorizePracticeAssistanceSchema, learnDeliveredAssessmentSchema, learnPostSealPracticeSchema, learnPostSealTeachingReferenceSchema, learnPostSealTeachingSchema, learnPracticeAssistanceAuthorizationSchema } from '~~/shared/learn-v2-assessment-disclosure'
-import { LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION, learnAssessmentCapabilitiesSchema, type LearnAssessmentPhase } from '~~/shared/learn-v2-delayed-check'
-import { acceptMasterySubmissionSchema, scoreMasterySubmissionSchema, LEARN_V2_PUBLIC_API_VERSION } from '~~/convex/lib/learnV2PublicContract'
+import type { LearnAssessmentPhase } from '~~/shared/learn-v2-delayed-check'
+import { LEARN_V2_PUBLIC_API_VERSION } from '~~/convex/lib/learnV2PublicContract'
 import { serverAssessmentCanvas, serverCheckReceipt, serverSavedCheckCanvas } from '../support/canvas-check-projection'
 import { adaptiveRecoveryCopy } from '~~/shared/learn-adaptive-recovery'
 
@@ -14,14 +14,14 @@ vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) 
   return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES, responses: true } }
 })
 
-const stateData = shallowRef<unknown>(null)
+const assessmentData = shallowRef<unknown>(null)
 const deliveryData = shallowRef<unknown>(null)
 const workData = shallowRef<unknown>(null)
+const resultData = shallowRef<Record<string, unknown> | null>(null)
 const teachingData = shallowRef<unknown>(null)
 const practiceWorkData = shallowRef<unknown>(null)
 const subscriptions = vi.fn()
 const isOnline = ref(true)
-const grant = vi.fn()
 const attach = vi.fn()
 const accept = vi.fn()
 const acceptPractice = vi.fn()
@@ -29,10 +29,9 @@ const score = vi.fn()
 const authorizePractice = vi.fn()
 const openPracticeCommand = vi.fn()
 const publishFeedbackCommand = vi.fn()
-const authorizeLegacy = vi.fn()
 const recordAssistance = vi.fn()
-const stageLegacy = vi.fn()
-const scoreLegacy = vi.fn()
+const todayCommands = vi.fn()
+const TODAY_ENDPOINTS = /:(getAssessmentState|getAssessment|grantAssessmentDelivery|acceptMasterySubmission|scoreMasterySubmission|authorizeAssistance|submitMasteryAttempt)$/
 
 const oneShotQuery = vi.fn()
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
@@ -40,15 +39,17 @@ mockNuxtImport('useConvex', () => () => ({ query: oneShotQuery, mutation: vi.fn(
 mockNuxtImport('useConvexQuery', () => (reference: never, args: unknown) => {
   const name = getFunctionName(reference) ?? ''
   subscriptions(name, args)
-  return { data: name.includes('getPostSealTeaching') ? teachingData : name.includes('getAssessmentState') ? stateData : name.includes('getAssessment') ? deliveryData : name.includes('getResponseState') ? ((args as { target?: { responseSlotId?: string } } | undefined)?.target?.responseSlotId ? practiceWorkData : workData) : ref(null), pending: ref(false) }
+  return { data: name.includes('getPostSealTeaching') ? teachingData : name.includes('getResponseState') ? ((args as { target?: { responseSlotId?: string } } | undefined)?.target?.responseSlotId ? practiceWorkData : workData) : ref(null), pending: ref(false) }
 })
 mockNuxtImport('useConvexMutation', () => (reference: never) => {
   const name = getFunctionName(reference) ?? ''
-  return { mutate: name.includes('learnAdaptiveCanvas:attachReadySession') ? attach : name.includes('learnV2PostSealTeaching:openPractice') ? openPracticeCommand : name.includes('learnV2PostSealTeaching:publishFeedback') ? publishFeedbackCommand : name.includes('grantAssessmentDelivery') ? grant : name.includes('acceptMasterySubmission') ? accept : name.includes('acceptResponse') ? acceptPractice : name.includes('authorizePracticeAssistance') ? authorizePractice : name.includes('authorizeAssistance') ? authorizeLegacy : name.includes('recordAssistanceUse') ? recordAssistance : name.includes('submitCanvasResponse') ? stageLegacy : vi.fn() }
+  if (TODAY_ENDPOINTS.test(name)) return { mutate: todayCommands }
+  return { mutate: name.includes('learnAdaptiveCanvas:attachReadySession') ? attach : name.includes('learnV2PostSealTeaching:openPractice') ? openPracticeCommand : name.includes('learnV2PostSealTeaching:publishFeedback') ? publishFeedbackCommand : name.includes('learnAdaptiveCanvas:submitCanvasResponse') ? accept : name.includes('acceptResponse') ? acceptPractice : name.includes('authorizePracticeAssistance') ? authorizePractice : name.includes('recordAssistanceUse') ? recordAssistance : vi.fn() }
 })
 mockNuxtImport('useConvexAction', () => (reference: never) => {
   const name = getFunctionName(reference) ?? ''
-  return { mutate: name.includes('scoreMasterySubmission') ? score : name.includes('submitResponse') ? scoreLegacy : vi.fn() }
+  if (TODAY_ENDPOINTS.test(name)) return { mutate: todayCommands }
+  return { mutate: name === 'learnAdaptive:submitResponse' ? score : vi.fn() }
 })
 
 const OPPORTUNITY = 'opportunity_1'
@@ -57,16 +58,12 @@ const DRAFT_KEY = `learn-response:owner_1:thread_1:check:${OPPORTUNITY}`
 const ANSWER = 'Enzyme B loses its shape at 85°C so the substrate no longer fits.'
 const SCORE_CANARY = 73
 
-const capabilities = (overrides: Partial<Record<'status' | 'canDeliver' | 'canSubmit' | 'canRequestAssistance' | 'canTeachSeparateCase' | 'canReadFeedback', unknown>> = {}) =>
-  learnAssessmentCapabilitiesSchema.parse({ version: LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION, status: 'available', canDeliver: false, canSubmit: false, canRequestAssistance: false, canTeachSeparateCase: false, canReadFeedback: false, reasonCodes: [], ...overrides })
-
-function available(phase: LearnAssessmentPhase, submissionId: string | null, revision: number, caps: ReturnType<typeof capabilities>) {
-  return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY, revision, phase, submissionId, capabilities: caps }
-}
-const ready = () => available('ready', null, 1, capabilities({ canDeliver: true }))
-const open = () => available('test_open', null, 2, capabilities({ canSubmit: true }))
-const sealed = (phase: LearnAssessmentPhase = 'scoring_pending') => available(phase, SUBMISSION, 3, capabilities({ canRequestAssistance: true, canTeachSeparateCase: true }))
-const scored = (phase: 'scored_pass' | 'scored_fail') => available(phase, SUBMISSION, 4, capabilities({ canRequestAssistance: true, canTeachSeparateCase: true, canReadFeedback: true }))
+type LiveAssessment = { phase: LearnAssessmentPhase, submissionId: string | null, revision: number, awaitingStart?: boolean }
+const assessment = (phase: LearnAssessmentPhase, submissionId: string | null, revision: number, extra: { awaitingStart?: boolean } = {}): LiveAssessment => ({ phase, submissionId, revision, ...extra })
+const ready = () => assessment('ready', null, 1, { awaitingStart: true })
+const open = () => assessment('test_open', null, 2)
+const sealed = (phase: LearnAssessmentPhase = 'scoring_pending') => assessment(phase, SUBMISSION, 3)
+const scored = (phase: 'scored_pass' | 'scored_fail') => assessment(phase, SUBMISSION, 4)
 
 const delivered = (overrides: Record<string, unknown> = {}) => learnDeliveredAssessmentSchema.parse({
   status: 'delivered', version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, assessmentOpportunityId: OPPORTUNITY, deliveryGrantId: 'grant_1',
@@ -78,12 +75,12 @@ const delivered = (overrides: Record<string, unknown> = {}) => learnDeliveredAss
 const assistanceSnapshot = { policyVersion: 'learn-v2.assistance.session-wide.v1', state: 'unassisted', assistanceRevision: 0, substantiveHintUsedAt: null, answerRevealedAt: null, priorExposure: 'prospectively_unexposed', outsideHelp: 'unknown', pasteObserved: 'unknown', focusLossObserved: 'unknown', instrumentationVersion: 'learn-v2.instrumentation.unknown.v1', instrumentationProvenance: 'test' }
 const validSnapshot = { policyVersion: 'learn-v2.assessment-validity.v1', status: 'valid', measurementEligible: true, masteryEligible: true, exclusionReasons: [] }
 
-function workState(input: { result?: Record<string, unknown> | null, body?: unknown, validity?: unknown, eligibility?: string } = {}) {
+function workState(input: { body?: unknown, validity?: unknown, eligibility?: string } = {}) {
   const work = learnAttemptHistorySchema.parse({
     version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, submissionId: SUBMISSION, acceptedAt: 1_800_000_000_000, confidence: 4,
     assistanceSnapshot, validitySnapshot: input.validity ?? validSnapshot, currentEligibility: input.eligibility ?? 'eligible',
     body: input.body ?? { bodyAvailability: 'available', payload: { kind: 'text', text: ANSWER } },
-    result: input.result === undefined ? null : input.result,
+    result: null,
   })
   return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'available', target: { assessmentOpportunityId: OPPORTUNITY }, revision: 3, state: 'accepted', work }
 }
@@ -111,16 +108,40 @@ const teachingUnavailable = (reasonCode: string) => learnPostSealTeachingSchema.
 const helpAuthorized = (kind: 'hint' | 'worked_example', text: string, revision = 1, workedTier: 'T0' | 'T2' = 'T2') => learnPracticeAssistanceAuthorizationSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'authorized', assessmentOpportunityId: OPPORTUNITY, target: { responseSlotId: 'slot_1' }, revision, authorizationId: 'exposure_1', deliveredAt: 1_800_000_200_000, content: kind === 'hint' ? { kind, tier: 'T0', text } : { kind, tier: workedTier, text } })
 const helpDenied = (reasonCode: string) => learnPracticeAssistanceAuthorizationSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'denied', reasonCode })
 const canvas = (overrides: Record<string, unknown> = {}) => ({ ...serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: 'test_open' }), ...overrides })
+type WorkFixture = { status: string, work: { body: { bodyAvailability: string, payload?: { kind: string, text?: string } }, currentEligibility: string } | null }
+
+function liveProjection(): Record<string, unknown> {
+  const state = assessmentData.value as LiveAssessment | null
+  if (!state) return serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: 'test_open', delivered: false })
+  const fixture = workData.value as WorkFixture | null
+  const work = fixture?.status === 'available' ? fixture.work : null
+  const answer = work?.body.bodyAvailability === 'available' && work.body.payload?.kind === 'text' ? work.body.payload.text ?? null : null
+  if (resultData.value && (state.phase === 'scored_pass' || state.phase === 'scored_fail')) {
+    return serverSavedCheckCanvas({ opportunityId: OPPORTUNITY, phase: state.phase, receipt: serverCheckReceipt({ reference: 'check_ref_1', state: 'result_ready',
+      submissionId: state.submissionId ?? SUBMISSION, answer, confidence: 4, result: resultData.value, postSealOpportunityId: OPPORTUNITY, purpose: 'measurement_cold' }) })
+  }
+  const delivery = deliveryData.value as { status?: string, prompt?: string, declaredStimulus?: string, responseSpec?: { kind: string } } | null
+  const awaitingStart = state.phase === 'ready' && state.awaitingStart === true
+  const deliveredCheck = state.phase === 'test_open' ? delivery?.status === 'delivered' && delivery.responseSpec?.kind === 'bounded_rubric' : state.phase !== 'ready'
+  return serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: state.phase, revision: state.revision, submissionId: state.submissionId,
+    awaitingStart, delivered: deliveredCheck, prompt: delivery?.status === 'delivered' ? delivery.prompt : undefined, stimulus: delivery?.status === 'delivered' ? delivery.declaredStimulus : undefined,
+    bodyAvailability: work?.body.bodyAvailability === 'available' ? 'available' : 'unavailable', currentEligibility: work?.currentEligibility ?? 'unknown' })
+}
 
 beforeAll(async () => {
   await import('~/components/learn-adaptive/ReadySessionCanvas.vue')
 })
 
 const wrappers: VueWrapper[] = []
+const followers = new Set<VueWrapper>()
+watch([assessmentData, deliveryData, workData, resultData], () => {
+  for (const wrapper of followers) void wrapper.setProps({ canvas: liveProjection() } as never)
+}, { flush: 'sync' })
 async function mountCheck(props: Record<string, unknown> = {}) {
   const Comp = await import('~/components/learn-adaptive/ReadySessionCanvas.vue')
-  const wrapper = await mountSuspended(Comp.default, { props: { canvas: canvas(), ...props } as never, attachTo: document.body })
+  const wrapper = await mountSuspended(Comp.default, { props: { canvas: liveProjection(), ...props } as never, attachTo: document.body })
   wrappers.push(wrapper)
+  if (!('canvas' in props)) followers.add(wrapper)
   await nextTick()
   return wrapper
 }
@@ -130,65 +151,72 @@ async function fillAnswer(wrapper: VueWrapper, text = ANSWER) {
   await wrapper.get('[data-testid="learn-canvas-check-answer"]').setValue(text)
   await wrapper.get('[data-testid="learn-canvas-check-confidence-3"]').setValue()
 }
-function acceptArgs(call = 0) { return accept.mock.calls[call]![0] as { submission: { idempotencyKey: string, response: Record<string, unknown> } } }
+function acceptArgs(call = 0) { return accept.mock.calls[call]![0] as { threadId: string, activityId: string, studySessionId: string, expectedSessionRevision: number, expectedRevision: number, response: string, confidence: number, idempotencyKey: string } }
 
 describe('Canvas check', () => {
   beforeEach(() => {
-    stateData.value = open()
+    assessmentData.value = open()
     deliveryData.value = delivered()
     workData.value = null
     teachingData.value = teachingAvailable()
     practiceWorkData.value = null
     oneShotQuery.mockReset().mockResolvedValue(null)
+    todayCommands.mockReset()
+    resultData.value = null
     subscriptions.mockClear()
     isOnline.value = true
     attach.mockReset().mockResolvedValue({ kind: 'attached', threadId: 'thread_1', activityId: 'activity_1', replayed: false })
-    grant.mockReset().mockResolvedValue({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted', assessmentOpportunityId: OPPORTUNITY, deliveryGrantId: 'grant_1', revision: 2, phase: 'test_open' })
     accept.mockReset().mockResolvedValue(acceptedReceipt())
     acceptPractice.mockReset().mockResolvedValue(learnResponseReceiptSchema.parse({ kind: 'accepted', version: LEARN_V2_RESPONSE_CONTRACT_VERSION, target: { responseSlotId: 'slot_1' }, submissionId: 'submission_2', acceptedAt: 1, revision: 2, phase: 'accepted', bodyAvailability: 'available' }))
-    score.mockReset().mockResolvedValue({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'scoring_pending', submissionId: SUBMISSION, reasonCodes: [] })
+    score.mockReset().mockResolvedValue({ kind: 'accepted', status: 'in_progress', replayed: false })
     authorizePractice.mockReset().mockImplementation(async (input: { kind: 'hint' | 'worked_example' }) => helpAuthorized(input.kind, input.kind === 'hint' ? HINT : WORKED))
-    authorizeLegacy.mockReset()
     openPracticeCommand.mockReset().mockImplementation(async () => { teachingData.value = teachingAvailable(); return teachingData.value })
     publishFeedbackCommand.mockReset().mockImplementation(async () => teachingData.value)
     recordAssistance.mockReset()
-    stageLegacy.mockReset()
-    scoreLegacy.mockReset()
     sessionStorage.clear()
   })
   afterEach(() => {
     while (wrappers.length) wrappers.pop()!.unmount()
+    followers.clear()
     vi.unstubAllGlobals()
+    const reads = [...subscriptions.mock.calls, ...oneShotQuery.mock.calls].map(([reference]) => typeof reference === 'string' ? reference : getFunctionName(reference as never) ?? '')
+    expect(reads.filter(name => TODAY_ENDPOINTS.test(`:${name.split(':').pop()}`))).toEqual([])
+    expect(todayCommands).not.toHaveBeenCalled()
   })
 
   describe('admission', () => {
-    it.each([
-      ['disabled', { version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] }],
-      ['unavailable', { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: ['assessment_unavailable'] }],
-      ['capability-denied', available('test_open', null, 2, capabilities({ status: 'unavailable', canSubmit: false }))],
-      ['undelivered', available('ready', null, 1, capabilities({ status: 'available', canDeliver: false }))],
-    ])('shows the unavailable card and no question when admission is %s', async (_name, value) => {
-      stateData.value = value
+    it.each(['cancelled', 'abandoned', 'preparing'] as const)('shows the unavailable card and no question for a delivered check in %s', async (phase) => {
+      assessmentData.value = assessment(phase, null, 2)
       const wrapper = await mountCheck()
       expect(wrapper.find('[data-testid="learn-canvas-check-unavailable"]').text()).toContain('Your check isn’t ready yet')
       expect(wrapper.find('[data-testid="learn-canvas-check-question"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="learn-canvas-check-start"]').exists()).toBe(false)
-      expect(grant).not.toHaveBeenCalled()
+      expect(todayCommands).not.toHaveBeenCalled()
       expect(wrapper.text()).not.toContain('Let’s rebuild')
     })
 
     it.each([
-      [{ status: 'unavailable', version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, reasonCode: 'not_delivered' }],
-      [delivered({ responseSpec: { kind: 'keyed', version: 'learn-v2.response-format.v1', maxSelections: 2 } })],
-    ])('fails closed on an undelivered or unapproved response format', async (delivery) => {
-      deliveryData.value = delivery
+      ['a ready check the server will not start', () => assessment('ready', null, 1)],
+      ['no assessment projection', () => null],
+    ])('keeps the dev Canvas for %s', async (_name, value) => {
+      assessmentData.value = value()
       const wrapper = await mountCheck()
+      expect(wrapper.find('[data-testid="learn-canvas-check"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-adaptive-canvas"]').exists()).toBe(true)
+    })
+
+    it.each([
+      ['an unapproved response format', { responseSpec: { kind: 'keyed', version: 'learn-v2.response-format.v1', maxSelections: 2 } }],
+      ['no delivered prompt', { responsePrompt: null }],
+      ['a blocked projection', { status: 'blocked' }],
+    ])('fails closed on %s', async (_name, overrides) => {
+      const wrapper = await mountCheck({ canvas: canvas(overrides) })
       expect(wrapper.find('[data-testid="learn-canvas-check-unavailable"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="learn-canvas-check-answer"]').exists()).toBe(false)
     })
 
     it('leaves through Back to Learn', async () => {
-      stateData.value = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] }
+      assessmentData.value = assessment('cancelled', null, 2)
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-leave"]').trigger('click')
       expect(wrapper.emitted('leave')).toHaveLength(1)
@@ -207,7 +235,7 @@ describe('Canvas check', () => {
       serverAssessmentCanvas({ ...overrides, awaitingStart: true })
 
     it('renders the approved entry card for a check awaiting its start', async () => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       deliveryData.value = null
       const projection = awaiting({ opportunityId: OPPORTUNITY, phase: 'ready', timing: 'about_a_week' })
       expect(projection.assessment).toMatchObject({ reasonCode: 'awaiting_start' })
@@ -220,52 +248,41 @@ describe('Canvas check', () => {
     })
 
     it('starts through the Canvas attach with a generated key, then renders the delivered check', async () => {
-      stateData.value = ready()
-      deliveryData.value = null
       const wrapper = await mountCheck({ canvas: awaiting() })
       await wrapper.get('[data-testid="learn-canvas-check-start"]').trigger('click')
       await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce())
       const request = attach.mock.calls[0]![0] as { studySessionId: string, expectedSessionRevision: number, idempotencyKey: string }
-      expect(request).toMatchObject({ studySessionId: 'session_1', expectedSessionRevision: 2 })
+      expect(request).toEqual({ studySessionId: 'session_1', expectedSessionRevision: 2, idempotencyKey: request.idempotencyKey })
       expect(learnResponseIdempotencyKeySchema.parse(request.idempotencyKey)).toBe(request.idempotencyKey)
-      expect(grant).not.toHaveBeenCalled()
+      expect(todayCommands).not.toHaveBeenCalled()
       await wrapper.setProps({ canvas: canvas() })
-      stateData.value = open()
-      deliveryData.value = delivered()
       await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('Your question'))
       expect(wrapper.get('[data-testid="learn-canvas-check-question"]').text()).toContain('Two enzymes are tested')
       expect(wrapper.get('[data-testid="learn-canvas-check-question"]').text()).toContain('Explain why both results make sense.')
     })
 
-    it('keeps the Start focus intent through loading and focuses the question once delivery arrives', async () => {
-      stateData.value = ready()
-      deliveryData.value = null
+    it('keeps the Start focus intent while the projection catches up, then focuses the question', async () => {
       const wrapper = await mountCheck({ canvas: awaiting() })
       await wrapper.get('[data-testid="learn-canvas-check-start"]').trigger('click')
       await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce())
       await flushPromises()
-      await wrapper.setProps({ canvas: canvas() })
-      stateData.value = open()
-      await flushPromises()
-      expect(wrapper.find('[data-testid="learn-canvas-check-loading"]').exists()).toBe(true)
+      await wrapper.setProps({ canvas: awaiting() })
+      expect(wrapper.find('[data-testid="learn-canvas-check-entry"]').exists()).toBe(true)
       await new Promise(resolve => setTimeout(resolve, 0))
-      deliveryData.value = delivered()
+      await wrapper.setProps({ canvas: canvas() })
       await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('Your question'))
     })
 
     it('does not move focus to the question when it opens without a Start', async () => {
-      stateData.value = open()
-      deliveryData.value = null
-      const wrapper = await mountCheck()
-      expect(wrapper.find('[data-testid="learn-canvas-check-loading"]').exists()).toBe(true)
-      deliveryData.value = delivered()
+      const wrapper = await mountCheck({ canvas: canvas({ status: 'blocked' }) })
+      await wrapper.setProps({ canvas: canvas() })
       await flushPromises()
       expect(wrapper.find('[data-testid="learn-canvas-check-question"]').exists()).toBe(true)
       expect(document.activeElement?.textContent).not.toBe('Your question')
     })
 
     it('keeps Start and its key after an ambiguous failure', async () => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       attach.mockRejectedValueOnce(new Error('network'))
       const wrapper = await mountCheck({ canvas: awaiting() })
       await wrapper.get('[data-testid="learn-canvas-check-start"]').trigger('click')
@@ -279,7 +296,7 @@ describe('Canvas check', () => {
     })
 
     it.each(['outside_window', 'canvas_not_admitted', 'session_unavailable'])('treats a %s refusal as final for this view, leaving a way out', async (reasonCode) => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       attach.mockResolvedValueOnce({ kind: 'not_admitted', reasonCode, observations: 'no_observations' })
       const wrapper = await mountCheck({ canvas: awaiting() })
       await wrapper.get('[data-testid="learn-canvas-check-start"]').trigger('click')
@@ -299,7 +316,7 @@ describe('Canvas check', () => {
     })
 
     it('lets the awaiting-start check take precedence over the blocked projection around it', async () => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       deliveryData.value = null
       const projection = awaiting()
       const recovery = adaptiveRecoveryCopy('blocked')
@@ -317,7 +334,7 @@ describe('Canvas check', () => {
     })
 
     it('gives a Canvas-native check awaiting its start the entry card without Today timing', async () => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       deliveryData.value = null
       const projection = awaiting({ opportunityId: OPPORTUNITY, phase: 'ready', timing: null, purpose: 'measurement_delayed' })
       expect(projection.assessment).not.toHaveProperty('checkTiming')
@@ -328,7 +345,7 @@ describe('Canvas check', () => {
     })
 
     it('keeps the dev Canvas for a not-admitted check and never attaches', async () => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       const projection = serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: 'ready', delivered: false })
       expect(projection.assessment).toMatchObject({ reasonCode: 'not_admitted', observations: 'no_observations' })
       const wrapper = await mountCheck({ canvas: projection })
@@ -348,7 +365,7 @@ describe('Canvas check', () => {
       expect(wrapper.text()).not.toContain('Answer in your own words.')
       expect(recordAssistance).not.toHaveBeenCalled()
       expect(authorizePractice).not.toHaveBeenCalled()
-      expect(authorizeLegacy).not.toHaveBeenCalled()
+      expect(todayCommands).not.toHaveBeenCalled()
     })
 
     it('never renders practice, feedback or a lesson before the answer is sealed', async () => {
@@ -389,7 +406,7 @@ describe('Canvas check', () => {
       await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-canvas-check-confidence-error"]').exists()).toBe(true))
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(2))
-      expect(acceptArgs(1).submission.idempotencyKey).not.toBe(acceptArgs(0).submission.idempotencyKey)
+      expect(acceptArgs(1).idempotencyKey).not.toBe(acceptArgs(0).idempotencyKey)
     })
 
     it('does not submit offline and keeps the answer editable', async () => {
@@ -407,7 +424,7 @@ describe('Canvas check', () => {
 
   describe('header eyebrow', () => {
     it('names the open check', async () => {
-      stateData.value = open()
+      assessmentData.value = open()
       deliveryData.value = delivered()
       const wrapper = await mountCheck()
       await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-canvas-check-open"]').exists()).toBe(true))
@@ -419,26 +436,25 @@ describe('Canvas check', () => {
       ['scoring_pending', () => sealed('scoring_pending')],
       ['scored_fail', () => scored('scored_fail')],
     ])('stays Void in %s', async (_name, value) => {
-      stateData.value = value()
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = value()
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       expect(wrapper.get('header p').text()).toBe('Void · understand')
     })
   })
 
   describe('keys and acceptance', () => {
-    it('sends a real URL-safe key and a contract-valid single submission', async () => {
-      const wrapper = await mountCheck()
+    it('submits once through the Canvas command with the projection revisions and a URL-safe key', async () => {
+      const wrapper = await mountCheck({ canvas: canvas({ thread: { ...canvas().thread, revision: 7 } }) })
       await fillAnswer(wrapper, `  ${ANSWER}  `)
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce())
-      const request = acceptMasterySubmissionSchema.parse(accept.mock.calls[0]![0])
-      expect('response' in request.submission).toBe(true)
-      const parsed = learnAcceptResponseRequestSchema.parse(request.submission)
-      expect(learnResponseIdempotencyKeySchema.safeParse(parsed.idempotencyKey).success).toBe(true)
-      expect(parsed.response).toMatchObject({ target: { assessmentOpportunityId: OPPORTUNITY }, expectedRevision: 2, payload: { kind: 'text', text: ANSWER }, confidence: 3 })
-      expect(stageLegacy).not.toHaveBeenCalled()
-      expect(scoreLegacy).not.toHaveBeenCalled()
+      const request = acceptArgs()
+      expect(request).toEqual({ threadId: 'thread_1', activityId: 'activity_1', studySessionId: 'session_1', expectedSessionRevision: 2, expectedRevision: 7,
+        response: ANSWER, confidence: 3, idempotencyKey: request.idempotencyKey })
+      expect(learnResponseIdempotencyKeySchema.safeParse(request.idempotencyKey).success).toBe(true)
+      expect(todayCommands).not.toHaveBeenCalled()
     })
 
     it('reuses the same key after an ambiguous failure with an unchanged answer', async () => {
@@ -452,7 +468,7 @@ describe('Canvas check', () => {
       expect(wrapper.get('[data-testid="learn-canvas-check-submit"]').attributes('disabled')).toBeUndefined()
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(2))
-      expect(acceptArgs(1).submission.idempotencyKey).toBe(acceptArgs(0).submission.idempotencyKey)
+      expect(acceptArgs(1).idempotencyKey).toBe(acceptArgs(0).idempotencyKey)
     })
 
     it('rotates the key when the answer changes after a failure', async () => {
@@ -464,7 +480,7 @@ describe('Canvas check', () => {
       await wrapper.get('[data-testid="learn-canvas-check-answer"]').setValue(`${ANSWER} More.`)
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledTimes(2))
-      expect(acceptArgs(1).submission.idempotencyKey).not.toBe(acceptArgs(0).submission.idempotencyKey)
+      expect(acceptArgs(1).idempotencyKey).not.toBe(acceptArgs(0).idempotencyKey)
     })
 
     it('recovers the canonical receipt on a cross-key replay without a second acceptance or an error', async () => {
@@ -474,7 +490,7 @@ describe('Canvas check', () => {
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce())
       expect(wrapper.find('[data-testid="learn-canvas-check-submit-error"]').exists()).toBe(false)
-      stateData.value = sealed()
+      assessmentData.value = sealed()
       workData.value = workState()
       await vi.waitFor(() => expect(receiptKind(wrapper)).toBe('saved'))
       expect(wrapper.get('[data-testid="learn-canvas-check-saved-answer"]').text()).toContain(ANSWER)
@@ -520,22 +536,21 @@ describe('Canvas check', () => {
       await fillAnswer(wrapper)
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(score).toHaveBeenCalledOnce())
-      const request = scoreMasterySubmissionSchema.parse(score.mock.calls[0]![0])
-      expect(request.submissionId).toBe(SUBMISSION)
-      stateData.value = sealed('submitted_sealed')
+      expect(score.mock.calls[0]![0]).toEqual({ threadId: 'thread_1', activityId: 'activity_1', submissionId: SUBMISSION, idempotencyKey: `adaptive-canvas-check-score-${SUBMISSION}` })
+      assessmentData.value = sealed('submitted_sealed')
       await flushPromises()
       expect(score).toHaveBeenCalledOnce()
     })
 
     it('resumes scoring a saved answer left unscored after a refresh', async () => {
-      stateData.value = sealed('submitted_sealed')
+      assessmentData.value = sealed('submitted_sealed')
       workData.value = workState()
       await mountCheck()
       await vi.waitFor(() => expect(score).toHaveBeenCalledOnce())
     })
 
     it('shows the waiting line with the processing colour and no retry or guess', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('saved')
@@ -550,7 +565,7 @@ describe('Canvas check', () => {
     })
 
     it('retries a failed score against the same submission and key', async () => {
-      stateData.value = sealed('retryable_failure')
+      assessmentData.value = sealed('retryable_failure')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('scoring_failed')
@@ -566,15 +581,27 @@ describe('Canvas check', () => {
 
     it('offers a retry when the score request itself fails', async () => {
       score.mockRejectedValueOnce(new Error('network'))
-      stateData.value = sealed('submitted_sealed')
+      assessmentData.value = sealed('submitted_sealed')
       workData.value = workState()
       const wrapper = await mountCheck()
       await vi.waitFor(() => expect(receiptKind(wrapper)).toBe('scoring_failed'))
       expect(wrapper.find('[data-testid="learn-canvas-check-retry-score"]').exists()).toBe(true)
     })
 
+    it.each([
+      ['blocked', { kind: 'blocked', code: 'retryable_failure', message: 'm', retryable: true }],
+      ['denied', { kind: 'denied', code: 'adaptive_submission_unavailable', message: 'm', retryable: false }],
+    ])('offers a retry when Canvas scoring is %s', async (_name, value) => {
+      score.mockResolvedValueOnce(value)
+      assessmentData.value = sealed('submitted_sealed')
+      workData.value = workState()
+      const wrapper = await mountCheck()
+      await vi.waitFor(() => expect(receiptKind(wrapper)).toBe('scoring_failed'))
+      expect(score.mock.calls[0]![0]).toMatchObject({ threadId: 'thread_1', activityId: 'activity_1', submissionId: SUBMISSION })
+    })
+
     it('has no retry and no guess for an unconfirmed result', async () => {
-      stateData.value = sealed('reconciliation_required')
+      assessmentData.value = sealed('reconciliation_required')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('unconfirmed')
@@ -586,7 +613,7 @@ describe('Canvas check', () => {
     })
 
     it('says a check will not count without implying a result', async () => {
-      stateData.value = sealed('invalid')
+      assessmentData.value = sealed('invalid')
       workData.value = workState({ validity: { policyVersion: 'p', status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['evidence_unavailable'] }, eligibility: 'excluded' })
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('invalid')
@@ -596,7 +623,7 @@ describe('Canvas check', () => {
     })
 
     it('does not name a source change when the check is invalid for another reason', async () => {
-      stateData.value = sealed('invalid')
+      assessmentData.value = sealed('invalid')
       workData.value = workState({ validity: { policyVersion: 'p', status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['assisted'] }, eligibility: 'excluded' })
       const wrapper = await mountCheck()
       expect(wrapper.text()).toContain('This check won’t count')
@@ -606,9 +633,11 @@ describe('Canvas check', () => {
 
   describe('results and later teaching', () => {
     it('leads with Passed, then the learner answer, then cited feedback, and never a score', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       const wrapper = await mountCheck()
+      expect((workData.value as { work: { result: unknown } }).work.result).toBeNull()
       expect(receiptKind(wrapper)).toBe('passed')
       const heading = wrapper.get('[data-testid="learn-canvas-check-receipt"] h2')
       expect(heading.text()).toBe('Passed: you still had it')
@@ -628,8 +657,9 @@ describe('Canvas check', () => {
       ['lesson badge', 'scored_fail', 'needs_review', '[data-testid="learn-canvas-check-lesson"] button[aria-label="Source 1: Biology notes"]'],
       ['source label', 'scored_pass', 'pass', 'button:not([aria-label])'],
     ])('asks for a %s citation through the post-seal reference, never generic evidence', async (_name, phase, code, selector) => {
-      stateData.value = scored(phase as 'scored_pass' | 'scored_fail')
-      workData.value = workState({ result: result([code]) })
+      assessmentData.value = scored(phase as 'scored_pass' | 'scored_fail')
+      resultData.value = result([code])
+      workData.value = workState()
       const wrapper = await mountCheck()
       const button = wrapper.findAll(selector).find(node => node.text() === '1' || node.text() === 'Biology notes')!
       await button.trigger('click')
@@ -640,8 +670,9 @@ describe('Canvas check', () => {
     })
 
     it('treats teaching withheld for want of citations as feedback unavailable, keeping practice and help', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       teachingData.value = learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice, availability: { feedback: 'unavailable', practice: { status: 'available' }, help: helpOpen } })
       const wrapper = await mountCheck()
@@ -657,8 +688,9 @@ describe('Canvas check', () => {
     })
 
     it('adds the cited lesson and a practice case after a valid miss', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('not_yet')
       expect(wrapper.get('[data-testid="learn-canvas-check-receipt"] h2').text()).toBe('Not yet: part of this slipped')
@@ -675,8 +707,9 @@ describe('Canvas check', () => {
       ['an excluded result', ['pass', 'excluded_result'], {}],
       ['an excluded snapshot', ['pass'], { validity: { policyVersion: 'p', status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['assisted'] } }],
     ])('does not claim a pass for %s', async (_name, codes, overrides) => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(codes as string[]), ...overrides })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(codes as string[])
+      workData.value = workState(overrides)
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('invalid')
       expect(wrapper.text()).not.toContain('you still had it')
@@ -685,18 +718,19 @@ describe('Canvas check', () => {
 
     it.each([
       ['a result the phase contradicts', scored('scored_pass'), result(['needs_review'])],
-      ['no result in the owner record', scored('scored_pass'), null],
-      ['withheld feedback', available('scored_pass', SUBMISSION, 4, capabilities({ canReadFeedback: false })), result(['pass'])],
+      ['a scored projection without a receipt result', scored('scored_pass'), null],
+      ['a receipt for another submission than the answer record', assessment('scored_pass', 'submission_2', 4), result(['pass'])],
     ])('shows the unconfirmed state for %s', async (_name, state, value) => {
-      stateData.value = state
-      workData.value = workState({ result: value as Record<string, unknown> | null })
+      assessmentData.value = state
+      resultData.value = value as Record<string, unknown> | null
+      workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('unconfirmed')
       expect(wrapper.text()).not.toContain('you still had it')
     })
 
     it('withholds feedback and lessons while the result is pending', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(wrapper.text()).not.toContain(feedback.text)
@@ -704,7 +738,7 @@ describe('Canvas check', () => {
     })
 
     it('omits a purged answer rather than showing an empty one', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState({ body: { bodyAvailability: 'purged', reasonCode: 'evidence_unavailable', purgedAt: 1 } })
       const wrapper = await mountCheck()
       expect(wrapper.find('[data-testid="learn-canvas-check-saved-answer"]').exists()).toBe(false)
@@ -713,7 +747,7 @@ describe('Canvas check', () => {
 
   describe('practice on a different case', () => {
     it('opens below the receipt while the result is pending and never asks for confidence', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       const practiceCard = wrapper.get('[data-testid="learn-canvas-check-practice"]')
@@ -735,7 +769,7 @@ describe('Canvas check', () => {
     }
 
     it('uses the outlined Submit answer while the result is pending', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expectOutlinedSubmit(wrapper)
@@ -743,8 +777,9 @@ describe('Canvas check', () => {
     })
 
     it('never shows two filled buttons when practice sits under a result', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       teachingData.value = teachingAvailable()
       const wrapper = await mountCheck()
       await vi.waitFor(() => expect(wrapper.find('[data-testid="learn-canvas-check-try-practice"]').exists()).toBe(true))
@@ -755,7 +790,7 @@ describe('Canvas check', () => {
     })
 
     it('asks for a practice answer instead of sending an empty one', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-practice-submit"]').trigger('click')
@@ -766,7 +801,7 @@ describe('Canvas check', () => {
 
     it('reuses the practice key on an ambiguous failure', async () => {
       acceptPractice.mockRejectedValueOnce(new Error('network'))
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Habitat sets the range.')
@@ -778,7 +813,7 @@ describe('Canvas check', () => {
     })
 
     it.each(['retryable_failure', 'reconciliation_required', 'invalid'] as const)('stays collapsed behind Continue practising in %s', async (phase) => {
-      stateData.value = sealed(phase)
+      assessmentData.value = sealed(phase)
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(wrapper.find('[data-testid="learn-canvas-check-practice"]').exists()).toBe(false)
@@ -786,15 +821,16 @@ describe('Canvas check', () => {
       expect(wrapper.find('[data-testid="learn-canvas-check-practice"]').exists()).toBe(true)
     })
 
-    it('is not offered without the separate-case capability', async () => {
-      stateData.value = available('scoring_pending', SUBMISSION, 3, capabilities({ canTeachSeparateCase: false }))
+    it('is not offered when the post-seal teaching read refuses the check', async () => {
+      assessmentData.value = sealed('scoring_pending')
+      teachingData.value = teachingUnavailable('unavailable')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(wrapper.find('[data-testid="learn-canvas-check-practice"]').exists()).toBe(false)
     })
 
     it('offers help whenever practice is available, with no content held by the client', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(wrapper.find('[data-testid="learn-canvas-check-hint"]').exists()).toBe(true)
@@ -807,7 +843,7 @@ describe('Canvas check', () => {
     })
 
     it('shows help text only from the authorized response, targeting the practice slot', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-hint"]').trigger('click')
@@ -818,13 +854,13 @@ describe('Canvas check', () => {
       await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-canvas-check-assistance"]').text()).toBe(WORKED))
       expect(authorizePractice.mock.calls[1]![0]).toMatchObject({ kind: 'worked_example' })
       expect(authorizePractice.mock.calls[1]![0].idempotencyKey).not.toBe(authorizePractice.mock.calls[0]![0].idempotencyKey)
-      expect(authorizeLegacy).not.toHaveBeenCalled()
+      expect(todayCommands).not.toHaveBeenCalled()
       expect(recordAssistance).not.toHaveBeenCalled()
     })
 
     it.each(['test_open', 'disabled', 'not_sealed', 'unavailable', 'evidence_unavailable', 'disclosure_unknown'])('shows the approved line and no content when help is denied for %s', async (reasonCode) => {
       authorizePractice.mockReset().mockResolvedValue(helpDenied(reasonCode))
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-worked-example"]').trigger('click')
@@ -836,7 +872,7 @@ describe('Canvas check', () => {
 
     it('reuses one help key per kind and revision across an ambiguous failure', async () => {
       authorizePractice.mockRejectedValueOnce(new Error('network'))
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-hint"]').trigger('click')
@@ -849,7 +885,7 @@ describe('Canvas check', () => {
 
     it('uses a fresh help key after a definite denial or a new slot revision', async () => {
       authorizePractice.mockResolvedValueOnce(helpDenied('disabled'))
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-hint"]').trigger('click')
@@ -872,15 +908,15 @@ describe('Canvas check', () => {
     const teachingCalls = () => subscriptions.mock.calls.filter(([name]) => String(name).includes('getPostSealTeaching'))
 
     it.each([
-      ['loading', () => null],
-      ['denied admission', () => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] })],
+      ['loading', () => assessment('scoring_pending', null, 3)],
+      ['not admitted', () => null],
       ['ready', ready],
       ['test_open', open],
-      ['invalid without an accepted answer', () => available('invalid', null, 2, capabilities())],
-      ['cancelled', () => available('cancelled', null, 2, capabilities())],
-      ['abandoned', () => available('abandoned', null, 2, capabilities())],
+      ['invalid without an accepted answer', () => assessment('invalid', null, 2)],
+      ['cancelled', () => assessment('cancelled', null, 2)],
+      ['abandoned', () => assessment('abandoned', null, 2)],
     ])('does not subscribe or render teaching in %s', async (_name, state) => {
-      stateData.value = state()
+      assessmentData.value = state()
       const wrapper = await mountCheck()
       expect(teachingCalls()).toHaveLength(0)
       expect(wrapper.text()).not.toContain(feedback.text)
@@ -902,7 +938,7 @@ describe('Canvas check', () => {
     })
 
     it('reads the same teaching on a refresh of a sealed check', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(teachingCalls()).toHaveLength(1)
@@ -911,8 +947,9 @@ describe('Canvas check', () => {
 
     it.each(['disabled', 'unavailable', 'not_sealed', 'test_open', 'evidence_unavailable', 'disclosure_unknown'])('keeps the receipt and shows no teaching sections for %s', async (reasonCode) => {
       teachingData.value = teachingUnavailable(reasonCode)
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       expect(wrapper.get('[data-testid="learn-canvas-check-receipt"] h2').text()).toBe('Not yet: part of this slipped')
       expect(wrapper.get('[data-testid="learn-canvas-check-your-answer"]').text()).toBe(ANSWER)
@@ -923,7 +960,7 @@ describe('Canvas check', () => {
 
     it('keeps the waiting receipt when the read has not arrived or is unavailable', async () => {
       teachingData.value = null
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('saved')
@@ -936,8 +973,9 @@ describe('Canvas check', () => {
 
     it('renders only the sections the server returned', async () => {
       teachingData.value = teachingAvailable({ feedback: null, lesson: null })
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       expect(receiptKind(wrapper)).toBe('passed')
       expect(wrapper.find('[data-testid="learn-canvas-check-feedback"]').exists()).toBe(false)
@@ -946,8 +984,9 @@ describe('Canvas check', () => {
 
     it('keeps practice reachable after a miss with no lesson', async () => {
       teachingData.value = teachingAvailable({ lesson: null })
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-continue-practice"]').trigger('click')
       expect(wrapper.find('[data-testid="learn-canvas-check-practice"]').exists()).toBe(true)
@@ -958,8 +997,9 @@ describe('Canvas check', () => {
       ['no teaching at all', () => teachingUnavailable('unavailable')],
     ])('offers Back to Today on the result card with %s', async (_name, teaching) => {
       teachingData.value = teaching()
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       const leave = wrapper.get('[data-testid="learn-canvas-check-receipt"] [data-testid="learn-canvas-check-leave"]')
       expect(leave.text()).toBe('Back to Today')
@@ -969,8 +1009,9 @@ describe('Canvas check', () => {
     })
 
     it('keeps Back to Today off the result card while a lesson exists or the read is pending', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const wrapper = await mountCheck()
       const onCard = () => wrapper.find('[data-testid="learn-canvas-check-receipt"] [data-testid="learn-canvas-check-leave"]').exists()
       expect(onCard()).toBe(false)
@@ -982,19 +1023,21 @@ describe('Canvas check', () => {
 
     it('ignores teaching fields passed on the binding', async () => {
       teachingData.value = teachingUnavailable('disabled')
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       const wrapper = await mountCheck({ canvas: canvas({ assessment: { ...canvas().assessment, laterTeaching: { feedback: { text: 'Binding canary', citations: [] }, practice: { prompt: 'Binding canary' } } } }) })
       expect(wrapper.text()).not.toContain('Binding canary')
     })
 
     it('carries the tier through the composable without rendering it', async () => {
-      const { useCanvasCheck } = await import('~/composables/useCanvasCheck')
+      const [{ useCanvasCheck }, { canvasCheckBinding }] = await Promise.all([import('~/composables/useCanvasCheck'), import('~/utils/learn-canvas-check')])
       let check!: ReturnType<typeof useCanvasCheck>
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const probe = await mountSuspended(defineComponent({ setup() {
-        check = useCanvasCheck({ ownerId: 'owner_1', threadId: 'thread_1', binding: () => ({ assessmentOpportunityId: OPPORTUNITY, receipt: null }), isOnline })
+        check = useCanvasCheck({ ownerId: 'owner_1', threadId: 'thread_1', binding: () => canvasCheckBinding(liveProjection() as never)!, isOnline })
         return () => h('div')
       } }))
       wrappers.push(probe)
@@ -1023,7 +1066,7 @@ describe('Canvas check', () => {
     const withHelp = (help: unknown) => runtime({ feedbackState: 'scoring_pending', practiceState: { status: 'available' }, practice, help })
 
     it('opens practice once below a pending receipt, with the reference only and no confidence', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = notOpened()
       openPracticeCommand.mockImplementation(async () => {
@@ -1043,7 +1086,7 @@ describe('Canvas check', () => {
     })
 
     it('waits for the learner before opening practice after a recovery receipt', async () => {
-      stateData.value = sealed('reconciliation_required')
+      assessmentData.value = sealed('reconciliation_required')
       workData.value = workState()
       teachingData.value = notOpened()
       const wrapper = await mountCheck()
@@ -1057,7 +1100,7 @@ describe('Canvas check', () => {
     })
 
     it('keeps the practice row and says so when opening practice fails, then retries on request', async () => {
-      stateData.value = sealed('retryable_failure')
+      assessmentData.value = sealed('retryable_failure')
       workData.value = workState()
       teachingData.value = notOpened()
       openPracticeCommand.mockRejectedValueOnce(new Error('network'))
@@ -1073,8 +1116,9 @@ describe('Canvas check', () => {
     })
 
     it('opens practice from the lesson after a valid miss', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       teachingData.value = notOpened('available', { feedback, lesson })
       const wrapper = await mountCheck()
       await flushPromises()
@@ -1085,7 +1129,7 @@ describe('Canvas check', () => {
     })
 
     it('offers no practice when the server says practice is unavailable', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = runtime({ feedbackState: 'scoring_pending', practiceState: { status: 'unavailable', reasonCode: 'test_open' } })
       const wrapper = await mountCheck()
@@ -1097,8 +1141,9 @@ describe('Canvas check', () => {
     })
 
     it('retries publication only while feedback is publishing, and never opens practice for it', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       teachingData.value = notOpened('feedback_publishing')
       publishFeedbackCommand.mockImplementation(async () => {
         teachingData.value = notOpened('available', { feedback })
@@ -1114,8 +1159,9 @@ describe('Canvas check', () => {
     })
 
     it('shows the processing line under the answer while publishing, and holds Back to Today until it settles', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       teachingData.value = notOpened('feedback_publishing')
       publishFeedbackCommand.mockRejectedValueOnce(new Error('network')).mockImplementation(async () => teachingData.value)
       const wrapper = await mountCheck()
@@ -1140,7 +1186,7 @@ describe('Canvas check', () => {
     })
 
     it('shows only the help the server says it can give', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = withHelp({ remaining: 8, hint: { status: 'unavailable', reasonCode: 'unavailable' }, worked_example: { status: 'available' } })
       const wrapper = await mountCheck()
@@ -1150,7 +1196,7 @@ describe('Canvas check', () => {
     })
 
     it('replays delivered help on request', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = withHelp({ remaining: 7, hint: { status: 'unavailable', reasonCode: 'unavailable' }, worked_example: { status: 'delivered' } })
       const wrapper = await mountCheck()
@@ -1160,7 +1206,7 @@ describe('Canvas check', () => {
     })
 
     it('shows the help limit honestly from the read, with the limited control disabled', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = withHelp({ remaining: 0, hint: { status: 'unavailable', reasonCode: 'help_limit_reached' }, worked_example: { status: 'delivered' } })
       const wrapper = await mountCheck()
@@ -1173,7 +1219,7 @@ describe('Canvas check', () => {
     })
 
     it('treats a help_limit_reached denial as the limit, not an error', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = withHelp(helpOpen)
       authorizePractice.mockResolvedValueOnce(helpDenied('help_limit_reached'))
@@ -1185,7 +1231,7 @@ describe('Canvas check', () => {
     })
 
     it('shows no help controls when the read carries no help state', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = withHelp(null)
       const wrapper = await mountCheck()
@@ -1195,8 +1241,9 @@ describe('Canvas check', () => {
     })
 
     it('releases nothing from an outer unavailable read and never shows scores', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       teachingData.value = teachingUnavailable('test_open')
       const wrapper = await mountCheck()
       await flushPromises()
@@ -1239,13 +1286,14 @@ describe('Canvas check', () => {
     })
 
     it('follows the check state when a saved projection still carries its assessment', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = null
       const receipt = serverCheckReceipt({ reference: 'check_ref_1', state: 'saved_scoring', answer: ANSWER, confidence: 3 })
       const wrapper = await mountCheck({ canvas: serverSavedCheckCanvas({ opportunityId: OPPORTUNITY, phase: 'scoring_pending', receipt }) })
       expect(receiptKind(wrapper)).toBe('saved')
       expect(wrapper.get('[data-testid="learn-canvas-check-saved-answer"]').text()).toContain(ANSWER)
-      expect(subscribed('getAssessmentState')).toBe(true)
+      expect(subscribed('getResponseState')).toBe(true)
+      expect(subscribed('getAssessmentState')).toBe(false)
     })
 
     it('drops the locally held answer once the server withdraws the saved body', async () => {
@@ -1253,7 +1301,7 @@ describe('Canvas check', () => {
       await fillAnswer(wrapper)
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce())
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       await flushPromises()
       expect(wrapper.get('[data-testid="learn-canvas-check-saved-answer"]').text()).toContain(ANSWER)
       workData.value = workState({ body: { bodyAvailability: 'purged', reasonCode: 'evidence_unavailable', purgedAt: 1 } })
@@ -1266,7 +1314,7 @@ describe('Canvas check', () => {
     })
 
     it('keeps a practice draft across a remount and an ambiguous failure, then clears it once accepted', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const practiceKey = `learn-response:owner_1:thread_1:practice:${OPPORTUNITY}`
       const first = await mountCheck()
@@ -1295,7 +1343,7 @@ describe('Canvas check', () => {
     const practiceKey = `learn-response:owner_1:thread_1:practice:${OPPORTUNITY}`
 
     it('shows an accepted practice answer as saved after a remount, with no form and no stored draft', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       sessionStorage.setItem(practiceKey, JSON.stringify({ response: 'Habitat sets the range.', confidence: null, savedAt: Date.now() }))
       practiceWorkData.value = practiceSlotState('accepted')
@@ -1311,7 +1359,7 @@ describe('Canvas check', () => {
     })
 
     it('converges on the server’s acceptance after an ambiguous practice submit, before and after a refresh', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       practiceWorkData.value = practiceSlotState('open')
       acceptPractice.mockRejectedValueOnce(new Error('network'))
@@ -1334,7 +1382,7 @@ describe('Canvas check', () => {
     })
 
     it('treats an already-accepted practice answer as saved, not as an error', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       practiceWorkData.value = practiceSlotState('open')
       acceptPractice.mockResolvedValueOnce(rejectedReceipt('already_accepted'))
@@ -1362,7 +1410,7 @@ describe('Canvas check', () => {
     })
 
     it('drops delivered help once its authorization is withdrawn', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = teachingAvailable({ feedback: null, lesson: null })
       authorizePractice.mockResolvedValueOnce(helpAuthorized('worked_example', WORKED)).mockResolvedValueOnce(helpDenied('evidence_unavailable'))
@@ -1375,7 +1423,7 @@ describe('Canvas check', () => {
     })
 
     it('shows cached help only for the slot and revision it was authorized for', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = teachingAvailable({ feedback: null, lesson: null })
       const wrapper = await mountCheck()
@@ -1394,7 +1442,7 @@ describe('Canvas check', () => {
     })
 
     it('offers the practice retry once practice can open again after a definite refusal, without retrying by itself', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const notOpened = () => learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice: null, availability: { feedback: 'scoring_pending', practice: { status: 'not_opened' }, help: null } })
@@ -1420,13 +1468,14 @@ describe('Canvas check', () => {
     })
 
     it('keeps an open practice answer through the switch from pending to a passed result', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = teachingAvailable({ feedback: null, lesson: null })
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-practice-answer"]').setValue('Habitat sets the range.')
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       teachingData.value = teachingAvailable({ lesson: null })
       await flushPromises()
       expect(receiptKind(wrapper)).toBe('passed')
@@ -1440,8 +1489,9 @@ describe('Canvas check', () => {
     })
 
     it('retries publication once authority returns after a denial, without looping', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       const publishing = () => learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice: null, availability: { feedback: 'feedback_publishing', practice: { status: 'not_opened' }, help: null } })
       teachingData.value = publishing()
@@ -1459,8 +1509,9 @@ describe('Canvas check', () => {
     })
 
     it('stops retrying publication after a bounded number of attempts', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       const publishing = () => learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice: null, availability: { feedback: 'feedback_publishing', practice: { status: 'not_opened' }, help: null } })
       teachingData.value = publishing()
@@ -1477,13 +1528,14 @@ describe('Canvas check', () => {
     })
 
     it('sends Today actions to Today and Learn exits to Learn', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       const passed = await mountCheck()
       await passed.get('[data-testid="learn-canvas-check-continue"]').trigger('click')
       expect(passed.emitted('today')).toHaveLength(1)
       expect(passed.emitted('leave')).toBeUndefined()
-      stateData.value = ready()
+      assessmentData.value = ready()
       const entry = await mountCheck({ canvas: serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: 'ready', awaitingStart: true }) })
       await entry.get('[data-testid="learn-canvas-check-leave"]').trigger('click')
       expect(entry.emitted('leave')).toHaveLength(1)
@@ -1500,8 +1552,9 @@ describe('Canvas check', () => {
     }
 
     it('recovers publication that returned to publishing while a request was in flight, within the bound', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       teachingData.value = publishingRead()
       const first = deferred<unknown>()
       publishFeedbackCommand.mockImplementationOnce(() => first.promise).mockImplementation(async () => teachingData.value)
@@ -1533,16 +1586,16 @@ describe('Canvas check', () => {
       await fillAnswer(wrapper)
       await wrapper.get('[data-testid="learn-canvas-check-submit"]').trigger('click')
       await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce())
-      stateData.value = available('submitted_sealed', SUBMISSION, 3, capabilities({ canRequestAssistance: true, canTeachSeparateCase: true }))
+      assessmentData.value = assessment('submitted_sealed', SUBMISSION, 3)
       await flushPromises()
       expect(score).not.toHaveBeenCalled()
       pending.reject(new Error('network'))
       await vi.waitFor(() => expect(score).toHaveBeenCalledOnce())
-      expect(scoreMasterySubmissionSchema.parse(score.mock.calls[0]![0]).submissionId).toBe(SUBMISSION)
+      expect(score.mock.calls[0]![0]).toMatchObject({ threadId: 'thread_1', activityId: 'activity_1', submissionId: SUBMISSION })
     })
 
     it('still makes its one automatic practice opening after a manual opening settles', async () => {
-      stateData.value = sealed('reconciliation_required')
+      assessmentData.value = sealed('reconciliation_required')
       workData.value = workState()
       const notOpened = () => learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice: null, availability: { feedback: 'scoring_pending', practice: { status: 'not_opened' }, help: null } })
@@ -1552,7 +1605,7 @@ describe('Canvas check', () => {
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-continue-practice"]').trigger('click')
       await vi.waitFor(() => expect(openPracticeCommand).toHaveBeenCalledOnce())
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       await flushPromises()
       expect(openPracticeCommand).toHaveBeenCalledOnce()
       manual.resolve(unavailableTeaching('test_open'))
@@ -1563,7 +1616,7 @@ describe('Canvas check', () => {
     })
 
     it('keeps focus in practice input when a result arrives, and announces it', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = teachingAvailable({ feedback: null, lesson: null })
       const wrapper = await mountCheck()
@@ -1571,8 +1624,9 @@ describe('Canvas check', () => {
       ;(field.element as HTMLTextAreaElement).focus()
       await field.setValue('Habitat sets')
       expect(document.activeElement).toBe(field.element)
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       teachingData.value = teachingAvailable({ lesson: null })
       await flushPromises()
       await nextTick()
@@ -1582,12 +1636,13 @@ describe('Canvas check', () => {
     })
 
     it('moves focus to an arriving result when nothing in the check has focus', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       ;(document.activeElement as HTMLElement | null)?.blur()
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('Not yet: part of this slipped'))
       expect(wrapper.get('p.sr-only[aria-live="polite"]').text()).toBe('Not yet: part of this slipped')
     })
@@ -1600,7 +1655,7 @@ describe('Canvas check', () => {
       ['retained', 'A check on an earlier topic'],
       ['a_future_class', 'A check on an earlier topic'],
     ])('heads the entry from the server timing %s', async (timing, heading) => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       deliveryData.value = null
       const base = serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: 'ready', awaitingStart: true })
       const projection = { ...base, assessment: { ...base.assessment, checkTiming: { version: 'learn-v2.canvas-check-timing.v1', timing } } }
@@ -1637,7 +1692,7 @@ describe('Canvas check', () => {
       ['no timing', null],
       ['malformed timing', { version: 'learn-v2.canvas-check-timing.v0', timing: 'about_a_week' }],
     ])('uses the generic heading for a measurement check with %s', async (_name, checkTiming) => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       deliveryData.value = null
       const base = serverAssessmentCanvas({ opportunityId: OPPORTUNITY, phase: 'ready', timing: null, awaitingStart: true })
       const wrapper = await mountCheck({ canvas: { ...base, assessment: checkTiming ? { ...base.assessment, checkTiming } : base.assessment } })
@@ -1651,7 +1706,7 @@ describe('Canvas check', () => {
       ['result_unconfirmed', 'unconfirmed'],
       ['closed', 'invalid'],
     ] as const)('renders a frozen-cohort %s receipt after rollback as a check, with no post-seal reads', async (state, kind) => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = null
       teachingData.value = null
       const receipt = serverCheckReceipt({ reference: 'frozen_ref', state, answer: ANSWER, confidence: 3, timing: null, postSealOpportunityId: null })
@@ -1718,7 +1773,7 @@ describe('Canvas check', () => {
 
   describe('status text and citations', () => {
     it('names the waiting state in foreground text beside the warning spinner', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       const line = wrapper.get('[data-testid="learn-canvas-check-receipt"] [role="status"] > div')
@@ -1729,8 +1784,9 @@ describe('Canvas check', () => {
     })
 
     it('names feedback publishing in foreground text beside the warning spinner', async () => {
-      stateData.value = scored('scored_pass')
-      workData.value = workState({ result: result(['pass']) })
+      assessmentData.value = scored('scored_pass')
+      resultData.value = result(['pass'])
+      workData.value = workState()
       teachingData.value = learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice: null, availability: { feedback: 'feedback_publishing', practice: { status: 'not_opened' }, help: null } })
       publishFeedbackCommand.mockImplementation(async () => teachingData.value)
@@ -1742,8 +1798,9 @@ describe('Canvas check', () => {
     })
 
     it('keeps each first citation badge attached to the word before it', async () => {
-      stateData.value = scored('scored_fail')
-      workData.value = workState({ result: result(['needs_review']) })
+      assessmentData.value = scored('scored_fail')
+      resultData.value = result(['needs_review'])
+      workData.value = workState()
       const extra = { sourceRef: 'source_2', label: 'Lab handout' }
       teachingData.value = teachingAvailable({ feedback: { ...feedback, text: 'You explained both results.  ', citations: [feedback.citations[0], extra] }, lesson: { ...lesson, citations: [lesson.citations[0], extra] } })
       const wrapper = await mountCheck()
@@ -1774,7 +1831,7 @@ describe('Canvas check', () => {
     }
 
     it('keeps the check mounted with practice, draft and focus through saved_scoring, receipt-only unconfirmed and closed projections', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       teachingData.value = teachingAvailable({ feedback: null, lesson: null })
       const wrapper = await mountCheck({ canvas: savedProjection('saved_scoring') })
@@ -1813,7 +1870,7 @@ describe('Canvas check', () => {
       await field.setValue('Half an answer')
       await nextTick()
       expect(sessionStorage.getItem(DRAFT_KEY)).not.toBeNull()
-      oneShotQuery.mockResolvedValue(available('reconciliation_required', SUBMISSION, 3, capabilities({ canRequestAssistance: true, canTeachSeparateCase: true })))
+      oneShotQuery.mockResolvedValue(workState({ body: { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' }, validity: { policyVersion: 'p', status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['evidence_unavailable'] }, eligibility: 'excluded' }))
       const projection = savedProjection(state, { postSeal })
       expect(projection).not.toHaveProperty('assessment')
       await wrapper.setProps({ canvas: projection })
@@ -1823,14 +1880,17 @@ describe('Canvas check', () => {
       expect(wrapper.get('p.sr-only[aria-live="polite"]').text()).toBe(title)
       await vi.waitFor(() => expect(sessionStorage.getItem(DRAFT_KEY)).toBeNull())
       if (postSeal) expect(wrapper.get('[data-testid="learn-canvas-check"]').element).toBe(check)
-      else expect(oneShotQuery).toHaveBeenCalledWith(expect.anything(), { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: OPPORTUNITY })
+      else {
+        expect(getFunctionName(oneShotQuery.mock.calls[0]![0])).toBe('learnV2Responses:getResponseState')
+        expect(oneShotQuery).toHaveBeenCalledWith(expect.anything(), { version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: OPPORTUNITY } })
+      }
     })
 
     it('keeps an unsubmitted draft when a remount finds the check still open on the server', async () => {
       const wrapper = await mountCheck()
       await wrapper.get('[data-testid="learn-canvas-check-answer"]').setValue('Half an answer')
       await nextTick()
-      oneShotQuery.mockResolvedValue(open())
+      oneShotQuery.mockResolvedValue({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'available', target: { assessmentOpportunityId: OPPORTUNITY }, revision: 2, state: 'open', work: null })
       await wrapper.setProps({ canvas: savedProjection('result_unconfirmed', { postSeal: null, opportunityId: 'opportunity_2', reference: 'check_ref_2', submissionId: 'submission_2' }) })
       await flushPromises()
       await vi.waitFor(() => expect(oneShotQuery).toHaveBeenCalled())
@@ -1839,7 +1899,7 @@ describe('Canvas check', () => {
     })
 
     it('keeps a frozen receipt mounted through its reference and submission, and remounts for a replacement check', async () => {
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck({ canvas: savedProjection('saved_scoring', { postSeal: null }) })
       const check = wrapper.get('[data-testid="learn-canvas-check"]').element
@@ -1853,7 +1913,7 @@ describe('Canvas check', () => {
     })
 
     it('ignores a late Start refusal once the projection has moved on', async () => {
-      stateData.value = ready()
+      assessmentData.value = ready()
       deliveryData.value = null
       const pending = later<unknown>()
       attach.mockImplementationOnce(() => pending.promise)
@@ -1873,12 +1933,12 @@ describe('Canvas check', () => {
     })
 
     it('keeps submit and score failures from overwriting a sealed or advanced server state', async () => {
-      const { useCanvasCheck } = await import('~/composables/useCanvasCheck')
+      const [{ useCanvasCheck }, { canvasCheckBinding }] = await Promise.all([import('~/composables/useCanvasCheck'), import('~/utils/learn-canvas-check')])
       let check!: ReturnType<typeof useCanvasCheck>
       const pending = later<unknown>()
       accept.mockImplementationOnce(() => pending.promise)
       const probe = await mountSuspended(defineComponent({ setup() {
-        check = useCanvasCheck({ ownerId: 'owner_1', threadId: 'thread_1', binding: () => ({ assessmentOpportunityId: OPPORTUNITY, submissionId: null, receipt: null, timing: null, start: null }), isOnline })
+        check = useCanvasCheck({ ownerId: 'owner_1', threadId: 'thread_1', binding: () => canvasCheckBinding(liveProjection() as never)!, isOnline })
         return () => h('div')
       } }))
       wrappers.push(probe)
@@ -1886,7 +1946,7 @@ describe('Canvas check', () => {
       check.confidence.value = 3
       const submitted = check.submit()
       await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce())
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       await flushPromises()
       pending.reject(new Error('network'))
       await submitted
@@ -1894,26 +1954,26 @@ describe('Canvas check', () => {
 
       const scoring = later<unknown>()
       score.mockImplementationOnce(() => scoring.promise)
-      stateData.value = available('submitted_sealed', SUBMISSION, 3, capabilities({ canRequestAssistance: true, canTeachSeparateCase: true }))
+      assessmentData.value = assessment('submitted_sealed', SUBMISSION, 3)
       await vi.waitFor(() => expect(score).toHaveBeenCalledOnce())
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       await flushPromises()
-      scoring.resolve({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: ['unavailable'] })
+      scoring.resolve({ kind: 'denied', code: 'adaptive_submission_unavailable', message: 'Canvas scoring is unavailable.', retryable: false })
       await flushPromises()
       expect(check.view.value).toMatchObject({ kind: 'receipt', receipt: 'saved' })
     })
 
     it('ignores a late practice-opening refusal once the server shows practice open', async () => {
-      const { useCanvasCheck } = await import('~/composables/useCanvasCheck')
+      const [{ useCanvasCheck }, { canvasCheckBinding }] = await Promise.all([import('~/composables/useCanvasCheck'), import('~/utils/learn-canvas-check')])
       let check!: ReturnType<typeof useCanvasCheck>
-      stateData.value = sealed('reconciliation_required')
+      assessmentData.value = sealed('reconciliation_required')
       workData.value = workState()
       teachingData.value = learnPostSealTeachingSchema.parse({ version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'available', assessmentOpportunityId: OPPORTUNITY,
         feedback: null, lesson: null, practice: null, availability: { feedback: 'scoring_pending', practice: { status: 'not_opened' }, help: null } })
       const pending = later<unknown>()
       openPracticeCommand.mockImplementationOnce(() => pending.promise)
       const probe = await mountSuspended(defineComponent({ setup() {
-        check = useCanvasCheck({ ownerId: 'owner_1', threadId: 'thread_1', binding: () => ({ assessmentOpportunityId: OPPORTUNITY, submissionId: SUBMISSION, receipt: null, timing: null, start: null }), isOnline })
+        check = useCanvasCheck({ ownerId: 'owner_1', threadId: 'thread_1', binding: () => canvasCheckBinding(liveProjection() as never)!, isOnline })
         return () => h('div')
       } }))
       wrappers.push(probe)
@@ -1939,13 +1999,14 @@ describe('Canvas check', () => {
     const expectNoCodes = (wrapper: VueWrapper) => expect(wrapper.text()).not.toMatch(/\bT[012]\b/)
     async function mountResult(phase: 'scored_pass' | 'scored_fail', teaching: Record<string, unknown>) {
       teachingData.value = teachingAvailable(teaching)
-      stateData.value = scored(phase)
-      workData.value = workState({ result: result([phase === 'scored_pass' ? 'pass' : 'needs_review']) })
+      assessmentData.value = scored(phase)
+      resultData.value = result([phase === 'scored_pass' ? 'pass' : 'needs_review'])
+      workData.value = workState()
       return await mountCheck()
     }
     async function mountPractice(tier: 'T0' | 'T2') {
       teachingData.value = teachingAvailable({ feedback: null, lesson: null, practice: { ...practice, tier } })
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       return await mountCheck()
     }
@@ -2049,7 +2110,7 @@ describe('Canvas check', () => {
       expect((wrapper.get('[data-testid="learn-canvas-check-answer"]').element as HTMLTextAreaElement).value).toBe('Half an answer')
       expect((wrapper.get('[data-testid="learn-canvas-check-confidence-2"]').element as HTMLInputElement).checked).toBe(true)
       expect(wrapper.get('[data-testid="learn-canvas-check-question"]').text()).toContain('Explain why both results make sense.')
-      expect(grant).not.toHaveBeenCalled()
+      expect(todayCommands).not.toHaveBeenCalled()
     })
 
     it('shows no restored notice without a stored draft', async () => {
@@ -2086,7 +2147,7 @@ describe('Canvas check', () => {
 
     it('clears a stale draft when the server already holds the sealed answer', async () => {
       sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ response: 'Old draft', confidence: 2, savedAt: Date.now() }))
-      stateData.value = sealed('scoring_pending')
+      assessmentData.value = sealed('scoring_pending')
       workData.value = workState()
       const wrapper = await mountCheck()
       expect(sessionStorage.getItem(DRAFT_KEY)).toBeNull()
@@ -2094,8 +2155,8 @@ describe('Canvas check', () => {
       expect(wrapper.text()).not.toContain('Old draft')
     })
 
-    it('shows the loading state until the authoritative state arrives', async () => {
-      stateData.value = null
+    it('shows the loading state while a sealed projection has not named its answer yet', async () => {
+      assessmentData.value = assessment('scoring_pending', null, 3)
       const wrapper = await mountCheck()
       expect(wrapper.get('[data-testid="learn-canvas-check-loading"]').attributes('role')).toBe('status')
       expect(wrapper.find('[data-testid="learn-canvas-check-open"]').exists()).toBe(false)

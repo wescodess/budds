@@ -4,10 +4,10 @@ import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import { getFunctionName } from 'convex/server'
 import TodaySession from '~/components/learn-v2/TodaySession.vue'
 import CanvasCheck from '~/components/learn-adaptive/CanvasCheck.vue'
-import type { CanvasCheckBinding } from '~/composables/useCanvasCheck'
-import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, LEARN_V2_POST_SEAL_TEACHING_VERSION, learnAttemptHistorySchema, learnDeliveredAssessmentSchema, learnPostSealTeachingSchema } from '~~/shared/learn-v2-assessment-disclosure'
-import { LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION, learnAssessmentCapabilitiesSchema } from '~~/shared/learn-v2-delayed-check'
-import { learnTodayCheckPointerSchema, learnTodayCheckRoute, type LearnTodayCheckPointer } from '~~/shared/learn-v2-today-check'
+import { bindCanvasCheckProjection, type CanvasCheckBinding } from '~/utils/learn-canvas-check'
+import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, LEARN_V2_POST_SEAL_TEACHING_VERSION, learnAttemptHistorySchema, learnPostSealTeachingSchema } from '~~/shared/learn-v2-assessment-disclosure'
+import type { LearnAssessmentPhase } from '~~/shared/learn-v2-delayed-check'
+import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_CANVAS_CHECK_TIMING_VERSION, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, type LearnTodayCheckPointer } from '~~/shared/learn-v2-today-check'
 
 definePageMeta({ layout: false })
 useHead({ title: 'Delayed check fixture', htmlAttrs: { lang: 'en' } })
@@ -59,33 +59,19 @@ const today = {
 } as Partial<Record<State, { checkPointers: ReturnType<typeof envelope>, checkLock: LearnTodayCheckPointer | null }>>
 const todayProps = today[state] ?? null
 
-const capabilities = (overrides: Partial<Record<'canDeliver' | 'canSubmit' | 'canRequestAssistance' | 'canTeachSeparateCase' | 'canReadFeedback', boolean>>) => learnAssessmentCapabilitiesSchema.parse({
-  version: LEARN_V2_ASSESSMENT_CAPABILITIES_VERSION, status: 'available', canDeliver: false, canSubmit: false, canRequestAssistance: false,
-  canTeachSeparateCase: false, canReadFeedback: false, reasonCodes: [], ...overrides,
-})
-const assessmentState = (phase: string, revision: number, submissionId: string | null, caps: ReturnType<typeof capabilities>) => ({
-  version: 'learn-v2.public-api.v1', status: 'available', assessmentOpportunityId: OPPORTUNITY, revision, phase, submissionId, capabilities: caps,
-})
-const sealedCaps = capabilities({ canRequestAssistance: true, canTeachSeparateCase: true })
-const scoredCaps = capabilities({ canRequestAssistance: true, canTeachSeparateCase: true, canReadFeedback: true })
-const delivery = learnDeliveredAssessmentSchema.parse({
-  status: 'delivered', version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, assessmentOpportunityId: OPPORTUNITY, deliveryGrantId: 'fixture_grant',
-  identity: { kind: 'measurement', itemId: 'fixture_item', itemRevision: 1, promptDigest: 'a'.repeat(64) }, phase: 'test_open',
-  declaredStimulus: 'Two enzymes are tested at 40°C and at 85°C. Enzyme A comes from a bacterium that lives in a hot spring. Enzyme B comes from the human liver.',
-  prompt: 'At 85°C, enzyme A works faster than at 40°C, but enzyme B almost stops. Explain why both results make sense.',
-  instructions: 'Answer in your own words.',
-  responseSpec: { kind: 'bounded_rubric', version: 'learn-v2.response-format.v1', maxCodeUnits: 12000 },
-})
+const STIMULUS = 'Two enzymes are tested at 40°C and at 85°C. Enzyme A comes from a bacterium that lives in a hot spring. Enzyme B comes from the human liver.'
+const PROMPT = 'At 85°C, enzyme A works faster than at 40°C, but enzyme B almost stops. Explain why both results make sense.'
+const BOUNDED_RUBRIC = { kind: 'bounded_rubric', version: 'learn-v2.response-format.v1', maxCodeUnits: 12000 }
+const TIMING = { version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing: 'about_a_week' }
 const assistanceSnapshot = { policyVersion: 'learn-v2.assistance.session-wide.v1', state: 'unassisted', assistanceRevision: 0, substantiveHintUsedAt: null, answerRevealedAt: null, priorExposure: 'prospectively_unexposed', outsideHelp: 'unknown', pasteObserved: 'unknown', focusLossObserved: 'unknown', instrumentationVersion: 'learn-v2.instrumentation.unknown.v1', instrumentationProvenance: 'fixture' }
 const validSnapshot = { policyVersion: 'learn-v2.assessment-validity.v1', status: 'valid', measurementEligible: true, masteryEligible: true, exclusionReasons: [] }
 const excludedSnapshot = { policyVersion: 'learn-v2.assessment-validity.v1', status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['evidence_unavailable'] }
-const work = (input: { answer?: string, feedbackCodes?: string[], excluded?: boolean } = {}) => ({
+const work = (input: { answer?: string, excluded?: boolean } = {}) => ({
   version: 'learn-v2.public-api.v1', status: 'available', target: { assessmentOpportunityId: OPPORTUNITY }, revision: 3, state: 'accepted',
   work: learnAttemptHistorySchema.parse({
     version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, submissionId: SUBMISSION, acceptedAt: ACCEPTED_AT, confidence: 4, assistanceSnapshot,
     validitySnapshot: input.excluded ? excludedSnapshot : validSnapshot, currentEligibility: input.excluded ? 'excluded' : 'eligible',
-    body: { bodyAvailability: 'available', payload: { kind: 'text', text: input.answer ?? ANSWER } },
-    result: input.feedbackCodes ? { attemptId: 'fixture_attempt', scorePercent: 50, thresholdPercent: 80, scoreCommittedAt: ACCEPTED_AT + 60_000, feedbackCodes: input.feedbackCodes } : null,
+    body: { bodyAvailability: 'available', payload: { kind: 'text', text: input.answer ?? ANSWER } }, result: null,
   }),
 })
 const helpOpen = { remaining: 8, hint: { status: 'unavailable', reasonCode: 'unavailable' }, worked_example: { status: 'available' } }
@@ -112,33 +98,70 @@ const practiceSlot = (accepted: boolean) => ({
 const practiceTeaching = (feedbackState: string, help?: unknown) => teaching({ feedbackState, practiceState: 'available', practice: PRACTICE, help })
 
 type CanvasFixture = { binding: CanvasCheckBinding, queries: Record<string, unknown>, attach?: unknown, offline?: boolean, practiceAccepted?: boolean }
-const delivered: CanvasCheckBinding = { assessmentOpportunityId: OPPORTUNITY, submissionId: null, receipt: null, timing: 'about_a_week', start: null }
-const awaiting: CanvasCheckBinding = { ...delivered, start: { studySessionId: 'fixture_session', expectedSessionRevision: 2 } }
-const readyState = assessmentState('ready', 1, null, capabilities({ canDeliver: true }))
-const openState = assessmentState('test_open', 2, null, capabilities({ canSubmit: true }))
-const openQueries = { getAssessmentState: openState, getAssessment: delivery }
-const canvasFixtures: Partial<Record<State, CanvasFixture>> = {
-  'entry': { binding: awaiting, queries: { getAssessmentState: readyState } },
-  'entry-refused': { binding: awaiting, queries: { getAssessmentState: readyState }, attach: { kind: 'not_admitted', reasonCode: 'outside_window', observations: 'no_observations' } },
-  'open': { binding: delivered, queries: openQueries },
-  'rejected': { binding: delivered, queries: openQueries },
-  'restored': { binding: delivered, queries: openQueries },
-  'save-failed': { binding: delivered, queries: openQueries, offline: true },
-  'pending': { binding: delivered, queries: { getAssessmentState: assessmentState('scoring_pending', 3, SUBMISSION, sealedCaps), getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
-  'help-limit': { binding: delivered, queries: { getAssessmentState: assessmentState('scoring_pending', 3, SUBMISSION, sealedCaps), getResponseState: work(),
-    getPostSealTeaching: practiceTeaching('scoring_pending', { remaining: 0, hint: { status: 'unavailable', reasonCode: 'help_limit_reached' }, worked_example: { status: 'delivered' } }) } },
-  'practice-submitted': { binding: delivered, practiceAccepted: true, queries: { getAssessmentState: assessmentState('scoring_pending', 3, SUBMISSION, sealedCaps), getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
-  'scoring-failed': { binding: delivered, queries: { getAssessmentState: assessmentState('retryable_failure', 3, SUBMISSION, sealedCaps), getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
-  'unconfirmed': { binding: delivered, queries: { getAssessmentState: assessmentState('reconciliation_required', 3, SUBMISSION, sealedCaps), getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
-  'invalid': { binding: delivered, queries: { getAssessmentState: assessmentState('invalid', 3, SUBMISSION, sealedCaps), getResponseState: work({ excluded: true }), getPostSealTeaching: practiceTeaching('unavailable') } },
-  'passed': { binding: delivered, queries: { getAssessmentState: assessmentState('scored_pass', 4, SUBMISSION, scoredCaps), getResponseState: work({ feedbackCodes: ['pass'] }),
-    getPostSealTeaching: teaching({ feedbackState: 'available', practiceState: 'not_opened', feedback: feedbackPass }) } },
-  'publishing': { binding: delivered, queries: { getAssessmentState: assessmentState('scored_pass', 4, SUBMISSION, scoredCaps), getResponseState: work({ feedbackCodes: ['pass'] }),
-    getPostSealTeaching: teaching({ feedbackState: 'feedback_publishing', practiceState: 'not_opened' }) } },
-  'not-yet': { binding: delivered, queries: { getAssessmentState: assessmentState('scored_fail', 4, SUBMISSION, scoredCaps), getResponseState: work({ answer: NOT_YET_ANSWER, feedbackCodes: ['needs_review'] }),
-    getPostSealTeaching: teaching({ feedbackState: 'available', practiceState: 'available', feedback: feedbackMiss, lesson, practice: PRACTICE }) } },
-  'unavailable': { binding: delivered, queries: { getAssessmentState: { version: 'learn-v2.public-api.v1', status: 'unavailable', reasonCodes: ['assessment_unavailable'] } } },
+const projection = (assessment: { phase: LearnAssessmentPhase, submissionId?: string | null, reasonCode?: string | null, excluded?: boolean }, extra: Record<string, unknown> = {}) => ({
+  status: 'started', thread: { id: THREAD, revision: 2 }, activity: { id: 'fixture_activity' }, session: { studySessionId: 'fixture_session', revision: 2 },
+  responsePrompt: PROMPT, declaredStimulus: STIMULUS, responseSpec: BOUNDED_RUBRIC,
+  assessment: { assessmentOpportunityId: OPPORTUNITY, phase: assessment.phase, revision: 2, submissionId: assessment.submissionId ?? null,
+    bodyAvailability: assessment.submissionId ? 'available' : 'unavailable', currentEligibility: assessment.submissionId ? assessment.excluded ? 'excluded' : 'eligible' : 'unknown',
+    reasonCode: assessment.reasonCode ?? null, checkTiming: TIMING, assessmentPurpose: 'measurement_delayed' },
+  ...extra,
+})
+const bound = (value: ReturnType<typeof projection>) => {
+  const binding = bindCanvasCheckProjection(value)
+  if (!binding) throw new Error(`Delayed check fixture ${state} does not bind`)
+  return binding
 }
+const live = (phase: LearnAssessmentPhase, submissionId: string | null = null, excluded = false) => bound(projection({ phase, submissionId, excluded }))
+const resultReceipt = (phase: 'scored_pass' | 'scored_fail', answer: string) => bound(projection({ phase, submissionId: SUBMISSION }, {
+  status: 'feedback', responsePrompt: null, declaredStimulus: null, responseSpec: null,
+  checkReceipt: learnCanvasCheckReceiptSchema.parse({ version: LEARN_CANVAS_CHECK_RECEIPT_VERSION, reference: 'fixture_check', state: 'result_ready',
+    submissionId: SUBMISSION, acceptedAt: ACCEPTED_AT, confidence: 4, body: { bodyAvailability: 'available', payload: { kind: 'text', text: answer } },
+    result: { attemptId: 'fixture_attempt', scorePercent: 50, thresholdPercent: 80, scoreCommittedAt: ACCEPTED_AT + 60_000, feedbackCodes: [phase === 'scored_pass' ? 'pass' : 'needs_review'] },
+    checkTiming: TIMING, assessmentPurpose: 'measurement_delayed', postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: OPPORTUNITY } }),
+}))
+const canvasBinding = (): CanvasFixture['binding'] | null => {
+  switch (state) {
+    case 'entry':
+    case 'entry-refused': return bound(projection({ phase: 'ready', reasonCode: 'awaiting_start' }, { status: 'blocked', responsePrompt: null, declaredStimulus: null, responseSpec: null }))
+    case 'open':
+    case 'rejected':
+    case 'restored':
+    case 'save-failed': return live('test_open')
+    case 'pending':
+    case 'help-limit':
+    case 'practice-submitted': return live('scoring_pending', SUBMISSION)
+    case 'scoring-failed': return live('retryable_failure', SUBMISSION)
+    case 'unconfirmed': return live('reconciliation_required', SUBMISSION)
+    case 'invalid': return live('invalid', SUBMISSION, true)
+    case 'passed':
+    case 'publishing': return resultReceipt('scored_pass', ANSWER)
+    case 'not-yet': return resultReceipt('scored_fail', NOT_YET_ANSWER)
+    case 'unavailable': return live('cancelled')
+    default: return null
+  }
+}
+const canvasQueries: Partial<Record<State, Omit<CanvasFixture, 'binding'>>> = {
+  'entry': { queries: {} },
+  'entry-refused': { queries: {}, attach: { kind: 'not_admitted', reasonCode: 'outside_window', observations: 'no_observations' } },
+  'open': { queries: {} },
+  'rejected': { queries: {} },
+  'restored': { queries: {} },
+  'save-failed': { queries: {}, offline: true },
+  'pending': { queries: { getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
+  'help-limit': { queries: { getResponseState: work(),
+    getPostSealTeaching: practiceTeaching('scoring_pending', { remaining: 0, hint: { status: 'unavailable', reasonCode: 'help_limit_reached' }, worked_example: { status: 'delivered' } }) } },
+  'practice-submitted': { practiceAccepted: true, queries: { getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
+  'scoring-failed': { queries: { getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
+  'unconfirmed': { queries: { getResponseState: work(), getPostSealTeaching: practiceTeaching('scoring_pending') } },
+  'invalid': { queries: { getResponseState: work({ excluded: true }), getPostSealTeaching: practiceTeaching('unavailable') } },
+  'passed': { queries: { getResponseState: work(), getPostSealTeaching: teaching({ feedbackState: 'available', practiceState: 'not_opened', feedback: feedbackPass }) } },
+  'publishing': { queries: { getResponseState: work(), getPostSealTeaching: teaching({ feedbackState: 'feedback_publishing', practiceState: 'not_opened' }) } },
+  'not-yet': { queries: { getResponseState: work({ answer: NOT_YET_ANSWER }),
+    getPostSealTeaching: teaching({ feedbackState: 'available', practiceState: 'available', feedback: feedbackMiss, lesson, practice: PRACTICE }) } },
+  'unavailable': { queries: {} },
+}
+const canvasFixtures: Partial<Record<State, CanvasFixture>> = Object.fromEntries(Object.entries(canvasQueries)
+  .filter(([key]) => key === state).map(([key, value]) => [key, { ...value, binding: canvasBinding()! }]))
 const canvasFixture = canvasFixtures[state] ?? null
 
 const expected: Record<State, string> = {

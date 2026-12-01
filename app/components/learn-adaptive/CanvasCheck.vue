@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import type { Component, Ref } from 'vue'
 import { BookOpen, ChevronRight, CircleAlert, CircleCheck, Clock, Eye, Lightbulb, LoaderCircle, Lock, RotateCw, TriangleAlert, WifiOff } from '@lucide/vue'
-import { useCanvasCheck, type CanvasCheckBinding, type CanvasCheckCitationRequest, type CanvasCheckReceiptKind } from '~/composables/useCanvasCheck'
+import { useCanvasCheck, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
+import type { CanvasCheckBinding, CanvasCheckReceiptKind } from '~/utils/learn-canvas-check'
 
 const props = withDefaults(defineProps<{
   ownerId: string

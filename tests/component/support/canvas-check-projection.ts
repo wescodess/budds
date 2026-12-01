@@ -18,6 +18,9 @@ function timingField(timing: CheckTiming | null) {
 type Thread = { id: string, outcome?: string, intent?: string, revision?: number }
 
 const purpose = 'Complete the assigned check.'
+export const CHECK_PROMPT = 'Explain why both results make sense.'
+export const CHECK_STIMULUS = 'Two enzymes are tested at 40°C and at 85°C.'
+export const BOUNDED_RUBRIC = { kind: 'bounded_rubric', version: 'learn-v2.response-format.v1', maxCodeUnits: 12000 } as const
 
 function checkActivity(id: string, planRevision: number, status: string, blocked: boolean) {
   return {
@@ -49,6 +52,9 @@ export function serverAssessmentCanvas(input: {
   timing?: CheckTiming | null
   purpose?: CheckPurpose | null
   awaitingStart?: boolean
+  prompt?: string | null
+  stimulus?: string | null
+  responseSpec?: { kind: string } | null
 }) {
   const awaitingStart = input.awaitingStart === true
   const delivered = !awaitingStart && (input.delivered ?? true)
@@ -66,7 +72,10 @@ export function serverAssessmentCanvas(input: {
     recovery: status === 'blocked' ? adaptiveRecoveryCopy('blocked') : null,
     activity: checkActivity(input.activityId ?? 'activity_1', 1, 'eligible', status === 'blocked'),
     session: session(),
-    responsePrompt: null, declaredStimulus: null, responseSpec: null, savedResponse: null,
+    responsePrompt: delivered ? input.prompt === undefined ? CHECK_PROMPT : input.prompt : null,
+    declaredStimulus: delivered ? input.stimulus === undefined ? CHECK_STIMULUS : input.stimulus : null,
+    responseSpec: delivered ? input.responseSpec === undefined ? BOUNDED_RUBRIC : input.responseSpec : null,
+    savedResponse: null,
     assessment: {
       assessmentOpportunityId: input.opportunityId, phase: input.phase, revision: input.revision ?? 2,
       ...timingField(input.timing === undefined ? 'this_session' : input.timing),

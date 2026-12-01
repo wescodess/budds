@@ -5,7 +5,8 @@ import { CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
 import { LEARN_ADAPTIVE_SURFACE } from '~/utils/learn-adaptive-surface'
 import { learnVoidRoute } from '~/utils/learn-void-routes'
-import { canvasCheckBinding, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
+import type { CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
+import { canvasCheckBinding, canvasCheckEndpoints } from '~/utils/learn-canvas-check'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 const route = useRoute()
@@ -474,7 +475,7 @@ function inspectEvidence(origin: HTMLButtonElement) {
 const citationRequest = shallowRef<CanvasCheckCitationRequest | null>(null)
 const citationOpenRequest = ref(0)
 const citationReturnFocus = ref<HTMLButtonElement | null>(null)
-const citationQuery = useSkippableConvexQuery(api.learnV2PostSealTeaching.getPostSealCitationSource,
+const citationQuery = useSkippableConvexQuery(canvasCheckEndpoints.citationSource,
   () => import.meta.client && checkBound.value && citationRequest.value ? citationRequest.value as never : 'skip')
 function inspectCitation(origin: HTMLButtonElement, request: CanvasCheckCitationRequest) {
   citationRequest.value = request
