@@ -21,10 +21,11 @@ import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { localDateAt } from '../shared/learn-v2-mastery'
-import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../shared/learn-v2-assessment-disclosure'
+import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { LEARN_CANVAS_CHECK_TIMING_VERSION } from '../shared/learn-v2-today-check'
+import { instructionalReservationSemanticAdapter, prepareAndRegisterInstructionalArtifactsForOwner } from './lib/learnV2ArtifactLineage'
 
 const policy = vi.hoisted(() => ({ responses: true, delivery: true, scoring: true, enrollment: true, todayCanvasChecks: false, evidenceRows: 64, scorer: null as unknown, protocol: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-item-limits', async original => {
@@ -120,7 +121,7 @@ async function fixture(options: { prepare?: boolean, attach?: boolean, flow?: 'v
     response: answer, confidence: 3, idempotencyKey: `adaptive-canvas-submit-${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}` } : null
   const canonical = { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'today_submission_1234567890',
     response: { target: { assessmentOpportunityId: prepared.opportunityId }, expectedRevision: 2, payload: { kind: 'text' as const, text: answer }, confidence: 3 } } }
-  return { t, owner, f, stage: stage!, canonical, attach, attached, family, prepared, prompt: prepared.prompt,
+  return { t, owner, f, stage: stage!, canonical, attach, attached, family, prepared, prompt: prepared.prompt, teachingContentId,
     prepare, preparation, reference: { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: prepared.opportunityId } }
 }
 
@@ -546,6 +547,7 @@ test.each([true, false])('Canvas-native saved receipts survive Today capability 
     submissionId: accepted.submissionId, idempotencyKey: 'native_receipt_result_1234567890' })
   expect(scored.status).toBe('scored')
   if (scored.status !== 'scored') throw new Error('Expected saved result')
+  const postSealReference = { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id }
   for (const checkReference of [undefined, opportunity.delayedCheckId]) {
     const args = { threadId: s.stage.threadId, ...(checkReference ? { checkReference } : {}) }
     const canvas = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
@@ -553,20 +555,61 @@ test.each([true, false])('Canvas-native saved receipts survive Today capability 
       submissionId: accepted.submissionId, assessmentPurpose: 'measurement_cold', result: scored.result })
     expect(canvas?.assessment?.phase).toBe(awarded ? 'scored_pass' : 'scored_fail')
     expect(canvas?.checkReceipt).not.toHaveProperty('checkTiming')
-    expect(canvas?.checkReceipt).not.toHaveProperty('postSealReference')
+    expect(canvas?.checkReceipt?.postSealReference).toEqual(postSealReference)
     expect(canvas?.assessment).not.toHaveProperty('checkTiming')
     const delivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args,
       idempotencyKey: `native_receipt_delivery_${checkReference ? 'addressed' : 'default'}_1234567890` })
     expect(delivery.value?.checkReceipt).toEqual(canvas?.checkReceipt)
   }
   expect(network).toHaveBeenCalledTimes(1)
-  policy.responses = false
   const args = { threadId: s.stage.threadId, checkReference: opportunity.delayedCheckId }
+  if (!awarded) {
+    vi.spyOn(instructionalReservationSemanticAdapter, 'compare').mockResolvedValue({ decision: 'pass', coverage: 'complete' })
+    const { sourceSnapshotId, sourceExcerptId, support } = s.family.graph
+    await s.owner.run(async ctx => {
+      const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', s.teachingContentId)).take(16)
+      const practiceBlock = blocks.find(block => block.kind === 'faded_example')
+      if (!practiceBlock) throw new Error('Expected a separate practice block')
+      await prepareAndRegisterInstructionalArtifactsForOwner(ctx, OWNER.tokenIdentifier, { artifacts: [{
+        artifact: { kind: 'session_block', id: practiceBlock._id }, key: 'whole', origins: [], sources: [{
+          kind: 'excerpt', sourceSnapshotId, sourceExcerptId, revision: 1, recordRevision: 1, contentHash: support.sourceContentHash,
+        }],
+      }] })
+    })
+    const ready = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+    const readyReference = ready?.checkReceipt?.postSealReference
+    if (!readyReference) throw new Error('Expected a reference on the scored receipt')
+    const opened = await s.owner.mutation(api.learnV2PostSealTeaching.openPractice, readyReference)
+    expect(opened).toMatchObject({ status: 'available', availability: { practice: { status: 'available' } } })
+    if (opened.status !== 'available' || !opened.practice) throw new Error('Expected available practice')
+
+    await s.t.run(async ctx => {
+      // Reconciliation requires a sealed response without an authoritative result.
+      await ctx.db.patch(opportunity._id, { phase: 'reconciliation_required', authoritativeAttemptId: undefined })
+      const teaching = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('submissionId', accepted.submissionId)).unique()
+      if (!teaching || teaching.content.status !== 'pending') throw new Error('Expected unpublished score-based teaching')
+      await ctx.db.patch(teaching._id, { attemptId: null })
+    })
+    const unconfirmed = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+    expect(unconfirmed?.checkReceipt).toMatchObject({ state: 'result_unconfirmed', postSealReference })
+    expect(unconfirmed?.checkReceipt).not.toHaveProperty('checkTiming')
+    expect(unconfirmed?.assessment).toBeUndefined()
+    const reference = unconfirmed?.checkReceipt?.postSealReference
+    if (!reference) throw new Error('Expected a reference on the unconfirmed receipt')
+    expect(await s.owner.query(api.learnV2Assessments.getPostSealTeaching, reference)).toMatchObject({
+      status: 'available', availability: { practice: { status: 'available' } }, practice: opened.practice,
+    })
+  }
+  policy.responses = false
   const disabled = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
   expect(disabled?.checkReceipt).toBeUndefined()
   const delivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args,
     idempotencyKey: 'native_receipt_responses_off_1234567890' })
   expect(delivery.value).toEqual(disabled)
+  expect(await s.owner.query(api.learnV2Assessments.getPostSealTeaching, postSealReference))
+    .toMatchObject({ status: 'unavailable', reasonCode: 'disabled' })
 })
 
 test('Canvas scores only its saved ID and preserves one authoritative attempt across routes and replay', async () => {

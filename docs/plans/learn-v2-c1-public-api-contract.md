@@ -159,8 +159,8 @@ The owner-approved Canvas entry copy is:
 | `this_session` | A check on this topic |
 | `earlier`, `retained`, unknown | A check on an earlier topic |
 
-Every owned saved receipt also adds this optional, independently versioned
-reference, including `result_unconfirmed` and `closed`:
+An owned saved receipt can also carry this independently versioned reference,
+including in `result_unconfirmed` and `closed` states:
 
 ```ts
 postSealReference: {
@@ -180,10 +180,15 @@ retain separate-case practice, while evidence loss, relevant open checks,
 revocation or failed separation deny content. Lessons and hints still require a
 valid scored failure; worked examples retain the separate-practice gate.
 
-Neither `checkTiming` nor `postSealReference` is emitted with `todayCanvasChecks`
-off, including frozen Canvas recovery receipts, and responses off retains its existing path. No
-additional timing reads run in the off state. Today v1 pointers and C4 goldens
-are unchanged. These fields introduce no storage, grant, authority or UI change.
+With responses enabled, `getCanvas` and `getCanvasDelivery` include
+`postSealReference` on an owned saved Canvas-native check receipt even when
+`todayCanvasChecks` is off. Canvas-native checks have stored `flow: v2_canvas`
+and `entryPoint: canvas`. For Today cohorts, the existing enabled-or-frozen gate
+still controls receipt recovery, and `postSealReference` requires
+`todayCanvasChecks` to be on, including for frozen Canvas recovery receipts.
+`checkTiming` is omitted whenever `todayCanvasChecks` is off. No additional timing
+reads run in the off state. Responses off retains its existing path. Today
+pointers, Today content and C4 goldens are unchanged.
 
 Canvas `assessment` (from both question and saved-check reads) and `checkReceipt`
 also carry the optional additive field:
