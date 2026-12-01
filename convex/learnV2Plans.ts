@@ -1,6 +1,6 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
-import { createLearnCarriedSessionReader, hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit, MAX_LEARN_PLAN_SESSIONS as MAX_SESSIONS } from './lib/learnV2FixedChecks'
+import { hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit, MAX_LEARN_PLAN_SESSIONS as MAX_SESSIONS } from './lib/learnV2FixedChecks'
 import { v } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
@@ -323,10 +323,8 @@ export const reflowFutureIncomplete = mutation({
     await requireLearnActiveWorkPlan(ctx, userId, plan)
     const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
-    const carriedReader = createLearnCarriedSessionReader(ctx, userId)
-    const carried = await readLearnCarriedSessions(ctx, userId, plan, MAX_SESSIONS - currentSessions.length, carriedReader)
-    const carriedIds = new Set(carried.map(row => String(row._id)))
-    const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, plan, carriedReader.get) : []
+    const carried = await readLearnCarriedSessions(ctx, userId, plan, MAX_SESSIONS - currentSessions.length)
+    const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, plan) : []
     const sessions = [...currentSessions, ...carried]
     const storedInput = JSON.parse(plan.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
@@ -359,10 +357,8 @@ export const reflowFutureIncomplete = mutation({
     for (const sessionId of reflow.preservedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (session?.status === 'in_progress' && isLearnCanvasColdContinuation(session)) {
-        if (!carriedIds.has(sessionId)) {
-          const sourcePlan = await ctx.db.get(session.studyPlanRevisionId)
-          if (!sourcePlan || !await hasLearnStartedSessionBinding(ctx, userId, session, sourcePlan)) throw new Error('Started session binding is unavailable')
-        }
+        const sourcePlan = await ctx.db.get(session.studyPlanRevisionId)
+        if (!sourcePlan || !await hasLearnStartedSessionBinding(ctx, userId, session, sourcePlan)) throw new Error('Started session binding is unavailable')
         await ctx.db.patch(session._id, { carriedPlanRevisionId: successorId })
         continue
       }
