@@ -1,25 +1,29 @@
 import type { Doc, Id } from '../_generated/dataModel'
-import type { QueryCtx } from '../_generated/server'
+import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 
 // Mirrors the complete published-content readiness boundary used by Today and
 // shared V2 scoring. A Canvas may display fewer claims, but it cannot admit a
 // session whose other claims or supports would fail the V2 scorer later.
 export async function isLearnV2ContentEvidenceReady(
-  ctx: Pick<QueryCtx, 'db'>,
+  ctx: QueryCtx | MutationCtx,
   userId: string,
   content: Doc<'sessionContent'>,
   learningVoidId: Id<'learningVoids'>,
+  supportManifestDigest?: string,
 ): Promise<boolean> {
   if (content.userId !== userId || content.status !== 'published') return false
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
   if (!claims.length || claims.length > 32) return false
   const sourceIds = new Set<string>()
+  const manifest: Doc<'learnClaimSupports'>[] = []
   for (const claim of claims) {
     if (claim.userId !== userId || claim.sessionContentId !== content._id) return false
     const supports = await ctx.db.query('learnClaimSupports')
       .withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9)
     if (!supports.length || supports.length > 8) return false
+    if (supportManifestDigest !== undefined) manifest.push(...supports)
     for (const support of supports) {
       const excerpt = await ctx.db.get(support.sourceExcerptId)
       const sourceId = support.sourceSnapshotId ?? excerpt?.sourceSnapshotId
@@ -37,9 +41,10 @@ export async function isLearnV2ContentEvidenceReady(
         && typeof source.contentHash === 'string' && !!source.contentHash.trim()
         && typeof source.sourceRevision === 'string' && !!source.sourceRevision.trim()
       if (!storedEvidence && !folderLocator) return false
-      sourceIds.add(String(source._id))
+      if (supportManifestDigest !== undefined && !sourceIds.has(source._id) && !await sourceBodyAvailable(ctx, userId, source._id)) return false
+      sourceIds.add(source._id)
       if (sourceIds.size > 64) return false
     }
   }
-  return sourceIds.size > 0
+  return sourceIds.size > 0 && (supportManifestDigest === undefined || await privacyDigest(manifest) === supportManifestDigest)
 }

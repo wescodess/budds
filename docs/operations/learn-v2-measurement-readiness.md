@@ -133,7 +133,7 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
-- Require the complete deterministic proof, full checks and independent review ledger at the final head. Resolve #599 items 1 and 3 before enabling measurement: cross-Void Today capacity accounting and carried-row read resilience.
+- Require the complete deterministic proof, full checks and independent review ledger at the final head. Verify #599 items 1 and 3 before enabling measurement. The #621 implementation covers cross-Void Today capacity accounting and the carried-session handling below.
 - Resolve #604 before enabling measurement: provide and validate a reviewed path for catalog creation, per-learner measurement enablement, catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
 - Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.
 - Resolve #559 before enabling the responses capability: the approved "check is open" state on every teaching surface, implemented and validated in the UI and at the registered endpoint boundary.
@@ -183,3 +183,22 @@ The ledger is capped at 16 KiB, each authority record at 144 KiB, each admitted 
 With native transaction limits enabled, the eight-admission fixture used 1,493,930 bytes, 174 documents and 199 read ranges. With nineteen plan snapshots of about 920 KB each, `getCheckPointers` used 999,038 bytes, 65 documents and 84 ranges. `attachReadySession` used 1,075,841 bytes, 121 documents and 99 ranges in the same fixture. The reflow proof holds at most 32 ancestor pins, about 4.1 KiB with 64-byte IDs.
 
 The compact metadata ceilings above cover the new admission records. The existing ordinary lesson, historical Canvas receipt, and accepted response recovery paths can add separate reads. Ordinary or legacy documents at arbitrary schema-valid sizes, and production latency and concurrency, require additional activation proof. A promotion batch schedules its continuation before any opening if more due opportunities remain. This preserves priority across batches and keeps future opportunities out of the deadline lookup.
+
+## #599 item 3 carried sessions
+
+Hub, Mission, and reflow use one compact lineage per Study Plan. Its accepted revision pins include the record revision frozen at application start. Each carried application must match those pins, its Canvas cold-check binding, and current prompt, rubric, and source evidence. Hub excludes broken carries from the session count and next action. When a broken carry prevents teaching disclosure, Mission returns the owned plan and valid session metadata while withholding teaching content. This also applies before submission.
+
+Reflow skips broken carries and leaves their session, opportunity, and report facts untouched. A dependent review may move later than its previously accepted start when reflow places it without its original learning carry. The accepted start continues to set the earliest time on later reflows.
+
+Hub uses the compact head for reflowed plans. Mission reads the current accepted revision and latest draft when present. Reflow reads the current accepted revision and checks the newest revision before scheduling. The carry scan and fixed-check discovery share the lineage's revision IDs and record revisions. Each plan can use up to 33 indexed fixed-check ranges and 128 fixed-check rows under the existing contract.
+
+The following registered-endpoint fixtures ran with Convex transaction limits enforced. The Hub fixture includes a healthy carried application in a separate plan.
+
+| Surface | Fixture | Bytes read | Documents | Read ranges |
+| --- | --- | ---: | ---: | ---: |
+| Hub | 31 plans with 32 revisions and 15 broken carries each | 1,847,288 | 1,147 | 1,699 |
+| Mission delivery | 32 revisions and 15 broken carries | 219,818 | 83 | 108 |
+| Mission delivery | One unsubmitted carry with a missing Canvas cold-check anchor | 84,159 | 73 | 114 |
+| Reflow | 32 revisions with 920 KB scheduler snapshots and 15 broken carries | 2,826,499 | 41 | 61 |
+
+These are fixture measurements. Production contention and arbitrary ordinary payload sizes remain outside this proof. Item 3 stays subject to the final-head checks and independent review before activation.

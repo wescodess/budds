@@ -2,7 +2,9 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { carryTodayAuthority, invalidateTodayAuthority, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit } from './lib/learnV2FixedChecks'
+import { advanceLearnReflowAuthority, hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation,
+  readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
+import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { v } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
@@ -333,6 +335,7 @@ export const reflowFutureIncomplete = mutation({
     assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
+    ctx = measurementReadContext(ctx, userId)
     const plan = await ctx.db.get(args.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
     const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId)
@@ -342,15 +345,27 @@ export const reflowFutureIncomplete = mutation({
     await requireLearnActiveWorkPlan(ctx, userId, plan)
     const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
-    const carried = await readLearnCarriedSessions(ctx, userId, plan, MAX_SESSIONS - currentSessions.length)
-    const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, plan) : []
-    const sessions = [...currentSessions, ...carried]
+    const lineage = LEARN_MEASUREMENT_CAPABILITIES.responses ? resolveLearnPlanLineage(planRoot, plan) : null
+    const sessions: Doc<'studySessions'>[] = []
+    let skippedCurrent = false
+    for (const session of currentSessions) {
+      if (session.status === 'in_progress' && isLearnCanvasColdContinuation(session)
+        && (!lineage || !await hasLearnStartedSessionBinding(ctx, userId, session, lineage))) {
+        skippedCurrent = true
+        continue
+      }
+      sessions.push(session)
+    }
+    const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length) : { sessions: [], skipped: false }
+    const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, lineage ?? plan) : []
+    sessions.push(...carried.sessions)
     const storedInput = JSON.parse(plan.inputSnapshot ?? '{}') as StudyPlanSchedulingInput
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
     const reflow = rescheduleStudySessions({
       version: 'learn-v2.session-reflow-input.v1',
       nowUtcMs: now,
       schedulingInput: storedInput,
+      ...(lineage && (lineage.revisions.size > 1 || skippedCurrent || carried.skipped) ? { preserveAcceptedReviewTiming: true } : {}),
       sessions: sessions.map((session, index) => {
         if (!session.placementId || !session.scheduledEndAt || !session.placementKind || !session.schedulingPriority || !validPriorities.has(session.schedulingPriority as SchedulingPriority)) throw new Error('Study Session is missing its scheduling pin')
         return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
@@ -376,8 +391,6 @@ export const reflowFutureIncomplete = mutation({
     for (const sessionId of reflow.preservedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (session?.status === 'in_progress' && isLearnCanvasColdContinuation(session)) {
-        const sourcePlan = await ctx.db.get(session.studyPlanRevisionId)
-        if (!sourcePlan || !await hasLearnStartedSessionBinding(ctx, userId, session, sourcePlan)) throw new Error('Started session binding is unavailable')
         await ctx.db.patch(session._id, { carriedPlanRevisionId: successorId })
         continue
       }

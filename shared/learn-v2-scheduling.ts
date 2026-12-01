@@ -99,6 +99,7 @@ export type StudySessionReflowInput = {
   version: 'learn-v2.session-reflow-input.v1'
   nowUtcMs: number
   schedulingInput: StudyPlanSchedulingInput
+  preserveAcceptedReviewTiming?: boolean
   sessions: Array<{
     id: string
     placementId: string
@@ -386,8 +387,10 @@ export function rescheduleStudySessions(input: StudySessionReflowInput): StudySe
       const intervalDays = intervalMatch ? Number(intervalMatch[1]) : Number.NaN
       const finalLearningId = finalLearningByObjective.get(session.objectiveId)
       const finalLearningCompletion = finalLearningId ? completionBySessionId.get(finalLearningId) : undefined
-      if (!Number.isSafeInteger(intervalDays) || intervalDays < 1 || finalLearningCompletion === undefined) throw new Error('Review placement is missing its calendar-day scheduling pin')
-      earliestLocalDate = addDays(localDateAt(finalLearningCompletion, schedulingInput.timezone), intervalDays)
+      if (finalLearningCompletion !== undefined && Number.isSafeInteger(intervalDays) && intervalDays >= 1)
+        earliestLocalDate = addDays(localDateAt(finalLearningCompletion, schedulingInput.timezone), intervalDays)
+      else if (input.preserveAcceptedReviewTiming) earliestLocalDate = localDateAt(session.scheduledStartAt, schedulingInput.timezone)
+      else throw new Error('Review placement is missing its calendar-day scheduling pin')
     }
     const placed = placeTask({
       id: session.placementId,
