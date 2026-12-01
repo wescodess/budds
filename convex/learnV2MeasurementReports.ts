@@ -94,18 +94,16 @@ async function reportBuildFailure(ctx: QueryCtx | MutationCtx, run: Doc<'learnMe
   return run.progressDeadlineAt === undefined || run.progressDeadlineAt <= Date.now() ? 'progress_deadline_exceeded' : null
 }
 async function recoverOtherReportBuilds(ctx: MutationCtx, approval: LearnReportApproval, scopeDigest: string, cutoff: number) {
-  for (const digest of [scopeDigest, undefined]) {
-    const candidates = await ctx.db.query('learnMeasurementReportRuns')
-      .withIndex('by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt', q => q
-        .eq('userId', approval.tokenIdentifier).eq('cohortVersion', approval.cohortVersion).eq('epoch', approval.epoch)
-        .eq('approvalDigest', digest).eq('status', 'building')).take(REPORT_RECOVERY_LEASE_LIMIT)
-    for (const run of candidates) {
-      if (run.cutoff === cutoff) continue
-      const control = approvedReportRunControl(run, approval, scopeDigest)
-      if (!control) continue
-      const reason = await reportBuildFailure(ctx, run, control)
-      if (reason) await recordReportFailure(ctx, run, reason)
-    }
+  const candidates = await ctx.db.query('learnMeasurementReportRuns')
+    .withIndex('by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt', q => q
+      .eq('userId', approval.tokenIdentifier).eq('cohortVersion', approval.cohortVersion).eq('epoch', approval.epoch)
+      .eq('approvalDigest', scopeDigest).eq('status', 'building')).take(REPORT_RECOVERY_LEASE_LIMIT)
+  for (const run of candidates) {
+    if (run.cutoff === cutoff) continue
+    const control = approvedReportRunControl(run, approval, scopeDigest)
+    if (!control) continue
+    const reason = await reportBuildFailure(ctx, run, control)
+    if (reason) await recordReportFailure(ctx, run, reason)
   }
 }
 type ReportAccessResult = LearnV2ReportRequest | LearnV2Report | LearnV2ReportCells | LearnV2AggregateExport
@@ -564,7 +562,7 @@ export const sealReport = internalMutation({
     control.phase = 'sealed'
     if (!empty) control.publicationSummary = args.publicationSummary
     await ctx.db.patch(run._id, { status: empty ? 'failed' : 'sealed',
-      ...(args.emptyReason ? { reasonCode: args.emptyReason } : { approvalDigest: control.scopeDigest }), cursor: controlJson(control) })
+      ...(args.emptyReason ? { reasonCode: args.emptyReason } : {}), cursor: controlJson(control) })
     return null
   },
 })
@@ -655,21 +653,18 @@ async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval, sco
   }
   if (allowFallback) {
     const { userId, cohortVersion, epoch, enrollmentStartAt, enrollmentEndAt, cutoff } = run
+    const candidates = ctx.db.query('learnMeasurementReportRuns')
+      .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
+        .eq('epoch', epoch).eq('approvalDigest', scopeDigest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
+        .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
     let inspected = 0
-    for (const digest of [scopeDigest, undefined]) {
-      const candidates = ctx.db.query('learnMeasurementReportRuns')
-        .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
-          .eq('epoch', epoch).eq('approvalDigest', digest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
-          .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
-      for await (const candidate of candidates) {
-        budget.bytes += getDocumentSize(candidate)
-        if (candidate._id !== run._id && reportRunMatchesApproval(candidate, approval, scopeDigest)) {
-          const manifest = await sealedManifest(ctx, candidate, approval, budget)
-          if (manifest) return manifest
-        }
-        if (++inspected === REPORT_SEALED_LOOKUP_LIMIT) break
+    for await (const candidate of candidates) {
+      budget.bytes += getDocumentSize(candidate)
+      if (candidate._id !== run._id && reportRunMatchesApproval(candidate, approval, scopeDigest)) {
+        const manifest = await sealedManifest(ctx, candidate, approval, budget)
+        if (manifest) return manifest
       }
-      if (inspected === REPORT_SEALED_LOOKUP_LIMIT) break
+      if (++inspected === REPORT_SEALED_LOOKUP_LIMIT) break
     }
   }
   if (run.status === 'building' && !await reportBuildFailure(ctx, run, reportControl(run))) {

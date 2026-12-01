@@ -208,11 +208,10 @@ its own access; repeated calls are separate records. A served fallback manifest
 records the actual returned run. The additive range index
 `by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff` covers
 `[userId, cohortVersion, epoch, approvalDigest, status, enrollmentStartAt, enrollmentEndAt, codeVersion, cutoff]`.
-New runs record the approval digest at creation. Sealing records it for eligible
-pre-index runs. The resolver examines up to eight same-range candidates at or
-before the requested cutoff, checking the indexed approval first and then
-pre-index seals. All candidates share the source-validation budget and must match
-the current approval before publication.
+New runs record the approval digest at creation. The resolver examines up to eight
+indexed seals for the current digest and enrollment range at or before the requested
+cutoff. Candidates share the source-validation budget and must match the current
+approval before publication.
 An unavailable request without a run records a null reference. Denied attempts
 use a structured status-only runtime log, with no
 actor, requested reference or exception text; existing and missing foreign runs
@@ -243,10 +242,10 @@ internally. A pending or in-progress job whose lease has expired yields
 `progress_deadline_exceeded`. A stranded manifest returns the fixed failure
 receipt or a readable prior seal. Failure and replacement-run creation commit in
 the request's transaction. Recovery checks building candidates at the requested
-cutoff and uses `by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt`
-to check up to two of the oldest building leases per approval digest and two
-pre-index candidates across cutoffs. The pre-index candidates must match the
-stored approval. Recovery is on demand and requires no migration.
+cutoff for the current approval and uses
+`by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt` to inspect up to
+two of the oldest building leases across cutoffs for the current approval digest.
+Recovery is on demand and requires no migration.
 
 Terminal status and its original reason are preserved: late source, computation,
 cell and seal writes are ignored, and failure recording cannot overwrite a

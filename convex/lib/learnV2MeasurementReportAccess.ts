@@ -82,7 +82,7 @@ export function activeReportGrantsForScope(ctx: QueryCtx | MutationCtx, scope: P
 }
 export function approvedReportRunControl(run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval, scopeDigest: string) {
   if (run.userId !== approval.tokenIdentifier || run.cohortVersion !== approval.cohortVersion || run.epoch !== approval.epoch
-    || run.protocolVersion !== approval.protocolVersion || run.baselineSha !== approval.baselineSha) return null
+    || run.protocolVersion !== approval.protocolVersion || run.baselineSha !== approval.baselineSha || run.approvalDigest !== scopeDigest) return null
   try {
     const control = reportControl(run)
     return control.scopeDigest === scopeDigest ? control : null
