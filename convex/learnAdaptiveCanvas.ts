@@ -931,12 +931,13 @@ function canvasAssessmentPurpose(opportunity: Doc<'learnAssessmentOpportunities'
   return {}
 }
 
-async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>) {
+async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
+  surface: 'canvas' | 'today_pointer') {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.userId !== userId || !opportunity.submissionId
     || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas
     || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
-  return await privacyRead(ctx, userId, ['saved-canvas-check', opportunity._id, opportunity.revision], null, async ctx => {
+  return await privacyRead(ctx, userId, ['saved-canvas-check', opportunity._id, opportunity.revision, surface], null, async ctx => {
     const response = await ctx.db.get(opportunity.submissionId!)
     if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)
       || response.assessmentOpportunityId !== opportunity._id || response.flow !== 'canvas'
@@ -946,7 +947,8 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
     const thread = await ctx.db.get(pins.canvas!.threadId)
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.deletionStartedAt !== undefined) return null
     const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
-    if (!todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null
+    const canvasNativeReceipt = surface === 'canvas' && assignment?.flow === 'v2_canvas' && assignment.entryPoint === 'canvas'
+    if (!canvasNativeReceipt && !todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null
     let body: LearnCanvasCheckReceipt['body'] = { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' }
     let confidence: number | undefined
     try {
@@ -1005,7 +1007,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
       ...canvasAssessmentPurpose(opportunity),
       reference: opportunity.delayedCheckId, state, submissionId: response._id, acceptedAt: response.acceptedAt,
       ...(confidence === undefined ? {} : { confidence }), ...(result === undefined ? {} : { result }), body })
-    return { thread, response, opportunity, receipt }
+    return { thread, response, opportunity, receipt, canvasNativeReceipt }
   })
 }
 
@@ -1017,18 +1019,18 @@ async function savedCanvasCheckForThread(ctx: QueryCtx | MutationCtx, userId: st
     const opportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
       q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
     if (opportunity?.contextPins.kind !== 'session' || opportunity.contextPins.canvas?.threadId !== threadId) return null
-    return await savedCanvasCheckForOwner(ctx, userId, opportunity)
+    return await savedCanvasCheckForOwner(ctx, userId, opportunity, 'canvas')
   }
   const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   const content = activity?.userId === userId && activity.sessionContentId ? await ctx.db.get(activity.sessionContentId) : null
   const opportunity = content?.userId === userId && content.assessmentOpportunityId ? await ctx.db.get(content.assessmentOpportunityId) : null
-  if (opportunity?.submissionId) return await savedCanvasCheckForOwner(ctx, userId, opportunity)
+  if (opportunity?.submissionId) return await savedCanvasCheckForOwner(ctx, userId, opportunity, 'canvas')
   const responses = await ctx.db.query('learnResponses').withIndex('by_userId_and_contextPins_canvas_threadId_and_acceptedAt', q =>
     q.eq('userId', userId).eq('contextPins.canvas.threadId', threadId)).order('desc').take(4)
   for (const response of responses) {
     if (!('assessmentOpportunityId' in response)) continue
     const previous = await ctx.db.get(response.assessmentOpportunityId)
-    const saved = previous && await savedCanvasCheckForOwner(ctx, userId, previous)
+    const saved = previous && await savedCanvasCheckForOwner(ctx, userId, previous, 'canvas')
     if (saved) return saved
   }
   return null
@@ -1041,7 +1043,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
     || !opportunity.contextPins.canvas || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   if (opportunity.submissionId) {
-    const saved = await savedCanvasCheckForOwner(ctx, userId, opportunity)
+    const saved = await savedCanvasCheckForOwner(ctx, userId, opportunity, 'today_pointer')
     if (!saved) return null
     const threadId = saved.thread._id
     return learnTodayCheckPointerSchema.parse({ ...await todayCheckLabel(ctx, userId, opportunity, pointerVersion), reference: opportunity.delayedCheckId,
@@ -1140,7 +1142,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   ctx = measurementReadContext(ctx, userId)
   const saved = await savedCanvasCheckForThread(ctx, userId, threadId, options.checkReference)
   if (!saved) return null
-  const { thread, response, opportunity } = saved
+  const { thread, response, opportunity, canvasNativeReceipt } = saved
   if (response.contextPins.kind !== 'session' || !response.contextPins.canvas) return null
   const pins = response.contextPins
   const [owner, activity, session] = await Promise.all([
@@ -1158,7 +1160,8 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     body: { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' },
   }) : saved.receipt
   const receipt = learnCanvasCheckReceiptSchema.parse({ ...baseReceipt, ...timing,
-    ...(todayCanvasChecksEnabled() ? { postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id } } : {}) })
+    ...(canvasNativeReceipt || todayCanvasChecksEnabled()
+      ? { postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id } } : {}) })
   const status = receipt.state === 'closed' ? 'blocked' as const
     : receipt.state === 'result_unconfirmed' ? 'reconciling' as const
       : receipt.state === 'result_ready' ? 'feedback' as const

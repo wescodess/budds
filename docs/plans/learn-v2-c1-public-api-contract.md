@@ -118,7 +118,9 @@ Bindings absent from existing C5 Today assignments retain C5's Today grant, read
 
 The pointer is discovered from opportunities independently of active sessions. It survives completion of dedicated check sessions and remains available even if Today has no next lesson. Today session-content envelopes withhold bound check prompts, answers, scores and feedback; Canvas owns recovery. Optional `users.learnTodayCheckSurfaceVersion` records that an owner entered this cohort and selects its pointer envelope after rollback in one indexed owner lookup. It grants no row, destination or content authority. Legacy frozen Canvas-flow cohorts retain their existing lookup. The existing assignment, opportunity and response indexes remain additive. This amendment adds only optional stored fields on users, assignments, non-calibration check contexts and C6 strata; it adds no table or index. Their version fields accept historical strings. No migration, scorer identity or UI change is included. After merging #572, the due-work binder `learnDelayedCheckBindingBlock` applies Canvas gates from the frozen surface binding rather than `flow`, admits dedicated cold rows through its purpose guard and re-checks Canvas playability for already-bound Today-surface checks, so the scheduler's closing blocker uses the same surface-aware reason.
 
-With `todayCanvasChecks` off and no assignment previously enrolled through the new Today Canvas path, existing endpoints follow the dev path byte-for-byte; `getCheckPointers` returns only its disabled envelope. Responses off always dominates, including for stored Canvas assignments. Ordinary Canvas preparation retains its original branch. Existing C4 goldens are retained unchanged. Registered journey, toggle, pagination and boundary evidence is in `convex/learnV2TodayPointers.test.ts`, including first-page maximum inventories, closed and mixed-state overflow, six/twelve-family continuation, the before/after-scoring recovery matrix, historical-version continuation, thread deletion and completed-work recovery under native transaction limits; provider and publication adapters are synthetic, and independent review, deployed behavior and learner experience remain separate proof boundaries.
+With `todayCanvasChecks` off, Today reads retain their dev behavior outside the frozen Today Canvas cohort, and `getCheckPointers` returns its disabled envelope for those owners. Within the frozen cohort, Today emits pointers only for admitted assignments with a frozen Today Canvas surface.
+
+With responses enabled, Canvas serves saved Canvas-native checks through the saved-check projection even when `todayCanvasChecks` is off. The projection includes a `checkReceipt`, sets `activity.status` and `activity.evidenceScope.integrityState` to `blocked`, and returns `null` for `activity.primitive`, `responsePrompt`, `declaredStimulus` and `responseSpec`. Responses off always dominates, including for stored Canvas assignments. Ordinary Canvas preparation retains its original branch. Existing C4 goldens are retained unchanged. Registered journey, toggle, pagination and boundary evidence is in `convex/learnV2TodayPointers.test.ts`, including first-page maximum inventories, closed and mixed-state overflow, six/twelve-family continuation, the before/after-scoring recovery matrix, historical-version continuation, thread deletion and completed-work recovery under native transaction limits; provider and publication adapters are synthetic, and independent review, deployed behavior and learner experience remain separate proof boundaries.
 
 ### #587 additive Canvas timing and practice reference
 
@@ -157,8 +159,8 @@ The owner-approved Canvas entry copy is:
 | `this_session` | A check on this topic |
 | `earlier`, `retained`, unknown | A check on an earlier topic |
 
-Every owned saved receipt also adds this optional, independently versioned
-reference, including `result_unconfirmed` and `closed`:
+An owned saved receipt can also carry this independently versioned reference,
+including in `result_unconfirmed` and `closed` states:
 
 ```ts
 postSealReference: {
@@ -178,10 +180,15 @@ retain separate-case practice, while evidence loss, relevant open checks,
 revocation or failed separation deny content. Lessons and hints still require a
 valid scored failure; worked examples retain the separate-practice gate.
 
-Neither `checkTiming` nor `postSealReference` is emitted with `todayCanvasChecks`
-off, including frozen Canvas recovery receipts, and responses off retains its existing path. No
-additional timing reads run in the off state. Today v1 pointers and C4 goldens
-are unchanged. These fields introduce no storage, grant, authority or UI change.
+With responses enabled, `getCanvas` and `getCanvasDelivery` include
+`postSealReference` on an owned saved Canvas-native check receipt even when
+`todayCanvasChecks` is off. Canvas-native checks have stored `flow: v2_canvas`
+and `entryPoint: canvas`. For Today cohorts, the existing enabled-or-frozen gate
+still controls receipt recovery, and `postSealReference` requires
+`todayCanvasChecks` to be on, including for frozen Canvas recovery receipts.
+`checkTiming` is omitted whenever `todayCanvasChecks` is off. No additional timing
+reads run in the off state. Responses off retains its existing path. Today
+pointers, Today content and C4 goldens are unchanged.
 
 Canvas `assessment` (from both question and saved-check reads) and `checkReceipt`
 also carry the optional additive field:
@@ -212,8 +219,11 @@ window, with all current attachment and delivery authority intact. Start calls
 attach grants delivery and the next Canvas read returns the delivered check. This adds no
 prompt, response specification, answer content or timing authority. It changes
 neither `assessmentPurpose` nor `checkTiming`. True not-admitted and closed checks
-retain `reasonCode: 'not_admitted'` and `observations: 'no_observations'`;
-responses-off, delivered and saved projections remain unchanged.
+retain `reasonCode: 'not_admitted'` and `observations: 'no_observations'`.
+Responses-off and delivered projections retain their previous shapes. With
+responses enabled, saved Canvas-native checks use the saved-check projection
+even when `todayCanvasChecks` is off, with the receipt, blocked activity and
+null question fields described above.
 
 Argument and return validators live in `convex/lib/learnV2PublicContract.ts`. They are importable by application and server adapters and contain no private scorer or source loader. Existing shared schemas supply semantic validation, including original-envelope bytes, finite numbers, exact response text, code-unit limits and URL-safe command keys. Invalid wire input produces a bounded generic error. The new public functions accept no owner, cohort, scorer, phase, trusted grant object or draft payload.
 
