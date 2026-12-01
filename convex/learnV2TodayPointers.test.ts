@@ -24,7 +24,7 @@ import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import * as dedicatedChecks from './lib/learnV2DelayedDelivery'
 import * as canvasPreparation from './learnAdaptiveCanvas'
-import { LEARN_V2_MEASUREMENT_ADMISSION_REASONS } from '../shared/learn-v2-measurement'
+import { LEARN_CHECK_SURFACE_VERSION, LEARN_V2_MEASUREMENT_ADMISSION_REASONS } from '../shared/learn-v2-measurement'
 import { todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
 
@@ -445,6 +445,21 @@ test.each(['objective_deleted', 'objective_foreign', 'objective_unlinked', 'blan
   const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: cold.delayedCheckId })
   expect(canvas?.checkReceipt?.checkTiming).toEqual({ version: LEARN_CANVAS_CHECK_TIMING_VERSION, timing: 'this_session' })
   expect(JSON.stringify(canvas?.checkReceipt)).not.toMatch(/topic|FOREIGN-TOPIC-CANARY/)
+})
+
+test('Today-enrolled saved check without a frozen Canvas binding stays hidden with the flag off', async () => {
+  const f = await fixture()
+  await f.start()
+  const row = await coldFor(f)
+  const opened = await attach(f, row)
+  expect((await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).kind).toBe('accepted')
+  const assignment = (await f.t.run(ctx => ctx.db.get(row.assignmentId!)))!
+  expect(assignment).toMatchObject({ flow: 'v2_today', entryPoint: 'today' })
+  await f.t.run(ctx => ctx.db.patch(assignment._id, { checkSurface: undefined }))
+  policy.pointers = false
+  const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+    threadId: opened.attached.threadId, checkReference: row.delayedCheckId })
+  expect(canvas?.checkReceipt).toBeUndefined()
 })
 
 test('Canvas purpose survives frozen-cohort rollback while timing and post-seal references disappear byte-for-byte', async () => {
@@ -1079,6 +1094,32 @@ test('off-state parity uses a real Canvas-entered assignment through an ordinary
     assessment: { kind: 'teach', reasonCode: 'instruction_not_delivered', state: null },
     delivered: { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: ['flow_mismatch'] }, work: own.work })
   expect(await f.owner.query(api.learnV2Today.getToday, {})).not.toHaveProperty('checkPointers')
+})
+
+test('a frozen Today owner recovers a saved Canvas-native check only on Canvas with the flag off', async () => {
+  policy.pointers = false
+  const f = await fixture()
+  await f.t.run(async ctx => {
+    const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(owner._id, { learnTodayCheckSurfaceVersion: LEARN_CHECK_SURFACE_VERSION })
+  })
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, { studySessionId: f.graph.studySessionId,
+    expectedSessionRevision: 2, idempotencyKey: 'native_pointer_enrollment_1234567890' })).toMatchObject({ kind: 'prepared' })
+  const cold = await coldFor(f)
+  const { attached, stage } = await attach(f, cold)
+  const accepted = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage)
+  if (accepted.kind !== 'accepted') throw new Error('Expected seal')
+  const emptyPointers = { status: 'available', reasonCode: null, checks: [], isDone: true, continueCursor: null }
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toEqual(emptyPointers)
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ checkPointers: emptyPointers })
+
+  vi.stubGlobal('fetch', vi.fn(async () => modelReply()))
+  await f.owner.action(api.learnAdaptive.submitResponse, { threadId: attached.threadId, activityId: attached.activityId,
+    submissionId: accepted.submissionId, idempotencyKey: 'native_pointer_score_1234567890' })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId, checkReference: cold.delayedCheckId }))
+    .toMatchObject({ checkReceipt: { state: 'result_ready', reference: cold.delayedCheckId, submissionId: accepted.submissionId } })
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toEqual(emptyPointers)
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ checkPointers: emptyPointers })
 })
 
 test('historical surface-binding labels remain readable through rollback without narrowing stored versions', async () => {
