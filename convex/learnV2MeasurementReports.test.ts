@@ -820,7 +820,12 @@ describe('viewer grants and current revocation', () => {
       expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })).toEqual(failedReceipt)
       expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'sealed' })
     }
-    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    for (let round = 0; ; round++) {
+      expect(round).toBeLessThan(500)
+      vi.runAllTimers()
+      if (!(await scheduled()).some(job => job.state.kind === 'pending' || job.state.kind === 'inProgress')) break
+      await f.t.finishInProgressScheduledFunctions()
+    }
     expect((await scheduled()).some(job => job.name === 'learnV2Retention:invalidateReportRows')).toBe(reports)
     if (reportRunId) expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'stale' })
   }, 60_000)
