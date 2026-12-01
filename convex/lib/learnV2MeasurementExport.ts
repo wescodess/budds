@@ -17,6 +17,7 @@ const metadataFields = {
   learnArtifactLineageOrigins: ['transformation'],
   learnArtifactCaseBindings: [],
   learnArtifactValidations: ['decision', 'coverage', 'evidenceStatus', 'invalidatedAt'],
+  learnSeparationProofs: ['decision', 'coverage'],
   learnArtifactSourceLinks: ['evidenceStatus', 'invalidatedAt'],
   learnAssessmentCatalogs: ['catalogRevision', 'instrumentationEpoch', 'historyCompleteness'],
   learnAssessmentCases: ['usageClass', 'reservedAt'],

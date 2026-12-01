@@ -8,7 +8,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasLearnV2Access } from './learnV2Access'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
-import { normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
+import { createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, readPublishedSeparationTeaching } from './learnV2ArtifactLineage'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
 import {
@@ -20,6 +20,9 @@ import {
 import { learnTextSchema, learnVersionSchema, parseLearnContract, learnSerializedBytes } from '../../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
+import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { compareLearnSeparation, isPackTeaching, type SeparationComparison, type SeparationDecision, type SeparationTeaching } from './learnV2SeparationPolicy'
+import { readSeparationChecks, SeparationUnavailable, writeSeparationProofs } from './learnV2SeparationEvidence'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
@@ -40,7 +43,7 @@ const memberSchema = z.strictObject({ formLabel: z.enum(['A', 'B', 'C', 'D', 'E'
   scoringBinding: learnScorerBindingSchema, claims: z.array(claimSchema).min(1).max(itemLimits.claims) })
 const generationSchema = z.strictObject({ generatorVersion: learnVersionSchema, members: z.array(memberSchema).min(2).max(itemLimits.forms) })
 type Member = z.infer<typeof memberSchema>
-type Decision = { decision: 'pass' | 'reject' | 'unknown', coverage: 'complete' | 'unknown' }
+type Decision = SeparationDecision
 export type MeasurementHarnessArtifact = {
   version: string, evidenceStatus: 'offline_contract_only' | 'live_validated', artifactDigest: string,
   itemDigest: string, scoringDigest: string, sourceKeyDigest: string,
@@ -54,14 +57,15 @@ export const measurementItemAdapters: {
   generate: (input: { job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>, sources: Doc<'learnSourceSnapshots'>[] }) => Promise<unknown>
   sourceKey: (input: ValidationInput) => Promise<Decision & { coveredParts: Member['claims'][number]['part'][] }>
   harness: (input: ValidationInput) => Promise<MeasurementHarnessArtifact | null>
-  compare: (input: { purpose: 'measurement' | 'instructional', content: unknown, corpus: Case[], sources: Doc<'learnSourceExcerpts'>[], corpusDigest: string }) => Promise<Decision>
+  compare: (input: { purpose: 'measurement' | 'instructional', content: object, corpus: Case[], sources: Doc<'learnSourceExcerpts'>[], corpusDigest: string,
+    separation?: SeparationComparison }) => Promise<Decision>
   equivalence: (input: { family: Doc<'learnMeasurementFamilies'>, members: Member[] }) => Promise<Decision>
 } = {
   version: MEASUREMENT_PUBLICATION_VERSION,
   async generate() { return null },
   async sourceKey() { return { decision: 'unknown', coverage: 'unknown', coveredParts: [] } },
   async harness() { return null },
-  async compare() { return { decision: 'unknown', coverage: 'unknown' } },
+  async compare({ separation }) { return compareLearnSeparation(separation) },
   async equivalence() { return { decision: 'unknown', coverage: 'unknown' } },
 }
 
@@ -158,14 +162,23 @@ async function corpus(ctx: ReadCtx, userId: string, catalog: Doc<'learnAssessmen
       policy: row.identityPolicyVersion, usage: row.usageClass, reservedAt: row.reservedAt ?? null })).sort((a, b) => a.id.localeCompare(b.id)) })
   return { cases, digest }
 }
+async function familyGenerationSession(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, revision: number | undefined) {
+  if (session.userId !== userId || session.revision !== revision) return false
+  if (session.status === 'planned') return true
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || process.env.NODE_ENV !== 'test' || session.status !== 'ready') return false
+  const rows = await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q =>
+    q.eq('userId', userId).eq('studySessionId', session._id)).take(2)
+  const content = rows[0]
+  return rows.length === 1 && content?.status === 'published' && content.generatorVersion === EQUAL_GROUPS_RENDERER
+    && content.studyPlanRevisionId === session.studyPlanRevisionId && content.objectiveId === session.primaryObjectiveId
+}
 export async function requireFamilyJob(ctx: QueryCtx | MutationCtx, userId: string, jobId: Id<'learnJobs'>, leaseToken: string, revision: number) {
   const job = await ctx.db.get(jobId)
   if (!job || job.userId !== userId || job.type !== MEASUREMENT_JOB_TYPE || job.leaseToken !== leaseToken || job.revision !== revision
     || !['leased', 'running'].includes(job.status) || (job.leaseExpiresAt ?? 0) <= Date.now() || !job.familyId || !job.studySessionId) fail('measurement_lease_unavailable')
   const family = await ctx.db.get(job.familyId)
   const session = await ctx.db.get(job.studySessionId)
-  if (!family || family.userId !== userId || !session || session.userId !== userId || session.revision !== job.expectedSessionRevision
-    || session.status !== 'planned') fail('pins_mismatch')
+  if (!family || family.userId !== userId || !session || !await familyGenerationSession(ctx, userId, session, job.expectedSessionRevision)) fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
   if (measurementCanonical(capability(family)) !== measurementCanonical(scope) || plan._id !== job.studyPlanRevisionId) fail('pins_mismatch')
   await requireMeasurementCapability(ctx, userId)
@@ -177,7 +190,7 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
 }) {
   const catalog = await requireMeasurementCapability(ctx, userId)
   const session = await ctx.db.get(args.studySessionId)
-  if (!session || session.userId !== userId || session.status !== 'planned' || session.revision !== args.expectedSessionRevision) fail('pins_mismatch')
+  if (!session || !await familyGenerationSession(ctx, userId, session, args.expectedSessionRevision)) fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
   parseLearnContract(z.strictObject({ familyKey: learnVersionSchema, revision: z.number().int().positive(), equivalenceVersion: learnVersionSchema,
     idempotencyKey: learnTextSchema(128) }), { familyKey: args.familyKey, revision: args.revision, equivalenceVersion: args.equivalenceVersion, idempotencyKey: args.idempotencyKey })
@@ -343,6 +356,29 @@ function itemPins(item: Doc<'learnMeasurementItems'>, family: Doc<'learnMeasurem
     scoringSpecDigest: item.scoringSpecDigest, supportManifestDigest: item.supportManifestDigest, publicationValidationId: validationId as Id<'learnMeasurementValidations'> }
 }
 function passed(decision: Decision) { return decision.decision === 'pass' && decision.coverage === 'complete' }
+async function compareMeasurementFamily(ctx: MutationCtx, catalog: Doc<'learnAssessmentCatalogs'>, loaded: Loaded,
+  compared: Awaited<ReturnType<typeof corpus>>) {
+  const pilot = loaded.members.some(({ item }) => isEqualGroupsRenderer(item.generatorVersion))
+  const checkRows = loaded.members.map(row => row.caseRow)
+  const checks = pilot ? await readSeparationChecks(ctx, catalog.userId, checkRows, 'staged') : null
+  let teaching = null
+  if (checks) {
+    for (const row of checkRows) {
+      const prior = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_serverTime', q =>
+        q.eq('userId', catalog.userId).eq('caseId', row._id)).first()
+      if (prior) fail('case_collision')
+    }
+    teaching = await readPublishedSeparationTeaching(ctx, catalog, compared.cases)
+  }
+  const semantic = await measurementItemAdapters.compare({ purpose: 'measurement', content: loaded.members.map(row => row.member), corpus: compared.cases,
+    sources: loaded.excerpts, corpusDigest: compared.digest, separation: checks && teaching ? {
+      checks: checks.map(check => check.projection),
+      teaching: [...new Map(teaching.map(member => [member.pins.teachingInventoryDigest, member.projection])).values()],
+    } : undefined })
+  if (!passed(semantic) || pilot && (!checks || !teaching)) fail(semantic.decision === 'reject' ? 'case_collision' : 'comparison_coverage_unknown')
+  return checks && teaching ? { checks, teaching } : null
+}
+
 export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJobs'>, family: Doc<'learnMeasurementFamilies'>) {
   if (job.checkpoint !== 'family_validation_pending' || family.status !== 'quarantined' || family.reasonCode !== 'validation_pending') fail('validation_already_consumed')
   const loaded = await loadFamily(ctx, family)
@@ -356,9 +392,7 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
       fingerprints.add(fingerprint)
     }
   }
-  const semantic = await measurementItemAdapters.compare({ purpose: 'measurement', content: loaded.members.map(row => row.member), corpus: compared.cases,
-    sources: loaded.excerpts, corpusDigest: compared.digest })
-  if (!passed(semantic)) fail(semantic.decision === 'reject' ? 'case_collision' : 'comparison_coverage_unknown')
+  await compareMeasurementFamily(createArtifactLineageReadContext(ctx).ctx, catalog, loaded, compared)
   const first = loaded.members[0]!.member
   const criteria = (member: Member) => member.privateScoring.kind === 'bounded_rubric' ? member.privateScoring.criteria : { kind: member.privateScoring.kind }
   if (family.equivalenceDescriptor.responseModality !== first.responseSpec.kind
@@ -432,6 +466,17 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
   if (catalog.catalogRevision !== validation.comparedCatalogRevision || compared.digest !== validation.corpusDigest
     || catalog.historyCoverageWatermark !== validation.coverageWatermark) fail('catalog_revision_conflict')
   if (loaded.members.some(({ item, caseRow }) => caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined || item.status !== 'quarantined')) fail('case_collision')
+  if (loaded.members.some(({ item }) => isEqualGroupsRenderer(item.generatorVersion))) {
+    const bounded = createArtifactLineageReadContext(ctx).ctx
+    const separation = await compareMeasurementFamily(bounded, catalog, loaded, compared)
+    if (!separation) fail('comparison_coverage_unknown')
+    try {
+      await writeSeparationProofs(bounded, catalog, separation.teaching, separation.checks)
+    } catch (error) {
+      if (error instanceof SeparationUnavailable) fail('comparison_coverage_unknown')
+      throw error
+    }
+  }
   const now = Date.now()
   for (const { item, caseRow } of loaded.members) {
     await ctx.db.patch(caseRow._id, { usageClass: 'measurement_reserved', reservedAt: now })
@@ -491,7 +536,8 @@ export async function validatedSessionMeasurement(ctx: QueryCtx | MutationCtx, u
   return { kind: 'validated_item' as const, assessmentOpportunityId: opportunity._id, itemPins: pins }
 }
 
-export async function publishInstructionalSessionCases(ctx: MutationCtx, userId: string, scope: Capability | null, candidate: { blocks: Array<{ kind?: string, content: string }>, claims: Array<{ claim: string }>, assessmentRubric: unknown }) {
+export async function publishInstructionalSessionCases(ctx: MutationCtx, userId: string, scope: Capability | null, candidate: { blocks: Array<{ kind?: string, content: string }>, claims: Array<{ claim: string }>, assessmentRubric: unknown },
+  separation?: SeparationTeaching) {
   const practice = candidate.blocks.filter(block => block.kind === 'faded_example')
   const applications = candidate.blocks.filter(block => block.kind === 'independent_application')
   if (practice.some(block => applications.some(application => learnCasePromptsMatch(block.content, application.content)))) fail('instructional_case_overlap')
@@ -502,9 +548,16 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
   const compared = await corpus(ctx, userId, catalog, new Set())
   const reservations = compared.cases.filter(row => row.usageClass === 'measurement_reserved' || row.reservedAt !== undefined)
   const texts = [...candidate.blocks.map(row => row.content), ...candidate.claims.map(row => row.claim), measurementCanonical(candidate.assessmentRubric)]
-  const fingerprints = await Promise.all(texts.map(text => normalizedInstructionalCaseFingerprints(text, text)))
+  const solutions = texts.map(text => equalGroupsTeachingSolution(separation?.kind === 'session' ? separation.candidate.generatorVersion : undefined, text))
+  const fingerprints = await Promise.all(texts.map((text, index) => normalizedInstructionalCaseFingerprints(text, solutions[index]!)))
   if (fingerprints.some(pin => reservations.some(row => row.scenarioFingerprint === pin.scenarioFingerprint || row.solutionFingerprint === pin.solutionFingerprint))) fail('instructional_case_reserved')
-  if (reservations.length && !passed(await measurementItemAdapters.compare({ purpose: 'instructional', content: candidate, corpus: reservations, sources: [], corpusDigest: compared.digest }))) fail('instructional_holdout_unknown')
+  if (reservations.length) {
+    const checks = separation && await readSeparationChecks(ctx, userId, reservations, 'published')
+    const decision = await measurementItemAdapters.compare({ purpose: 'instructional', content: candidate, corpus: reservations, sources: [], corpusDigest: compared.digest,
+      separation: separation && checks ? { teaching: [separation], checks: checks.map(check => check.projection) } : undefined })
+    if (!passed(decision) || separation && !checks) fail('instructional_holdout_unknown')
+  }
+  if (separation && !isPackTeaching(separation)) fail('instructional_holdout_unknown')
   if (catalog.measurementCapability?.enabled !== true) {
     if (reservations.length) fail('measurement_disabled')
     return
@@ -513,10 +566,11 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
   await requireMeasurementScope(ctx, userId, scope)
   await requireMeasurementCapability(ctx, userId)
   for (let index = 0; index < texts.length; index++) {
-    const caseId = await findCase(ctx, userId, texts[index]!, texts[index]!)
+    const caseId = await findCase(ctx, userId, texts[index]!, solutions[index]!)
     const row = await ctx.db.get(caseId)
     if (!row || row.usageClass === 'measurement_reserved' || row.reservedAt !== undefined) fail('instructional_case_reserved')
-    if (row.usageClass === 'instructional') continue
+    if (separation && (row.scenarioFingerprint !== fingerprints[index]!.scenarioFingerprint || row.solutionFingerprint !== fingerprints[index]!.solutionFingerprint)) fail('instructional_case_overlap')
+    if (row.usageClass === 'instructional' && (!separation || row.identityValidationId)) continue
     const identityValidationId = await ctx.db.insert('learnMeasurementValidations', { ...base(userId, scope), subject: { kind: 'case', caseId }, subjectRevision: 1,
       subjectDigest: await measurementDigest(fingerprints[index]), check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked',
       validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,

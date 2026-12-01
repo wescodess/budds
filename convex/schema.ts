@@ -2011,8 +2011,24 @@ export default defineSchema({
   learnArtifactValidations: defineTable(artifactLineage.artifactValidationStorageFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_lineageId', ['userId', 'lineageId']),
+  learnSeparationProofs: defineTable({
+    userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
+    decision: v.literal('pass'), coverage: v.literal('complete'),
+    policy: v.object({ policyVersion: v.string(), extractorVersion: v.string(), thresholdVersion: v.string(),
+      packVersion: v.string(), teachingRendererVersion: v.string() }),
+    teaching: v.object({ lineageId: v.id('learnArtifactLineages'), artifactId: v.string(), artifactRevision: v.string(),
+      payloadDigest: v.string(), lineageManifestDigest: v.string(), teachingInventoryDigest: v.string(), sourceManifestDigest: v.string() }),
+    check: v.object({ caseId: v.id('learnAssessmentCases'), familyId: v.id('learnMeasurementFamilies'), familyRevision: v.number(),
+      itemId: v.id('learnMeasurementItems'), itemRevision: v.number(), scoringSpecId: v.id('learnMeasurementScoringSpecs'), scoringSpecRevision: v.number(),
+      publicationValidationId: v.optional(v.id('learnMeasurementValidations')),
+      promptDigest: v.string(), scoringDigest: v.string(), supportManifestDigest: v.string(), sourceDigest: v.string(), rendererVersion: v.string() }),
+    inventory: v.object({ digest: v.string(), lineages: v.array(v.id('learnArtifactLineages')), items: v.array(v.id('learnMeasurementItems')) }),
+    catalogRevision: v.number(), instrumentationEpoch: v.string(), historyBasisVersion: v.string(), coverageWatermark: v.string(),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_teaching_lineageId_and_check_itemId', ['userId', 'teaching.lineageId', 'check.itemId']),
   learnArtifactLineages: defineTable(artifactLineage.artifactLineageFields)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_classification', ['userId', 'classification'])
     .index('by_artifact_kind_and_artifact_id_and_nextId', ['artifact.kind', 'artifact.id', 'nextId'])
     .index('by_userId_and_artifact_kind_and_artifact_id_and_key_and_revision', ['userId', 'artifact.kind', 'artifact.id', 'key', 'revision'])
     .index('by_artifact_kind_and_artifact_id_and_key_and_revision_and_nextId', ['artifact.kind', 'artifact.id', 'key', 'revision', 'nextId']),

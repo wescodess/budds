@@ -5,6 +5,7 @@ import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-r
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
 import { normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
+import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
@@ -26,7 +27,8 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
   if (blocks.length > 16 || prompts.length !== 1 || !content.assessmentRubricSnapshot) throw new Error('Learn application prompt unavailable')
   const rubric = JSON.parse(content.assessmentRubricSnapshot) as { version: string }
-  const fingerprints = await normalizedInstructionalCaseFingerprints(prompts[0]!.content!, prompts[0]!.content!)
+  const prompt = prompts[0]!.content!
+  const fingerprints = await normalizedInstructionalCaseFingerprints(prompt, equalGroupsTeachingSolution(content.generatorVersion, prompt))
   const cases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
     q.eq('userId', userId).eq('scenarioFingerprint', fingerprints.scenarioFingerprint).eq('solutionFingerprint', fingerprints.solutionFingerprint)).take(2)
   const caseRow = cases[0]

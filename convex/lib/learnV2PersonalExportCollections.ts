@@ -32,6 +32,7 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnArtifactLineageOrigins: 'metadata',
   learnArtifactCaseBindings: 'metadata',
   learnArtifactValidations: 'metadata',
+  learnSeparationProofs: 'metadata',
   learnArtifactSourceLinks: 'metadata',
   learnMeasurementReportCells: 'metadata',
   learnMeasurementReportRows: 'metadata',

@@ -5,8 +5,11 @@ import { requireOwnedResponseTarget } from './learnV2PublicAccess'
 import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './learnV2AssessmentDisclosure'
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { learnCheckUsesCanvasSurface } from './learnV2DelayedDelivery'
-import { normalizedInstructionalCaseFingerprints, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
+import { createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
 import { measurementItemAdapters } from './learnV2MeasurementItems'
+import { EQUAL_GROUPS_RENDERER, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
+import { readSeparationCheck, readSeparationSession, separationProofMatches, separationTeachingPins } from './learnV2SeparationEvidence'
+import { compareLearnSeparation, type SeparationComparison } from './learnV2SeparationPolicy'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, canonicalPrivacyJson, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -195,6 +198,8 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
     || bound.cases.length !== 1 || bound.cases.some(value => value.usageClass !== 'instructional')) deny()
   const checkCaseId = authority.row.assessmentPins.kind === 'measurement' ? authority.row.assessmentPins.itemPins.caseId : authority.row.assessmentPins.caseId
   const checkCase = await ctx.db.get(checkCaseId)
+  const checkItem = authority.row.assessmentPins.kind === 'measurement' ? await ctx.db.get(authority.row.assessmentPins.itemPins.itemId) : null
+  const pack = content.generatorVersion === EQUAL_GROUPS_RENDERER || !!checkItem && isEqualGroupsRenderer(checkItem.generatorVersion)
   const candidate = bound.cases[0]!
   const checkValidation = checkCase?.identityValidationId ? await ctx.db.get(checkCase.identityValidationId) : null
   const preparation = bound.validation.preparation
@@ -202,11 +207,11 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
     || checkValidation.subject.kind !== 'case' || checkValidation.subject.caseId !== checkCaseId
     || checkValidation.check !== 'same_case_novelty' || checkValidation.decision !== 'pass'
     || checkValidation.evidenceStatus !== 'available' || checkValidation.invalidatedAt !== undefined
-    || authority.row.purpose.kind !== 'retained_transfer' && bound.validation.comparedCatalogRevision < checkValidation.comparedCatalogRevision
+    || !pack && authority.row.purpose.kind !== 'retained_transfer' && bound.validation.comparedCatalogRevision < checkValidation.comparedCatalogRevision
     || candidate.caseId === checkCaseId || candidate.identityPolicyVersion !== checkCase.identityPolicyVersion
     || [checkCase.scenarioFingerprint, checkCase.solutionFingerprint].some(value => value === candidate.scenarioFingerprint || value === candidate.solutionFingerprint)
     || !preparation || preparation.kind !== 'instructional_reservation' || preparation.deterministicDecision !== 'pass'
-    || (checkCase.usageClass === 'measurement_reserved' || checkCase.reservedAt !== undefined)
+    || !pack && (checkCase.usageClass === 'measurement_reserved' || checkCase.reservedAt !== undefined)
       && (preparation.reservedCaseCount < 1 || preparation.semanticDecision !== 'pass')) deny()
   let storedClaimOrders: unknown
   try { storedClaimOrders = JSON.parse(block.claimOrdersJson ?? 'null') }
@@ -232,11 +237,49 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
   }
   const complete = normalizeDependencies([...authority.dependencies, ...dependencies])
   for (const dependency of complete) if (!await liveDependency(ctx, userId, dependency)) deny('evidence_unavailable')
-  return { block, content, bound, claims: claims.filter(claim => claimOrders.includes(claim.order)), checkCaseId, caseId: candidate.caseId, dependencies: complete, instructionalDependencies: dependencies.length ? normalizeDependencies(dependencies) : [],
+  return { block, content, bound, lineage, pack, claims: claims.filter(claim => claimOrders.includes(claim.order)), checkCaseId, caseId: candidate.caseId, dependencies: complete, instructionalDependencies: dependencies.length ? normalizeDependencies(dependencies) : [],
     validationDigest: await privacyDigest({ policy, checkCaseId, validation: bound.validation, cases: bound.cases }) }
 }
+
+type CaseDelivery = { kind: 'practice' | 'hint' | 'worked_example' | 'feedback' | 'lesson' | 'independent_application', content: unknown,
+  texts: string[], citations?: Array<{ sourceRef: string, label: string }> }
+
+async function equalGroupsCaseProof(ctx: ReadCtx, userId: string, authority: Authority, teaching: Awaited<ReturnType<typeof blockAuthority>>,
+  validate: boolean, delivery: CaseDelivery) {
+  const pins = authority.row.assessmentPins
+  if (pins.kind !== 'measurement' || teaching.bound.originLineageIds.length) deny()
+  const bounded = createArtifactLineageReadContext(ctx).ctx
+  const caseRow = await bounded.db.get(teaching.checkCaseId)
+  const check = caseRow && await readSeparationCheck(bounded, userId, caseRow, 'published')
+  const session = await readSeparationSession(bounded, userId, teaching.content)
+  if (!check || !session || !session.blocks.some(block => block._id === teaching.block._id)
+    || check.pins.itemId !== pins.itemPins.itemId || check.pins.itemRevision !== pins.itemPins.itemRevision
+    || check.pins.familyId !== pins.itemPins.familyId || check.pins.familyRevision !== pins.itemPins.familyRevision
+    || check.pins.publicationValidationId !== pins.itemPins.publicationValidationId
+    || check.pins.promptDigest !== pins.itemPins.promptDigest || check.pins.scoringSpecId !== pins.itemPins.scoringSpecId
+    || check.pins.scoringSpecRevision !== pins.itemPins.scoringSpecRevision || check.pins.scoringDigest !== pins.itemPins.scoringSpecDigest
+    || check.pins.supportManifestDigest !== pins.itemPins.supportManifestDigest) deny()
+  const catalogs = await bounded.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
+  const proofs = await bounded.db.query('learnSeparationProofs').withIndex('by_userId_and_teaching_lineageId_and_check_itemId', q =>
+    q.eq('userId', userId).eq('teaching.lineageId', teaching.lineage._id).eq('check.itemId', check.pins.itemId)).take(2)
+  const proof = proofs[0]
+  const teachingPins = await separationTeachingPins(teaching.lineage, session.projection)
+  if (catalogs.length !== 1 || proofs.length !== 1 || !proof || !separationProofMatches(proof, catalogs[0]!, teachingPins, check.pins)) deny()
+  const citations = delivery.citations ?? []
+  const allowedSources = await instructionalSourceRefs(teaching.instructionalDependencies)
+  if (citations.some(citation => !allowedSources.includes(citation.sourceRef)) || new Set(citations.map(citation => citation.sourceRef)).size !== citations.length) deny()
+  const separation: SeparationComparison = { teaching: [session.projection], checks: [check.projection], delivery: { texts: delivery.texts, citations } }
+  const corpusDigest = await privacyDigest([separationPolicy, proof._id, proof.inventory.digest, teachingPins, check.pins, delivery])
+  const decision = validate
+    ? await measurementItemAdapters.compare({ purpose: 'instructional', content: { delivery }, corpus: [check.caseRow], sources: [session.source.excerpt], corpusDigest, separation })
+    : compareLearnSeparation(separation)
+  if (decision.decision !== 'pass' || decision.coverage !== 'complete') deny()
+  return { ...teaching, validationDigest: corpusDigest }
+}
+
 async function separateCaseProof(ctx: ReadCtx, userId: string, authority: Authority, proof: Awaited<ReturnType<typeof blockAuthority>>,
-  validate: boolean, delivery: { kind: 'practice' | 'hint' | 'worked_example' | 'feedback' | 'lesson' | 'independent_application', content: unknown, texts: string[] }) {
+  validate: boolean, delivery: CaseDelivery) {
+  if (proof.pack) return equalGroupsCaseProof(ctx, userId, authority, proof, validate, delivery)
   const pins = authority.row.assessmentPins
   let prompt: string
   let stimulus: string | null = null
@@ -493,10 +536,10 @@ async function teachingPayload(ctx: ReadCtx, userId: string, authority: Authorit
   }
   if (!actual.feedback) deny()
   const feedback = await separateCaseProof(ctx, userId, authority, explanation, validate,
-    { kind: 'feedback', content: actual.feedback, texts: [actual.feedback.text] })
+    { kind: 'feedback', content: actual.feedback, texts: [actual.feedback.text], ...(explanation.pack ? { citations: actual.feedback.citations } : {}) })
   if (actual.feedback.tier === 'T0' && !explanation.claims.some(claim => claim.claim === actual.feedback!.text)) deny('evidence_unavailable')
   const lesson = actual.lesson ? await separateCaseProof(ctx, userId, authority, explanation, validate,
-    { kind: 'lesson', content: actual.lesson, texts: actual.lesson.paragraphs }) : null
+    { kind: 'lesson', content: actual.lesson, texts: actual.lesson.paragraphs, ...(explanation.pack ? { citations: actual.lesson.citations } : {}) }) : null
   return { payload: actual, dependencies, instructionalDependencies: explanation.instructionalDependencies, validationDigest: await privacyDigest([policy, authority.row.authoritativeAttemptId, feedback.validationDigest, lesson?.validationDigest ?? null]) }
 }
 

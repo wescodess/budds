@@ -15,7 +15,7 @@ import { liveEvidenceState } from '../learnAdaptiveRecovery'
 import type { artifactSourceDependencyValidator } from './learnV2ArtifactLineageContract'
 import {
   LEARN_ARTIFACT_LINEAGE_LIMITS as limits, LEARN_ARTIFACT_LINEAGE_VERSION, LEARN_ARTIFACT_CONTENT_VERSION, LEARN_ARTIFACT_DOCUMENT_CHUNK_SET_KEY,
-  LEARN_ARTIFACT_PREPARATION_VERSION, LEARN_ARTIFACT_CASE_IDENTITY_VERSION, LEARN_ARTIFACT_RESERVATION_VERSION, LEARN_ARTIFACT_SEMANTIC_VERSION,
+  LEARN_ARTIFACT_PREPARATION_VERSION, LEARN_ARTIFACT_CASE_IDENTITY_VERSION, LEARN_ARTIFACT_RESERVATION_VERSION,
   LEARN_ARTIFACT_INPUT_ADMISSION_VERSION, LEARN_ARTIFACT_CASE_LIMITS,
   learnArtifactCaseSchema, learnArtifactRegistrationArgsSchema, learnArtifactRegistrationResultSchema,
   learnArtifactBatchRegistrationArgsSchema, learnArtifactBatchRegistrationResultSchema, learnArtifactOwnerRecordSchema, learnArtifactSupersessionArgsSchema,
@@ -25,6 +25,11 @@ import {
   type LearnArtifactReference, type LearnArtifactLookupResult, type LearnArtifactOwnerRecord, type LearnArtifactPreparationArgs, type LearnArtifactInputAdmissionResult,
 } from '../../shared/learn-v2-artifact-lineage'
 import { learnSequenceSchema, learnVersionSchema, learnSerializedBytes, parseLearnContract } from '../../shared/learn-v2-responses'
+import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
+import {
+  readSeparationChecks, readSeparationSession, requireSeparation, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
+} from './learnV2SeparationEvidence'
+import { compareLearnSeparation, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Lineage = Doc<'learnArtifactLineages'>
@@ -1592,14 +1597,13 @@ export type InstructionalReservationSemanticAdapter = {
   compare: (input: {
     ctx: ReadCtx, projection: ContentProjection, fingerprints: CaseFingerprints[],
     reservedCases: ReadonlyArray<Doc<'learnAssessmentCases'>>, catalog: Readonly<Doc<'learnAssessmentCatalogs'>>,
+    separation?: SeparationComparison,
   }) => Promise<{ decision: 'pass' | 'reject' | 'unknown', coverage: 'complete' | 'unknown' }>
 }
 
-// C5.1 replaces this implementation with the shared validator. It is never a
-// producer argument, and no generator verdict can substitute for its result.
 export const instructionalReservationSemanticAdapter: InstructionalReservationSemanticAdapter = {
-  version: LEARN_ARTIFACT_SEMANTIC_VERSION,
-  async compare() { return { decision: 'unknown', coverage: 'unknown' } },
+  version: SEPARATION_POLICY.policyVersion,
+  async compare({ separation }) { return compareLearnSeparation(separation) },
 }
 
 export async function normalizedInstructionalCaseFingerprints(scenario: string, solution: string): Promise<CaseFingerprints> {
@@ -1743,6 +1747,100 @@ async function reservedCases(scope: Invocation, userId: string) {
   })
 }
 
+async function separationSession(scope: Invocation, userId: string, content: Doc<'sessionContent'>) {
+  return validated(scope, ['separation-session', userId, content._id], () => readSeparationSession(scope.ctx, userId, content))
+}
+
+function separationSessionSources(session: NonNullable<Awaited<ReturnType<typeof separationSession>>>): Dependency[] {
+  const { snapshot, excerpt } = session.source
+  const pin = { sourceSnapshotId: snapshot._id, revision: snapshot.revision, recordRevision: snapshot.recordRevision!, contentHash: snapshot.contentHash! }
+  return [{ kind: 'snapshot', ...pin }, { kind: 'excerpt', sourceExcerptId: excerpt._id, ...pin }]
+}
+
+async function separationTeaching(scope: Invocation, userId: string, artifact: PreparationMember['artifact'], sources: Dependency[], originCount: number): Promise<SeparationTeaching | null> {
+  if (originCount !== 0) return null
+  if (artifact.kind === 'session_block') {
+    const block = await scope.get(artifact.id)
+    const content = block?.userId === userId ? await scope.get(block.sessionContentId) : null
+    const session = content && await separationSession(scope, userId, content)
+    if (!session || !session.blocks.some(row => row._id === artifact.id)
+      || canonicalJson(sources.map(canonicalJson).sort()) !== canonicalJson(separationSessionSources(session).map(canonicalJson).sort())) return null
+    return session.projection
+  }
+  if (artifact.kind !== 'quiz_question' || sources.length) return null
+  const question = await scope.get(artifact.id)
+  const quiz = question?.userId === userId ? await scope.get(question.quizId) : null
+  if (!question || !quiz || quiz.userId !== userId || quiz.questionCount !== 1 || quiz.status !== 'ready' || quiz.courseScoped) return null
+  const questions = await scope.read(() => scope.ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quiz._id)).take(2))
+  if (questions.length !== 1 || questions[0]!._id !== question._id) return null
+  const { order, type, question: prompt, correctAnswer, options, explanation, correctedAnswer, correctedExplanation,
+    gradingCriteria, sourceDocumentId, sourceChunkContent, sourceFilename } = question
+  const { title, description, language, difficulty } = quiz
+  return { kind: 'quiz', origin: 'original', sources: [], payload: Object.fromEntries(Object.entries({
+    order, type, question: prompt, correctAnswer, options, explanation, correctedAnswer, correctedExplanation,
+    gradingCriteria, sourceDocumentId, sourceChunkContent, sourceFilename, title, description, language, difficulty,
+  }).filter(([, value]) => value !== undefined)) as Extract<SeparationTeaching, { kind: 'quiz' }>['payload'] }
+}
+
+export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc<'learnAssessmentCatalogs'>, cases: Doc<'learnAssessmentCases'>[]) {
+  try {
+    return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+      const { userId } = catalog
+      const rows = await scope.read(() => scope.ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_classification', q =>
+        q.eq('userId', userId).eq('classification', 'teaching')).take(SEPARATION_LIMITS.lineages + 1))
+      const contents = await scope.read(() => scope.ctx.db.query('sessionContent').withIndex('by_userId', q =>
+        q.eq('userId', userId)).take(SEPARATION_LIMITS.sessions + 1))
+      if (rows.length > SEPARATION_LIMITS.lineages || contents.length > SEPARATION_LIMITS.sessions) return null
+      const teaching: SeparationTeachingEvidence[] = []
+      const covered = new Set<string>()
+      const blocks = new Set<string>()
+      for (const row of rows) {
+        if (!row.publication) return null
+        if (row.artifact.kind !== 'session_block' && row.artifact.kind !== 'quiz_question') return null
+        if (row.originCount !== 0 || row.caseCount !== 1 || row.sourceCount !== (row.artifact.kind === 'session_block' ? 2 : 0)) return null
+        const { validation, dependencies, caseFacts } = await inspectNode(scope, userId, row)
+        if (row.publication.validationId !== validation.validationId || row.publication.catalogRevision !== validation.comparedCatalogRevision + 1
+          || row.publication.catalogRevision > catalog.catalogRevision || caseFacts.length !== 1
+          || caseFacts.some(({ candidate }) => candidate.usageClass !== 'instructional' || candidate.reservedAt !== undefined)
+          || validation.preparation?.kind !== 'instructional_reservation' || validation.preparation.historyBasisVersion !== catalog.historyBasisVersion
+          || validation.preparation.instrumentationEpoch !== catalog.instrumentationEpoch || validation.coverageWatermark !== catalog.historyCoverageWatermark) return null
+        const projection = await separationTeaching(scope, userId, row.artifact, dependencies, row.originCount)
+        if (!projection) return null
+        if (row.artifact.kind === 'session_block') {
+          if (blocks.has(row.artifact.id)) return null
+          blocks.add(row.artifact.id)
+        }
+        for (const { candidate } of caseFacts) covered.add(candidate._id)
+        teaching.push({ pins: await separationTeachingPins(row, projection), projection })
+      }
+      for (const content of contents) {
+        if (content.publishedAt === undefined && !['published', 'superseded'].includes(content.status)) continue
+        if (content.assessmentOpportunityId && content.generatorVersion === 'learn-v2.validated-item.v1' && !content.assessmentRubricSnapshot) {
+          const block = await scope.read(() => scope.ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', content._id)).first())
+          const claim = await scope.read(() => scope.ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', userId).eq('sessionContentId', content._id)).first())
+          if (block || claim) return null
+          continue
+        }
+        const session = await separationSession(scope, userId, content)
+        if (!session || session.blocks.some(block => !blocks.has(block._id)) || session.projection.kind !== 'session') return null
+        const { candidate } = session.projection
+        for (const text of [...candidate.claims.map(claim => claim.claim), canonicalJson(candidate.assessmentRubric)]) {
+          const fingerprints = await normalizedInstructionalCaseFingerprints(text, text)
+          const matches = cases.filter(row => row.scenarioFingerprint === fingerprints.scenarioFingerprint && row.solutionFingerprint === fingerprints.solutionFingerprint)
+          if (matches.length !== 1) return null
+          covered.add(matches[0]!._id)
+        }
+      }
+      return cases.every(row => row.usageClass === 'instructional' && row.reservedAt === undefined && covered.has(row._id)) ? teaching : null
+    })
+  } catch (error) {
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError || error instanceof MeasurementReadBudgetExceeded) return null
+    throw error
+  }
+}
+
 async function casesForPair(scope: Invocation, userId: string, pin: CaseFingerprints) {
   const ctx = scope.ctx
   return scope.read(() => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q => q.eq('userId', userId)
@@ -1827,12 +1925,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   if (reservations.some(row => row.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION)) throw new Error('Instructional reservation check unknown')
   const reservedFingerprints = new Set(reservations.flatMap(row => [row.scenarioFingerprint, row.solutionFingerprint]))
   const collides = (fingerprints: CaseFingerprints[]) => fingerprints.some(pin => reservedFingerprints.has(pin.scenarioFingerprint) || reservedFingerprints.has(pin.solutionFingerprint))
-  const semanticCheck = async (projection: ContentProjection, fingerprints: CaseFingerprints[]) => {
-    if (!reservations.length) return 'not_required' as const
-    const semantic = await instructionalReservationSemanticAdapter.compare({ ctx, projection, fingerprints, reservedCases: reservations, catalog })
-    if (semantic.decision !== 'pass' || semantic.coverage !== 'complete') throw new Error('Instructional reservation check unknown')
-    return semantic.decision
-  }
+  const separationChecks = () => validated(scope, ['separation-checks', userId], () => readSeparationChecks(ctx, userId, reservations, 'published'))
   const corpusDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_RESERVATION_VERSION, catalogRevision: catalog.catalogRevision,
     instrumentationEpoch: catalog.instrumentationEpoch, historyCompleteness: catalog.historyCompleteness, historyBasisVersion: catalog.historyBasisVersion,
     coverageWatermark: catalog.historyCoverageWatermark, reservations: reservations.map(row => ({ id: row._id, scenarioFingerprint: row.scenarioFingerprint,
@@ -1863,7 +1956,11 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     const inherited = previous ? await inheritedOrigins(scope, userId, previous) : []
     const fingerprints: CaseFingerprints[] = []
     if (!personal) {
-      for (const text of caseTexts(content.projection)) fingerprints.push(await normalizedInstructionalCaseFingerprints(text.scenario, text.solution))
+      const block = member.artifact.kind === 'session_block' ? await scope.get(member.artifact.id) : null
+      const session = block ? await scope.get(block.sessionContentId) : null
+      const texts = session?.generatorVersion === EQUAL_GROUPS_RENDERER && block?.content
+        ? [{ scenario: block.content, solution: equalGroupsTeachingSolution(session.generatorVersion, block.content) }] : caseTexts(content.projection)
+      for (const text of texts) fingerprints.push(await normalizedInstructionalCaseFingerprints(text.scenario, text.solution))
       if (collides(fingerprints)) throw new Error('Instructional reservation check rejected')
     }
     if (!personal) await preparationLineages(scope, userId, member.artifact, member.key, catalog.catalogRevision, admissions, batch)
@@ -1896,9 +1993,25 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
       if (row.classification !== 'teaching') throw new Error('Instructional reservation check rejected')
       await admitActiveLineageDependencies(scope, userId, row, catalog.catalogRevision, admissions, {})
     }
-    const semanticDecision = personal ? 'not_required' as const : await semanticCheck(content.projection, fingerprints)
     const retainedSources = previous ? await inheritedSources(scope, userId, previous) : []
+    let separation: SeparationTeaching | null = null
+    let comparedSources: Dependency[] = []
+    let semanticDecision: 'not_required' | 'pass' = 'not_required'
+    if (!personal && reservations.length) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && process.env.NODE_ENV === 'test') {
+        comparedSources = [...new Map([...retainedSources, ...member.sources].map(source => [canonicalJson(source), source])).values()]
+        separation = await separationTeaching(scope, userId, member.artifact, comparedSources, origins.size)
+      }
+      const checks = separation ? await separationChecks() : null
+      const semantic = await instructionalReservationSemanticAdapter.compare({ ctx, projection: content.projection, fingerprints, reservedCases: reservations, catalog,
+        separation: separation && checks ? { teaching: [separation], checks: checks.map(check => check.projection) } : undefined })
+      if (semantic.decision === 'reject') throw new Error('Instructional reservation check rejected')
+      if (semantic.decision !== 'pass' || semantic.coverage !== 'complete') throw new Error('Instructional reservation check unknown')
+      semanticDecision = 'pass'
+      if (!checks) separation = null
+    }
     const sources = await preparationSources(scope, userId, member, content.projection, retainedSources, admissions)
+    if (separation && canonicalJson(sources.map(canonicalJson).sort()) !== canonicalJson(comparedSources.map(canonicalJson).sort())) unavailable()
     if (!personal) await preparationComponents(scope, userId, reference, batch, admissions)
     if (previous && previous.revision === reference.revision && previous.payloadDigest === reference.payloadDigest && !inherited.some(origin => origin.repinned)
       && canonicalJson(sources.map(canonicalJson).sort()) === canonicalJson(retainedSources.map(canonicalJson).sort())
@@ -1915,7 +2028,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     const preparation = personal ? { kind: 'personal_work' as const, version: LEARN_ARTIFACT_PREPARATION_VERSION, ...history }
       : { kind: 'instructional_reservation' as const, version: LEARN_ARTIFACT_PREPARATION_VERSION, ...history, reservedCaseCount: reservations.length,
           deterministicDecision: 'pass' as const, semanticDecision, semanticVersion: instructionalReservationSemanticAdapter.version }
-    pending.push({ reference, personal, cases, origins: [...origins.values()], sources, preparation })
+    pending.push({ reference, personal, cases, origins: [...origins.values()], sources, preparation, separation })
     members.push({ reference })
   }
   if (!pending.length) {
@@ -1968,6 +2081,14 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     artifacts.push({ reference: member.reference, validationId })
   }
   const result = await registerBatch(scope, userId, { artifacts, expectedCatalogRevision: catalog.catalogRevision })
+  const proofTeaching: SeparationTeachingEvidence[] = []
+  for (const { member, row, manifestDigest } of sealed) {
+    if (member.separation) proofTeaching.push({ pins: await separationTeachingPins({ ...row, manifestDigest }, member.separation), projection: member.separation })
+  }
+  if (proofTeaching.length) {
+    const checks = requireSeparation(await separationChecks())
+    await scope.write(db => writeSeparationProofs({ db }, catalog, proofTeaching, checks))
+  }
   const registered = new Map(artifacts.map((artifact, index) => [canonicalJson(artifact.reference), result.lineageIds[index]]))
   return parseLearnContract(learnArtifactPreparationResultSchema, { ...result, lineageIds: members.map(member => member.lineageId ?? registered.get(canonicalJson(member.reference))),
     references: members.map(member => member.reference) })
@@ -1978,6 +2099,20 @@ export async function prepareAndRegisterInstructionalArtifactsForOwner(ctx: Muta
     const ctx = scope.ctx
     if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
     return prepareAndRegister(scope, userId, input)
+  })
+}
+
+export async function registerEqualGroupsSession(ctx: MutationCtx, job: Doc<'learnJobs'>, session: NonNullable<Awaited<ReturnType<typeof readSeparationSession>>>) {
+  return withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+    const { content, blocks, source } = session
+    if (job.type !== 'session_content_generation' || job.status !== 'running' || (job.leaseExpiresAt ?? 0) <= Date.now()
+      || content.userId !== job.userId || content.studySessionId !== job.studySessionId || content.studyPlanRevisionId !== job.studyPlanRevisionId
+      || content.blueprintRevisionId !== job.blueprintRevisionId || content.inputDigest !== job.inputDigest
+      || job.dispatchSupportingSourceSnapshotIds?.length !== 1 || job.dispatchSupportingSourceSnapshotIds[0] !== source.snapshot._id) unavailable()
+    await rejectAccountDeletion(scope.ctx, job.userId)
+    return prepareAndRegister(scope, job.userId, { artifacts: blocks.map(block => ({
+      artifact: { kind: 'session_block', id: block._id }, key: 'whole', origins: [], sources: separationSessionSources(session),
+    })) })
   })
 }
 export async function prepareAndRegisterInstructionalArtifactsForRecord(ctx: MutationCtx, record: LearnArtifactOwnerRecord, input: unknown) {

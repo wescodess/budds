@@ -208,6 +208,16 @@ retained check, and replay must verify that sealed pair proof. This targeted
 allowance does not change instructional registration, current reservation and
 lineage checks, or any other disclosure caller.
 
+For the [#618 equal-groups fixture](../research/learn-v2-separation-validator.md), first practice
+requires the persisted pair for the current teaching lineage and exact sealed
+measurement item. The later publication or reservation can create that pair.
+First delivery checks the rendered payload and source inventory through the
+shared policy. Replay rechecks the saved proof, live sources, current lineage
+and check authority before opening the same slot. A source purge, changed
+publication or missing proof withholds practice. Scoring in reconciliation
+still withholds feedback and lesson while independently authorized practice
+can open. The #608 Canvas continuation rebuild remains an activation hold.
+
 New feedback uses the accepted, entailment-verified claim supporting the cited
 instructional explanation, rather than labeling a canned outcome sentence T0.
 The score outcome stays in the existing assessment result channel. New feedback

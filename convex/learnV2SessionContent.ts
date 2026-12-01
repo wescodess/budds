@@ -46,7 +46,9 @@ import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } fro
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
-import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage';
+import { createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
+import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution } from './lib/learnV2EqualGroupsPack';
+import { readSeparationSession, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
 import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment';
@@ -202,7 +204,7 @@ async function separateTeachingReady(ctx: QueryCtx | MutationCtx, userId: string
     return false;
   }
   for (const text of [...blocks.map(row => row.content ?? ''), ...claims.map(row => row.claim ?? ''), measurementCanonical(rubric)]) {
-    const pins = await normalizedInstructionalCaseFingerprints(text, text);
+    const pins = await normalizedInstructionalCaseFingerprints(text, equalGroupsTeachingSolution(content.generatorVersion, text));
     const rows = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q => q.eq('userId', userId).eq('scenarioFingerprint', pins.scenarioFingerprint).eq('solutionFingerprint', pins.solutionFingerprint)).take(2);
     const row = rows[0];
     if (rows.length !== 1 || !row || row.usageClass !== 'instructional' || row.reservedAt !== undefined || !row.identityValidationId) return false;
@@ -930,6 +932,7 @@ export const commitSessionContentCandidate = internalMutation({
       await block(ctx, job, "rubric_revision_conflict");
       return { status: "blocked" as const };
     }
+    let packScope: Awaited<ReturnType<typeof sessionMeasurementScope>>['scope'] | undefined;
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const evidence = candidate.claims.flatMap(claim => claim.supportSourceSnapshotIds.map(sourceId => ({
         claim: claim.claim, excerpt: scoringExcerpts.get(sourceId)!,
@@ -947,7 +950,8 @@ export const commitSessionContentCandidate = internalMutation({
       if (catalogs.length) {
         const scope = catalogs[0]?.measurementCapability?.enabled === true
           ? (await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)).scope : null;
-        await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate);
+        if (scope && candidate.generatorVersion === EQUAL_GROUPS_RENDERER) packScope = scope;
+        else await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate);
       }
     }
     const now = Date.now();
@@ -1012,6 +1016,13 @@ export const commitSessionContentCandidate = internalMutation({
       status: "ready",
       revision: input.session.revision + 1,
     });
+    if (packScope) {
+      const bounded = createArtifactLineageReadContext(ctx).ctx;
+      const content = requireSeparation(await bounded.db.get(contentId));
+      const session = requireSeparation(await readSeparationSession(bounded, args.tokenIdentifier, content));
+      await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
+      await registerEqualGroupsSession(bounded, job, session);
+    }
     await ctx.db.patch(job._id, {
       status: "succeeded",
       revision: job.revision + 1,

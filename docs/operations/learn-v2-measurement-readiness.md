@@ -133,6 +133,9 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
+- Complete [#618](https://github.com/wescodess/budds/issues/618) activation work. Its [first slice](../research/learn-v2-separation-validator.md) verifies both publication orders and first practice before and after scoring reconciliation with the production comparison adapters and synthetic source acceptance. Approve private pack content and T0 acceptance, leakage criteria and held-out miss/abstention targets before enrollment.
+- Rebuild [#608](https://github.com/wescodess/budds/issues/608) on the paired proof before response activation. Verify Canvas start and replay against current teaching lineage and cold grant, including source purge, supersession, deleted grants, stale feedback and reflow. The paused draft remains review evidence. [#612](https://github.com/wescodess/budds/pull/612).
+
 - Require the complete deterministic proof, full checks and independent review ledger at the final head. Resolve #599 items 1 and 3 before enabling measurement: cross-Void Today capacity accounting and carried-row read resilience.
 - Resolve #604 before enabling measurement: provide and validate a reviewed path for catalog creation, per-learner measurement enablement, catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
 - Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.

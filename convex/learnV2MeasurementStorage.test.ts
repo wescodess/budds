@@ -215,6 +215,10 @@ describe('inactive Phase C storage boundaries', () => {
       const rows = await readAll(t, owner, entry.table)
       if (entry.export === 'withheld') expect(rows).toEqual([])
       else expect(rows.map(row => row._id)).toContain(a.rows[entry.table])
+      if (entry.table === 'learnSeparationProofs') {
+        expect(rows).toEqual([{ _id: a.rows.learnSeparationProofs, _creationTime: expect.any(Number),
+          createdAt: a.base.createdAt, decision: 'pass', coverage: 'complete' }])
+      }
       expect(JSON.stringify(rows)).not.toContain(b.rows[entry.table])
       if (entry.table.startsWith('learnArtifact')) {
         for (const field of ['artifact', 'payloadDigest', 'manifestDigest', 'lineageId', 'originLineageId', 'caseId', 'validationId', 'dependency', 'authorityVersion', 'nextId']) {
