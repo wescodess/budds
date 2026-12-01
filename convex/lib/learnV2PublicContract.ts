@@ -24,7 +24,7 @@ import {
 import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION,
-  LEARN_REPORT_ADMISSION_STATUSES, LEARN_REPORT_POPULATIONS, LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_REPORT_SYNTHETIC_EVIDENCE,
+  LEARN_REPORT_POPULATIONS, LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_REPORT_SYNTHETIC_EVIDENCE,
   type learnPublishedMeasurementReportSchema as learnMeasurementReportSchema,
   type learnPublishedMeasurementReportCellsSchema as learnMeasurementReportCellsSchema,
 } from '../../shared/learn-v2-measurement-report'
@@ -273,11 +273,14 @@ export const reportDiscoveryValidator = v.object({
 export const reportReferenceSchema = z.strictObject({ version: z.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), reportRunId: learnIdSchema<'learnMeasurementReportRuns'>() })
 export const reportPageArgs = { ...reportReferenceArgs, cursor: v.union(v.string(), v.null()) }
 export const reportPageSchema = reportReferenceSchema.extend({ cursor: z.string().min(1).max(2000).nullable() })
-export const reportPopulationAdmissionValidator = v.array(v.object({
-  population: literals(LEARN_REPORT_POPULATIONS), status: literals(LEARN_REPORT_ADMISSION_STATUSES), considered: nullableNumber, admitted: nullableNumber,
-}))
+const reportPopulationFields = { population: literals(LEARN_REPORT_POPULATIONS), considered: v.null() }
+export const reportPopulationAdmissionValidator = v.array(v.union(
+  v.object({ ...reportPopulationFields, status: v.literal('not_admitted'), admitted: v.literal(0) }),
+  v.object({ ...reportPopulationFields, status: literals(['withheld', 'published']), admitted: v.null() }),
+))
+export const reportSyntheticEvidenceValidator = literals(LEARN_REPORT_SYNTHETIC_EVIDENCE)
 const reportAdmissionFields = { populationAdmission: v.optional(reportPopulationAdmissionValidator) }
-const reportSummaryFields = { ...reportAdmissionFields, syntheticEvidence: v.optional(literals(LEARN_REPORT_SYNTHETIC_EVIDENCE)) }
+const reportSummaryFields = { ...reportAdmissionFields, syntheticEvidence: v.optional(reportSyntheticEvidenceValidator) }
 export const reportUnavailableValidator = v.object({
   version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), status: literals(['disabled', 'unavailable', 'building', 'failed', 'stale']), reasonCodes: v.array(v.string()),
   ...reportAdmissionFields,

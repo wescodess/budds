@@ -287,9 +287,9 @@ test('server-created watermarks preserve unknown history coverage and null repor
   await advanceProofClock(first.t, day7.closeAt + 1)
   const report = await snapshot(learners, 'unknown')
   expect(report.manifest).toMatchObject({ syntheticEvidence: 'synthetic_only', populationAdmission: [
-    { population: 'today', status: 'published', considered: 6, admitted: 6 },
-    { population: 'today_canvas', status: 'not_admitted', considered: 0, admitted: 0 },
-    { population: 'canvas', status: 'not_admitted', considered: 0, admitted: 0 },
+    { population: 'today', status: 'published', considered: null, admitted: null },
+    { population: 'today_canvas', status: 'withheld', considered: null, admitted: null },
+    { population: 'canvas', status: 'withheld', considered: null, admitted: null },
   ] })
   expect(report.input.rows.filter(row => row.kind === 'owner_watermark'))
     .toEqual(learners.map(() => expect.objectContaining({ historyCoverage: 'unknown' })))

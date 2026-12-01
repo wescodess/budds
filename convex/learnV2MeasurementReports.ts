@@ -5,13 +5,13 @@ import { mutation, query, internalAction, internalMutation, internalQuery } from
 import { internal } from './_generated/api'
 import {
   aggregateExportValidator, parsePublicLearnRequest, reportCellsValidator, reportPageArgs, reportPageSchema,
-  reportDiscoveryArgs, reportDiscoveryValidator, reportPopulationAdmissionValidator, reportReferenceArgs, reportReferenceSchema, reportValidator,
+  reportDiscoveryArgs, reportDiscoveryValidator, reportPopulationAdmissionValidator, reportReferenceArgs, reportReferenceSchema, reportSyntheticEvidenceValidator, reportValidator,
   requestReportArgs, requestReportSchema, requestReportValidator,
   type LearnV2AggregateExport, type LearnV2Report, type LearnV2ReportCells, type LearnV2ReportDiscovery, type LearnV2ReportRequest,
 } from './lib/learnV2PublicContract'
 import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION as version, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION as sourceVersion,
-  LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION as queryVersion, deriveLearnReportLearnerKey,
+  LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION as queryVersion, LEARN_REPORT_POPULATIONS, deriveLearnReportLearnerKey,
   buildPublishedLearningMeasurementReport, fingerprintLearnReportInput, reconcileLearnReportSourceRows,
   learnReportInputSnapshotSchema, learnPublishedReportMetricSchema, validateLearnPublishedMeasurementReportCells, publishLearnReportProvenance, type LearnReportInputSnapshot,
 } from '../shared/learn-v2-measurement-report'
@@ -20,13 +20,14 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as lim
 import {
   activeReportGrantsForScope, approvedReportGrant, approvalDigest, reportControl, reportControlSchema,
   requireReportGrant, requireReportRun, reportRevocationReason, reportRunMatchesApproval,
-  REPORT_ADAPTER_VERSION, REPORT_CODE_VERSION, REPORT_MAX_OWNERS, type LearnReportApproval, type ReportControl,
+  REPORT_ADAPTER_VERSION, REPORT_BUILD_VERSION, REPORT_CODE_VERSION, REPORT_MAX_OWNERS, type LearnReportApproval, type ReportControl,
 } from './lib/learnV2MeasurementReportAccess'
 import { requireOwnedReport, requireOwnedReportGrant } from './lib/learnV2PublicAccess'
 import { readLearnReportFactPage, normalizeLearnReportInventory } from './lib/learnV2MeasurementReportSource'
 import { learnReportInputSnapshotValidator, learnReportMetricValidator } from './lib/learnV2MeasurementReportContract'
 import { reportRunFields } from './lib/learnV2MeasurementStorage'
 import { readLearnMeasurementWatermarkSnapshot } from './lib/learnV2MeasurementFacts'
+import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { extendLearnDueWorkCoverage } from './lib/learnV2MeasurementDueWork'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { requireAuth } from './lib/auth'
@@ -37,9 +38,9 @@ import { deniedReportAccess, reportAccessError, writeReportAccessAudit, REPORT_A
 const unavailable = (status: 'disabled' | 'unavailable' | 'building' | 'failed' | 'stale', reason: string) => ({ version, status, reasonCodes: status === 'disabled' ? [reason, 'protocol_not_frozen'] : [reason] })
 const runArgs = { reportRunId: v.id('learnMeasurementReportRuns') }
 const REPORT_PROGRESS_LEASE_MS = 15 * 60 * 1000
-const sourceRow = v.object({ userId: v.string(), sourceWatermark: v.number(), snapshot: learnReportInputSnapshotValidator })
-const normalizedRecord = v.object({ rows: v.array(sourceRow), synthetic: v.union(v.boolean(), v.null()) })
-const sourceEvidenceValidator = v.object({ synthetic: v.boolean(), unmarked: v.boolean() })
+const sourceRow = v.object({ userId: v.string(), sourceWatermark: v.number(), snapshot: learnReportInputSnapshotValidator, synthetic: v.boolean() })
+const retainedSourceRow = v.object({ ...sourceRow.fields, synthetic: v.optional(v.boolean()) })
+const normalizedRecord = v.object({ rows: v.array(sourceRow) })
 const runValidator = v.object({ ...reportRunFields, _id: v.id('learnMeasurementReportRuns'), _creationTime: v.number() })
 const controlJson = (value: ReportControl) => {
   const parsed = reportControlSchema.parse(value)
@@ -49,6 +50,12 @@ const controlJson = (value: ReportControl) => {
 function runQueryValue(run: Doc<'learnMeasurementReportRuns'>) {
   return { version: queryVersion, cohortVersion: run.cohortVersion, epoch: run.epoch, protocolVersion: run.protocolVersion,
     enrollmentStartAt: run.enrollmentStartAt, enrollmentEndAt: run.enrollmentEndAt, cutoff: run.cutoff }
+}
+function protocolExcludedPopulations(run: Doc<'learnMeasurementReportRuns'>) {
+  const protocol = getFrozenLearnMeasurementProtocol()
+  if (!protocol || protocol.version !== run.protocolVersion || protocol.baselineSha !== run.baselineSha
+    || protocol.cohortVersion !== run.cohortVersion || protocol.epoch !== run.epoch) return []
+  return LEARN_REPORT_POPULATIONS.filter(population => !protocol.flows.includes(population === 'canvas' ? 'v2_canvas' : 'v2_today'))
 }
 function provenance(run: Doc<'learnMeasurementReportRuns'>) {
   const control = reportControl(run)
@@ -122,6 +129,7 @@ async function begin(ctx: MutationCtx, request: ReturnType<typeof requestReportS
     if (candidate.status !== 'failed' && candidate.status !== 'stale' && control.requestDigest === requestDigest
       && (control.requestKeys.includes(requestKey) || candidate.status === 'building')) {
       if (candidate.status === 'building') {
+        if (control.version !== REPORT_BUILD_VERSION) { await recordReportFailure(ctx, candidate._id, 'source_provenance_incomplete'); continue }
         const continuation = candidate.continuationId ? await ctx.db.system.get('_scheduled_functions', candidate.continuationId) : null
         const reason = !continuation || (continuation.state.kind !== 'pending' && continuation.state.kind !== 'inProgress') ? 'continuation_lost'
           : candidate.progressDeadlineAt === undefined || candidate.progressDeadlineAt <= Date.now() ? 'progress_deadline_exceeded' : null
@@ -143,9 +151,9 @@ async function begin(ctx: MutationCtx, request: ReturnType<typeof requestReportS
     rosterDigest, cutoff: request.cutoff, enrollmentStartAt: request.enrollmentStartAt, enrollmentEndAt: request.enrollmentEndAt,
     status: 'building', extractionStartedAt: now, sourceCoverage: 'unknown', rowCount: 0, inputBytes: 0,
     bootstrapSeed: await privacyDigest([requestDigest, now]), bootstrapReplicates: 10000,
-    cursor: controlJson({ version: 'learn-v2.report-build.v1', scopeDigest: await approvalDigest(approval), requestDigest, requestKeys: [requestKey],
+    cursor: controlJson({ version: REPORT_BUILD_VERSION, scopeDigest: await approvalDigest(approval), requestDigest, requestKeys: [requestKey],
       phase: 'pinning', pinnedOwners: 0, sourcePages: [], cellPages: [], episodeCount: 0, claimCount: 0, ownerIndex: 0, afterSequence: 0,
-      scannedBytes: 0, emittedBytes: 0, sourceEvidence: { synthetic: false, unmarked: false } }) })
+      scannedBytes: 0, emittedBytes: 0 }) })
   await scheduleReportStep(ctx, reportRunId, 'pinning')
   return { version, status: 'requested', reportRunId }
 }
@@ -178,7 +186,7 @@ async function latestDiscoverableRun(candidates: AsyncIterable<Doc<'learnMeasure
   return null
 }
 
-export const discoverReports = query({
+export const discoverReports = mutation({
   args: reportDiscoveryArgs, returns: reportDiscoveryValidator,
   handler: async (ctx): Promise<LearnV2ReportDiscovery> => {
     const userId = await requireAuth(ctx)
@@ -211,8 +219,7 @@ export const beginReportSnapshot = internalMutation({
   handler: async (ctx, args): Promise<LearnV2ReportRequest> => requestWithAudit(ctx, args, false, 'request'),
 })
 
-async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRuns'>, sequence: number,
-  rows: { userId: string, sourceWatermark: number, snapshot: LearnReportInputSnapshot }[]) {
+async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRuns'>, sequence: number, rows: Infer<typeof sourceRow>[]) {
   if (!rows.length || rows.length > 8) throw new Error('source_page_overflow')
   const snapshots = rows.map(row => learnReportInputSnapshotSchema.parse(row.snapshot))
   learnSerializedBytes(snapshots, limits.maxReportPageBytes)
@@ -239,7 +246,7 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
       learningVoidId = blueprint.learningVoidId
     }
     await ctx.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
-      reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot,
+      reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot, synthetic: row.synthetic,
       ...(snapshot.kind === 'episode' ? { learningVoidId: snapshot.learningVoidId, assignmentId: snapshot.assignmentId, horizonDays: snapshot.horizonDays }
         : learningVoidId ? { learningVoidId } : {}),
       facts: { disposition: snapshot.kind === 'episode' ? snapshot.disposition : snapshot.kind, coldScorePercent: snapshot.kind === 'episode' ? snapshot.cold?.scorePercent ?? null : null,
@@ -274,7 +281,7 @@ export const pinReportOwners = internalMutation({
         const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
         if (!watermark) throw new Error('missing_owner_watermark')
         await extendLearnDueWorkCoverage(ctx, watermark, run.cutoff)
-        rows.push({ userId, sourceWatermark: watermark.sequence, snapshot: await readLearnMeasurementWatermarkSnapshot(ctx, userId, run._id) })
+        rows.push({ userId, sourceWatermark: watermark.sequence, snapshot: await readLearnMeasurementWatermarkSnapshot(ctx, userId, run._id), synthetic: false })
       }
       await writeSources(ctx, run, run.rowCount + 1, rows)
       const updated = (await ctx.db.get(run._id))!
@@ -294,14 +301,15 @@ export const readBuildState = internalQuery({
   handler: async (ctx, args): Promise<Doc<'learnMeasurementReportRuns'>> => (await internalRun(ctx, args.reportRunId)).run,
 })
 export const readSourcePage = internalQuery({
-  args: { ...runArgs, after: v.number(), count: v.optional(v.number()) }, returns: v.array(sourceRow), handler: async (ctx, args) => {
+  args: { ...runArgs, after: v.number(), count: v.optional(v.number()) }, returns: v.array(retainedSourceRow), handler: async (ctx, args) => {
     const { run } = await internalRun(ctx, args.reportRunId)
     if (!Number.isSafeInteger(args.after) || args.after < 0 || (args.count !== undefined && (!Number.isInteger(args.count) || args.count < 1 || args.count > 8))) throw new Error('invalid_source_page')
     const rows = await ctx.db.query('learnMeasurementReportRows')
       .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', args.after)).take(args.count ?? 8)
     learnSerializedBytes(rows.map(row => row.snapshot), limits.maxReportPageBytes)
     if (rows.some(row => row.invalidatedAt !== undefined)) throw new Error('source_invalidated')
-    return rows.map(row => ({ userId: row.userId, sourceWatermark: row.sourceWatermark, snapshot: row.snapshot }))
+    return rows.map(row => ({ userId: row.userId, sourceWatermark: row.sourceWatermark, snapshot: row.snapshot,
+      ...(row.synthetic === undefined ? {} : { synthetic: row.synthetic }) }))
   },
 })
 const ownerPinArgs = { ...runArgs, ownerIndex: v.number() }
@@ -329,7 +337,7 @@ export const readInventoryRecord = internalQuery({
     const watermark = pin.snapshot.kind === 'owner_watermark' ? pin.snapshot : null
     const coverage = watermark?.historyCoverage === 'complete' && watermark.dueWorkThrough !== null && watermark.dueWorkThrough >= run.cutoff ? 'complete' : 'unknown'
     const { snapshots, synthetic } = await normalizeLearnReportInventory(ctx, run, approval, owner, pin.sourceWatermark, coverage, args.factId)
-    return { synthetic, rows: snapshots.map(snapshot => ({ userId: owner, sourceWatermark: pin.sourceWatermark, snapshot })) }
+    return { rows: snapshots.map(snapshot => ({ userId: owner, sourceWatermark: pin.sourceWatermark, snapshot, synthetic: synthetic === true })) }
   },
 })
 export const saveSourcePage = internalMutation({
@@ -354,7 +362,7 @@ export const failReport = internalMutation({
 })
 export const commitBuildBatch = internalMutation({
   args: { ...runArgs, ownerIndex: v.number(), after: v.number(), next: v.number(), isDone: v.boolean(), bytes: v.number(), sequence: v.number(),
-    rows: v.array(sourceRow), sourceEvidence: sourceEvidenceValidator },
+    rows: v.array(sourceRow) },
   returns: v.null(), handler: async (ctx, args) => {
     const { run, approval } = await internalRun(ctx, args.reportRunId)
     if (run.status !== 'building') return null
@@ -374,8 +382,6 @@ export const commitBuildBatch = internalMutation({
     if (args.rows.length) await writeSources(ctx, run, args.sequence, args.rows)
     const updated = (await ctx.db.get(run._id))!
     control.sourcePages = reportControl(updated).sourcePages
-    control.sourceEvidence = { synthetic: (control.sourceEvidence?.synthetic ?? false) || args.sourceEvidence.synthetic,
-      unmarked: (control.sourceEvidence?.unmarked ?? true) || args.sourceEvidence.unmarked }
     if (args.isDone) { control.ownerIndex++; control.afterSequence = 0 }
     else control.afterSequence = args.next
     if (control.ownerIndex === control.pinnedOwners) control.phase = 'computing'
@@ -393,19 +399,16 @@ export const buildReportBatch = internalAction({
       if (run.status !== 'building' || control.phase !== 'extracting') return null
       const page: { records: { id: Id<'learnMeasurementReportFacts'>, sequence: number, inScope: boolean }[], isDone: boolean, bytes: number } =
         await ctx.runQuery(internal.learnV2MeasurementReports.readInventoryPage, { ...args, ownerIndex: control.ownerIndex, after: control.afterSequence })
-      const rows: { userId: string, sourceWatermark: number, snapshot: LearnReportInputSnapshot }[] = []
-      const sourceEvidence = { synthetic: false, unmarked: false }
+      const rows: Infer<typeof sourceRow>[] = []
       for (const record of page.records) {
         if (!record.inScope) continue
         const normalized: Infer<typeof normalizedRecord> = await ctx.runQuery(internal.learnV2MeasurementReports.readInventoryRecord, {
           ...args, ownerIndex: control.ownerIndex, factId: record.id,
         })
         rows.push(...normalized.rows)
-        sourceEvidence.synthetic ||= normalized.synthetic === true
-        sourceEvidence.unmarked ||= normalized.synthetic === false
       }
       await ctx.runMutation(internal.learnV2MeasurementReports.commitBuildBatch, { ...args, ownerIndex: control.ownerIndex, after: control.afterSequence,
-        next: page.records.at(-1)?.sequence ?? control.afterSequence, isDone: page.isDone, bytes: page.bytes, sequence: run.rowCount + 1, rows, sourceEvidence })
+        next: page.records.at(-1)?.sequence ?? control.afterSequence, isDone: page.isDone, bytes: page.bytes, sequence: run.rowCount + 1, rows })
     } catch (error) {
       await ctx.runMutation(internal.learnV2MeasurementReports.failReport, { ...args, reason: error instanceof Error ? error.message : 'source_incomplete' })
     }
@@ -450,22 +453,25 @@ export const saveCellPage = internalMutation({
     return null
   },
 })
+const publicationSummaryValidator = v.object({ populationAdmission: reportPopulationAdmissionValidator, syntheticEvidence: v.optional(reportSyntheticEvidenceValidator) })
 export const sealReport = internalMutation({
   args: { ...runArgs, cellCount: v.number(), inputDigest: v.string(),
-    populationAdmission: v.optional(reportPopulationAdmissionValidator), emptyReason: v.optional(v.union(v.literal('not_admitted'), v.literal('no_eligible_population'))) },
+    publicationSummary: publicationSummaryValidator, emptyReason: v.optional(v.union(v.literal('not_admitted'), v.literal('no_eligible_population'))) },
   returns: v.null(), handler: async (ctx, args) => {
     const { run, approval } = await internalRun(ctx, args.reportRunId)
     if (run.status !== 'building') return null
     const control = reportControl(run)
+    if (control.version !== REPORT_BUILD_VERSION) throw new Error('source_provenance_incomplete')
     const empty = args.emptyReason !== undefined
     if (control.phase !== 'computing' || run.inputDigest !== args.inputDigest
-      || empty !== (args.cellCount === 0) || (empty && (!args.populationAdmission || args.populationAdmission.some(entry => entry.status === 'published')))
+      || empty !== (args.cellCount === 0)
+      || (empty && (args.publicationSummary.syntheticEvidence || args.publicationSummary.populationAdmission.some(entry => entry.status === 'published')))
       || control.cellPages.reduce((sum, page) => sum + page.count, 0) !== args.cellCount
       || control.sourcePages.reduce((sum, page) => sum + page.count, 0) !== run.rowCount) throw new Error('incomplete_report_manifest')
     const reason = await reportRevocationReason(ctx, run, approval)
     if (reason) { await ctx.db.patch(run._id, { status: 'stale', sourceCoverage: 'unknown', reasonCode: reason }); return null }
     control.phase = 'sealed'
-    control.populationAdmission = args.populationAdmission
+    control.publicationSummary = args.publicationSummary
     await ctx.db.patch(run._id, { status: empty ? 'failed' : 'sealed', ...(args.emptyReason ? { reasonCode: args.emptyReason } : {}), cursor: controlJson(control) })
     return null
   },
@@ -477,17 +483,24 @@ export const finalizeReport = internalAction({
       let run: Doc<'learnMeasurementReportRuns'> = await ctx.runQuery(internal.learnV2MeasurementReports.readBuildState, args)
       const control = reportControl(run)
       if (run.status !== 'building' || control.phase !== 'computing') return null
+      if (control.version !== REPORT_BUILD_VERSION) throw new Error('source_provenance_incomplete')
       const rows: LearnReportInputSnapshot[] = []
+      const syntheticAssignments = new Set<string>()
+      const syntheticClaims = new Set<string>()
       let count = 0
       let bytes = 0
       for (const manifest of control.sourcePages) {
         if (manifest.sequence !== count + 1) throw new Error('missing_source_page')
-        const page: { userId: string, sourceWatermark: number, snapshot: LearnReportInputSnapshot }[] = await ctx.runQuery(internal.learnV2MeasurementReports.readSourcePage, { ...args, after: count, count: manifest.count })
-        if (page.length !== manifest.count || await privacyDigest(page) !== manifest.digest) throw new Error('source_manifest_mismatch')
-        for (const row of page) {
-          bytes += learnSerializedBytes(row.snapshot, limits.maxReportPageBytes)
+        const page: Infer<typeof retainedSourceRow>[] = await ctx.runQuery(internal.learnV2MeasurementReports.readSourcePage, { ...args, after: count, count: manifest.count })
+        if (page.length !== manifest.count) throw new Error('source_manifest_mismatch')
+        if (page.some(row => row.synthetic === undefined)) throw new Error('source_provenance_incomplete')
+        if (await privacyDigest(page) !== manifest.digest) throw new Error('source_manifest_mismatch')
+        for (const { snapshot, synthetic } of page) {
+          bytes += learnSerializedBytes(snapshot, limits.maxReportPageBytes)
           if (bytes > limits.maxReportInputBytes) throw new Error('source_input_overflow')
-          rows.push(row.snapshot)
+          rows.push(snapshot)
+          if (synthetic && snapshot.kind === 'episode') syntheticAssignments.add(snapshot.assignmentId)
+          if (synthetic && (snapshot.kind === 'first_check_claim' || snapshot.kind === 'first_check_claim_v2')) syntheticClaims.add(snapshot.claim.claimKey)
         }
         count += page.length
       }
@@ -506,22 +519,26 @@ export const finalizeReport = internalAction({
       run = await ctx.runQuery(internal.learnV2MeasurementReports.readBuildState, args)
       if (run.status !== 'building') return null
       const result = await buildPublishedLearningMeasurementReport(
-        { reportRunId: run._id, query: runQueryValue(run), provenance: provenance(run), roster, rows }, { includePopulationAdmission: true },
+        { reportRunId: run._id, query: runQueryValue(run), provenance: provenance(run), roster, rows },
+        { excludedPopulations: protocolExcludedPopulations(run), syntheticAssignments, syntheticClaims },
       )
       let emptyReason: 'not_admitted' | 'no_eligible_population' | undefined
       if (result.report.status !== 'sealed') {
         const reason = result.report.reasonCodes[0]
-        if (result.report.status !== 'unavailable' || !result.report.populationAdmission
+        if (result.report.status !== 'unavailable'
           || (reason !== 'not_admitted' && reason !== 'no_eligible_population')) throw new Error(reason ?? 'computation_incomplete')
         emptyReason = reason
       }
+      if (!result.report.populationAdmission) throw new Error('incomplete_report_manifest')
+      const publicationSummary = { populationAdmission: result.report.populationAdmission,
+        ...(result.report.status === 'sealed' && result.report.syntheticEvidence ? { syntheticEvidence: result.report.syntheticEvidence } : {}) }
       let sequence = 1
       for (const page of result.pages) {
         await ctx.runMutation(internal.learnV2MeasurementReports.saveCellPage, { ...args, sequence, cells: page.cells })
         sequence += page.cells.length
       }
       await ctx.runMutation(internal.learnV2MeasurementReports.sealReport, { ...args, cellCount: sequence - 1, inputDigest: fingerprint.inputDigest,
-        populationAdmission: result.report.populationAdmission, emptyReason })
+        publicationSummary, emptyReason })
     } catch (error) {
       await ctx.runMutation(internal.learnV2MeasurementReports.failReport, { ...args, reason: error instanceof Error ? error.message : 'source_incomplete' })
     }
@@ -543,21 +560,20 @@ async function visibleRun(ctx: QueryCtx | MutationCtx, requestedId: Id<'learnMea
       && reportRunMatchesApproval(row, authorized.approval, scopeDigest))
     if (previous) run = previous
   }
-  const hasSummary = run.status === 'failed' && reportControl(run).populationAdmission !== undefined
+  const control = reportControl(run)
+  const summary = control.version === REPORT_BUILD_VERSION ? control.publicationSummary : undefined
+  const hasSummary = run.status === 'failed' && summary !== undefined
   const reason = run.status === 'sealed' || hasSummary ? await reportRevocationReason(ctx, run, authorized.approval) : null
-  return { run, approval: authorized.approval, reason }
+  return { run, reason, summary }
 }
 async function manifestFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>): Promise<LearnV2Report> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.reports) { await requireOwnedReport(ctx, reportRunId); return unavailable('disabled', 'disabled') }
-  const { run, reason } = await visibleRun(ctx, reportRunId)
+  const { run, reason, summary } = await visibleRun(ctx, reportRunId)
   if (reason) return unavailable(reason === 'disabled' ? 'disabled' : 'stale', reason)
-  const { populationAdmission, sourceEvidence } = reportControl(run)
-  const admission = populationAdmission ? { populationAdmission } : {}
   if (run.status !== 'sealed') return { ...unavailable(run.status, run.reasonCode ?? 'report_building'),
-    ...(run.status === 'failed' && run.codeVersion === REPORT_CODE_VERSION ? admission : {}) }
+    ...(run.status === 'failed' && run.codeVersion === REPORT_CODE_VERSION && summary ? { populationAdmission: summary.populationAdmission } : {}) }
   if (run.codeVersion !== REPORT_CODE_VERSION) return unavailable('stale', 'report_policy_changed')
-  return { version, status: 'sealed', reportRunId: run._id, query: runQueryValue(run), provenance: publishLearnReportProvenance(provenance(run)), ...admission,
-    ...(sourceEvidence?.synthetic ? { syntheticEvidence: sourceEvidence.unmarked ? 'contains_synthetic' : 'synthetic_only' } : {}) }
+  return { version, status: 'sealed', reportRunId: run._id, query: runQueryValue(run), provenance: publishLearnReportProvenance(provenance(run)), ...summary }
 }
 async function cellsFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasurementReportRuns'>, cursor: string | null, resolved?: Extract<LearnV2Report, { status: 'sealed' }>): Promise<LearnV2ReportCells> {
   const manifest = resolved ?? await manifestFor(ctx, reportRunId)

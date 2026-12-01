@@ -131,9 +131,9 @@ Independent review and its final-head ledger remain required under [review-gate]
 
 ## C1.4 dashboard contract
 
-The dashboard can discover current viewer grants, the latest scoped run and the last sealed run. Run metadata supplies the enrollment range for refresh. The manifest, cells and export still require their current audited access paths, including source invalidation checks. The grant list is empty while reports are disabled.
+The dashboard calls `discoverReports` as a read-only mutation on entry and refreshes discovery at the next grant expiry. It discards the expired grant and report state at `expiresAt`. Run metadata supplies the enrollment range for refresh. The manifest, cells and export require audited access, including fresh grant and source invalidation checks. The grant list is empty while reports are disabled.
 
-New reports can describe Today, Today with Canvas check and Canvas separately. A population with no admission is distinct from one whose measurements were withheld. Assignment counts are nullable under the five-learner and complementary suppression rules. A sealed manifest and its aggregate export carry an explicit synthetic evidence marker when the frozen source used fixture-only or offline-contract-only item publication. Real provisional validation has its own status. Retained v3 runs can lack the new metadata.
+New reports can describe Today, Today with Canvas check and Canvas separately. An unpublished population that the matching frozen protocol excludes can show “Not admitted” and a protocol value of zero admitted. Empty and sub-threshold populations share `withheld`. The dashboard cannot show the approved design's exact number considered, since overlapping ranges can expose a single assignment by subtraction. A sealed manifest and its aggregate export report synthetic provenance only from released groups. An absent marker means unknown provenance on every v3 response.
 
 Registered fixtures exercise these shapes and the suppressed and disabled states. They leave live provenance, collection readiness and the activation holds below pending. Dashboard integration remains with C8.1. [C1.4 public contract](../plans/learn-v2-c1-public-api-contract.md#c14-dashboard-discovery-and-sealed-metadata)
 
