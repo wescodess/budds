@@ -860,8 +860,11 @@ test.each(['result_unconfirmed', 'closed'] as const)('the %s Canvas receipt reac
 })
 
 test.each(['open_check', 'revoked', 'separation'] as const)('a receipt reference cannot bypass %s gates', async gate => {
-  const f = await canvasColdTeaching('today', { score: false })
-  await f.t.run(ctx => ctx.db.patch(f.row._id, { phase: 'reconciliation_required' }))
+  const f = await canvasColdTeaching(gate === 'revoked' ? 'canvas' : 'today', { score: false })
+  vi.mocked(fetch).mockRejectedValueOnce(new TypeError('lost provider receipt'))
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: f.attached.threadId, activityId: f.attached.activityId,
+    submissionId: f.response._id, idempotencyKey: 'reconciled_receipt_gate_12345' }))
+    .toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
   const reference = (await f.canvasReceipt())?.postSealReference
   if (!reference) throw new Error('Expected receipt reference')
   const opened = await f.owner.mutation(learnV2CanvasMeasurementApi.openPostSealPractice, reference)
@@ -872,7 +875,14 @@ test.each(['open_check', 'revoked', 'separation'] as const)('a receipt reference
     const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').take(8))).find(row => row.horizonDays === 7)!
     vi.setSystemTime(delayed.openAt)
     await f.t.mutation(materializeDue, { userId: deliveryIdentity.tokenIdentifier, through: Date.now() })
-  } else if (gate === 'revoked') await f.t.run(ctx => ctx.db.patch(f.graph.sourceSnapshotId, { rightsStatus: 'prohibited' }))
+  } else if (gate === 'revoked') {
+    expect(await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: f.graph.sourceSnapshotId, expectedRevision: 1,
+      idempotencyKey: 'reconciled_receipt_revoked_12345', reason: 'access_lost' })).toMatchObject({ effectiveStatus: 'unavailable' })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, { studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'reconciled_closed_lesson_12345' }))
+      .toMatchObject({ kind: 'not_admitted', reasonCode: 'evidence_unavailable' })
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toEqual(f.instructionalSession)
+  }
   else await f.t.run(async ctx => {
     const binding = (await ctx.db.query('learnPostSealPracticeBindings').take(2))[0]!
     const checkCaseId = f.row.assessmentPins.kind === 'measurement' ? f.row.assessmentPins.itemPins.caseId : null
@@ -885,7 +895,7 @@ test.each(['open_check', 'revoked', 'separation'] as const)('a receipt reference
     expect(read).toMatchObject({ status: 'available', practice: null, availability: { practice: { status: 'unavailable' } } })
     expect(retried).toMatchObject({ status: 'available', practice: null })
   } else {
-    expect(read).toMatchObject({ status: 'unavailable', reasonCode: gate === 'open_check' ? 'test_open' : 'evidence_unavailable' })
+    expect(read).toMatchObject({ status: 'unavailable', reasonCode: gate === 'open_check' ? 'test_open' : 'disclosure_unknown' })
     expect(retried).toEqual(read)
     if (gate === 'revoked') expect(await f.canvasReceipt()).toMatchObject({ state: 'closed', postSealReference: reference })
   }
@@ -1323,6 +1333,88 @@ test('Canvas cold permits separate practice while scoring is pending and withhol
   expect(await f.read()).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: null,
     practice: { responseSlotId: opened.practice.responseSlotId } })
   expect(await f.help(opened.practice.responseSlotId, 'hint')).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(f.response._id))).toEqual(f.response)
+})
+
+test.each([
+  ['canvas', 'published'], ['canvas', 'pending'], ['today', 'published'],
+] as const)('%s reconciliation with %s feedback preserves separate practice and the planned lesson', async (entryPoint, publication) => {
+  const f = await canvasColdTeaching(entryPoint, { score: false })
+  const sealed = (await f.t.run(ctx => ctx.db.get(f.row._id)))!
+  const jobId = sealed.scoringJobId
+  if (!jobId) throw new Error('Expected a sealed scoring job')
+  const score = { threadId: f.attached.threadId, activityId: f.attached.activityId,
+    submissionId: f.response._id, idempotencyKey: 'post_seal_reconciliation_score_12345' }
+  const reference = { version, assessmentOpportunityId: f.row._id }
+  const teachingSource = () => f.t.run(ctx => ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+    q.eq('userId', deliveryIdentity.tokenIdentifier).eq('submissionId', f.response._id)).unique())
+  let citationRequest
+  if (publication === 'published') {
+    expect(await f.owner.action(api.learnAdaptive.submitResponse, score)).toMatchObject({ kind: 'accepted', status: 'completed' })
+    const published = await f.owner.mutation(learnV2CanvasMeasurementApi.publishPostSealFeedback, reference)
+    expect(published).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: { tier: 'T0' } })
+    if (published.status !== 'available' || !published.feedback) throw new Error('Expected published feedback')
+    citationRequest = { postSealReference: reference, sourceRef: published.feedback.citations[0]!.sourceRef }
+    expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, citationRequest)).toMatchObject({ status: 'available' })
+  }
+
+  const opened = entryPoint === 'canvas' ? await f.open() : null
+  if (opened && (opened.status !== 'available' || !opened.practice)) throw new Error('Expected separate practice before loss')
+  const source = await teachingSource()
+  expect(source).toMatchObject({ content: { status: publication === 'published' ? 'available' : 'pending' } })
+  if (publication === 'published') {
+    // Simulate recovery of pre-commit scoring authority with the published teaching still retained.
+    await f.t.run(async ctx => {
+      await ctx.db.replace(sealed._id, postSealApplicationFields(sealed))
+      await ctx.db.patch(jobId, { status: 'queued' })
+    })
+  }
+  const network = vi.fn(async () => { throw new TypeError('lost provider receipt') })
+  vi.stubGlobal('fetch', network)
+  const lost = { ...score, idempotencyKey: 'post_seal_reconciliation_lost_12345' }
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, lost)).toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
+  expect(await f.score(f.response._id)).toMatchObject({ status: 'reconciliation_required' })
+  expect(network).toHaveBeenCalledTimes(1)
+  const opportunity = await f.t.run(ctx => ctx.db.get(f.row._id))
+  expect(opportunity).toMatchObject({ phase: 'reconciliation_required', submissionId: f.response._id })
+  expect(opportunity).not.toHaveProperty('authoritativeAttemptId')
+  expect(await f.t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'blocked', terminalReason: 'provider_outcome_requires_reconciliation' })
+  const receipt = await f.canvasReceipt()
+  expect(receipt).toMatchObject({ state: 'result_unconfirmed', postSealReference: reference })
+  expect(receipt).not.toHaveProperty('result')
+
+  const available = await f.open()
+  expect(available).toMatchObject({ status: 'available', feedback: null, lesson: null,
+    availability: { feedback: 'scoring_pending', practice: { status: 'available' } } })
+  if (available.status !== 'available' || !available.practice) throw new Error('Expected separate practice after loss')
+  if (opened?.status === 'available') expect(available.practice).toEqual(opened.practice)
+  expect(await f.read()).toEqual(available)
+  expect(await f.owner.mutation(learnV2CanvasMeasurementApi.publishPostSealFeedback, reference)).toEqual(available)
+  if (citationRequest) expect(await f.owner.query(api.learnV2PostSealTeaching.getPostSealCitationSource, citationRequest)).toMatchObject({ status: 'unavailable' })
+  expect(await f.help(available.practice.responseSlotId, 'hint')).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
+  expect(await f.owner.mutation(api.learnV2Responses.acceptResponse, { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+    idempotencyKey: 'post_seal_reconciliation_practice_12345', response: { target: { responseSlotId: available.practice.responseSlotId },
+      expectedRevision: available.practice.revision, payload: { kind: 'text', text: 'A separate formative practice response.' } } }))
+    .toMatchObject({ kind: 'accepted' })
+
+  const start = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'post_seal_reconciliation_lesson_12345' }
+  if (entryPoint === 'canvas') {
+    const compare = vi.mocked(measurementItemAdapters.compare)
+    compare.mockResolvedValueOnce({ decision: 'unknown', coverage: 'unknown' })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+    expect(deliveryKind(compare.mock.lastCall?.[0].content)).toBe('independent_application')
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toEqual(f.instructionalSession)
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'attached' })
+  } else {
+    expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ status: 'available',
+      checks: [expect.objectContaining({ state: 'result_unconfirmed', reference: f.row.delayedCheckId })] })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toMatchObject({ kind: 'not_admitted', reasonCode: 'flow_mismatch' })
+    expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, { ...start, entryPoint: 'today' }))
+      .toMatchObject({ status: 'in_progress', sessionContentId: f.contentId })
+  }
+  expect(await teachingSource()).toEqual(source)
+  expect(await f.t.run(ctx => ctx.db.get(f.row._id))).toEqual(opportunity)
   expect(await f.t.run(ctx => ctx.db.get(f.response._id))).toEqual(f.response)
 })
 

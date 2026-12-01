@@ -298,7 +298,7 @@ export const startCanvasSession = mutation({
     if (!cold || cold.purpose.kind !== 'measurement_cold' || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas
       || cold.contextPins.studySessionId === session._id || !checkContent
       || !await canvasInstructionMatches(ctx, userId, cold, checkContent, session, content)) return canvasUnavailable('pins_mismatch')
-    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId) {
+    if (cold.contextPins.studyPlanRevisionId === session.studyPlanRevisionId && cold.phase !== 'reconciliation_required') {
       const teaching = await readPostSealTeachingForOwner(ctx, userId, cold._id)
       if (teaching.status !== 'available') return canvasUnavailable(teaching.reasonCode)
     } else {

@@ -309,6 +309,10 @@ export async function postSealApplicationAdmissionForOwner(ctx: ReadCtx, userId:
     const applications = blocks.filter(block => block.kind === 'independent_application')
     if (blocks.length > 16 || applications.length !== 1) deny()
     const proof = await blockAuthority(ctx, userId, authority, applications[0]!._id, 'independent_application')
+    if (authority.row.phase === 'reconciliation_required' && authority.row.contextPins.kind === 'session'
+      && proof.content.studyPlanRevisionId === authority.row.contextPins.studyPlanRevisionId) {
+      await readCurrentTeachingSource(ctx, userId, authority)
+    }
     await separateCaseProof(ctx, userId, authority, proof, true, { kind: 'independent_application', content: proof.block.content, texts: [proof.block.content!] })
     return null
   } catch (error) { return validationReason(error) }
@@ -462,6 +466,27 @@ async function instructionalBlock(ctx: ReadCtx, userId: string, authority: Autho
   return await blockAuthority(ctx, userId, authority, matches[0]!._id, kind)
 }
 type TeachingPayload = Extract<Doc<'learnPostSealTeachingSources'>['content'], { status: 'available' }>['payload']
+
+function currentTeachingSource(source: Doc<'learnPostSealTeachingSources'>, row: Authority['row']) {
+  if (source.learningVoidId !== row.learningVoidId || source.assessmentOpportunityId !== row._id) deny()
+  if (source.attemptId === (row.authoritativeAttemptId ?? null)) return source
+  if (row.phase === 'reconciliation_required' && row.authoritativeAttemptId === undefined && source.content.status === 'available') return undefined
+  deny()
+}
+
+async function readCurrentTeachingSource(ctx: ReadCtx, userId: string, authority: Authority) {
+  const rows = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+    q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
+  if (rows.length > 1 || !rows.length && authority.row.authoritativeAttemptId) deny()
+  const stored = rows[0]
+  if (!stored) return undefined
+  parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(stored))
+  if (stored.content.status === 'purged') deny('evidence_unavailable')
+  const source = currentTeachingSource(stored, authority.row)
+  if (source?.content.status === 'pending' && (await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
+  return source
+}
+
 async function instructionalSourceRefs(dependencies: Dependency[]) {
   const ids = [...new Set(dependencies.flatMap(dependency => dependency.kind === 'snapshot' || dependency.kind === 'excerpt' ? [dependency.sourceSnapshotId] : []))]
   if (ids.length > 16) deny()
@@ -525,8 +550,7 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     if (sources.length > 1) deny()
     if (sources[0]) {
       parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(sources[0]))
-      if (sources[0].assessmentOpportunityId !== id || sources[0].learningVoidId !== authority.row.learningVoidId
-        || sources[0].attemptId !== (authority.row.authoritativeAttemptId ?? null)) deny()
+      currentTeachingSource(sources[0], authority.row)
     }
     const row = authority.row
     writing = true
@@ -603,23 +627,12 @@ export async function readPostSealTeachingForOwner(ctx: ReadCtx, userId: string,
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableLearnPostSealTeaching('disabled')
   try {
     const authority = await checkAuthority(ctx, userId, id)
-    const rows = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
-      q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
-    if (rows.length > 1 || !rows.length && authority.row.authoritativeAttemptId) deny()
-    const source = rows[0]
+    const source = await readCurrentTeachingSource(ctx, userId, authority)
     let disclosed: TeachingPayload | null = null
-    if (source) {
-      parseLearnContract(learnPostSealTeachingSourceStorageSchema, postSealApplicationFields(source))
-      if (source.content.status === 'purged') deny('evidence_unavailable')
-      if (source.learningVoidId !== authority.row.learningVoidId || source.assessmentOpportunityId !== id
-        || source.attemptId !== (authority.row.authoritativeAttemptId ?? null)) deny()
-      if (source.content.status === 'pending') {
-        if ((await sourceLinks(ctx, userId, { teachingSourceId: source._id })).length) deny()
-      } else {
-        const teaching = await teachingPayload(ctx, userId, authority, false, source.content.payload)
-        await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
-        disclosed = await instructionalTeaching(source.content.payload, teaching.instructionalDependencies)
-      }
+    if (source?.content.status === 'available') {
+      const teaching = await teachingPayload(ctx, userId, authority, false, source.content.payload)
+      await verifyPublication(ctx, userId, { ...source, content: source.content }, { teachingSourceId: source._id }, teaching.dependencies, teaching.validationDigest)
+      disclosed = await instructionalTeaching(source.content.payload, teaching.instructionalDependencies)
     }
     const bindings = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId_and_submissionId', q =>
       q.eq('userId', userId).eq('submissionId', authority.response._id)).take(2)
