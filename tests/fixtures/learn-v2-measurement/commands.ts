@@ -19,13 +19,13 @@ export const ANSWER_CANARY = 'PRIVATE-LEARNER-ANSWER-C64'
 export type ProofRoute = 'today' | 'today_canvas' | 'canvas'
 
 export async function createMeasurementLearner(input: { route: ProofRoute, scenario: MeasurementScenario, ordinal: number,
-  binding: LearnScorerBinding, test?: TestConvex<typeof schema>, key?: string, runtime?: boolean }) {
+  binding: LearnScorerBinding, test?: TestConvex<typeof schema>, key?: string, runtime?: boolean, seedHistoryCoverage?: boolean }) {
   const userId = `https://fixture.invalid|c64-${input.route}-${input.scenario.name}-${input.ordinal}${input.key ?? ''}`
   const f = await measurementFamilyFixture(input.binding, { test: input.test, identity: { tokenIdentifier: userId, subject: userId }, rubric: true })
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: PROOF_START } })
-    await ctx.db.insert('learnMeasurementSourceWatermarks', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: PROOF_START,
+    if (input.seedHistoryCoverage !== false) await ctx.db.insert('learnMeasurementSourceWatermarks', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: PROOF_START,
       sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, sequence: 0, dueWorkThrough: null, historyCoverage: 'complete', updatedAt: PROOF_START })
   })
   const teachingContentId = await publishDeliveryTeaching(f)
@@ -114,7 +114,10 @@ export async function submitMeasurement(f: MeasurementLearner, opportunity: Doc<
   }
   setVerdict(outcome)
   const score = { version: LEARN_V2_PUBLIC_API_VERSION, submissionId: receipt.submissionId, idempotencyKey: `c64_score_${opportunity._id}` }
-  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, score)).toMatchObject({ status: 'scored', result: { scorePercent: outcome } })
+  if (opened) expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: opened.attached.threadId,
+    activityId: opened.attached.activityId, submissionId: receipt.submissionId, idempotencyKey: score.idempotencyKey }))
+    .toMatchObject({ kind: 'accepted', status: 'completed' })
+  else expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, score)).toMatchObject({ status: 'scored', result: { scorePercent: outcome } })
   const acceptedBefore = await f.t.run(ctx => ctx.db.get(receipt.submissionId))
   expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, score)).toMatchObject({ status: 'scored', result: { scorePercent: outcome } })
   expect(await f.t.run(ctx => ctx.db.get(receipt.submissionId))).toEqual(acceptedBefore)

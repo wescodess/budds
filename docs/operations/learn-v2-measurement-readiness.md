@@ -4,6 +4,8 @@ This is synthetic application evidence for [#440](https://github.com/wescodess/b
 
 ## Registered proof
 
+The assessment catalog (`historyCompleteness: prospective_complete`) and watermark history coverage (`historyCoverage: complete`) are fixture-seeded owner attestations. No registered command or migration provisions either attestation yet. The production fact writer creates watermark history coverage as `unknown`; without reviewed coverage attestation, reports retain unknown source coverage and population with null all-eligible bounds. The registered watermark control exercises that server-created watermark path while retaining the synthetic catalog needed for admission. Provisioning both attestations is a measurement activation hold tracked in [#604](https://github.com/wescodess/budds/issues/604).
+
 The fixture owns accepted synthetic T0/source/Blueprint/plan/case inputs and an explicitly synthetic frozen protocol. Family generation, validation and publication use registered item commands; teaching publication uses `commitSessionContentCandidate`. The existing instructional registration service binds the published blocks to their accepted source. Enrollment, delivery grants, response acceptance, scoring reservation/execution/commit and replay use the actual server commands. Provider and semantic-validation adapters supply fixture results without a second persistence path. No fixture inserts an attempt, mastery record or Independent claim into a collection journey. Unknown and assisted cases inject declared adverse exposure inputs before real acceptance.
 
 Three 30-learner cohorts cover Today/Today, Today/Canvas and Canvas/Canvas. Each repeats ten scenarios three times: gain, negative gain, non-returner, absent cold, missed day 7, below-Independent day 30, failed first next check followed by a day-30 pass, unknown assistance, assisted work and accepted-but-unscored work. Three repetitions keep the smallest nonempty missing-data bound subset at six learners, above the publication minimum of five. Native Convex transaction limits remain enabled. Both virtual windows use #572's registered one-minute cron, durable queue and scheduled workers. Snapshot scheduling has a finite 4,000-iteration fixture drain; production continuation bounds stay unchanged.
@@ -37,20 +39,34 @@ The former original-session Canvas blocker is replaced by a positive registered 
 
 Collection remains subject to the owner work below, including #599's activation holds. Browser/device behavior, live semantic/provider adapters, deployment, real baseline/outcomes and production capacity/concurrency are unproven. Successful synthetic execution is not collection or release permission.
 
+## Review-fix validation
+
+On 2026-12-01, the complete command proof passed **9/9 tests** in 155.65 seconds, followed serially by passing application and Convex typechecks (646 index names validated). Canvas checks score through `learnAdaptive.submitResponse`; `scoreMasterySubmission` remains the immutable scoring replay assertion. The new registered control omits fixture watermark seeding: server-created watermarks retain unknown history, six comparable day-7 pairs retain observed gain 100, and source coverage/population remain unknown with null all-eligible values and bounds. Catalog admission still uses the synthetic owner attestation described above.
+
+With the CI test environment variables loaded (see `.github/workflows` and `.env.example`), commands ran separately in this order:
+
+```sh
+pnpm exec vitest run convex/learnV2Measurement.e2e.test.ts --maxWorkers=1 --testTimeout=30000 --reporter=verbose
+pnpm typecheck
+pnpm typecheck:convex
+```
+
+No other suite imports the changed command fixture. Broader suites, build, full verification, beta, deployed/browser/provider behavior and real collection remain unproven at this updated head. The final-head independent review ledger remains with the orchestrator.
+
 ## Citation inventory validation
 
 After merging #600, the inventory control reproduced A2's `expected length of 4 but got 5` failure. The fixture now maps `learnV2PostSealTeaching.getPostSealCitationSource` to owner `C5.6 #535` and `convex/learnV2PostSealRuntime.test.ts`. The proof requires all five audited post-seal surfaces and retains exact inventory equality, uniqueness and existing-test checks across 149 mappings.
 
 On 2026-11-26, **67 tests across three complete files passed**: command proof 8/8, report contract 7/7 and CLI 52/52. Each file ran serially with one worker, followed by both typechecks; 646 Convex index names were validated. The complete proof took 155.11 seconds with no timeout. All three collection journeys, Canvas original-session continuation and exact C6 flow/surface/denominator assertions hold with #600's citation filtering. No journey fixtures or accounting expectations changed.
 
-Exact passing commands, run separately in order:
+With the CI test environment variables loaded (see `.github/workflows` for CI configuration and `.env.example` for application placeholders), exact passing commands, run separately in order:
 
 ```sh
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2Measurement.e2e.test.ts --maxWorkers=1 --testTimeout=30000 --reporter=verbose
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2MeasurementReportContract.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run scripts/learn-v2-measurement-report.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm typecheck
-source ~/.budds-orchestrator/ci-env.sh && pnpm typecheck:convex
+pnpm exec vitest run convex/learnV2Measurement.e2e.test.ts --maxWorkers=1 --testTimeout=30000 --reporter=verbose
+pnpm exec vitest run convex/learnV2MeasurementReportContract.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run scripts/learn-v2-measurement-report.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm typecheck
+pnpm typecheck:convex
 ```
 
 The broader suites below, including the citation resolver's runtime suite, were not rerun in this follow-up. Build, full verification and beta remain with the orchestrator's exact runner. No live providers or production operations ran.
@@ -86,29 +102,29 @@ On 2026-11-26, **1,544 tests across 18 complete files passed**, followed by both
 
 A development cohort probe initially required an optional stored `checkSurface` field. The assertion now uses the report contract's surface resolver for source records, while published cells still require the explicit Canvas surface. The complete proof above passed after that correction; no production change was needed. Historical 50-learner proof timeouts from earlier heads are not evidence at this head.
 
-Exact passing commands, run separately in the order shown:
+With the CI test environment variables loaded (see `.github/workflows` for CI configuration and `.env.example` for application placeholders), exact passing commands, run separately in the order shown:
 
 ```sh
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2Measurement.e2e.test.ts --maxWorkers=1 --testTimeout=30000 --reporter=verbose
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2MeasurementReportContract.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2MeasurementReports.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2C5ReportsIntegration.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run shared/learn-v2-measurement-report.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run scripts/learn-v2-measurement-report.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2TodayDelivery.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2TodayPointers.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2CanvasContract.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnAdaptiveCanvas.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2CanvasPreparationOff.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2PostSealRuntime.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2PostSealTransitions.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2PostSealTeaching.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2PostSealStorage.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run convex/learnV2DisclosureOffParity.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run server/api/disclosure-off-parity.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm exec vitest run --config vitest.config.component.ts tests/component/learn-adaptive/ready-session-canvas.test.ts --maxWorkers=1 --testTimeout=30000
-source ~/.budds-orchestrator/ci-env.sh && pnpm typecheck
-source ~/.budds-orchestrator/ci-env.sh && pnpm typecheck:convex
+pnpm exec vitest run convex/learnV2Measurement.e2e.test.ts --maxWorkers=1 --testTimeout=30000 --reporter=verbose
+pnpm exec vitest run convex/learnV2MeasurementReportContract.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2MeasurementReports.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2C5ReportsIntegration.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run shared/learn-v2-measurement-report.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run scripts/learn-v2-measurement-report.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2TodayDelivery.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2TodayPointers.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2CanvasContract.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnAdaptiveCanvas.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2CanvasPreparationOff.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2PostSealRuntime.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2PostSealTransitions.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2PostSealTeaching.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2PostSealStorage.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run convex/learnV2DisclosureOffParity.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run server/api/disclosure-off-parity.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm exec vitest run --config vitest.config.component.ts tests/component/learn-adaptive/ready-session-canvas.test.ts --maxWorkers=1 --testTimeout=30000
+pnpm typecheck
+pnpm typecheck:convex
 ```
 
 Independent review and its final-head ledger remain required under [review-gate](../../.agents/skills/review-gate/SKILL.md); no gate pass is claimed here.
@@ -118,6 +134,8 @@ Independent review and its final-head ledger remain required under [review-gate]
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.
 
 - Require the complete deterministic proof, full checks and independent review ledger at the final head. Resolve #599 items 1 and 3 before enabling measurement: cross-Void Today capacity accounting and carried-row read resilience.
+- Resolve #604 before enabling measurement: provide and validate a reviewed provisioning path for both catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
+- Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.
 - Resolve #559 before enabling the responses capability: the approved "check is open" state on every teaching surface, implemented and validated in the UI and at the registered endpoint boundary.
 - Resolve #560 before enabling the responses capability: durable `requested_denied` facts when a wrapped teaching mutation is denied, validated through the registered endpoints.
 - Confirm required learner UI approvals, implementation and integration under #361, #441 and #442 and reporting presentation under #367; verify browser/device journeys separately.

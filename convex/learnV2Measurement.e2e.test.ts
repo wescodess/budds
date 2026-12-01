@@ -119,7 +119,7 @@ async function cohort(route: ProofRoute) {
   return learners
 }
 
-async function snapshot(learners: MeasurementLearner[]) {
+async function snapshot(learners: MeasurementLearner[], sourceCoverage: 'complete' | 'unknown' = 'complete') {
   const first = learners[0]!
   const protocol = syntheticDeliveryProtocol(PROOF_START)
   LEARN_REPORT_APPROVALS.push({ tokenIdentifier: viewerIdentity.tokenIdentifier, principalBindingVersion: 'synthetic.c64.binding.v1', grantVersion: 'synthetic.c64.grant.v1',
@@ -138,7 +138,7 @@ async function snapshot(learners: MeasurementLearner[]) {
   const manifest = await viewer.mutation(api.learnV2MeasurementReports.readReportManifest, reference)
   expect(manifest).toMatchObject({ status: 'sealed', provenance: { codeVersion: 'learn-v2.report-code.c6.2.v9' } })
   const run = (await first.t.run(ctx => ctx.db.get(reference.reportRunId)))!
-  expect(run.sourceCoverage).toBe('complete')
+  expect(run.sourceCoverage).toBe(sourceCoverage)
   expect(reportControl(run).sourcePages.length).toBeGreaterThan(1)
   const cells: LearnPublishedReportMetric[] = []
   let cursor: string | undefined
@@ -267,6 +267,33 @@ test.each(['today', 'today_canvas', 'canvas'] as const)('registered collection, 
   expect((await sealedMeasurementReportInput(f.t, report.reference.reportRunId)).rows).toEqual(pinned)
   expect(JSON.stringify(await report.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { ...report.reference, cursor: null }))).not.toContain(ANSWER_CANARY)
 }, 300_000)
+
+test('server-created watermarks preserve unknown history coverage and null report bounds', async () => {
+  const { binding } = await configure('today')
+  const learners: MeasurementLearner[] = []
+  for (const scenario of measurementScenarios.slice(0, 2)) for (let ordinal = 0; ordinal < 3; ordinal++) {
+    const f = await createMeasurementLearner({ route: 'today', binding, scenario, ordinal,
+      test: learners[0]?.t, seedHistoryCoverage: false })
+    learners.push(f)
+    const watermark = await f.t.run(ctx => ctx.db.query('learnMeasurementSourceWatermarks')
+      .withIndex('by_userId', q => q.eq('userId', f.userId)).unique())
+    expect(watermark).toMatchObject({ historyCoverage: 'unknown' })
+    await submitMeasurement(f, f.cold, 0, setVerdict)
+  }
+  const first = learners[0]!
+  const day7 = (await first.opportunities()).find(row => row.horizonDays === 7)!
+  await advanceProofClock(first.t, day7.openAt + 1000)
+  for (const f of learners) await submitMeasurement(f, (await f.opportunities()).find(row => row.horizonDays === 7)!, 100, setVerdict)
+  await advanceProofClock(first.t, day7.closeAt + 1)
+  const report = await snapshot(learners, 'unknown')
+  expect(report.input.rows.filter(row => row.kind === 'owner_watermark'))
+    .toEqual(learners.map(() => expect.objectContaining({ historyCoverage: 'unknown' })))
+  const cells = report.cells.filter(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === 7
+    && cell.stratum.startingBand === 'all')
+  expect(cells).toHaveLength(2)
+  for (const cell of cells) expect(cell).toMatchObject({ counts: { comparablePairs: 6 }, observedValue: 100,
+    sourceCoverage: 'unknown', populationState: 'unknown', allEligibleValue: null, missingOutcomeBounds: null })
+}, 60_000)
 
 test('bound Today first-Independent commit persists one claim and first slot after Canvas cold scoring', async () => {
   const { binding } = await configure('today_canvas')
