@@ -136,6 +136,7 @@ The proof does not establish the owner decisions and environment checks below; s
 - Require the complete deterministic proof, full checks and independent review ledger at the final head. Resolve #599 items 1 and 3 before enabling measurement: cross-Void Today capacity accounting and carried-row read resilience.
 - Resolve #604 before enabling measurement: provide and validate a reviewed path for catalog creation, per-learner measurement enablement, catalog history completeness and watermark history coverage; fixture attestations do not establish production readiness.
 - Resolve #531 before enabling the responses capability for any learner: enforce rejection-receipt expiry through bounded scheduled cleanup.
+- Before enabling responses, verify that every measurement-bound instructional publication has a valid application separation receipt. Keep responses off until any publication missing that receipt has been republished and rechecked.
 - Resolve #559 before enabling the responses capability: the approved "check is open" state on every teaching surface, implemented and validated in the UI and at the registered endpoint boundary.
 - Resolve #560 before enabling the responses capability: durable `requested_denied` facts when a wrapped teaching mutation is denied, validated through the registered endpoints.
 - Resolve #499 before admitting any learner to Canvas (Today/Canvas or Canvas/Canvas): honest state when Canvas scoring is blocked.

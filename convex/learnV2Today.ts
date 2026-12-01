@@ -402,7 +402,8 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     await appendSaved()
   }
   const more = !mainDone || !versionsDone || !savedDone || pending.length > 0
-  const next: PointerContinuation = { position: last, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone }
+  const position = last && { closeAt: last.closeAt, delayedCheckId: last.delayedCheckId }
+  const next: PointerContinuation = { position, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone }
   return { status: 'available' as const, reasonCode: null, checks, isDone: !more,
     continueCursor: more ? `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(next))}` : null }
 }

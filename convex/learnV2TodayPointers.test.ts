@@ -1855,18 +1855,30 @@ describe.sequential.each([6, 12])('%s maximum-sized families return bounded poin
     environment.capture()
   }, 30_000)
 
-  test('bounds the first Today page without exhausting reads', async () => {
+  test.each(['shared', 'separate'] as const)('bounds the first Today page with %s lesson check validation', async coverage => {
     const f = families[0]!
-    const pageStartedAt = vi.getRealSystemTime()
-    const result = await f.owner.query(async ctx => ({ today: await ctx.runQuery(api.learnV2Today.getToday, { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION }), metrics: await ctx.meta.getTransactionMetrics() }))
-    const today = result.today
-    console.info('today-first-page-measurement', JSON.stringify({ fixture: `families-${count}`, milliseconds: vi.getRealSystemTime() - pageStartedAt,
-      queries: result.metrics.databaseQueries.used, documents: result.metrics.documentsRead.used, bytes: result.metrics.bytesRead.used }))
-    expect('checkPointers' in today && today.checkPointers.status).toBe('available')
-    expect('checkPointers' in today && today.checkPointers.checks).toHaveLength(4)
-    expect(result.metrics.databaseQueries.used).toBeLessThanOrEqual(1950)
-    expect(result.metrics.documentsRead.used).toBeLessThanOrEqual(3250)
-    expect(result.metrics.bytesRead.used).toBeLessThanOrEqual(2_700_000)
+    const selected = await coldFor(f)
+    const shared = coverage === 'shared'
+    // Pin the ordering tie independently of the fixture's allocated IDs.
+    const reference = `sha256:${(shared ? 'f' : '0').repeat(64)}`
+    await f.t.run(ctx => ctx.db.patch(selected._id, { delayedCheckId: reference }))
+    try {
+      const pageStartedAt = vi.getRealSystemTime()
+      const result = await f.owner.query(async ctx => ({ today: await ctx.runQuery(api.learnV2Today.getToday, { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION }), metrics: await ctx.meta.getTransactionMetrics() }))
+      const today = result.today
+      console.info('today-first-page-measurement', JSON.stringify({ fixture: `families-${count}`, coverage, milliseconds: vi.getRealSystemTime() - pageStartedAt,
+        queries: result.metrics.databaseQueries.used, documents: result.metrics.documentsRead.used, bytes: result.metrics.bytesRead.used }))
+      expect(today).toMatchObject({ assessment: { kind: 'check', check: { reference } } })
+      if (!('checkPointers' in today)) throw new Error('Expected pointer projection')
+      expect(today.checkPointers.status).toBe('available')
+      expect(today.checkPointers.checks).toHaveLength(4)
+      expect(today.checkPointers.checks.some(pointer => pointer.reference === reference)).toBe(shared)
+      expect(result.metrics.databaseQueries.used).toBeLessThanOrEqual(shared ? 1950 : 2850)
+      expect(result.metrics.documentsRead.used).toBeLessThanOrEqual(shared ? 3250 : 4900)
+      expect(result.metrics.bytesRead.used).toBeLessThanOrEqual(shared ? 2_700_000 : 4_250_000)
+    } finally {
+      await f.t.run(ctx => ctx.db.patch(selected._id, { delayedCheckId: selected.delayedCheckId }))
+    }
   }, 30_000)
 
   for (let pageIndex = 0; pageIndex < Math.ceil(count / 4); pageIndex++) test(`returns bounded page ${pageIndex + 1}`, async () => {

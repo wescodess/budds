@@ -188,6 +188,16 @@ Invalid source scope, duplicate or malformed rows, and purged content continue
 to deny the read. The saved receipt stays `result_unconfirmed` and authorizes no
 scoring retry.
 
+Canvas can start the original planned application during reconciliation when the
+accepted cold check and the application's registered instructional publication
+both remain authorized. Publication seals the application's block revision,
+payload digest and lineage manifest under a complete reservation comparison
+covering the already-published cold case. The session writer seals this receipt
+even when the case already exists. Existing block registrations qualify under
+the same checks. Start revalidates the manifest, live dependencies and relevant
+open checks without requesting a fresh semantic comparison. Reflowed applications
+continue to require a fresh, complete comparison.
+
 The scoring action attempts publication after the authoritative score commit.
 An authorized practice-opening mutation always attempts that bounded, idempotent
 publication first, independently of practice preparation. If another check

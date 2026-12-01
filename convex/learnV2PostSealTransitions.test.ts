@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
 import type { Id } from './_generated/dataModel'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol, type DeliveryTeachingShape } from '../tests/fixtures/learn-v2-assessment-delivery'
@@ -52,7 +52,7 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers()
 })
 
-type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean, registerApplication?: boolean }
+type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean, registerApplication?: boolean, reuseQuizCase?: boolean }
 async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 'near', lineage?: 'sibling' | 'unknown', options: TeachingOptions = {}) {
   const definition = { configurationId: 'post-seal.synthetic', configurationVersion: 'post-seal.synthetic.v1',
     kind: canvas ? 'measurement_rubric' as const : 'legacy_baseline' as const, requestedModel: 'synthetic/model', endpoint: null,
@@ -71,6 +71,11 @@ async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 
   const legacyPrompt = 'TEACHING-CANARY-independent_application: Seven parcels contain eleven spare parts apiece. Determine the shipment inventory.'
   const legacyPractice = collision === 'identical' ? legacyPrompt : collision === 'normalized'
     ? `  ${legacyPrompt.toUpperCase().replaceAll(' ', '  \n')}  ` : legacyPrompt.replace('inventory', 'stock')
+  if (options.reuseQuizCase) {
+    const folderId = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!.folderId
+    await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Previously published quiz', creationMethod: 'manual',
+      questions: [{ order: 0, type: 'free-response', question: legacyPrompt, correctAnswer: legacyPrompt }] })
+  }
   const guard = collision ? vi.spyOn(casePrompt, 'learnCasePromptsMatch').mockReturnValue(false) : null
   let contentId: Id<'sessionContent'>
   try { contentId = await publishDeliveryTeaching(f, collision || options.blocks ? { claims: 1, supports: 1,
@@ -533,10 +538,11 @@ async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', options: Te
   return f
 }
 
-async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean, registerApplication?: boolean,
+async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean, registerApplication?: boolean, reuseQuizCase?: boolean,
   beforePreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
   afterPreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> } = {}) {
-  const f = await canvasTeachingFixture(entryPoint, { pass: options.pass ?? false, registerApplication: options.registerApplication })
+  const f = await canvasTeachingFixture(entryPoint, { pass: options.pass ?? false, registerApplication: options.registerApplication,
+    reuseQuizCase: options.reuseQuizCase })
   const instructionalSession = await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))
   const instructionalContent = await f.t.run(ctx => ctx.db.get(f.contentId))
   await options.beforePreparation?.(f)
@@ -1335,6 +1341,81 @@ test('Canvas cold permits separate practice while scoring is pending and withhol
     practice: { responseSlotId: opened.practice.responseSlotId } })
   expect(await f.help(opened.practice.responseSlotId, 'hint')).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
   expect(await f.t.run(ctx => ctx.db.get(f.response._id))).toEqual(f.response)
+})
+
+test.each(['purged application lineage', 'reused quiz case', 'application replay after purge'] as const)('Canvas reconciliation handles %s', async scenario => {
+  const reuseQuizCase = scenario === 'reused quiz case'
+  const f = await canvasColdTeaching('canvas', { score: false, registerApplication: !reuseQuizCase, reuseQuizCase })
+  const folderId = reuseQuizCase ? null : await f.owner.mutation(api.folders.createFolder, { name: 'Application dependency' })
+  const registration = folderId ? await f.owner.run(async ctx => {
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', deliveryIdentity.tokenIdentifier).eq('sessionContentId', f.contentId)).take(17)
+    const application = blocks.find(block => block.kind === 'independent_application')!
+    return await prepareAndRegisterInstructionalArtifactsForOwner(ctx, deliveryIdentity.tokenIdentifier, { artifacts: [{
+      artifact: { kind: 'session_block', id: application._id }, key: 'whole', origins: [], sources: [{ kind: 'folder', folderId }],
+    }] })
+  }) : null
+  const publication = reuseQuizCase ? await f.t.run(async ctx => {
+    const userId = deliveryIdentity.tokenIdentifier
+    const { scenarioFingerprint, solutionFingerprint } = await normalizedInstructionalCaseFingerprints(ordinaryPrompt, ordinaryPrompt)
+    const caseRow = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
+      q.eq('userId', userId).eq('scenarioFingerprint', scenarioFingerprint).eq('solutionFingerprint', solutionFingerprint)).unique()
+    const validation = caseRow?.artifactIdentityValidationId ? await ctx.db.get(caseRow.artifactIdentityValidationId) : null
+    const origin = validation ? await ctx.db.get(validation.lineageId) : null
+    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', f.contentId)).take(17)
+    const application = blocks.find(block => block.kind === 'independent_application')!
+    const lineages = await ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_artifact_kind_and_artifact_id_and_key_and_revision', q =>
+      q.eq('userId', userId).eq('artifact.kind', 'session_block').eq('artifact.id', application._id)).take(2)
+    const lineage = lineages[0]
+    const receipt = lineage?.validationId ? await ctx.db.get(lineage.validationId) : null
+    return { caseRow, origin, lineages, receipt }
+  }) : null
+
+  vi.mocked(measurementItemAdapters.compare).mockRestore()
+  vi.mocked(instructionalReservationSemanticAdapter.compare).mockRestore()
+  vi.mocked(fetch).mockRejectedValueOnce(new TypeError('lost provider receipt'))
+  expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: f.attached.threadId, activityId: f.attached.activityId,
+    submissionId: f.response._id, idempotencyKey: 'application_reconciliation_score_12345' }))
+    .toMatchObject({ kind: 'blocked', code: 'reconciliation_required', retryable: false })
+  const purgeApplicationLineage = async () => {
+    if (!folderId || !registration) throw new Error('Expected an application-only dependency')
+    const reference = registration.references[0]!
+    expect(await f.owner.query(internal.learnV2ArtifactLineage.resolve, { reference })).toMatchObject({ status: 'bound' })
+    await f.owner.mutation(api.folders.deleteFolder, { id: folderId })
+    await f.t.mutation(internal.learnV2Retention.purgeFolderManifestFolder, { userId: deliveryIdentity.tokenIdentifier, folderId })
+    expect(await f.owner.query(internal.learnV2ArtifactLineage.resolve, { reference })).toMatchObject({ status: 'unavailable' })
+  }
+  if (scenario === 'purged application lineage') await purgeApplicationLineage()
+  expect(await f.canvasReceipt()).toMatchObject({ state: 'result_unconfirmed' })
+  const before = await canvasContinuationWrites(f)
+  const start = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'application_reconciliation_start_12345' }
+  const result = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)
+  if (scenario === 'purged application lineage') {
+    expect(result).toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+    expect(await canvasContinuationWrites(f)).toEqual(before)
+  } else {
+    expect(result.kind).toBe('attached')
+    if (result.kind !== 'attached') throw new Error('Expected Canvas attachment')
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: result.threadId })).toMatchObject({ responsePrompt: ordinaryPrompt })
+    expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start)).toEqual({ ...result, replayed: true })
+    if (scenario === 'application replay after purge') {
+      await purgeApplicationLineage()
+      expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, start))
+        .toMatchObject({ kind: 'not_admitted', reasonCode: 'disclosure_unknown' })
+    }
+  }
+  if (publication) {
+    expect(publication.caseRow).toMatchObject({ usageClass: 'instructional', artifactIdentityValidationId: expect.any(String) })
+    expect(publication.caseRow).not.toHaveProperty('identityValidationId')
+    expect(publication.origin).toMatchObject({ artifact: { kind: 'quiz_question' }, publication: { validationId: expect.any(String) } })
+    expect(publication.lineages).toHaveLength(1)
+    const lineage = publication.lineages[0]!
+    expect(lineage).toMatchObject({ revision: '1', publication: { validationId: expect.any(String) } })
+    expect(publication.receipt).toMatchObject({ _id: lineage.publication!.validationId, lineageId: lineage._id,
+      payloadDigest: lineage.payloadDigest, manifestDigest: lineage.manifestDigest, decision: 'pass', coverage: 'complete' })
+  }
 })
 
 test.each([

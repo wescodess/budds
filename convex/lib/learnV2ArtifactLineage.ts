@@ -25,11 +25,13 @@ import {
   type LearnArtifactReference, type LearnArtifactLookupResult, type LearnArtifactOwnerRecord, type LearnArtifactPreparationArgs, type LearnArtifactInputAdmissionResult,
 } from '../../shared/learn-v2-artifact-lineage'
 import { learnSequenceSchema, learnVersionSchema, learnSerializedBytes, parseLearnContract } from '../../shared/learn-v2-responses'
+import type { publishInstructionalSessionCases } from './learnV2MeasurementItems'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Lineage = Doc<'learnArtifactLineages'>
 type ArtifactPin = Pick<Lineage, 'artifact' | 'key' | 'revision' | 'payloadDigest'>
 type Dependency = Infer<typeof artifactSourceDependencyValidator>
+type SessionReservationComparison = NonNullable<Awaited<ReturnType<typeof publishInstructionalSessionCases>>>
 class Unavailable extends Error {}
 class ArtifactContentChanged extends Unavailable {}
 class RegistrationRequired extends Unavailable {}
@@ -1666,7 +1668,8 @@ async function preparationContent(scope: Invocation, userId: string, artifact: P
   })
 }
 
-async function preparationSources(scope: Invocation, userId: string, member: PreparationMember, projection: ContentProjection, inherited: Dependency[], graph: InputAdmissionGraph) {
+async function preparationSources(scope: Invocation, userId: string, member: PreparationMember, projection: ContentProjection, inherited: Dependency[],
+  graph: InputAdmissionGraph, sessionPublication: boolean) {
   const ctx = scope.ctx
   const documents = new Set<Id<'documents'>>()
   const snapshots = new Set<Id<'learnSourceSnapshots'>>()
@@ -1712,7 +1715,10 @@ async function preparationSources(scope: Invocation, userId: string, member: Pre
       documentId = identity?.folderDocumentId
     }
     if (!documentId || ((member.artifact.kind === 'document' || member.artifact.kind === 'document_chunk') && documentId === member.artifact.id)) continue
-    const admission = await admitIdentity(scope, userId, { kind: 'document', id: documentId }, graph)
+    const document = { kind: 'document' as const, id: documentId }
+    // The session writer already admitted the exact accepted snapshot as evidence.
+    if (sessionPublication && (source.kind === 'snapshot' || source.kind === 'excerpt') && !await hasArtifactHistory(scope, document)) continue
+    const admission = await admitIdentity(scope, userId, document, graph)
     if (admission.status === 'rejected' && admission.reasonCode === 'restricted_lineage') restrictedLineage()
     if (admission.status !== 'admitted_registered') unavailable()
   }
@@ -1807,15 +1813,15 @@ async function inheritedSources(scope: Invocation, userId: string, previous: Lin
   })
 }
 
-async function prepareAndRegister(scope: Invocation<MutationCtx>, userId: string, input: unknown) {
-  try { return await prepareAndRegisterBatch(scope, userId, input) }
+async function prepareAndRegister(scope: Invocation<MutationCtx>, userId: string, input: unknown, sessionComparison?: SessionReservationComparison) {
+  try { return await prepareAndRegisterBatch(scope, userId, input, sessionComparison) }
   catch (error) {
     if (error instanceof ReadBudgetExceeded) throw new ArtifactProjectionBudgetError()
     throw error
   }
 }
 
-async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown) {
+async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown, sessionComparison?: SessionReservationComparison) {
   const ctx = scope.ctx
   const args = parseLearnContract(learnArtifactPreparationArgsSchema, input, ARTIFACT_LINEAGE_READ_BYTES)
   const catalog = await readCatalog(scope, userId)
@@ -1823,20 +1829,28 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     || ![catalog.instrumentationEpoch, catalog.historyBasisVersion, catalog.historyCoverageWatermark].every(value => learnVersionSchema.safeParse(value).success)) unavailable()
   const personalKind = (artifact: PreparationMember['artifact']) => artifact.kind === 'document' || artifact.kind === 'document_chunk'
   const reservations = args.artifacts.some(member => !personalKind(member.artifact)) ? await reservedCases(scope, userId) : []
+  const reservationPins = (rows: Doc<'learnAssessmentCases'>[]) => rows.map(row => ({ id: row._id, scenarioFingerprint: row.scenarioFingerprint,
+    solutionFingerprint: row.solutionFingerprint, identityPolicyVersion: row.identityPolicyVersion, usageClass: row.usageClass, reservedAt: row.reservedAt }))
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+  const reservationsCompared = reservationPins(reservations)
+  if (sessionComparison && (sessionComparison.catalogId !== catalog._id || sessionComparison.comparedCatalogRevision !== catalog.catalogRevision
+    || sessionComparison.coverageWatermark !== catalog.historyCoverageWatermark
+    || canonicalJson(reservationPins(sessionComparison.reservations)) !== canonicalJson(reservationsCompared))) unavailable()
+  const semanticVersion = sessionComparison?.validatorVersion ?? instructionalReservationSemanticAdapter.version
   // A reservation fingerprinted under another identity policy cannot be compared.
   if (reservations.some(row => row.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION)) throw new Error('Instructional reservation check unknown')
   const reservedFingerprints = new Set(reservations.flatMap(row => [row.scenarioFingerprint, row.solutionFingerprint]))
   const collides = (fingerprints: CaseFingerprints[]) => fingerprints.some(pin => reservedFingerprints.has(pin.scenarioFingerprint) || reservedFingerprints.has(pin.solutionFingerprint))
   const semanticCheck = async (projection: ContentProjection, fingerprints: CaseFingerprints[]) => {
     if (!reservations.length) return 'not_required' as const
+    if (sessionComparison) return 'pass' as const
     const semantic = await instructionalReservationSemanticAdapter.compare({ ctx, projection, fingerprints, reservedCases: reservations, catalog })
     if (semantic.decision !== 'pass' || semantic.coverage !== 'complete') throw new Error('Instructional reservation check unknown')
     return semantic.decision
   }
   const corpusDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_RESERVATION_VERSION, catalogRevision: catalog.catalogRevision,
     instrumentationEpoch: catalog.instrumentationEpoch, historyCompleteness: catalog.historyCompleteness, historyBasisVersion: catalog.historyBasisVersion,
-    coverageWatermark: catalog.historyCoverageWatermark, reservations: reservations.map(row => ({ id: row._id, scenarioFingerprint: row.scenarioFingerprint,
-      solutionFingerprint: row.solutionFingerprint, identityPolicyVersion: row.identityPolicyVersion, usageClass: row.usageClass, reservedAt: row.reservedAt })).sort((a, b) => String(a.id).localeCompare(String(b.id))) })
+    coverageWatermark: catalog.historyCoverageWatermark, reservations: reservationsCompared })
   const history = { instrumentationEpoch: catalog.instrumentationEpoch, historyCompleteness: catalog.historyCompleteness, historyBasisVersion: catalog.historyBasisVersion }
   const batch = new Set(args.artifacts.map(member => canonicalJson(member.artifact)))
   const admissions: InputAdmissionGraph = { active: new Set(), admitted: new Map() }
@@ -1898,7 +1912,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     }
     const semanticDecision = personal ? 'not_required' as const : await semanticCheck(content.projection, fingerprints)
     const retainedSources = previous ? await inheritedSources(scope, userId, previous) : []
-    const sources = await preparationSources(scope, userId, member, content.projection, retainedSources, admissions)
+    const sources = await preparationSources(scope, userId, member, content.projection, retainedSources, admissions, sessionComparison !== undefined)
     if (!personal) await preparationComponents(scope, userId, reference, batch, admissions)
     if (previous && previous.revision === reference.revision && previous.payloadDigest === reference.payloadDigest && !inherited.some(origin => origin.repinned)
       && canonicalJson(sources.map(canonicalJson).sort()) === canonicalJson(retainedSources.map(canonicalJson).sort())
@@ -1914,7 +1928,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     }
     const preparation = personal ? { kind: 'personal_work' as const, version: LEARN_ARTIFACT_PREPARATION_VERSION, ...history }
       : { kind: 'instructional_reservation' as const, version: LEARN_ARTIFACT_PREPARATION_VERSION, ...history, reservedCaseCount: reservations.length,
-          deterministicDecision: 'pass' as const, semanticDecision, semanticVersion: instructionalReservationSemanticAdapter.version }
+          deterministicDecision: 'pass' as const, semanticDecision, semanticVersion }
     pending.push({ reference, personal, cases, origins: [...origins.values()], sources, preparation })
     members.push({ reference })
   }
@@ -1924,7 +1938,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   }
   const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: Date.now() }
   const harnessArtifactDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_PREPARATION_VERSION, identity: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
-    reservation: LEARN_ARTIFACT_RESERVATION_VERSION, semantic: instructionalReservationSemanticAdapter.version })
+    reservation: LEARN_ARTIFACT_RESERVATION_VERSION, semantic: semanticVersion })
   const registeredCases = new Map<CasePlan, Id<'learnAssessmentCases'>>()
   const allocated = []
   for (const member of pending) {
@@ -1980,6 +1994,31 @@ export async function prepareAndRegisterInstructionalArtifactsForOwner(ctx: Muta
     return prepareAndRegister(scope, userId, input)
   })
 }
+
+export async function registerSessionApplicationForJob(ctx: MutationCtx, job: Doc<'learnJobs'>, blockId: Id<'sessionContentBlocks'>,
+  comparison: SessionReservationComparison) {
+  return withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
+    const block = await scope.get(blockId)
+    const content = block && await scope.get(block.sessionContentId)
+    if (job.type !== 'session_content_generation' || job.status !== 'running' || !job.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()
+      || block?.userId !== job.userId || block.kind !== 'independent_application' || !block.content || block.content !== comparison.applicationPrompt
+      || content?.userId !== job.userId || content.candidateDigest !== comparison.candidateDigest
+      || content.studySessionId !== job.studySessionId || content.studyPlanRevisionId !== job.studyPlanRevisionId
+      || content.blueprintRevisionId !== job.blueprintRevisionId || content.inputDigest !== job.inputDigest) unavailable()
+    await rejectAccountDeletion(scope.ctx, job.userId)
+    const sources: Dependency[] = []
+    for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
+      const source = await scope.get(sourceId)
+      if (!source || source.userId !== job.userId || !source.contentHash) unavailable()
+      sources.push({ kind: 'snapshot', sourceSnapshotId: sourceId, revision: source.revision,
+        recordRevision: source.recordRevision ?? 1, contentHash: source.contentHash })
+    }
+    await prepareAndRegister(scope, job.userId, { artifacts: [{
+      artifact: { kind: 'session_block', id: blockId }, key: 'whole', origins: [], sources,
+    }] }, comparison)
+  })
+}
+
 export async function prepareAndRegisterInstructionalArtifactsForRecord(ctx: MutationCtx, record: LearnArtifactOwnerRecord, input: unknown) {
   return withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
     return prepareAndRegister(scope, await requireRecordOwner(scope, record), input)

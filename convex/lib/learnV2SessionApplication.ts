@@ -9,7 +9,8 @@ import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
+import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION, LEARN_ARTIFACT_PREPARATION_VERSION, LEARN_ARTIFACT_RESERVATION_VERSION,
+  type LearnArtifactLookupResult } from '../../shared/learn-v2-artifact-lineage'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import type { LearnMeasurementItemPins } from '../../shared/learn-v2-measurement'
 
@@ -24,11 +25,12 @@ async function publishedApplicationCase(ctx: ReadCtx, userId: string, prompt: st
 }
 
 export async function hasPublishedApplicationSeparation(ctx: ReadCtx, userId: string, prompt: string,
+  lineage: Extract<LearnArtifactLookupResult, { status: 'bound' }>,
   pins: Pick<LearnMeasurementItemPins, 'itemId' | 'itemRevision' | 'promptDigest' | 'caseId' | 'publicationValidationId'>) {
   const [catalog, application, item, coldCase] = await Promise.all([
     requireMeasurementCapability(ctx, userId), publishedApplicationCase(ctx, userId, prompt), ctx.db.get(pins.itemId), ctx.db.get(pins.caseId),
   ])
-  if (!application?.identityValidationId || !coldCase?.identityValidationId || coldCase.userId !== userId
+  if (!application || !coldCase?.identityValidationId || coldCase.userId !== userId
     || coldCase.usageClass !== 'measurement_reserved' || coldCase.reservedAt === undefined
     || [application, coldCase].some(row => row.identityPolicyVersion !== LEARN_ARTIFACT_CASE_IDENTITY_VERSION)
     || !item?.prompt || item.userId !== userId || item.caseId !== coldCase._id || item.status !== 'published'
@@ -44,28 +46,40 @@ export async function hasPublishedApplicationSeparation(ctx: ReadCtx, userId: st
     || learnCasePromptsMatch(checkPrompt, prompt) || declaredStimulus && learnCasePromptsMatch(`${declaredStimulus}\n${checkPrompt}`, prompt)) return false
 
   const [applicationValidation, coldValidation, publication] = await Promise.all([
-    ctx.db.get(application.identityValidationId), ctx.db.get(coldCase.identityValidationId), ctx.db.get(pins.publicationValidationId),
+    application.identityValidationId ? ctx.db.get(application.identityValidationId) : null,
+    ctx.db.get(coldCase.identityValidationId), ctx.db.get(pins.publicationValidationId),
   ])
-  if (!applicationValidation || !coldValidation || !publication
-    || [applicationValidation, coldValidation, publication].some(validation => validation.userId !== userId
+  const validations = application.identityValidationId ? [coldValidation, publication, applicationValidation] : [coldValidation, publication]
+  if (!coldValidation || !publication
+    || validations.some(validation => !validation || validation.userId !== userId
       || validation.decision !== 'pass' || validation.evidenceStatus !== 'available' || validation.invalidatedAt !== undefined
       || validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION || validation.validatorVersion !== measurementItemAdapters.version
       || validation.coverageWatermark !== catalog.historyCoverageWatermark || validation.createdAt < catalog.createdAt
       || !learnSequenceSchema.safeParse(validation.comparedCatalogRevision).success
       || validation.comparedCatalogRevision >= catalog.catalogRevision)) return false
-  if (applicationValidation.subject.kind !== 'case' || applicationValidation.subject.caseId !== application._id
+  if (applicationValidation && (applicationValidation.subject.kind !== 'case' || applicationValidation.subject.caseId !== application._id
     || applicationValidation.check !== 'same_case_novelty' || applicationValidation.reasonCode !== 'instructional_holdout_checked'
     || applicationValidation.subjectRevision !== 1 || applicationValidation.subjectDigest !== applicationDigest
-    || coldValidation.subject.kind !== 'case' || coldValidation.subject.caseId !== coldCase._id || coldValidation.check !== 'same_case_novelty'
+    || applicationValidation.comparedCatalogRevision === coldValidation.comparedCatalogRevision)) return false
+  if (coldValidation.subject.kind !== 'case' || coldValidation.subject.caseId !== coldCase._id || coldValidation.check !== 'same_case_novelty'
     || publication.subject.kind !== 'item' || publication.subject.itemId !== item._id || publication.check !== 'publication'
     || publication.subjectRevision !== pins.itemRevision || coldValidation.subjectRevision !== publication.subjectRevision
     || coldValidation.subjectDigest !== publication.subjectDigest || coldValidation.corpusDigest !== publication.corpusDigest
     || coldValidation.harnessArtifactDigest !== publication.harnessArtifactDigest
     || coldValidation.comparedCatalogRevision !== item.catalogRevision || publication.comparedCatalogRevision !== item.catalogRevision) return false
 
-  // Both writers compare the complete relevant corpus and advance the catalogue on publication.
-  // The later validation covers the earlier case, which was already published at that revision.
-  return applicationValidation.comparedCatalogRevision !== coldValidation.comparedCatalogRevision
+  // Only the bound block's complete reservation comparison can cover this publication.
+  const { validation } = lineage
+  const preparation = validation.preparation
+  return validation.comparedCatalogRevision > coldValidation.comparedCatalogRevision
+    && validation.coverageWatermark === catalog.historyCoverageWatermark
+    && validation.identityPolicyVersion === LEARN_ARTIFACT_CASE_IDENTITY_VERSION
+    && validation.noveltyPolicyVersion === LEARN_ARTIFACT_RESERVATION_VERSION
+    && validation.validatorVersion === LEARN_ARTIFACT_PREPARATION_VERSION
+    && preparation?.kind === 'instructional_reservation'
+    && preparation.instrumentationEpoch === catalog.instrumentationEpoch
+    && preparation.historyBasisVersion === catalog.historyBasisVersion
+    && preparation.historyCompleteness === catalog.historyCompleteness
 }
 
 export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {

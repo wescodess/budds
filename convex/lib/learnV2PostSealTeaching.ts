@@ -177,8 +177,9 @@ async function checkAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessm
   return { row, response, context, dependencies: await checkDependencies(ctx, userId, response._id) }
 }
 type Authority = Awaited<ReturnType<typeof checkAuthority>>
+type BlockAuthority = Pick<Authority, 'row' | 'dependencies'>
 
-async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority, blockId: Id<'sessionContentBlocks'>, kind: string) {
+async function blockAuthority(ctx: ReadCtx, userId: string, authority: BlockAuthority, blockId: Id<'sessionContentBlocks'>, kind: string) {
   const block = await ctx.db.get(blockId)
   const content = block ? await ctx.db.get(block.sessionContentId) : null
   if (!block || block.userId !== userId || block.kind !== kind || !block.content || !content || content.userId !== userId
@@ -298,6 +299,31 @@ async function separateCaseProof(ctx: ReadCtx, userId: string, authority: Author
     validationDigest: await privacyDigest({ policy: separationPolicy, corpusDigest, decision: 'pass', coverage: 'complete' }) }
 }
 
+async function applicationBlockAuthority(ctx: ReadCtx, userId: string, authority: BlockAuthority, content: Doc<'sessionContent'>) {
+  const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+    q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
+  const applications = blocks.filter(block => block.kind === 'independent_application')
+  if (blocks.length > 16 || applications.length !== 1) deny()
+  return await blockAuthority(ctx, userId, authority, applications[0]!._id, 'independent_application')
+}
+
+async function requirePublishedApplicationSeparation(ctx: ReadCtx, userId: string, row: Authority['row'], proof: Awaited<ReturnType<typeof blockAuthority>>) {
+  if (row.assessmentPins.kind !== 'measurement'
+    || !await hasPublishedApplicationSeparation(ctx, userId, proof.block.content!, proof.bound, row.assessmentPins.itemPins)) deny()
+}
+
+export async function postSealApplicationReplayDenial(ctx: ReadCtx, userId: string, row: Authority['row'], content: Doc<'sessionContent'>): Promise<Reason | null> {
+  try {
+    if (!row.submissionId) deny('not_sealed')
+    const dependencies = await checkDependencies(ctx, userId, row.submissionId)
+    const proof = await applicationBlockAuthority(ctx, userId, { row, dependencies }, content)
+    await requirePublishedApplicationSeparation(ctx, userId, row, proof)
+    return null
+  } catch (error) {
+    return error instanceof MeasurementValidationError ? 'disclosure_unknown' : validationReason(error)
+  }
+}
+
 export async function postSealApplicationAdmissionForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>,
   content: Doc<'sessionContent'>): Promise<Reason | null> {
   ctx = measurementReadContext(ctx, userId)
@@ -305,20 +331,14 @@ export async function postSealApplicationAdmissionForOwner(ctx: ReadCtx, userId:
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'disabled'
   try {
     const authority = await checkAuthority(ctx, userId, id)
-    const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
-      q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
-    const applications = blocks.filter(block => block.kind === 'independent_application')
-    if (blocks.length > 16 || applications.length !== 1) deny()
-    const application = applications[0]!
+    const proof = await applicationBlockAuthority(ctx, userId, authority, content)
     const row = authority.row
     if (row.phase === 'reconciliation_required' && row.contextPins.kind === 'session'
       && content.studyPlanRevisionId === row.contextPins.studyPlanRevisionId) {
       await readCurrentTeachingSource(ctx, userId, authority)
-      if (row.assessmentPins.kind !== 'measurement' || !application.content
-        || !await hasPublishedApplicationSeparation(ctx, userId, application.content, row.assessmentPins.itemPins)) deny()
+      await requirePublishedApplicationSeparation(ctx, userId, row, proof)
       return null
     }
-    const proof = await blockAuthority(ctx, userId, authority, application._id, 'independent_application')
     await separateCaseProof(ctx, userId, authority, proof, true, { kind: 'independent_application', content: proof.block.content, texts: [proof.block.content!] })
     return null
   } catch (error) {
