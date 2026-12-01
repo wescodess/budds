@@ -30,6 +30,11 @@ export default defineNuxtConfig({
         file: fileURLToPath(new URL('../delayed-check-harness.vue', import.meta.url)),
       })
       pages.push({
+        name: 'baseline-report-harness',
+        path: '/__e2e/baseline-report-harness',
+        file: fileURLToPath(new URL('../baseline-report-harness.vue', import.meta.url)),
+      })
+      pages.push({
         name: 'map-editor-harness',
         path: '/__e2e/map-editor-harness',
         file: fileURLToPath(new URL('../map-editor-harness.vue', import.meta.url)),

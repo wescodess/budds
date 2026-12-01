@@ -435,6 +435,7 @@ useHorizontalSwipeGesture({
             </div>
           </UiSidebarGroupContent>
         </UiSidebarGroup>
+        <LearnMeasurementReportSidebarItem />
       </UiSidebarContent>
 
       <div class="border-t border-sidebar-border p-3">
