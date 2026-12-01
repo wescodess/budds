@@ -153,7 +153,7 @@ describe('Baseline report against the registered report endpoints', () => {
       else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admitted${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNothing is published for this population. It has fewer than five learners, or none.')
     }
     expect(manifest.populationAdmission.map((entry: { status: string }) => entry.status)).toEqual(['published', 'withheld', expect.stringMatching(/withheld|not_admitted/)])
-    expect(page.get('[data-testid="baseline-banner-provenance"]').text()).toContain('Evidence provenance not recorded')
+    expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance not recorded')
     expect(page.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
 
     const created: Blob[] = []

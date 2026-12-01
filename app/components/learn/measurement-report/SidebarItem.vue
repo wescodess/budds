@@ -5,7 +5,7 @@ import { useReportDiscovery } from './useReportDiscovery'
 const { hasGrant } = useReportDiscovery({ reload: true })
 const route = useRoute()
 const to = '/app/learn/internal/baseline-report'
-const active = computed(() => route.path === to)
+const active = computed(() => route.meta.navActive === 'baseline-report')
 </script>
 
 <template>

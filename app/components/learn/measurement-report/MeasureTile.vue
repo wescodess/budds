@@ -20,7 +20,7 @@ const label = computed(() => `${METRICS[measure.metric].name}, day ${measure.hor
 function line(stratum: StratumView) {
   const value = denominator(stratum.cell)
   if (stratum.cell.counts === null) return null
-  return isValued(stratum.cell) && value ? `${formatValue(measure.metric, stratum.cell.observedValue)} · ${value.n}/${value.d}` : '—'
+  return isValued(stratum.cell) && value ? { value: formatValue(measure.metric, stratum.cell.observedValue), count: `· ${value.n}/${value.d}` } : { value: '—', count: '' }
 }
 </script>
 
@@ -53,7 +53,7 @@ function line(stratum: StratumView) {
         <span class="font-inter text-xs font-medium text-muted-foreground">{{ stratum.short }}</span>
         <span class="text-sm tabular-nums">
           <span v-if="line(stratum) === null" class="text-muted-foreground">Withheld</span>
-          <template v-else>{{ line(stratum) }}</template>
+          <template v-else>{{ line(stratum)!.value }} <span class="text-muted-foreground">{{ line(stratum)!.count }}</span></template>
         </span>
       </span>
     </span>

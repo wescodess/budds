@@ -7,7 +7,7 @@ import {
   FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, sealedManifest, unavailableManifest,
 } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
 
-definePageMeta({ layout: false })
+definePageMeta({ layout: 'default', navActive: 'baseline-report' })
 useHead({ title: 'Baseline report fixture', htmlAttrs: { lang: 'en' } })
 
 // Static, synthetic report DTOs parsed by the shared report schemas, for design
@@ -45,6 +45,7 @@ const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<
   'loading': { discovery: discovery(sealed), runs: {}, ready: '[data-view=loading]' },
 }
 const fixture = fixtures[state]
+useState('learn-report-discovery', () => fixture.discovery).value = fixture.discovery
 const read = (id: string) => {
   const run = fixture.runs[id]
   if (run instanceof Error) throw run
@@ -85,11 +86,11 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main data-testid="baseline-report-harness" :data-state="state" :data-ready="ready" :data-error="failed ?? undefined" class="min-h-screen bg-background text-foreground">
+  <div data-testid="baseline-report-harness" :data-state="state" :data-ready="ready" :data-error="failed ?? undefined" class="min-h-full bg-background text-foreground">
     <ClientOnly>
       <div data-testid="baseline-report-frame">
         <BaselineReport :discovery="fixture.discovery" :transport="transport" :now="() => FIXTURE_NOW" />
       </div>
     </ClientOnly>
-  </main>
+  </div>
 </template>

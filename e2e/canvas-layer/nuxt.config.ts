@@ -31,7 +31,7 @@ export default defineNuxtConfig({
       })
       pages.push({
         name: 'baseline-report-harness',
-        path: '/__e2e/baseline-report-harness',
+        path: '/__e2e/learn/baseline-report-harness',
         file: fileURLToPath(new URL('../baseline-report-harness.vue', import.meta.url)),
       })
       pages.push({

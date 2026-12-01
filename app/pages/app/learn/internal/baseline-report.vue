@@ -3,6 +3,7 @@ import { useReportDiscovery } from '~/components/learn/measurement-report/useRep
 import { TriangleAlert } from '@lucide/vue'
 import { useReportTransport } from '~/components/learn/measurement-report/useReportTransport'
 
+definePageMeta({ navActive: 'baseline-report' })
 useHead({ title: 'Baseline report' })
 const { discovery, enabled, ready, failed, hasGrant, load } = useReportDiscovery({ reload: true })
 const transport = enabled ? useReportTransport() : null

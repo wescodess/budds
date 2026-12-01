@@ -8,6 +8,12 @@ import {
 const open = defineModel<boolean>('open', { required: true })
 const { measure } = defineProps<{ measure: MeasureView | null }>()
 
+function focusClose(event: Event) {
+  const close = document.querySelector<HTMLElement>('[data-testid=baseline-drawer] [data-slot=sheet-close]')
+  if (!close) return
+  event.preventDefault()
+  close.focus()
+}
 const population = computed(() => POPULATIONS.find(item => item.key === measure?.population) ?? null)
 const metric = computed(() => measure?.metric ?? 'vlg')
 
@@ -72,7 +78,7 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
 
 <template>
   <UiSheet v-model:open="open">
-    <UiSheetContent side="right" class="w-full max-w-full gap-0 border-border bg-card p-0 sm:w-[520px] sm:max-w-[520px] [&_[data-slot=sheet-close]]:top-3 [&_[data-slot=sheet-close]]:right-3 [&_[data-slot=sheet-close]]:rounded-xl [&_[data-slot=sheet-close]]:p-2.5" data-testid="baseline-drawer">
+    <UiSheetContent side="right" overlay-class="bg-background/70" class="w-full max-w-full gap-0 border-border bg-card p-0 sm:w-[520px] sm:max-w-[520px] [&_[data-slot=sheet-close]]:top-3 [&_[data-slot=sheet-close]]:right-3 [&_[data-slot=sheet-close]]:rounded-xl [&_[data-slot=sheet-close]]:p-2.5" data-testid="baseline-drawer" @open-auto-focus="focusClose">
       <div v-if="measure && population" class="flex items-start justify-between gap-3 border-b border-border px-5 py-4 pr-12">
         <div class="min-w-0">
           <p class="font-inter text-xs font-medium text-muted-foreground">{{ population.label }} · {{ population.sub }}</p>

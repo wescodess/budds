@@ -1,7 +1,7 @@
 {
   "version": 1,
   "kind": "routes",
-  "notes": "Build capture of the internal baseline report (#443), compared in fidelity mode with the approved design (Concept 2, population matrix, #367, amended 2026-12-01 so not-admitted columns show no counts). Each case mounts the shipped BaselineReport component on an E2E-only fixture route. A local transport answers its reads with report DTOs parsed by the shared report schemas (tests/fixtures/learn-v2-baseline-dashboard.ts), in the final #616 shapes: discovery carries only run identity, range and cutoff; status comes from the audited manifest; there is no synthetic marker, so every sealed report shows the neutral provenance-not-recorded banner. Approved states: complete (not-admitted Canvas columns), partial (suppressed rubric stratum, not-yet-due cell), protocol not frozen, no eligible population, stale, denied, building with the last sealed report kept visible, and the open cell drawer. The approved Fixture evidence state has no build counterpart because the API carries no synthetic marker; three-populations shows the same three published columns without it. States added for the real API: withheld (a withheld population), unreported (a v3 run sealed before population status), failed, no-report, building-first, refresh-declined and loading. Omitted: the app sidebar and its Baseline report item, and the mockup's control strip. The drawer is a portal outside the content crop; its full-page frame shows it. Synthetic aggregates only, with no learner rows, answers, prompts, keys or rubrics.",
+  "notes": "Build capture of the internal baseline report (#443), compared in fidelity mode with the approved design (Concept 2, population matrix, #367, amended 2026-12-01 so not-admitted columns show no counts). Each case mounts the shipped BaselineReport component on an E2E-only fixture route. A local transport answers its reads with report DTOs parsed by the shared report schemas (tests/fixtures/learn-v2-baseline-dashboard.ts), in the final #616 shapes: discovery carries only run identity, range and cutoff; status comes from the audited manifest; there is no synthetic marker, so every sealed report shows the neutral provenance-not-recorded banner. Approved states: complete (not-admitted Canvas columns), partial (suppressed rubric stratum, not-yet-due cell), protocol not frozen, no eligible population, stale, denied, building with the last sealed report kept visible, and the open cell drawer. The approved Fixture evidence state has no build counterpart because the API carries no synthetic marker; three-populations shows the same three published columns without it. States added for the real API: withheld (a withheld population), unreported (a v3 run sealed before population status), failed, no-report, building-first, refresh-declined and loading. Each case renders inside the real default app layout, so frames show the real sidebar with its Baseline report item and the real mobile header; with no signed-in user the folder list is empty. Omitted: the mockup's control strip. The drawer is a portal outside the content crop; its full-page frame shows it. Synthetic aggregates only, with no learner rows, answers, prompts, keys or rubrics.",
   "themes": [
     "dark",
     "light"
@@ -26,82 +26,82 @@
     {
       "kind": "report",
       "state": "complete",
-      "path": "/__e2e/baseline-report-harness?state=complete"
+      "path": "/__e2e/learn/baseline-report-harness?state=complete"
     },
     {
       "kind": "report",
       "state": "partial",
-      "path": "/__e2e/baseline-report-harness?state=partial"
+      "path": "/__e2e/learn/baseline-report-harness?state=partial"
     },
     {
       "kind": "report",
       "state": "three-populations",
-      "path": "/__e2e/baseline-report-harness?state=three-populations"
+      "path": "/__e2e/learn/baseline-report-harness?state=three-populations"
     },
     {
       "kind": "report",
       "state": "withheld",
-      "path": "/__e2e/baseline-report-harness?state=withheld"
+      "path": "/__e2e/learn/baseline-report-harness?state=withheld"
     },
     {
       "kind": "report",
       "state": "unreported",
-      "path": "/__e2e/baseline-report-harness?state=unreported"
+      "path": "/__e2e/learn/baseline-report-harness?state=unreported"
     },
     {
       "kind": "report",
       "state": "protocol",
-      "path": "/__e2e/baseline-report-harness?state=protocol"
+      "path": "/__e2e/learn/baseline-report-harness?state=protocol"
     },
     {
       "kind": "report",
       "state": "no-eligible",
-      "path": "/__e2e/baseline-report-harness?state=no-eligible"
+      "path": "/__e2e/learn/baseline-report-harness?state=no-eligible"
     },
     {
       "kind": "report",
       "state": "stale",
-      "path": "/__e2e/baseline-report-harness?state=stale"
+      "path": "/__e2e/learn/baseline-report-harness?state=stale"
     },
     {
       "kind": "report",
       "state": "failed",
-      "path": "/__e2e/baseline-report-harness?state=failed"
+      "path": "/__e2e/learn/baseline-report-harness?state=failed"
     },
     {
       "kind": "report",
       "state": "no-report",
-      "path": "/__e2e/baseline-report-harness?state=no-report"
+      "path": "/__e2e/learn/baseline-report-harness?state=no-report"
     },
     {
       "kind": "report",
       "state": "building",
-      "path": "/__e2e/baseline-report-harness?state=building"
+      "path": "/__e2e/learn/baseline-report-harness?state=building"
     },
     {
       "kind": "report",
       "state": "building-first",
-      "path": "/__e2e/baseline-report-harness?state=building-first"
+      "path": "/__e2e/learn/baseline-report-harness?state=building-first"
     },
     {
       "kind": "report",
       "state": "denied",
-      "path": "/__e2e/baseline-report-harness?state=denied"
+      "path": "/__e2e/learn/baseline-report-harness?state=denied"
     },
     {
       "kind": "report",
       "state": "refresh-declined",
-      "path": "/__e2e/baseline-report-harness?state=refresh-declined"
+      "path": "/__e2e/learn/baseline-report-harness?state=refresh-declined"
     },
     {
       "kind": "report",
       "state": "drawer",
-      "path": "/__e2e/baseline-report-harness?state=drawer"
+      "path": "/__e2e/learn/baseline-report-harness?state=drawer"
     },
     {
       "kind": "report",
       "state": "loading",
-      "path": "/__e2e/baseline-report-harness?state=loading"
+      "path": "/__e2e/learn/baseline-report-harness?state=loading"
     }
   ]
 }

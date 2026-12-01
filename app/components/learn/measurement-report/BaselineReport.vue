@@ -55,10 +55,6 @@ const banners = computed<Banner[]>(() => {
     if (current.placeholder === 'no_report' && !building.value) list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: 'No report yet',
       body: 'No report has been built for this cohort. The first one is requested on the server; after that, Refresh reuses its enrollment range.' })
   }
-  if (sealed.value) {
-    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-provenance', title: 'Evidence provenance not recorded',
-      body: 'This report doesn’t say whether its evidence was synthetic or live, so treat its source as unknown.' })
-  }
   return list
 })
 
@@ -119,6 +115,10 @@ async function copyReference() {
         <h1 class="mt-1 font-dm-sans text-2xl font-bold leading-tight">Baseline report</h1>
         <p class="mt-1 max-w-2xl text-sm text-muted-foreground">Aggregate results for the frozen baseline. Owner-only. No individual learner appears here.</p>
         <p v-if="metaLine" class="mt-2 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-meta">{{ metaLine }}</p>
+        <p v-if="metaLine" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-provenance-note">
+          <Info class="mt-px size-3.5 shrink-0" aria-hidden="true" />
+          <span>Evidence provenance not recorded. This report doesn’t say whether its evidence was synthetic or live, so treat its source as unknown.</span>
+        </p>
       </div>
       <div>
         <div class="flex shrink-0 items-center gap-2">
@@ -185,7 +185,7 @@ async function copyReference() {
       </p>
     </section>
 
-    <LearnMeasurementReportVersionsPanel v-if="showsGrid" :manifest="sealed?.manifest ?? null" :grant="grant" :cells="cells" />
+    <LearnMeasurementReportVersionsPanel v-if="showsGrid" :manifest="sealed?.manifest ?? null" :grant="placeholderView?.placeholder === 'protocol_not_frozen' ? null : grant" :cells="cells" />
 
     <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" />
   </div>
