@@ -11,9 +11,9 @@ Batch related components on one surface into one gate; do not ask for five ideas
 
 ## Model routing
 
-All UI/UX work runs on Opus 5.5: design-system creation, ideas, iteration, implementation, browser comparison, and UI fixes. Use `delegate_task` with provider `claudeAgent`, model `claude-opus-5-5`, and `target.options.effort` chosen for complexity. Other work can go to Sol 6.1: provider `codex`, model `gpt-6.1-sol`, and `target.options.reasoningEffort` chosen for complexity.
+All UI/UX work runs on Opus 5.5: design-system creation, ideas, iteration, implementation, browser comparison, and UI fixes. Use `delegate_task` with provider `claudeAgent`, model `claude-opus-5-5`, and `target.options.effort` chosen for complexity. Other work can go to Sol 6.2: provider `codex`, model `gpt-6.2-sol`, and `target.options.reasoningEffort` chosen for complexity.
 
-One narrow exception: Sol 6.1 may judge UI screenshots, read-only, under the [Design Climb](../../../docs/design/climb.md). It never designs, implements, or fixes UI, and judge output is never approval.
+One narrow exception: Sol 6.2 may judge UI screenshots, read-only, under the [Design Climb](../../../docs/design/climb.md). It never designs, implements, or fixes UI, and judge output is never approval.
 
 If the current agent is not Opus 5.5 and reaches UI work, stop that work and hand it back to the orchestrator for routing. If the required model is unavailable, report that blocker; do not substitute another model. Only the orchestrator talks to the human dev. Child agents return artifacts and options to it, then wait for the human's response through it.
 

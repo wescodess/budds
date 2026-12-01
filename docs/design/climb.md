@@ -9,7 +9,7 @@ The orchestrator runs the climb, triages findings and talks to the human dev. An
 ## Fixed rules
 
 - `DESIGN.md` wins. Palette and fonts are locked. A finding that needs a new token or rule goes to the human dev, never into code.
-- Opus 5.5 does all UI design, implementation and fixes. Sol 6.1 only judges screenshots, read-only.
+- Opus 5.5 does all UI design, implementation and fixes. Sol 6.2 only judges screenshots, read-only.
 - Judge output is never approval, whatever it scores.
 - Reference screenshots of NotebookLM and ChatGPT study mode live in the private Cloudflare R2 bucket `budds-design-anchors`, under `<product>/`, with a README per product. They are kept only while a run needs them and deleted when it ends; capture them again for the next run. Judges download each one with `wrangler r2 object get budds-design-anchors/<product>/<file> --remote --file <temporary-folder>/<file>` and delete it after their round. They never stay on a local disk. This repository is public, so they stay out of git, PRs, issues, candidates and taste cases.
 
@@ -60,7 +60,7 @@ Call `orchestrator_capabilities` once before the first delegation. Report an una
 
 | Judge | `target` | `role` |
 |---|---|---|
-| Sol | `{ providerInstanceId: "codex", model: "gpt-6.1-sol", options: { reasoningEffort: "high" } }` | `review` |
+| Sol | `{ providerInstanceId: "codex", model: "gpt-6.2-sol", options: { reasoningEffort: "high" } }` | `review` |
 | Opus | `{ providerInstanceId: "claudeAgent", model: "claude-opus-5-5", options: { effort: "high" } }` | `review` |
 
 `delegate_task` has no read-only mode, so the prompt carries the constraint. After each judge returns, confirm `git status --porcelain` is unchanged and discard the result if it is not.
@@ -223,8 +223,8 @@ Keep one per run, in the PR, or in the ticket when there is no PR yet. Write tru
 
 | Round | Judge | Model | Effort | Commit | Scores | Findings | Dismissals |
 |---|---|---|---|---|---|---|---|
-| noise 1 | Sol | gpt-6.1-sol | high | <sha> | baseline <n> | - | - |
-| 1 | Sol | gpt-6.1-sol | high | <sha> | candidate <n>, baseline <n>, <reference> <n> | F1 high: <failure> | F2: <reason> |
+| noise 1 | Sol | gpt-6.2-sol | high | <sha> | baseline <n> | - | - |
+| 1 | Sol | gpt-6.2-sol | high | <sha> | candidate <n>, baseline <n>, <reference> <n> | F1 high: <failure> | F2: <reason> |
 
 - Automated checks at final commit: ratchet <result>; capture <result>
 - Result: passed | inconclusive (<reason>) at <commit>
