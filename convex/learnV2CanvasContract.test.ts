@@ -529,6 +529,46 @@ test('Canvas and direct Today acceptance race on one opportunity and retain Canv
   })
 })
 
+test.each([true, false])('Canvas-native saved receipts survive Today capability off, pass=%s', async awarded => {
+  const s = await fixture()
+  expect(policy.todayCanvasChecks).toBe(false)
+  const opportunity = (await s.t.run(ctx => ctx.db.get(s.prepared.opportunityId)))!
+  expect(await s.t.run(ctx => ctx.db.get(opportunity.assignmentId!)))
+    .toMatchObject({ flow: 'v2_canvas', entryPoint: 'canvas' })
+  const network = vi.fn(async () => modelReply(awarded))
+  vi.stubGlobal('fetch', network)
+  const accepted = await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, s.stage)
+  if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+  expect(await s.owner.action(api.learnAdaptive.submitResponse, { threadId: s.stage.threadId, activityId: s.stage.activityId,
+    submissionId: accepted.submissionId, idempotencyKey: 'native_receipt_score_1234567890' }))
+    .toMatchObject({ kind: 'accepted', status: 'completed' })
+  const scored = await s.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: accepted.submissionId, idempotencyKey: 'native_receipt_result_1234567890' })
+  expect(scored.status).toBe('scored')
+  if (scored.status !== 'scored') throw new Error('Expected saved result')
+  for (const checkReference of [undefined, opportunity.delayedCheckId]) {
+    const args = { threadId: s.stage.threadId, ...(checkReference ? { checkReference } : {}) }
+    const canvas = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+    expect(canvas?.checkReceipt).toMatchObject({ state: 'result_ready', reference: opportunity.delayedCheckId,
+      submissionId: accepted.submissionId, assessmentPurpose: 'measurement_cold', result: scored.result })
+    expect(canvas?.assessment?.phase).toBe(awarded ? 'scored_pass' : 'scored_fail')
+    expect(canvas?.checkReceipt).not.toHaveProperty('checkTiming')
+    expect(canvas?.checkReceipt).not.toHaveProperty('postSealReference')
+    expect(canvas?.assessment).not.toHaveProperty('checkTiming')
+    const delivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args,
+      idempotencyKey: `native_receipt_delivery_${checkReference ? 'addressed' : 'default'}_1234567890` })
+    expect(delivery.value?.checkReceipt).toEqual(canvas?.checkReceipt)
+  }
+  expect(network).toHaveBeenCalledTimes(1)
+  policy.responses = false
+  const args = { threadId: s.stage.threadId, checkReference: opportunity.delayedCheckId }
+  const disabled = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+  expect(disabled?.checkReceipt).toBeUndefined()
+  const delivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args,
+    idempotencyKey: 'native_receipt_responses_off_1234567890' })
+  expect(delivery.value).toEqual(disabled)
+})
+
 test('Canvas scores only its saved ID and preserves one authoritative attempt across routes and replay', async () => {
   const s = await fixture()
   const network = vi.fn(async () => modelReply())
@@ -951,7 +991,9 @@ test('source revocation rejects attachment and saved-receipt replay while retain
   expect(await s.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, s.attach)).toMatchObject({ kind: 'not_admitted', observations: 'no_observations' })
   expect(await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, s.stage)).toMatchObject({ kind: 'rejected', reasonCode: 'evidence_unavailable' })
   const value = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: s.stage.threadId })
-  expect(value).toMatchObject({ status: 'blocked', responsePrompt: null, savedResponse: null, assessment: { bodyAvailability: 'unavailable' } })
+  expect(value).toMatchObject({ status: 'blocked', responsePrompt: null, savedResponse: null,
+    checkReceipt: { state: 'closed', body: { bodyAvailability: 'unavailable' } } })
+  expect(value?.assessment).toBeUndefined()
   expectSafeCanvas(value, s)
   expect(await s.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(8))).toHaveLength(1)
   expect(await s.t.run(ctx => ctx.db.query('learnResponses').take(8))).toHaveLength(1)
@@ -1228,7 +1270,7 @@ test.each(['inside', 'opens_now', 'closes_next'] as const)('C7 awaiting-start: r
   expect(await s.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(8))).toHaveLength(1)
 })
 
-test('C7 awaiting-start: delivered and saved projections retain dev bytes', async () => {
+test('C7 awaiting-start: delivered bytes remain stable and saved checks carry receipts', async () => {
   const s = await awaitingStartFixture()
   expect(await s.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, s.attach)).toMatchObject({ kind: 'attached' })
   const canvas = await readAwaitingCanvas(s)
@@ -1239,7 +1281,7 @@ test('C7 awaiting-start: delivered and saved projections retain dev bytes', asyn
   expect(await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: s.threadId, activityId: activity.activityId,
     studySessionId: s.f.studySessionId, expectedRevision: canvas.activity.planRevision!, expectedSessionRevision: canvas.session.revision,
     response: answer, confidence: 3, idempotencyKey: 'awaiting_start_saved_1234567890' })).toMatchObject({ kind: 'accepted' })
-  expect(JSON.stringify(await readAwaitingCanvas(s))).toMatchSnapshot('dev saved projection')
+  expect(JSON.stringify(await readAwaitingCanvas(s))).toMatchSnapshot('Canvas-native saved receipt projection')
 })
 
 test.each(['cohort', 'replay', 'replay_invalid', 'stored_action', 'cancelled', 'abandoned', 'invalid', 'preparing', 'before_open', 'at_close', 'after_close',

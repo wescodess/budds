@@ -946,7 +946,8 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
     const thread = await ctx.db.get(pins.canvas!.threadId)
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.deletionStartedAt !== undefined) return null
     const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
-    if (!todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null
+    const canvasNative = assignment?.flow === 'v2_canvas' && assignment.entryPoint === 'canvas'
+    if (!canvasNative && !todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null
     let body: LearnCanvasCheckReceipt['body'] = { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' }
     let confidence: number | undefined
     try {

@@ -447,6 +447,21 @@ test.each(['objective_deleted', 'objective_foreign', 'objective_unlinked', 'blan
   expect(JSON.stringify(canvas?.checkReceipt)).not.toMatch(/topic|FOREIGN-TOPIC-CANARY/)
 })
 
+test('Today-enrolled saved check without a frozen Canvas binding stays hidden with the flag off', async () => {
+  const f = await fixture()
+  await f.start()
+  const row = await coldFor(f)
+  const opened = await attach(f, row)
+  expect((await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).kind).toBe('accepted')
+  const assignment = (await f.t.run(ctx => ctx.db.get(row.assignmentId!)))!
+  expect(assignment).toMatchObject({ flow: 'v2_today', entryPoint: 'today' })
+  await f.t.run(ctx => ctx.db.patch(assignment._id, { checkSurface: undefined }))
+  policy.pointers = false
+  const canvas = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+    threadId: opened.attached.threadId, checkReference: row.delayedCheckId })
+  expect(canvas?.checkReceipt).toBeUndefined()
+})
+
 test('Canvas purpose survives frozen-cohort rollback while timing and post-seal references disappear byte-for-byte', async () => {
   const f = await fixture()
   await f.start()
