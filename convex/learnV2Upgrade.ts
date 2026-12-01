@@ -1,3 +1,4 @@
+import { insertBoundedLearn } from './lib/learnV2StorageBounds'
 import { v } from 'convex/values'
 import { mutation, type MutationCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
@@ -81,7 +82,7 @@ export const upgradeLegacyCourse = mutation({
     }
 
     const now = Date.now()
-    const learningVoidId = await ctx.db.insert('learningVoids', {
+    const learningVoidId = await insertBoundedLearn(ctx.db, 'learningVoids', {
       userId,
       folderId: course.folderId,
       title,
@@ -96,7 +97,7 @@ export const upgradeLegacyCourse = mutation({
       updatedAt: now,
     })
     for (const document of selectedDocuments) {
-      await ctx.db.insert('learnSourceIdentities', {
+      await insertBoundedLearn(ctx.db, 'learnSourceIdentities', {
         userId,
         learningVoidId,
         origin: 'folder_document',

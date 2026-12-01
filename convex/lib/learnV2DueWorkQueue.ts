@@ -1,3 +1,4 @@
+import { insertBoundedLearn } from './learnV2StorageBounds'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -42,7 +43,7 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
     q.eq('userId', input.userId).eq('key', input.key)).unique()
   if (previous) return
   const now = Date.now()
-  await ctx.db.insert('learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+  await insertBoundedLearn(ctx.db, 'learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
 }
 

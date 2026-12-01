@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { publicTask } from './lib/publicTask'
 import { ConvexError, v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -201,7 +202,7 @@ export async function reserveAudioOverviewTask(
     },
   })
   const nextUsed = used + 1
-  await ctx.db.patch(user._id, { audioOverviewQuota: { date: quotaDate, count: nextUsed } })
+  await patchBoundedLearn(ctx.db, 'users', user._id, { audioOverviewQuota: { date: quotaDate, count: nextUsed } })
   return {
     taskId,
     quota: { used: nextUsed, cap: AUDIO_OVERVIEW_DAILY_CAP, date: quotaDate },

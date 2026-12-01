@@ -71,9 +71,11 @@ export function projectSchedulingSnapshot(value: string | undefined, kind: 'inpu
   }
 }
 export async function readLearnPlanSnapshots(ctx: Pick<QueryCtx, 'db'>, revision: Doc<'studyPlanRevisions'>) {
-  if (!revision.reflowSnapshotId) return { inputSnapshot: revision.inputSnapshot, resultSnapshot: revision.resultSnapshot }
-  const audit = await ctx.db.get(revision.reflowSnapshotId)
+  const snapshotId = revision.reflowSnapshotId ?? revision.schedulingSnapshotId
+  if (!snapshotId) return { inputSnapshot: revision.inputSnapshot, resultSnapshot: revision.resultSnapshot }
+  const audit = await ctx.db.get(snapshotId)
+  const reasons = revision.reflowSnapshotId ? ['future_incomplete_reflow_accepted'] : ['preview_feasible', 'preview_infeasible', 'preview_edited']
   if (!audit || audit.userId !== revision.userId || audit.learningVoidId !== revision.learningVoidId
-    || audit.studyPlanRevisionId !== revision._id || audit.reasonCode !== 'future_incomplete_reflow_accepted') return null
+    || audit.studyPlanRevisionId !== revision._id || !reasons.includes(audit.reasonCode)) return null
   return audit.schedulingSnapshot ?? null
 }

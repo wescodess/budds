@@ -1,3 +1,4 @@
+import { insertBoundedLearn } from "./lib/learnV2StorageBounds";
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import {
@@ -215,7 +216,7 @@ async function addDocument(
     )
     .unique();
   if (!identity) {
-    const id = await ctx.db.insert("learnSourceIdentities", {
+    const id = await insertBoundedLearn(ctx.db, "learnSourceIdentities", {
       userId: manifest.userId,
       learningVoidId: manifest.learningVoidId,
       origin: "folder_document",
@@ -235,7 +236,7 @@ async function addDocument(
     .first();
   const availability = state(document);
   const sourceRevision = normalizedDocumentRevision(document);
-  const snapshotId = await ctx.db.insert("learnSourceSnapshots", {
+  const snapshotId = await insertBoundedLearn(ctx.db, "learnSourceSnapshots", {
     userId: manifest.userId,
     learningVoidId: manifest.learningVoidId,
     blueprintRevisionId: manifest.blueprintRevisionId,

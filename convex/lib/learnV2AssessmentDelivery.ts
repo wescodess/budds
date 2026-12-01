@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -11,7 +12,7 @@ import {
   type LearnV2AssessmentDelivery, type LearnV2AssessmentState, type LearnV2DeliveryGrant,
 } from './learnV2PublicContract'
 import { resolveAssessmentDisclosureContext } from './learnV2AssessmentDisclosure'
-import { getValidatedMeasurementFamily, measurementCanonical, measurementDigest, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
+import { measurementDigest, readPublishedMeasurementPinsBlock, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
 import { measurementCaseExposed, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
@@ -20,18 +21,19 @@ import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import {
   doesLearnAssessmentPurposeMatchPins, isLearnAssessmentTestOnly, isLearnRetainedPromotionTimeEligible,
-  learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities,
+  learnAssessmentPurposeSchema, LEARN_SYSTEM_DELIVERY_GRANT_UNAVAILABLE, resolveLearnAssessmentCapabilities,
 } from '../../shared/learn-v2-delayed-check'
 import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
 import { isLearnTodayDelayedCheck, learnTodayAdmissionBlock } from './learnV2FixedChecks'
 import { readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
+import { learnAssessmentGrantProvenance, readLearnAssessmentGrantBlock } from './learnV2AssessmentGrant'
+import { closeUnplayableLearnCheck } from './learnV2MeasurementDueWork'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
 const command = 'grantAssessmentDelivery'
-const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
 async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow) {
@@ -57,6 +59,9 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   if (flow !== boundFlow || canvas && flow !== 'canvas') return deny('flow_mismatch')
   const admissionBlock = learnTodayAdmissionBlock(row)
   if (admissionBlock) return deny(admissionBlock)
+  const grantBlock = await readLearnAssessmentGrantBlock(ctx, row, flow)
+  if (todayDelayed && (grantBlock === 'missing_grant' || row.phase === 'test_open' && row.deliveryGrantId === undefined))
+    return deny(LEARN_SYSTEM_DELIVERY_GRANT_UNAVAILABLE)
   if (row.contextPins.kind !== 'calibration') {
     const reason = await measurementScopeReason(ctx, userId, row)
     if (reason) return deny(reason)
@@ -80,11 +85,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       throw error
     }
   }
-  if (row.deliveryGrantId) {
-    const grant = await ctx.db.get(row.deliveryGrantId)
-    const promptDigest = pins.data.kind === 'measurement' ? pins.data.itemPins.promptDigest : pins.data.promptDigest
-    if (!context.grant || grant?.provenanceVersion !== provenance(flow) || grant.projectionDigest !== promptDigest) return deny('disclosure_unknown')
-  }
+  if (row.deliveryGrantId && (!context.grant || grantBlock)) return deny(todayDelayed ? LEARN_SYSTEM_DELIVERY_GRANT_UNAVAILABLE : 'disclosure_unknown')
   if (isLearnAssessmentTestOnly(purpose.data)) {
     try { await requireMeasurementCapability(ctx, userId) }
     catch (error) {
@@ -104,16 +105,9 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       || assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
       || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)
       || !protocol.flows.includes(assignment.flow)) return deny('not_admitted')
-    if (!row.submissionId) try {
-      const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)
-      const itemPins = pins.data.itemPins
-      const caseRow = await ctx.db.get(itemPins.caseId)
-      if (!manifest.members.some(member => (itemPins.noveltyPolicyVersion === member.pins.noveltyPolicyVersion
-        || itemPins.noveltyPolicyVersion === caseRow?.identityPolicyVersion)
-        && measurementCanonical({ ...member.pins, noveltyPolicyVersion: itemPins.noveltyPolicyVersion }) === measurementCanonical(itemPins))) return deny('pins_mismatch')
-    } catch (error) {
-      if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof ZodError)) throw error
-      return deny(error instanceof MeasurementItemBoundsError ? error.code : 'evidence_unavailable')
+    if (!row.submissionId) {
+      const blocked = await readPublishedMeasurementPinsBlock(ctx, userId, pins.data.itemPins)
+      if (blocked) return deny(blocked)
     }
   }
   if (purpose.data.kind === 'retained_transfer' && !row.submissionId) {
@@ -191,7 +185,14 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const { flow, ...input } = request
   parsePublicLearnRequest(grantAssessmentDeliverySchema, { version: LEARN_V2_PUBLIC_API_VERSION, ...input })
   const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow)
-  if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
+  if (authority.reasonCode) {
+    if (authority.reasonCode === LEARN_SYSTEM_DELIVERY_GRANT_UNAVAILABLE && authority.row.assignmentId) {
+      const assignment = await ctx.db.get(authority.row.assignmentId)
+      if (assignment?.status === 'admitted' && assignment.userId === userId)
+        await closeUnplayableLearnCheck(ctx, assignment, authority.row, authority.reasonCode)
+    }
+    return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
+  }
   const { row } = authority
   const key = `assessment-delivery:${await privacyDigest(request.idempotencyKey)}`
   const fingerprint = await privacyDigest({ command, ...input, flow })
@@ -212,7 +213,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   if (reason) return unavailable(reason)
   const pins = row.assessmentPins
   const now = Date.now()
-  const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
+  const deliveryGrantId = await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
     assessmentOpportunityId: row._id, ...(row.assignmentId ? { assignmentId: row.assignmentId } : {}),
@@ -224,9 +225,9 @@ export async function grantLearnAssessmentDeliveryForOwner(
     purpose: row.purpose.kind === 'measurement_cold' ? 'cold_measurement' : row.purpose.kind === 'measurement_delayed' ? 'delayed_measurement'
       : row.purpose.kind === 'retained_transfer' ? 'retained_check' : row.purpose.kind === 'calibration' ? 'calibration' : 'practice',
     status: 'granted', deliveryReceiptHash: await privacyDigest([command, row._id]),
-    policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, provenanceVersion: provenance(flow),
+    policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, provenanceVersion: learnAssessmentGrantProvenance(flow),
   })
-  await ctx.db.patch(row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
+  await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
     deliveryPins: row.deliveryPins ?? { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
   if (row.assignmentId) {
     const assignment = await ctx.db.get(row.assignmentId)
@@ -234,7 +235,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   }
   const result = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted' as const, assessmentOpportunityId: row._id,
     deliveryGrantId, revision: row.revision + 1, phase: 'test_open' as const }
-  await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
+  await insertBoundedLearn(ctx.db, 'learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
   return result
 }

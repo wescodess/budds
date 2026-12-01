@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
@@ -85,7 +86,7 @@ export const createFolder = mutation({
     const color = resolveColor(args.color)
     const icon = resolveIcon(args.icon)
 
-    return await ctx.db.insert('folders', {
+    return await insertBoundedLearn(ctx.db, 'folders', {
       userId,
       name,
       parentId: undefined,
@@ -134,7 +135,7 @@ export const createSubfolder = mutation({
       throw new Error('Maximum folder depth (3 levels) reached')
     }
 
-    return await ctx.db.insert('folders', {
+    return await insertBoundedLearn(ctx.db, 'folders', {
       userId,
       name,
       parentId: args.parentId,
@@ -236,7 +237,7 @@ export const renameFolder = mutation({
 
     const name = normalizeName(args.name)
 
-    await ctx.db.patch(args.id, { name, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'folders', args.id, { name, updatedAt: Date.now() })
   },
 })
 
@@ -270,7 +271,7 @@ export const updateFolder = mutation({
       patch.icon = args.icon
     }
 
-    await ctx.db.patch(args.id, patch)
+    await patchBoundedLearn(ctx.db, 'folders', args.id, patch)
   },
 })
 
@@ -283,7 +284,7 @@ export const setPreferredMainPane = mutation({
     const userId = await requireAuth(ctx)
     const folder = await ctx.db.get(args.folderId)
     if (!folder || folder.userId !== userId) throw new Error('Folder not found')
-    await ctx.db.patch(args.folderId, { preferredMainPane: args.pane, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'folders', args.folderId, { preferredMainPane: args.pane, updatedAt: Date.now() })
     return { pane: args.pane }
   },
 })
@@ -317,7 +318,7 @@ export const setReferenceScope = mutation({
 
     const nothingSelected = ownedFolderIds.length === 0 && ownedFileIds.length === 0
 
-    await ctx.db.patch(args.folderId, {
+    await patchBoundedLearn(ctx.db, 'folders', args.folderId, {
       referenceScope: nothingSelected
         ? undefined
         : { folderIds: ownedFolderIds, fileIds: ownedFileIds },
@@ -655,7 +656,7 @@ export const backfillFolderDefaults = internalMutation({
       if (folder.icon === undefined) patch.icon = DEFAULT_ICON_KEY
       if (folder.description === undefined) patch.description = ''
       if (Object.keys(patch).length > 0) {
-        await ctx.db.patch(folder._id, patch)
+        await patchBoundedLearn(ctx.db, 'folders', folder._id, patch)
         patched++
       }
     }

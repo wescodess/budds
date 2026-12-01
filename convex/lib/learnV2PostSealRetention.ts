@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './learnV2StorageBounds'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -30,7 +31,7 @@ export async function purgePostSealSourceLink(ctx: MutationCtx, userId: string, 
     if ('practiceCaseId' in target) {
       const slot = await ctx.db.get(target.responseSlotId)
       if (slot?.userId === userId && slot.scopeKind === 'v2') {
-        await ctx.db.patch(slot._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: now })
+        await patchBoundedLearn(ctx.db, 'learnResponseSlots', slot._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: now })
       }
     }
   }

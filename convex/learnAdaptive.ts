@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -266,7 +267,7 @@ export const recordContribution = mutation({
     if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision !== thread.revision)
       return { kind: 'conflict' as const, code: 'stale_revision' as const, actualRevision: thread.revision, recovery: 'refresh_thread' as const }
     const now = Date.now()
-    const contributionId = await ctx.db.insert('learningThreadContributions', {
+    const contributionId = await insertBoundedLearn(ctx.db, 'learningThreadContributions', {
       userId, threadId: thread._id, sourceFeature: source.feature, sourceIdentity: String(source.id),
       sourceRevision: args.source.revision, contributionKind: args.contributionKind as 'context' | 'question' | 'result' | 'artifact' | 'source',
       provenanceVersion: CONTRIBUTION_VERSION, provenanceKey, classification: args.classification as 'accepted_evidence' | 'synthesis' | 'inference' | 'unknown' | 'non_factual',
@@ -360,7 +361,7 @@ export const convertContributionToActivity = mutation({
         replacesActivityId: latest?.activityId,
       })
       const now = Date.now()
-      const activityDocumentId = await commandCtx.db.insert('learningThreadActivities', {
+      const activityDocumentId = await insertBoundedLearn(commandCtx.db, 'learningThreadActivities', {
         userId, threadId: thread._id, attribution: { contributionId: String(contribution._id),
           sourceFeature: contribution.sourceFeature, classification: contribution.classification,
           provenanceVersion: contribution.provenanceVersion },
@@ -380,7 +381,7 @@ export const convertContributionToActivity = mutation({
         createdAt: now, updatedAt: now,
       })
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { currentActivityId: activityDocumentId, lifecycle: 'active',
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { currentActivityId: activityDocumentId, lifecycle: 'active',
         nextAction: { kind: 'save_artifact', label: 'Save artifact', reasonCode: composed.reasonCode, activityId },
         revision, updatedAt: now })
       await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id, activityId: activityDocumentId,
@@ -470,7 +471,7 @@ export const requestPromotion = mutation({
         createdAt: now,
       })
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { revision, updatedAt: now })
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { revision, updatedAt: now })
       return { value: { proposalId, kind: args.kind,
         basis: artifact ? 'useful_artifact' as const : 'representative_performance' as const }, revision }
     },
@@ -616,7 +617,7 @@ export const setMemoryPreference = mutation({
         state: args.operation === 'set' ? 'active' : 'disabled', revision: 1, createdAt: now, updatedAt: now,
       })
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { revision, updatedAt: now })
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { revision, updatedAt: now })
       return { value: { key: args.key, state: args.operation === 'clear' ? 'cleared' as const : args.operation === 'set' ? 'active' as const : 'disabled' as const }, revision }
     },
   }),
@@ -681,7 +682,7 @@ export const saveArtifact = mutation({
           artifactKind: args.artifactKind, ...text, status: args.status, revision: artifactRevision, createdAt: now, updatedAt: now })
       }
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { unresolvedPoint: (thread.unresolvedPoint ?? thread.originalNeed).slice(0, 240),
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { unresolvedPoint: (thread.unresolvedPoint ?? thread.originalNeed).slice(0, 240),
         nextAction: { kind: args.status === 'saved' ? 'review_artifact' : 'continue_artifact',
           label: args.status === 'saved' ? 'Review your saved artifact' : 'Continue your artifact',
           reasonCode: args.status === 'saved' ? 'artifact_saved' : 'artifact_draft', activityId: activity.activityId },
@@ -715,7 +716,7 @@ export const deleteArtifact = mutation({
         : current ? { kind: current.requiredAction.kind, label: current.requiredAction.label,
             reasonCode: current.reasonCode, activityId: current.activityId }
           : undefined
-      await commandCtx.db.patch(thread._id, { nextAction, revision, updatedAt: now })
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { nextAction, revision, updatedAt: now })
       return { value: { artifactId: artifact._id, status: 'deleted' as const, cleanupPending: !removed }, revision }
     },
   }),
@@ -922,7 +923,7 @@ export const decideReflectionNextMove = mutation({
       const outcome = args.decision === 'accept' ? 'accepted' as const : args.decision === 'override' ? 'overridden' as const : 'ended' as const
       const revision = thread.revision + 1
       const now = Date.now()
-      await commandCtx.db.patch(activity._id, { status: 'ended', reflectionDecision: {
+      await patchBoundedLearn(commandCtx.db, 'learningThreadActivities', activity._id, { status: 'ended', reflectionDecision: {
         version: REFLECTION_DECISION_VERSION, outcome, nextMove: primitive.props.nextMove,
         decisionRevision: revision, idempotencyKeyHash: command.idempotencyKeyHash, decidedAt: now,
       }, updatedAt: now })
@@ -931,7 +932,7 @@ export const decideReflectionNextMove = mutation({
         : args.decision === 'override'
           ? { kind: 'override', label: 'Choose a different next move', reasonCode: 'reflection_next_move_overridden', activityId: activity.activityId }
           : { kind: 'return_to_learn', label: 'Back to Learn', reasonCode: 'reflection_thread_ended', activityId: activity.activityId }
-      await commandCtx.db.patch(thread._id, { lifecycle: args.decision === 'end' ? 'ended' : thread.lifecycle,
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { lifecycle: args.decision === 'end' ? 'ended' : thread.lifecycle,
         ...(args.decision === 'end' ? { lifecycleChangedAt: now } : {}),
         unresolvedPoint: (thread.unresolvedPoint ?? (args.decision === 'accept'
           ? primitive.props.nextMove : thread.originalNeed)).slice(0, 240),
@@ -966,7 +967,7 @@ export const setIntent = mutation({
       if (thread.lifecycle === 'paused' || thread.lifecycle === 'ended' || thread.lifecycle === 'rollback') throw new Error('Thread intent cannot be changed in its current lifecycle')
       if (thread.intent === args.intent) return { value: { intent: thread.intent }, revision: thread.revision }
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { intent: args.intent, revision, updatedAt: Date.now() })
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { intent: args.intent, revision, updatedAt: Date.now() })
       return { value: { intent: args.intent }, revision }
     },
   }),
@@ -1001,7 +1002,7 @@ export const applyOverride = mutation({
         fixedNextPlan, selectionAvailableTime: thread.availableTime,
         boundaryOrdinal: activity.boundaryOrdinal, selectedRevision: thread.revision + 1, createdAt: now })
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, { revision, updatedAt: now })
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { revision, updatedAt: now })
       return { value: { option: args.option, source: 'learner' as const, fixedNextPlan }, revision }
     },
   }),
@@ -1035,7 +1036,7 @@ export const leaveThread = mutation({
       const previousLifecycle = thread.lifecycle
       const changedAt = Date.now()
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, {
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, {
         lifecycle: 'paused', lifecycleBeforePause: previousLifecycle, lifecycleChangedAt: changedAt,
         revision, updatedAt: changedAt,
       })
@@ -1056,7 +1057,7 @@ export const resumeThread = mutation({
       const lifecycle = thread.lifecycleBeforePause
       const changedAt = Date.now()
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, {
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, {
         lifecycle, lifecycleBeforePause: undefined, lifecycleChangedAt: changedAt,
         revision, updatedAt: changedAt,
       })
@@ -1076,7 +1077,7 @@ export const endThread = mutation({
       }
       const changedAt = Date.now()
       const revision = thread.revision + 1
-      await commandCtx.db.patch(thread._id, {
+      await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, {
         lifecycle: 'ended', lifecycleBeforePause: undefined, lifecycleChangedAt: changedAt,
         unresolvedPoint: (thread.unresolvedPoint ?? thread.originalNeed).slice(0, 240),
         nextAction: { kind: 'return_to_learn', label: 'Back to Learn', reasonCode: 'thread_ended',

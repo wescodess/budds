@@ -1,9 +1,11 @@
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { getDocumentSize } from 'convex/values'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import { helpConsumerFixture } from '../tests/fixtures/learn-v2-help-consumers'
 import { createSchedulingPreview, schedulingCases } from '../tests/fixtures/c4-off-parity/scheduling'
+import { LEARN_INLINE_PLAN_ROW_BYTES } from './lib/learnV2StorageBounds'
 
 const policy = vi.hoisted(() => ({ responses: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
@@ -62,6 +64,24 @@ test.each([false, true])('scheduling edits and reflow preserve writer results wi
   expect(preview?.resultSnapshot).toBe(snapshots.resultSnapshot)
   const mission = await s.owner.query(api.learnV2Journey.getMission, { learningVoidId: s.f.learningVoidId })
   expect(JSON.parse(mission?.plan.accepted?.resultSnapshot ?? 'null')).toEqual(JSON.parse(snapshots.resultSnapshot!))
+})
+
+test('a large ordinary scheduling preview retains its placements when responses are off', async () => {
+  policy.responses = false
+  const s = await helpConsumerFixture(modules)
+  await s.t.run(ctx => ctx.db.patch(s.f.scope.objectiveId, { estimatedMinutes: 2400 }))
+  const { id } = await createSchedulingPreview(s, { sessionMinutes: 15, reviewIntervalsDays: [],
+    availability: Array.from({ length: 7 }, (_, index) => ({ weekday: index + 1, start: '08:00', end: '18:00' })) })
+  const stored = (await s.t.run(ctx => ctx.db.get(id)))!
+  expect(getDocumentSize(stored)).toBeLessThan(LEARN_INLINE_PLAN_ROW_BYTES)
+  expect(stored.schedulingSnapshotId).toBeDefined()
+  const preview = await s.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: id })
+  const result = JSON.parse(preview?.resultSnapshot ?? 'null')
+  expect(result).toMatchObject({ status: 'feasible' })
+  expect(result.placements).toHaveLength(160)
+  expect(await s.owner.mutation(api.learnV2Plans.acceptPlanPreview, { studyPlanRevisionId: id,
+    expectedVoidRevision: 5, expectedPlanRecordRevision: 1, idempotencyKey: 'accept-large-scheduling-preview' }))
+    .toMatchObject({ status: 'accepted', sessionCount: 160 })
 })
 
 test.each([false, true])('scheduling projections omit nested private fields while retaining writer data with responses=%s', async responses => {

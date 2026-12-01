@@ -1,3 +1,4 @@
+import { hasLearnReadRoom, insertBoundedLearn, LEARN_HOT_ROW_BYTES as rowBytes } from './learnV2StorageBounds'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
 import { isLearnTodayDelayedCheck, learnTodayAdmissionBlock, learnTodayCheckInvalidated } from './learnV2FixedChecks'
@@ -27,9 +28,13 @@ function relevant(left: Scope, right: Scope) {
 
 // Only owned metadata is used here. No source body, prompt or answer is hashed,
 // returned, logged, or used as an authority supplied by a client.
-function scopeResolver(ctx: ReadCtx, userId: string) {
+function scopeResolver(ctx: ReadCtx, userId: string, teaching = false) {
   const voidSources = new Map<string, Promise<Doc<'learnSourceSnapshots'>[]>>()
+  async function reserve(bytes: number, ranges = 1) {
+    if (teaching && !await hasLearnReadRoom(ctx, bytes + 4 * 1024 * 1024, ranges + 1024)) throw new ScopeUnknown()
+  }
   async function folder(scope: Scope, id: Id<'folders'>) {
+    await reserve(rowBytes.folders * LEARN_HELP_LIMITS.folderDepth, LEARN_HELP_LIMITS.folderDepth)
     scope.folders.add(id)
     let current: Id<'folders'> | undefined = id
     const seen = new Set<string>()
@@ -43,6 +48,7 @@ function scopeResolver(ctx: ReadCtx, userId: string) {
     }
   }
   async function document(scope: Scope, id: Id<'documents'>) {
+    await reserve(rowBytes.documents)
     const row = await ctx.db.get(id)
     if (!row || row.userId !== userId) throw new ScopeUnavailable()
     scope.sources.add(`document:${id}`)
@@ -51,6 +57,7 @@ function scopeResolver(ctx: ReadCtx, userId: string) {
   async function source(scope: Scope, row: Doc<'learnSourceSnapshots'>) {
     if (row.userId !== userId) throw new ScopeUnavailable()
     scope.sources.add(`snapshot:${row._id}`)
+    await reserve(rowBytes.learnSourceIdentities)
     const identity = await ctx.db.get(row.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== row.learningVoidId || identity.tombstonedAt !== undefined) throw new ScopeUnavailable()
     scope.sources.add(`identity:${identity._id}`)
@@ -62,12 +69,14 @@ function scopeResolver(ctx: ReadCtx, userId: string) {
   }
   async function learningVoid(scope: Scope, id: Id<'learningVoids'>) {
     if (scope.voids.has(id)) return
+    await reserve(rowBytes.learningVoids)
     const row = await ctx.db.get(id)
     if (!row || row.userId !== userId || row.status === 'archived') throw new ScopeUnavailable()
     scope.voids.add(id)
     await folder(scope, row.folderId)
     let pending = voidSources.get(id)
     if (!pending) {
+      await reserve((LEARN_HELP_LIMITS.sources + 1) * rowBytes.learnSourceSnapshots)
       pending = ctx.db.query('learnSourceSnapshots').withIndex('by_userId_and_learningVoidId_and_status', q => q.eq('userId', userId).eq('learningVoidId', id)).take(LEARN_HELP_LIMITS.sources + 1)
       voidSources.set(id, pending)
     }
@@ -76,6 +85,7 @@ function scopeResolver(ctx: ReadCtx, userId: string) {
     for (const row of sources) await source(scope, row)
   }
   async function thread(scope: Scope, id: Id<'learningThreads'>) {
+    await reserve(rowBytes.learningThreads)
     const row = await ctx.db.get(id)
     if (!row || row.userId !== userId || row.deletionStartedAt !== undefined) throw new ScopeUnavailable()
     scope.threads.add(id)
@@ -174,7 +184,7 @@ async function recordDenial(ctx: MutationCtx, userId: string, row: Doc<'learnAss
   const existing = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
   if (existing) return
   const now = Date.now()
-  await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+  await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
     ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId,
       ...(row.contextPins.canvas ? { threadId: row.contextPins.canvas.threadId, activityId: row.contextPins.canvas.activityId } : {}) } : {}),
@@ -195,7 +205,7 @@ async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows:
     const prior = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', hash)).unique()
     if (prior) continue
     // Help before a check opens is prior learning for its assignment, never assistance on that opportunity.
-    await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+    await insertBoundedLearn(ctx.db, 'learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       ...(row.assignmentId ? { assignmentId: row.assignmentId } : {}), purpose: 'practice', status: 'known',
       projectionDigest: scopeDigest, deliveryReceiptHash: hash, serverTime: now, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,
@@ -300,7 +310,7 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
   if (!collected.open.length) return { status: 'known', checks: [] }
   const request = await readScope()
   if (!request) return { status: 'unscoped' }
-  const resolver = scopeResolver(ctx, userId)
+  const resolver = scopeResolver(ctx, userId, true)
   const scope = emptyScope()
   try {
     for (const reference of request.references) await resolver.reference(scope, reference)

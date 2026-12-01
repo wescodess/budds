@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { v } from 'convex/values'
 import { internalMutation, query } from './_generated/server'
 import { internal } from './_generated/api'
@@ -28,7 +29,7 @@ export const setCohortEntitlement = internalMutation({
       enabled: args.enabled,
       updatedAt: Date.now(),
     }
-    await ctx.db.patch(user._id, { learnV2Entitlement })
+    await patchBoundedLearn(ctx.db, 'users', user._id, { learnV2Entitlement })
     if (!args.enabled) {
       const postSeal = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).take(1)
       const practice = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).take(1)

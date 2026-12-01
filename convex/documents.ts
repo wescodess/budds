@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -75,7 +76,7 @@ export const createDocument = mutation({
       updatedAt: now,
     });
 
-    const docId = await ctx.db.insert("documents", {
+    const docId = await insertBoundedLearn(ctx.db, "documents", {
       userId,
       folderId: args.folderId,
       filename: args.filename,
@@ -87,7 +88,7 @@ export const createDocument = mutation({
       taskId,
     });
 
-    await ctx.db.patch(args.folderId, {
+    await patchBoundedLearn(ctx.db, 'folders', args.folderId, {
       documentCount: folder.documentCount + 1,
       updatedAt: Date.now(),
     });
@@ -139,7 +140,7 @@ export const createDocumentFromSource = mutation({
       updatedAt: now,
     });
 
-    const docId = await ctx.db.insert("documents", {
+    const docId = await insertBoundedLearn(ctx.db, "documents", {
       userId,
       folderId: args.folderId,
       filename: args.filename,
@@ -150,7 +151,7 @@ export const createDocumentFromSource = mutation({
       taskId,
     });
 
-    await ctx.db.patch(args.folderId, {
+    await patchBoundedLearn(ctx.db, 'folders', args.folderId, {
       documentCount: folder.documentCount + 1,
       updatedAt: Date.now(),
     });
@@ -198,7 +199,7 @@ export const createDocumentFromText = mutation({
       updatedAt: now,
     });
 
-    const docId = await ctx.db.insert("documents", {
+    const docId = await insertBoundedLearn(ctx.db, "documents", {
       userId,
       folderId: args.folderId,
       filename: args.filename,
@@ -210,7 +211,7 @@ export const createDocumentFromText = mutation({
       taskId,
     });
 
-    await ctx.db.patch(args.folderId, {
+    await patchBoundedLearn(ctx.db, 'folders', args.folderId, {
       documentCount: folder.documentCount + 1,
       updatedAt: Date.now(),
     });
@@ -289,7 +290,7 @@ export const prepareAudioOverviewSourceRepair = mutation({
     if (document.status !== "success")
       throw new Error("Source not found or not ready");
 
-    await ctx.db.patch(document._id, {
+    await patchBoundedLearn(ctx.db, 'documents', document._id, {
       status: "indexing",
       failureReason: undefined,
       indexJobId: undefined,
@@ -319,7 +320,7 @@ export const updateDocumentFilename = internalMutation({
     filename: v.string(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.patch(args.id, { filename: args.filename });
+    await patchBoundedLearn(ctx.db, 'documents', args.id, { filename: args.filename });
   },
 });
 
@@ -372,7 +373,7 @@ export const updateDocumentStatus = internalMutation({
     if (args.contentHash !== undefined) patch.contentHash = args.contentHash;
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
-    await ctx.db.patch(args.id, patch);
+    await patchBoundedLearn(ctx.db, 'documents', args.id, patch);
   },
 });
 
@@ -395,7 +396,7 @@ export const assignDocumentIndexJob = internalMutation({
     )
       return false;
 
-    await ctx.db.patch(args.id, { indexJobId: args.indexJobId });
+    await patchBoundedLearn(ctx.db, 'documents', args.id, { indexJobId: args.indexJobId });
     return true;
   },
 });
@@ -421,7 +422,7 @@ export const finalizeDocumentIndexing = internalMutation({
       return false;
 
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && args.status === 'success') await classifyPersonalWorkDocumentForRecord(teachingPublication(ctx).admission.ctx, { kind: 'document', id: doc._id })
-    await ctx.db.patch(args.id, {
+    await patchBoundedLearn(ctx.db, 'documents', args.id, {
       status: args.status,
       failureReason: args.status === "failed" ? args.failureReason : undefined,
     });
@@ -488,7 +489,7 @@ export const removeFailedDocument = internalMutation({
 
     const folder = await ctx.db.get(doc.folderId);
     if (folder) {
-      await ctx.db.patch(doc.folderId, {
+      await patchBoundedLearn(ctx.db, 'folders', doc.folderId, {
         documentCount: Math.max(0, folder.documentCount - 1),
         updatedAt: Date.now(),
       });
@@ -526,7 +527,7 @@ export const deleteDocument = mutation({
 
     const folder = await ctx.db.get(doc.folderId);
     if (folder) {
-      await ctx.db.patch(doc.folderId, {
+      await patchBoundedLearn(ctx.db, 'folders', doc.folderId, {
         documentCount: Math.max(0, folder.documentCount - 1),
         updatedAt: Date.now(),
       });
@@ -585,7 +586,7 @@ export const moveDocument = mutation({
     const srcFolder = await ctx.db.get(doc.folderId);
 
     const shouldReindex = doc.status === "success" || doc.status === "indexing";
-    await ctx.db.patch(args.id, {
+    await patchBoundedLearn(ctx.db, 'documents', args.id, {
       folderId: args.destinationFolderId,
       ...(shouldReindex
         ? {
@@ -611,13 +612,13 @@ export const moveDocument = mutation({
     }
 
     if (srcFolder) {
-      await ctx.db.patch(doc.folderId, {
+      await patchBoundedLearn(ctx.db, 'folders', doc.folderId, {
         documentCount: Math.max(0, srcFolder.documentCount - 1),
         updatedAt: Date.now(),
       });
     }
 
-    await ctx.db.patch(args.destinationFolderId, {
+    await patchBoundedLearn(ctx.db, 'folders', args.destinationFolderId, {
       documentCount: destFolder.documentCount + 1,
       updatedAt: Date.now(),
     });

@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './learnV2StorageBounds'
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
@@ -918,6 +919,7 @@ async function inspectGraph(scope: Invocation, userId: string, root: Lineage, ca
   const heights = new Map<Id<'learnArtifactLineages'>, number>()
   const active = new Set<Id<'learnArtifactLineages'>>()
   const cases = new Map<Id<'learnAssessmentCases'>, Doc<'learnArtifactCaseBindings'>>()
+  const caseRows = new Map<Id<'learnAssessmentCases'>, Doc<'learnAssessmentCases'>>()
   const usage = new Map<Id<'learnAssessmentCases'>, Doc<'learnAssessmentCases'>['usageClass']>()
   const proofs = new Map<Id<'learnAssessmentCases'>, Id<'learnArtifactValidations'> | undefined>()
   const dependencies: Dependency[] = []
@@ -944,6 +946,7 @@ async function inspectGraph(scope: Invocation, userId: string, root: Lineage, ca
     dependencies.push(...fact.dependencies)
     for (const { binding, candidate } of fact.caseFacts) {
       if (!cases.has(binding.caseId)) cases.set(binding.caseId, binding)
+      caseRows.set(binding.caseId, candidate)
       usage.set(binding.caseId, candidate.reservedAt === undefined ? candidate.usageClass : 'measurement_reserved')
       proofs.set(binding.caseId, candidate.artifactIdentityValidationId)
     }
@@ -969,7 +972,7 @@ async function inspectGraph(scope: Invocation, userId: string, root: Lineage, ca
     || publication.catalogRevision !== rootValidation.comparedCatalogRevision + 1 || publication.catalogRevision > catalogRevision)) unavailable()
   if (requirePublication && (root.classification === 'teaching') && !publication) unavailable()
   if (publication && [...usage.values()].some(value => value !== 'instructional')) unavailable()
-  return { nodes, cases, usage, proofs, dependencies, validation: rootValidation }
+  return { nodes, cases, caseRows, usage, proofs, dependencies, validation: rootValidation }
 }
 
 // Only server-owned record references cross an identity-less seam. Public
@@ -1044,7 +1047,7 @@ async function advanceCatalog(scope: Invocation<MutationCtx>, userId: string, ex
   const catalog = await readCatalog(scope, userId)
   if (!learnSequenceSchema.safeParse(expectedRevision).success || catalog.catalogRevision !== expectedRevision
     || !Number.isSafeInteger(expectedRevision + 1)) unavailable()
-  await scope.write(async db => db.patch(catalog._id, { catalogRevision: expectedRevision + 1 }))
+  await scope.write(async db => patchBoundedLearn(db, 'learnAssessmentCatalogs', catalog, { catalogRevision: expectedRevision + 1 }))
   return expectedRevision + 1
 }
 
@@ -1085,18 +1088,19 @@ async function registerBatch(scope: Invocation<MutationCtx>, userId: string, inp
   const publishedAt = Date.now()
   // A recorded proof is never rewritten. Otherwise the member that binds the
   // case itself, then the first member in batch order, supplies its decision.
-  const proofs = new Map<Id<'learnAssessmentCases'>, Id<'learnArtifactValidations'>>()
+  const proofs = new Map<Id<'learnAssessmentCases'>, { row: Doc<'learnAssessmentCases'>, validationId: Id<'learnArtifactValidations'> }>()
   for (const direct of [true, false]) {
     for (const { root, graph, validationId } of pending) {
       for (const [caseId, binding] of graph.cases) {
-        if (!proofs.has(caseId) && (!direct || binding.lineageId === root._id)) proofs.set(caseId, graph.proofs.get(caseId) ?? validationId)
+        if (!proofs.has(caseId) && (!direct || binding.lineageId === root._id))
+          proofs.set(caseId, { row: graph.caseRows.get(caseId)!, validationId: graph.proofs.get(caseId) ?? validationId })
       }
     }
   }
-  for (const [caseId, artifactIdentityValidationId] of proofs) await scope.write(async db => db.patch(caseId, { usageClass: 'instructional', artifactIdentityValidationId }))
+  for (const { row, validationId } of proofs.values()) await scope.write(async db => patchBoundedLearn(db, 'learnAssessmentCases', row, { usageClass: 'instructional', artifactIdentityValidationId: validationId }))
   for (const { root, previous, validationId } of pending) {
-    if (previous) await scope.write(async db => db.patch(previous._id, { nextId: root._id }))
-    await scope.write(async db => db.patch(root._id, { publication: { validationId, catalogRevision, publishedAt } }))
+    if (previous) await scope.write(async db => patchBoundedLearn(db, 'learnArtifactLineages', previous, { nextId: root._id }))
+    await scope.write(async db => patchBoundedLearn(db, 'learnArtifactLineages', root, { publication: { validationId, catalogRevision, publishedAt } }))
   }
   return parseLearnContract(learnArtifactBatchRegistrationResultSchema, {
     version: LEARN_ARTIFACT_LINEAGE_VERSION, lineageIds: [...ids], catalogRevision, readUsage: budget.readUsage,
@@ -1933,20 +1937,20 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
       let caseId = plan.existing?._id ?? registeredCases.get(plan)
       if (!caseId) {
         const pin = plan.pin
-        caseId = await scope.write(async db => db.insert('learnAssessmentCases', { ...base, ...pin, caseKey: `instructional:${await artifactPayloadDigest(pin)}`,
+        caseId = await scope.write(async db => insertBoundedLearn(db, 'learnAssessmentCases', { ...base, ...pin, caseKey: `instructional:${await artifactPayloadDigest(pin)}`,
           identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION, usageClass: 'unknown' }))
       }
       registeredCases.set(plan, caseId)
       bindings.push({ caseId, scenarioFingerprint: plan.pin.scenarioFingerprint, solutionFingerprint: plan.pin.solutionFingerprint, identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION })
     }
-    const lineageId = await scope.write(async db => db.insert('learnArtifactLineages', { ...base, ...member.reference, lineageVersion: LEARN_ARTIFACT_LINEAGE_VERSION,
+    const lineageId = await scope.write(async db => insertBoundedLearn(db, 'learnArtifactLineages', { ...base, ...member.reference, lineageVersion: LEARN_ARTIFACT_LINEAGE_VERSION,
       manifestDigest: '0'.repeat(64), classification: member.personal ? 'genuine_personal_work' : 'teaching', evidenceStatus: 'available',
       authority: member.personal ? 'personal_authorship' : 'server_producer', authorityVersion: LEARN_ARTIFACT_PREPARATION_VERSION,
       derivation: member.origins.length ? 'derived' : 'original', originCount: member.origins.length, caseCount: bindings.length, sourceCount: member.sources.length }))
-    for (const binding of bindings) await scope.write(async db => db.insert('learnArtifactCaseBindings', { ...base, lineageId, ...binding }))
-    for (const { row, transformation } of member.origins) await scope.write(async db => db.insert('learnArtifactLineageOrigins', { ...base, lineageId, originLineageId: row._id,
+    for (const binding of bindings) await scope.write(async db => insertBoundedLearn(db, 'learnArtifactCaseBindings', { ...base, lineageId, ...binding }))
+    for (const { row, transformation } of member.origins) await scope.write(async db => insertBoundedLearn(db, 'learnArtifactLineageOrigins', { ...base, lineageId, originLineageId: row._id,
       originRevision: row.revision, originPayloadDigest: row.payloadDigest, originManifestDigest: row.manifestDigest, classification: row.classification, transformation }))
-    for (const dependency of member.sources) await scope.write(async db => db.insert('learnArtifactSourceLinks', { ...base, lineageId, evidenceStatus: 'available', dependency }))
+    for (const dependency of member.sources) await scope.write(async db => insertBoundedLearn(db, 'learnArtifactSourceLinks', { ...base, lineageId, evidenceStatus: 'available', dependency }))
     allocated.push({ member, lineageId })
   }
   const sealed = []
@@ -1960,11 +1964,11 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   }
   const artifacts = []
   for (const { member, lineageId, row, manifestDigest } of sealed) {
-    const validationId = await scope.write(async db => db.insert('learnArtifactValidations', { ...base, lineageId, payloadDigest: row.payloadDigest, manifestDigest,
+    const validationId = await scope.write(async db => insertBoundedLearn(db, 'learnArtifactValidations', { ...base, lineageId, payloadDigest: row.payloadDigest, manifestDigest,
       evidenceStatus: 'available', decision: 'pass', comparedCatalogRevision: catalog.catalogRevision, coverage: 'complete', coverageWatermark: catalog.historyCoverageWatermark,
       corpusDigest, identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION, noveltyPolicyVersion: member.personal ? LEARN_ARTIFACT_PREPARATION_VERSION : LEARN_ARTIFACT_RESERVATION_VERSION,
       validatorVersion: LEARN_ARTIFACT_PREPARATION_VERSION, validatorModel: null, harnessArtifactDigest, preparation: member.preparation }))
-    await scope.write(async db => db.patch(lineageId, { manifestDigest, validationId }))
+    await scope.write(async db => patchBoundedLearn(db, 'learnArtifactLineages', row, { manifestDigest, validationId }))
     artifacts.push({ reference: member.reference, validationId })
   }
   const result = await registerBatch(scope, userId, { artifacts, expectedCatalogRevision: catalog.catalogRevision })
@@ -2098,7 +2102,7 @@ async function supersede(scope: Invocation<MutationCtx>, userId: string, input: 
   if (graph.validation.comparedCatalogRevision !== catalog.catalogRevision || graph.validation.coverageWatermark !== catalog.historyCoverageWatermark) unavailable()
   // Existing reservations and publication history live on their original rows.
   // A teaching successor needs fresh registration in this same transaction.
-  await scope.write(async db => db.patch(previous._id, { nextId: replacement._id }))
+  await scope.write(async db => patchBoundedLearn(db, 'learnArtifactLineages', previous, { nextId: replacement._id }))
   return replacement._id
 }
 

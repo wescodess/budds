@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { v } from 'convex/values'
 import { blueprintSummary, mapSummary, milestoneSummary, projectFields, projectObjective, sourceLinkSummary } from './lib/learnV2AssessmentDisclosure'
 import { internal } from './_generated/api'
@@ -407,7 +408,7 @@ export const configureBlueprintIntent = mutation({
     if (blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Blueprint revision conflict')
     if (await activeJob(ctx, userId, blueprint._id)) throw new Error('Blueprint generation is already in progress')
     const recordRevision = blueprint.recordRevision + 1
-    await ctx.db.patch(blueprint._id, {
+    await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', blueprint._id, {
       intentVersion: BLUEPRINT_INTENT_VERSION,
       desiredOutcome,
       mode: args.mode,
@@ -483,7 +484,7 @@ export const startBlueprintGeneration = mutation({
     const providerEnabled = process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED === 'true'
     const providerModel = providerEnabled ? process.env.LEARN_V2_BLUEPRINT_MODEL?.trim() : undefined
     const now = Date.now()
-    const jobId = await ctx.db.insert('learnJobs', {
+    const jobId = await insertBoundedLearn(ctx.db, 'learnJobs', {
       userId,
       learningVoidId: learningVoid._id,
       blueprintRevisionId: blueprint._id,
@@ -526,28 +527,28 @@ export const leaseBlueprintGeneration = internalMutation({
     if (job.revision !== args.expectedRevision) throw new Error('Blueprint generation job revision conflict')
     const now = Date.now()
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'access_revoked', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'access_revoked', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       return { kind: 'blocked' as const, reason: 'access_revoked' as const }
     }
     try {
       await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
     }
     catch {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       return { kind: 'blocked' as const, reason: 'source_input_unavailable' as const }
     }
     if (job.status === 'running' && (job.leaseExpiresAt ?? 0) <= now) {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       return { kind: 'blocked' as const, reason: 'provider_outcome_unknown' as const }
     }
     if (job.status !== 'queued' && !(job.status === 'leased' && (job.leaseExpiresAt ?? 0) <= now)) throw new Error('Blueprint generation job is not leaseable')
     if ((job.attempts ?? 0) >= BLUEPRINT_JOB_MAX_ATTEMPTS) {
-      await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'attempt_limit_exhausted', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'failed', terminalReason: 'attempt_limit_exhausted', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
       return { kind: 'blocked' as const, reason: 'attempt_limit_exhausted' as const }
     }
     const leaseToken = crypto.randomUUID()
     const revision = job.revision + 1
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: 'leased',
       revision,
       attempts: (job.attempts ?? 0) + 1,
@@ -575,7 +576,7 @@ export const beginBlueprintGeneration = internalMutation({
     if (job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
     if (!job.blueprintRevisionId) throw new Error('Blueprint generation job is incomplete')
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'access_revoked', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'access_revoked', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'access_revoked' as const }
     }
     let learningVoid: Doc<'learningVoids'>
@@ -585,12 +586,12 @@ export const beginBlueprintGeneration = internalMutation({
       blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
     }
     catch {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'source_input_unavailable' as const }
     }
     if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review'
       || learningVoid.revision !== job.expectedVoidRevision || blueprint.recordRevision !== job.expectedBlueprintRecordRevision) {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'input_revision_conflict', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'input_revision_conflict', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'input_revision_conflict' as const }
     }
     let sources: Doc<'learnSourceSnapshots'>[]
@@ -598,16 +599,16 @@ export const beginBlueprintGeneration = internalMutation({
       sources = await acceptedSources(ctx, args.tokenIdentifier, blueprint)
     }
     catch {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'source_input_unavailable', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'source_input_unavailable' as const }
     }
     const reviewed = await reviewedSources(ctx, args.tokenIdentifier, blueprint, sources)
     if (await generationInputDigest(ctx, args.tokenIdentifier, blueprint, blueprintIntent(blueprint), sources, reviewed) !== job.inputDigest) {
-      await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_set_changed', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'source_set_changed', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'source_set_changed' as const }
     }
     const revision = job.revision + 1
-    await ctx.db.patch(job._id, { status: 'running', revision, checkpoint: 'preparing_input', updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'running', revision, checkpoint: 'preparing_input', updatedAt: Date.now() })
     return { jobId: job._id, status: 'running' as const, revision }
   },
 })
@@ -631,7 +632,7 @@ export const blockBlueprintGeneration = internalMutation({
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
     if (job.revision !== args.expectedRevision || !['leased', 'running'].includes(job.status)
       || job.leaseToken !== args.leaseToken) throw new Error('Blueprint generation lease unavailable')
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: 'blocked',
       terminalReason: args.reason,
       revision: job.revision + 1,
@@ -661,7 +662,7 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     }
     const uniqueSupportingIds = [...new Map(args.supportingSourceSnapshotIds.map(sourceId => [String(sourceId), sourceId])).values()]
     if (uniqueSupportingIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint supporting source set exceeds its limit')
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       checkpoint: 'provider_dispatch_started',
       dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
       updatedAt: Date.now(),
@@ -690,7 +691,7 @@ export const terminalizeBlueprintGeneration = internalMutation({
     if (!['queued', 'leased', 'running'].includes(job.status)) return { status: job.status }
     if (job.revision !== args.expectedRevision) return { status: 'superseded' as const }
     if (args.leaseToken !== undefined && job.leaseToken !== args.leaseToken) return { status: 'superseded' as const }
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: 'blocked',
       terminalReason: args.reason,
       revision: job.revision + 1,
@@ -715,7 +716,7 @@ export const resolveProviderOutcomeUnknown = internalMutation({
     if (job.revision !== args.expectedRevision || job.status !== 'blocked' || job.terminalReason !== 'provider_outcome_unknown') {
       throw new Error('Provider outcome is not awaiting review')
     }
-    await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'provider_outcome_reviewed_no_candidate', revision: job.revision + 1, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'failed', terminalReason: 'provider_outcome_reviewed_no_candidate', revision: job.revision + 1, updatedAt: Date.now() })
     return { status: 'failed' as const, revision: job.revision + 1 }
   },
 })
@@ -733,14 +734,14 @@ export const recoverExpiredBlueprintJobs = internalMutation({
       for (const job of jobs) {
         processed += 1
         if (status === 'running' && job.checkpoint === 'provider_dispatch_started') {
-          await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+          await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'blocked', terminalReason: 'provider_outcome_unknown', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
         }
         else if ((job.attempts ?? 0) >= BLUEPRINT_JOB_MAX_ATTEMPTS) {
-          await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'attempt_limit_exhausted', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
+          await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'failed', terminalReason: 'attempt_limit_exhausted', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: now })
         }
         else {
           const revision = job.revision + 1
-          await ctx.db.patch(job._id, { status: 'queued', revision, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now })
+          await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'queued', revision, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now })
           await ctx.scheduler.runAfter(0, internal.learnV2Blueprints.executeBlueprintGeneration, { tokenIdentifier: job.userId, jobId: job._id, expectedRevision: revision })
         }
       }
@@ -1135,7 +1136,7 @@ export const commitBlueprintCandidate = internalMutation({
     for (const objective of candidate.objectives) {
       const milestoneId = milestoneIds.get(objective.milestoneKey)
       if (!milestoneId) throw new Error('Blueprint objective milestone disappeared')
-      const objectiveId = await ctx.db.insert('learnObjectives', {
+      const objectiveId = await insertBoundedLearn(ctx.db, 'learnObjectives', {
         userId: args.tokenIdentifier,
         blueprintRevisionId: blueprint._id,
         stableKey: objective.key,
@@ -1151,7 +1152,7 @@ export const commitBlueprintCandidate = internalMutation({
       })
       objectiveIds.set(objective.key, objectiveId)
       for (const sourceSnapshotId of objective.sourceSnapshotIds) {
-        await ctx.db.insert('learnObjectiveSources', {
+        await insertBoundedLearn(ctx.db, 'learnObjectiveSources', {
           userId: args.tokenIdentifier,
           objectiveId,
           sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>,
@@ -1159,7 +1160,7 @@ export const commitBlueprintCandidate = internalMutation({
         })
       }
       for (const sourceSnapshotId of objective.gapSourceSnapshotIds) {
-        await ctx.db.insert('learnObjectiveSources', {
+        await insertBoundedLearn(ctx.db, 'learnObjectiveSources', {
           userId: args.tokenIdentifier,
           objectiveId,
           sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>,
@@ -1173,7 +1174,7 @@ export const commitBlueprintCandidate = internalMutation({
       for (const prerequisiteKey of objective.prerequisiteObjectiveKeys) {
         const prerequisiteObjectiveId = objectiveIds.get(prerequisiteKey)
         if (!prerequisiteObjectiveId) throw new Error('Blueprint prerequisite disappeared')
-        await ctx.db.insert('learnObjectivePrerequisites', {
+        await insertBoundedLearn(ctx.db, 'learnObjectivePrerequisites', {
           userId: args.tokenIdentifier,
           blueprintRevisionId: blueprint._id,
           objectiveId,
@@ -1183,7 +1184,7 @@ export const commitBlueprintCandidate = internalMutation({
     }
 
     const now = Date.now()
-    await ctx.db.patch(blueprint._id, {
+    await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', blueprint._id, {
       status: 'map_review',
       recordRevision: blueprint.recordRevision + 1,
       generationInputDigest: currentInputDigest,
@@ -1195,8 +1196,8 @@ export const commitBlueprintCandidate = internalMutation({
       generatedAt: now,
       updatedAt: now,
     })
-    await ctx.db.patch(learningVoid._id, { status: 'map_review', revision: learningVoid.revision + 1, updatedAt: now })
-    await ctx.db.patch(job._id, {
+    await patchBoundedLearn(ctx.db, 'learningVoids', learningVoid._id, { status: 'map_review', revision: learningVoid.revision + 1, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
       status: 'awaiting_approval',
       revision: job.revision + 1,
       candidateDigest: submittedCandidateDigest,
@@ -1232,7 +1233,7 @@ export const failBlueprintGeneration = internalMutation({
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) throw new Error('Blueprint generation job not found')
     if (job.revision !== args.expectedRevision || job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
-    await ctx.db.patch(job._id, { status: 'failed', revision: job.revision + 1, terminalReason: args.reason, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnJobs', job._id, { status: 'failed', revision: job.revision + 1, terminalReason: args.reason, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: Date.now() })
     return { jobId: job._id, status: 'failed' as const }
   },
 })

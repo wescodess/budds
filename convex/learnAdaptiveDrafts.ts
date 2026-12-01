@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from 'convex/values'
 import { mutation, query, type MutationCtx } from './_generated/server'
@@ -67,7 +68,7 @@ export const createThreadDraft = mutation({
     }
     const sourceScope = await storedSourceScope(ctx, userId, input.sourceScope)
     const now = Date.now()
-    const threadId = await ctx.db.insert('learningThreads', {
+    const threadId = await insertBoundedLearn(ctx.db, 'learningThreads', {
       userId,
       originalNeed: input.need,
       outcome: input.outcome?.trim() ? input.outcome : input.need,
@@ -97,7 +98,7 @@ export const createThreadDraft = mutation({
     })
     const thread = (await ctx.db.get(threadId))!
     const result = { kind: 'created' as const, thread: projectThread(thread), status: 'draft_created' as const, replayed: false as const }
-    const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
+    const receiptId = await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', {
       userId,
       threadId,
       idempotencyKeyHash: prepared.idempotencyKeyHash,
@@ -112,7 +113,7 @@ export const createThreadDraft = mutation({
       redactionStatus: 'pending',
     })
     const committed = { ...result, receiptId: String(receiptId) }
-    await ctx.db.patch(receiptId, { resultReference: boundedAdaptiveCommandReference({ kind: 'created', threadId, revision: thread.revision, status: result.status, receiptId: String(receiptId) }) })
+    await patchBoundedLearn(ctx.db, 'learnActivityCommandReceipts', receiptId, { resultReference: boundedAdaptiveCommandReference({ kind: 'created', threadId, revision: thread.revision, status: result.status, receiptId: String(receiptId) }) })
     return committed
   },
 })

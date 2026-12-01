@@ -1,3 +1,4 @@
+import { insertBoundedLearn } from './learnV2StorageBounds'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import {
@@ -29,7 +30,7 @@ export async function writeLearnMeasurementEvent(ctx: MutationCtx, userId: strin
     if (canonicalAdaptiveActivityJson(saved) !== canonicalAdaptiveActivityJson(fields)) throw new Error('Learn event identity conflicts')
     return prior._id
   }
-  return await ctx.db.insert('learnActivityEvents', { userId, ...fields, dedupeKeyHash })
+  return await insertBoundedLearn(ctx.db, 'learnActivityEvents', { userId, ...fields, dedupeKeyHash })
 }
 
 type WriteEventInput = LearnActivityEventInput & {
@@ -111,7 +112,7 @@ export async function writeLearnActivityEvent(ctx: MutationCtx, input: WriteEven
     return { eventId: prior._id, replayed: true as const }
   }
   const dedupeKeyHash = await learnActivityEventDedupeHash({ userId, threadId, eventVersion: event.eventVersion, semanticKey: event.semanticKey })
-  const eventId = await ctx.db.insert('learnActivityEvents', {
+  const eventId = await insertBoundedLearn(ctx.db, 'learnActivityEvents', {
     userId,
     threadId,
     ...(activityId ? { activityId } : {}),

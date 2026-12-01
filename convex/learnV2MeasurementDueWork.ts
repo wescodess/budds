@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { ConvexError, v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
@@ -35,7 +36,7 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
     const generation = work.generation + 1
     const recovering = work.state === 'parked' || work.state === 'terminal' || work.attempts >= LEARN_DUE_WORK_MAX_ATTEMPTS
     const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, { userId: work.userId, workId: work._id, generation, recovering })
-    await ctx.db.patch(work._id, { state: work.state === 'terminal' ? 'terminal' : recovering ? 'parked' : 'pending', generation, scheduledFunctionId, inFlight: true,
+    await patchBoundedLearn(ctx.db, 'learnMeasurementDueWork', work, { state: work.state === 'terminal' ? 'terminal' : recovering ? 'parked' : 'pending', generation, scheduledFunctionId, inFlight: true,
       previousScheduledFunctionId: work.inFlight ? work.scheduledFunctionId : undefined,
       ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
         undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
@@ -47,9 +48,9 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
   const continued = moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
   if (continued) {
     const leaseId = crypto.randomUUID()
-    await ctx.db.patch(cursor._id, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnMeasurementDueWorkCursors', cursor, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
     await ctx.scheduler.runAfter(0, step, { leaseId, target: Date.now(), idlePasses })
-  } else await ctx.db.patch(cursor._id, { through: chain.target, leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
+  } else await patchBoundedLearn(ctx.db, 'learnMeasurementDueWorkCursors', cursor, { through: chain.target, leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
   return { status: rows.length ? 'scheduled' : continued ? 'busy' : 'complete', visited: rows.length, scheduledLearners: rows.length, continued }
 }
 
@@ -62,8 +63,8 @@ export const sweepDelayedCheckEligibility = internalMutation({
     if (cursor?.leaseId && cursor.leaseExpiresAt > now) return idle('busy')
     const leaseId = crypto.randomUUID()
     const lease = { leaseId, leaseExpiresAt: now + LEARN_DUE_WORK_LEASE_MS, updatedAt: now }
-    if (cursor) await ctx.db.patch(cursor._id, lease)
-    else await ctx.db.insert('learnMeasurementDueWorkCursors', { key: 'delayed_checks', through: null, ...lease })
+    if (cursor) await patchBoundedLearn(ctx.db, 'learnMeasurementDueWorkCursors', cursor, lease)
+    else await insertBoundedLearn(ctx.db, 'learnMeasurementDueWorkCursors', { key: 'delayed_checks', through: null, ...lease })
     return runSweepStep(ctx, { leaseId, target: now })
   },
 })
@@ -78,7 +79,7 @@ export const continueDelayedCheckSweep = internalMutation({
 
 async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, closeAt: number) {
   const domainChecks = Math.min((work.domainChecks ?? 0) + 1, 7)
-  await ctx.db.patch(work._id, { state: 'pending', inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
+  await patchBoundedLearn(ctx.db, 'learnMeasurementDueWork', work._id, { state: 'pending', inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
     domainChecks, nextAttemptAt: Math.min(Date.now() + learnDueWorkBackoff(domainChecks), closeAt), updatedAt: Date.now() })
 }
 
@@ -99,7 +100,7 @@ async function recordFault(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'
   const state = recoveryAttempts >= LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS ? 'terminal' : parked ? 'parked' : 'pending'
   const delay = !parked ? learnDueWorkBackoff(attempts) : inWindow ? LEARN_DUE_WORK_HOUR_MS : learnDueWorkRecoveryBackoff(recoveryAttempts + 1)
   const nextAttemptAt = inWindow ? Math.min(now + delay, closeAt) : now + delay
-  await ctx.db.patch(work._id, { state, attempts, recoveryAttempts, inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
+  await patchBoundedLearn(ctx.db, 'learnMeasurementDueWork', work._id, { state, attempts, recoveryAttempts, inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
     nextAttemptAt, reasonCode: parked ? 'retries_exhausted' : undefined,
     windowFaultAt: work.windowFaultAt ?? (inWindow ? now : work.kind === 'open' && closeAt !== null && faultAt <= closeAt ? faultAt : undefined), updatedAt: now })
   console.error(`learn_due_work_fault ${JSON.stringify({ workId: work._id, kind: work.kind, assignmentId: work.assignmentId ?? null,
@@ -135,7 +136,7 @@ export const applyDelayedCheckWork = internalMutation({
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
     if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
-    if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
+    if (work.kind === 'open') await patchBoundedLearn(ctx.db, 'learnMeasurementDueWork', work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
     if (work.kind === 'owner') {
       const through = work.through ?? Date.now()
       const result = await materializeLearnMeasurementDueBatch(ctx, work.userId, { cursor: work.cursor ?? null, through,
@@ -143,7 +144,7 @@ export const applyDelayedCheckWork = internalMutation({
       if (result.cursor) {
         const generation = work.generation + 1
         const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, { userId: work.userId, workId: work._id, generation, recovering: input.recovering })
-        await ctx.db.patch(work._id, { cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete,
+        await patchBoundedLearn(ctx.db, 'learnMeasurementDueWork', work._id, { cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete,
           generation, scheduledFunctionId, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
         return null
       }
@@ -211,7 +212,7 @@ export const requeueDelayedCheckWork = internalMutation({
     for (const workId of new Set(input.workIds)) {
       const work = await ctx.db.get(workId)
       if (!work || !['parked', 'terminal'].includes(work.state)) continue
-      await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, reasonCode: undefined, generation: work.generation + 1,
+      await patchBoundedLearn(ctx.db, 'learnMeasurementDueWork', work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, reasonCode: undefined, generation: work.generation + 1,
         ...(work.kind === 'open' ? { undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
         inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now(), updatedAt: Date.now() })
       requeued++

@@ -1,3 +1,4 @@
+import { patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { v } from 'convex/values'
 import { internalMutation, mutation, query } from './_generated/server'
 import { internal } from './_generated/api'
@@ -72,7 +73,7 @@ export const purgeAccess = internalMutation({
         content: { status: 'purged', reasonCode: 'evidence_unavailable', purgedAt: Date.now() } })
       if ('practiceCaseId' in row) {
         const slot = await ctx.db.get(row.responseSlotId)
-        if (slot?.userId === args.userId) await ctx.db.patch(slot._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+        if (slot?.userId === args.userId) await patchBoundedLearn(ctx.db, 'learnResponseSlots', slot._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
       }
     }
     const next = page.isDone ? { table: args.table + 1, cursor: null } : { table: args.table, cursor: page.continueCursor }

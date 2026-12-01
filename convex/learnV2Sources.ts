@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -379,7 +380,7 @@ export const registerCandidate = mutation({
       .unique()
     const now = Date.now()
     if (!identity) {
-      const identityId = await ctx.db.insert('learnSourceIdentities', {
+      const identityId = await insertBoundedLearn(ctx.db, 'learnSourceIdentities', {
         userId,
         learningVoidId: learningVoid._id,
         origin: 'user_url',
@@ -396,7 +397,7 @@ export const registerCandidate = mutation({
     const latest = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_sourceIdentityId_and_revision', q => q.eq('userId', userId).eq('sourceIdentityId', identity._id))
       .order('desc').first()
-    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+    const sourceSnapshotId = await insertBoundedLearn(ctx.db, 'learnSourceSnapshots', {
       userId,
       sourceIdentityId: identity._id,
       learningVoidId: learningVoid._id,
@@ -757,7 +758,7 @@ export const commitFetchResult = internalMutation({
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
-      await ctx.db.patch(source._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, {
         status: 'fetched',
         effectiveStatus: 'fetched',
         recordRevision: nextRevision,
@@ -776,7 +777,7 @@ export const commitFetchResult = internalMutation({
         fetchedAt: now,
         updatedAt: now,
       })
-      await ctx.db.insert('learnSourceExcerpts', {
+      await insertBoundedLearn(ctx.db, 'learnSourceExcerpts', {
         userId,
         sourceSnapshotId: source._id,
         locator: finalPublicLocator,
@@ -786,7 +787,7 @@ export const commitFetchResult = internalMutation({
         trustClassification: 'untrusted_source_data',
       })
       if (!retainPrivateLocator) {
-        await ctx.db.patch(identity._id, {
+        await patchBoundedLearn(ctx.db, 'learnSourceIdentities', identity._id, {
           externalKey: await tombstonedIdentityKey(identity),
           canonicalUrl: undefined,
           publicLocator: finalPublicLocator,
@@ -799,7 +800,7 @@ export const commitFetchResult = internalMutation({
     else {
       requireSourceTransition(source.status, 'unavailable')
       const nextRevision = incrementRecordRevision(source.recordRevision)
-      await ctx.db.patch(source._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, {
         status: 'unavailable',
         effectiveStatus: 'unavailable',
         recordRevision: nextRevision,
@@ -808,7 +809,7 @@ export const commitFetchResult = internalMutation({
         fetchPolicyVersion: args.result.fetchPolicyVersion,
         updatedAt: now,
       })
-      await ctx.db.patch(identity._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceIdentities', identity._id, {
         externalKey: await tombstonedIdentityKey(identity),
         canonicalUrl: undefined,
         privateLocator: undefined,
@@ -866,7 +867,7 @@ async function recordEvaluationCommand(ctx: MutationCtx, args: {
     if (effectiveStatus(source) !== 'fetched' || !source.rightsStatus) throw new Error('Invalid source transition')
     const now = Date.now()
     const recordRevision = incrementRecordRevision(source.recordRevision)
-    await ctx.db.patch(source._id, { status: 'evaluated', effectiveStatus: 'evaluated', conflictStatus: args.conflictStatus, evaluatedAt: now, updatedAt: now, recordRevision })
+    await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, { status: 'evaluated', effectiveStatus: 'evaluated', conflictStatus: args.conflictStatus, evaluatedAt: now, updatedAt: now, recordRevision })
     const response = { sourceSnapshotId: source._id, status: 'evaluated', effectiveStatus: 'evaluated', recordRevision, conflictStatus: args.conflictStatus }
     return await saveReceipt(ctx, { userId: args.tokenIdentifier, learningVoidId: source.learningVoidId, sourceSnapshotId: source._id, idempotencyKey: args.idempotencyKey, command: 'evaluate_source', requestFingerprint, response })
 }
@@ -952,7 +953,7 @@ async function prepareFolderSourceCommand(ctx: MutationCtx, args: {
     }
     const now = Date.now()
     const recordRevision = incrementRecordRevision(source.recordRevision)
-    await ctx.db.patch(source._id, {
+    await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, {
       status: 'fetched',
       effectiveStatus: 'fetched',
       recordRevision,
@@ -975,16 +976,16 @@ async function prepareFolderSourceCommand(ctx: MutationCtx, args: {
       evidencePurgedAt: undefined,
     }
     if (!existingExcerpt) {
-      await ctx.db.insert('learnSourceExcerpts', {
+      await insertBoundedLearn(ctx.db, 'learnSourceExcerpts', {
         userId: args.tokenIdentifier,
         sourceSnapshotId: source._id,
         ...normalizedExcerpt,
       })
     }
-    else await ctx.db.patch(existingExcerpt._id, normalizedExcerpt)
+    else await patchBoundedLearn(ctx.db, 'learnSourceExcerpts', existingExcerpt._id, normalizedExcerpt)
     const finalRecordRevision = args.finalizeForReview ? incrementRecordRevision(recordRevision) : recordRevision
     if (args.finalizeForReview) {
-      await ctx.db.patch(source._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, {
         status: 'evaluated',
         effectiveStatus: 'evaluated',
         conflictStatus: 'clear',
@@ -1076,13 +1077,13 @@ async function terminalCommand(ctx: MutationCtx, args: {
     recordRevision = incrementRecordRevision(source.recordRevision)
     status = 'user_accepted'
     acceptedSourceSetChanged = true
-    await ctx.db.patch(source._id, { status, effectiveStatus: status, acceptedAt: now, recordRevision, updatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, { status, effectiveStatus: status, acceptedAt: now, recordRevision, updatedAt: now })
   }
   else if (args.command === 'reject_source') {
     requireSourceTransition(source.status, 'rejected')
     recordRevision = incrementRecordRevision(source.recordRevision)
     status = 'rejected'
-    await ctx.db.patch(source._id, {
+    await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, {
       status,
       effectiveStatus: status,
       rejectedAt: now,
@@ -1096,7 +1097,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
         .eq('userId', args.userId).eq('sourceSnapshotId', source._id))
       .unique()
     if (excerpt) {
-      await ctx.db.patch(excerpt._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceExcerpts', excerpt._id, {
         locator: sanitizePublicSourceLocator(source.publicLocator) ?? sanitizePublicSourceLocator(excerpt.locator) ?? 'source-unavailable',
         privateLocator: undefined,
         excerpt: undefined,
@@ -1105,7 +1106,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
     }
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (identity && identity.userId === args.userId) {
-      await ctx.db.patch(identity._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceIdentities', identity._id, {
         externalKey: await tombstonedIdentityKey(identity),
         canonicalUrl: undefined,
         privateLocator: undefined,
@@ -1127,7 +1128,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
       || source.privateLocator !== undefined
     if (needsAuthoritativePatch) {
       recordRevision = incrementRecordRevision(source.recordRevision)
-      await ctx.db.patch(source._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', source._id, {
         // Accepted/rejected lifecycle history remains immutable; availability
         // is a separate indexed projection.
         status: ['user_accepted', 'rejected'].includes(source.status) ? source.status : 'unavailable',
@@ -1140,7 +1141,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
     }
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (identity && identity.userId === args.userId) {
-      await ctx.db.patch(identity._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceIdentities', identity._id, {
         externalKey: await tombstonedIdentityKey(identity),
         canonicalUrl: undefined,
         publicLocator: undefined,
@@ -1156,7 +1157,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
     })
   }
   if (acceptedSourceSetChanged && blueprint.status === 'source_review') {
-    await ctx.db.patch(blueprint._id, {
+    await patchBoundedLearn(ctx.db, 'learnBlueprintRevisions', blueprint._id, {
       recordRevision: incrementRecordRevision(blueprint.recordRevision),
       updatedAt: now,
     })

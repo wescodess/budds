@@ -1,12 +1,12 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
+import { LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT, LEARN_LEGACY_TODAY_ADMISSION_MISSING, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { TransactionMetrics } from 'convex/server'
+import { LEARN_DELAYED_CONTENT_BYTES, LEARN_HOT_ROW_BYTES as rowBytes, LEARN_PLAN_METADATA_BYTES } from './learnV2StorageBounds'
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 const MAX_REFLOWS = 32
-const LEGACY_REFLOW_SNAPSHOT_BYTES = 256 * 1024
 const MAX_TODAY_DELAYED_CHECKS = 8
 const TODAY_RANGES_PER_UNIT = 256
 const TODAY_BYTES_PER_UNIT = 1024 * 1024
@@ -52,32 +52,34 @@ function samePlanScope(left: Plan, right: Plan, userId: string) {
     && left.blueprintRecordRevision === right.blueprintRecordRevision
 }
 
-function inlinePlanSnapshotBytes(plan: Plan) {
-  const encode = new TextEncoder()
-  return encode.encode(plan.inputSnapshot ?? '').byteLength + encode.encode(plan.resultSnapshot ?? '').byteLength
+export function hasLegacyLearnReflowSnapshot(plan: Plan) {
+  return plan.changeReason === 'future_incomplete_reflow' && (plan.inputSnapshot !== undefined || plan.resultSnapshot !== undefined)
 }
 
-export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number) {
+export async function readLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || plan.userId !== userId || plan.status !== 'superseded'
     || plan.acceptedAt === undefined || pinnedRecordRevision !== undefined && plan.recordRevision !== pinnedRecordRevision + 1) return false
+  if (hasLegacyLearnReflowSnapshot(plan)) return LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT
   const root = await ctx.db.get(plan.studyPlanId)
   if (!root || root.userId !== userId || root.learningVoidId !== plan.learningVoidId || !root.activeRevisionId) return false
   let current = await ctx.db.get(root.activeRevisionId)
   if (current?.status !== 'accepted') return false
   const seen = new Set<string>()
-  let legacyBytes = 0
   for (let count = 0; count < MAX_REFLOWS; count++) {
     if (!current || current.acceptedAt === undefined || seen.has(current._id) || !samePlanScope(plan, current, userId)
       || current.changeReason !== 'future_incomplete_reflow' || !current.parentRevisionId) return false
+    if (hasLegacyLearnReflowSnapshot(current)) return LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT
     if (current.parentRevisionId === plan._id) return current.revision === plan.revision + 1
-    legacyBytes += inlinePlanSnapshotBytes(current)
-    if (legacyBytes > LEGACY_REFLOW_SNAPSHOT_BYTES) return false
     seen.add(current._id)
     const parent: Plan | null = await ctx.db.get(current.parentRevisionId)
     if (parent?.status !== 'superseded' || current.revision !== parent.revision + 1) return false
     current = parent
   }
   return false
+}
+
+export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number) {
+  return await readLearnReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision) === true
 }
 
 export async function requireLearnActiveWorkPlan(ctx: ReadCtx, userId: string, source: Plan) {
@@ -171,10 +173,8 @@ async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan) {
   const plans = [active]
   let current = active
   const seen = new Set<string>([active._id])
-  let legacyBytes = 0
   while (current.changeReason === 'future_incomplete_reflow' && current.parentRevisionId) {
-    legacyBytes += inlinePlanSnapshotBytes(current)
-    if (legacyBytes > LEGACY_REFLOW_SNAPSHOT_BYTES) break
+    if (hasLegacyLearnReflowSnapshot(current)) throw new Error(LEARN_LEGACY_INLINE_REFLOW_SNAPSHOT)
     const parent: Plan | null = await ctx.db.get(current.parentRevisionId)
     if (!parent || parent.status !== 'superseded' || current.revision !== parent.revision + 1 || !samePlanScope(active, parent, userId)
       || seen.has(parent._id) || plans.length >= MAX_REFLOWS) throw new Error('Study plan reflow lineage is unavailable')
@@ -220,12 +220,15 @@ export function isLearnTodayDelayedCheck(row: Doc<'learnAssessmentOpportunities'
 }
 
 export function hasLearnTodayAdmission(row: Doc<'learnAssessmentOpportunities'>) {
-  return row.todayAdmission?.state === 'admitted' || row.deliveryGrantId !== undefined || row.submissionId !== undefined
+  return row.todayAdmission?.state === 'admitted'
 }
 
 export function learnTodayAdmissionBlock(row: Doc<'learnAssessmentOpportunities'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !isLearnTodayDelayedCheck(row) || hasLearnTodayAdmission(row)) return null
-  return row.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY || row.operationalEligibility === 'eligible' ? LEARN_SYSTEM_CHECK_CAPACITY : null
+  if (row.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) return LEARN_SYSTEM_CHECK_CAPACITY
+  return row.operationalEligibility === 'eligible' || row.eligibleAt !== undefined || row.deliveryGrantId !== undefined
+    || row.submissionId !== undefined || row.phase === 'test_open'
+    ? LEARN_LEGACY_TODAY_ADMISSION_MISSING : null
 }
 
 export async function learnTodayCheckInvalidated(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>) {
@@ -233,7 +236,8 @@ export async function learnTodayCheckInvalidated(ctx: ReadCtx, row: Doc<'learnAs
   if (!row.assignmentId || row.assessmentPins.kind !== 'measurement') return false
   const [assignment, family] = await Promise.all([ctx.db.get(row.assignmentId), ctx.db.get(row.assessmentPins.itemPins.familyId)])
   return Boolean(assignment?.userId === row.userId && (assignment.invalidatedAt !== undefined || assignment.evidenceStatus !== 'available')
-    || family?.userId === row.userId && (family.invalidatedAt !== undefined || family.evidenceStatus !== 'available'))
+    || family?.userId === row.userId && (family.invalidatedAt !== undefined || family.evidenceStatus !== 'available'
+      || family.status === 'retired' || family.status === 'quarantined'))
 }
 
 export async function readLearnTodayDelayedChecks(ctx: ReadCtx, userId: string, now: number) {
@@ -252,18 +256,21 @@ export function hasLearnTodayDelayedCheckRoom(slots: Doc<'learnAssessmentOpportu
     && slots.reduce((sum, check) => sum + check.todayAdmission!.readUnits, readUnits) <= MAX_TODAY_DELAYED_CHECKS
 }
 
-export function learnTodayFamilyReadUnits(before: TransactionMetrics, after: TransactionMetrics) {
-  // Allow for the selected form's disclosure, grant, exposure and session reads on top of the frozen family inventory.
+export function learnTodayFamilyReadUnits(before: TransactionMetrics, after: TransactionMetrics, sourceCount: number) {
+  // The published family is immutable. Current source envelopes and case history can grow independently.
+  const selectedSourceBytes = rowBytes.learnSourceExcerpts + rowBytes.documents + rowBytes.folders
+  const exposureBytes = 65 * rowBytes.learnAssessmentExposures
+  const scopeBytes = rowBytes.studyPlanRevisions + MAX_REFLOWS * LEARN_PLAN_METADATA_BYTES + LEARN_DELAYED_CONTENT_BYTES
+    + rowBytes.studySessions + rowBytes.folders + 65 * rowBytes.learnMeasurementSupports + 32 * 1024
   return Math.max(1,
-    Math.ceil((after.databaseQueries.used - before.databaseQueries.used + 160) / TODAY_RANGES_PER_UNIT),
-    Math.ceil((after.bytesRead.used - before.bytesRead.used + 512 * 1024) / TODAY_BYTES_PER_UNIT),
-    Math.ceil((after.documentsRead.used - before.documentsRead.used + 384) / TODAY_DOCS_PER_UNIT))
+    Math.ceil((after.databaseQueries.used - before.databaseQueries.used + 160 + 2 * sourceCount) / TODAY_RANGES_PER_UNIT),
+    Math.ceil((after.bytesRead.used - before.bytesRead.used + scopeBytes + exposureBytes + sourceCount * selectedSourceBytes) / TODAY_BYTES_PER_UNIT),
+    Math.ceil((after.documentsRead.used - before.documentsRead.used + 384 + 2 * sourceCount) / TODAY_DOCS_PER_UNIT))
 }
 
 export async function learnTodayCheckReadUnits(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>) {
   if (row.todayAdmission) return row.todayAdmission.readUnits
   if (row.assessmentPins.kind !== 'measurement' || row.contextPins.kind !== 'session') return MAX_TODAY_DELAYED_CHECKS
-  const [family, plan] = await Promise.all([ctx.db.get(row.assessmentPins.itemPins.familyId), ctx.db.get(row.contextPins.studyPlanRevisionId)])
-  if (family?.userId !== row.userId || family.todayReadUnits === undefined || plan?.userId !== row.userId) return MAX_TODAY_DELAYED_CHECKS
-  return family.todayReadUnits + Number(inlinePlanSnapshotBytes(plan) > LEGACY_REFLOW_SNAPSHOT_BYTES)
+  const family = await ctx.db.get(row.assessmentPins.itemPins.familyId)
+  return family?.userId === row.userId && family.todayReadUnits !== undefined ? family.todayReadUnits : MAX_TODAY_DELAYED_CHECKS
 }

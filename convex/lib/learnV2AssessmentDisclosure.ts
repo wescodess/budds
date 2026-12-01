@@ -4,6 +4,7 @@ import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-
 import { responsePrivacyReadContext, privacyRead } from './learnV2PrivacyReadContext'
 import { v, type PropertyValidators, type ObjectType } from 'convex/values'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
+import { learnAssessmentGrantPinsMatch } from './learnV2AssessmentGrant'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
@@ -326,15 +327,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
         ? { kind: 'session_application', sessionContentId: contextPins.sessionContentId, contentRevision: contextPins.contentRevision, promptDigest: row.assessmentPins.promptDigest }
         : {}
   }
-  const exposurePurpose = { calibration: 'calibration', independent_application: 'practice', retained_transfer: 'retained_check', measurement_cold: 'cold_measurement', measurement_delayed: 'delayed_measurement' }[row.purpose.kind]
-  const grantValid = exposure?.userId === userId && exposure.assessmentOpportunityId === row._id
-    && exposure.policyVersion === LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION && exposure.purpose === exposurePurpose
-    && ['granted', 'acknowledged'].includes(exposure.status) && exposure.learningVoidId === row.learningVoidId
-    && exposure.blueprintRevisionId === row.blueprintRevisionId && exposure.objectiveId === row.objectiveId
-    && (contextPins.kind !== 'session' || exposure.studySessionId === contextPins.studySessionId)
-    && (row.assessmentPins.kind === 'measurement' || exposure.caseId === row.assessmentPins.caseId && exposure.itemId === undefined)
-    && (row.assessmentPins.kind !== 'measurement' || exposure.itemId === row.assessmentPins.itemPins.itemId
-      && exposure.itemRevision === row.assessmentPins.itemPins.itemRevision && exposure.caseId === row.assessmentPins.itemPins.caseId)
+  const grantValid = learnAssessmentGrantPinsMatch(row, exposure)
   if (row.deliveryGrantId && !grantValid) pinsMatch = false
   if (row.submissionId && (!submission || submission.userId !== userId || !('assessmentOpportunityId' in submission)
     || submission.assessmentOpportunityId !== row._id || submission.deliveryGrantId !== row.deliveryGrantId)) pinsMatch = false

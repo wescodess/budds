@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internalMutation, type MutationCtx } from './_generated/server'
@@ -26,7 +27,7 @@ const REJECTION_RECEIPT_BATCH_SIZE = 128
 const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
 
 async function redactLegacyAttempt(ctx: MutationCtx, attempt: Doc<'masteryAttempts'>) {
-  await ctx.db.patch(attempt._id, { response: undefined, rubricSnapshot: undefined, criterionResultsJson: undefined,
+  await patchBoundedLearn(ctx.db, 'masteryAttempts', attempt._id, { response: undefined, rubricSnapshot: undefined, criterionResultsJson: undefined,
     misconceptionTagsJson: undefined, feedbackProjectionJson: undefined, contentRevisionPinsJson: undefined,
     verifierVersionsJson: undefined, sourceSnapshotIdsJson: '[]',
     ...(attempt.requestFingerprint ? { requestFingerprint: await digestLegacyFingerprint(attempt.requestFingerprint) } : {}) })
@@ -47,14 +48,14 @@ export const purgeResponseCopies = internalMutation({
         const sourceFactSequence = epoch ? (await nextLearnMeasurementSourceSequence(ctx, args.userId)).sequence : 0
         const sequence = (previous?.sequence ?? 0) + 1
         if (!Number.isSafeInteger(sequence)) throw new Error('Learn integrity sequence exhausted')
-        const integrityEventId = await ctx.db.insert('learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        const integrityEventId = await insertBoundedLearn(ctx.db, 'learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
           createdAt: now, submissionId: response._id, ...(response.scopeKind === 'v2' ? { learningVoidId: response.learningVoidId } : { threadId: response.threadId }),
           sequence, kind: 'body_purged', reasonCode: 'evidence_unavailable', effectiveAt: now, policyVersion: 'learn-v2.response-purge.v1', sourceFactSequence })
         if (epoch) await appendLearnMeasurementFact(ctx, args.userId, { epoch, learningVoidId: response.scopeKind === 'v2' ? response.learningVoidId : undefined,
           occurredAt: now, expectedSequence: sourceFactSequence, fact: { kind: 'integrity', submissionId: response._id, integrityEventId,
             currentEligibility: 'excluded', evidenceAvailable: false, bodyAvailability: 'purged' } })
       }
-      await ctx.db.patch(response._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: response.invalidatedAt ?? now,
+      await patchBoundedLearn(ctx.db, 'learnResponses', response._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: response.invalidatedAt ?? now,
         bodyAvailability: 'purged', bodyUnavailableReason: 'evidence_unavailable', bodyPurgedAt: response.bodyPurgedAt ?? now, currentEligibility: 'excluded' })
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeResponseCopies, { ...args, ...(bodies.length < BATCH_SIZE ? { phase: 'executions' as const } : {}) })
       return
@@ -68,7 +69,7 @@ export const purgeResponseCopies = internalMutation({
     }
     if (args.phase === 'executions') {
       const page = await ctx.db.query('learnScoringExecutions').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.userId).eq('submissionId', response._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-      for (const execution of page.page) await ctx.db.patch(execution._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: now,
+      for (const execution of page.page) await patchBoundedLearn(ctx.db, 'learnScoringExecutions', execution._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: now,
         frozenConfiguration: { digest: execution.frozenConfiguration.digest, snapshot: '[purged]' }, verdict: undefined, integrityResult: 'evidence_unavailable' })
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeResponseCopies, { ...args,
         phase: page.isDone ? 'attempts' : 'executions', cursor: page.isDone ? undefined : page.continueCursor })
@@ -86,14 +87,14 @@ async function purgeResponseSourceBatch(ctx: MutationCtx, userId: string, source
   for (const reference of references) {
     if (reference.collection === 'learnMeasurementSupports') {
       const support = await ctx.db.get(reference.id as Id<'learnMeasurementSupports'>)
-      if (support?.userId === userId) await ctx.db.patch(support._id, { locatorDigest: await privacyDigest(support.locatorDigest) })
+      if (support?.userId === userId) await patchBoundedLearn(ctx.db, 'learnMeasurementSupports', support._id, { locatorDigest: await privacyDigest(support.locatorDigest) })
     }
     if (reference.collection !== 'learnResponseEvidenceLinks') continue
     const link = await ctx.db.get(reference.id as Id<'learnResponseEvidenceLinks'>)
     if (!link || link.userId !== userId) continue
     // Start descendant cleanup before consuming its reverse link.
     await ctx.runMutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId: link.submissionId })
-    await ctx.db.patch(link._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+    await patchBoundedLearn(ctx.db, 'learnResponseEvidenceLinks', link._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
   }
   if (references.some(reference => reference.collection === 'learnResponseEvidenceLinks')) return true
   return await invalidateMeasurementSourceBatch(ctx, userId, source)
@@ -116,7 +117,7 @@ export const purgeLegacyObjectiveCopies = internalMutation({
     // purgeSourceEvidence schedules this in the transaction that marks the
     // snapshot purged, so whichever removal commits last finds no support left.
     if (backsObjective && objective?.userId === args.userId && !await objectiveKeepsOtherSupport(ctx, args.userId, objective._id, args.sourceSnapshotId)) {
-      await ctx.db.patch(objective._id, { assessmentContract: undefined })
+      await patchBoundedLearn(ctx.db, 'learnObjectives', objective._id, { assessmentContract: undefined })
     }
     const page = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_objectiveId_and_attemptedAt', q => q.eq('userId', args.userId).eq('objectiveId', args.objectiveId)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
     for (const attempt of page.page) {
@@ -180,10 +181,10 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
   if (stopsGeneration && job.studySessionId) {
     const session = await ctx.db.get(job.studySessionId)
     if (session?.userId === job.userId && session.status === 'planned' && session.revision === job.expectedSessionRevision) {
-      await ctx.db.patch(session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
+      await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
     }
   }
-  await ctx.db.patch(job._id, {
+  await patchBoundedLearn(ctx.db, 'learnJobs', job._id, {
     ...(job.requestFingerprint ? { requestFingerprint: await digestLegacyFingerprint(job.requestFingerprint) } : {}),
     ...(scoringContinues ? {} : { checkpoint: undefined }),
     ...(terminal || scoringContinues ? {} : { status: 'blocked' as const, leaseToken: undefined, leaseExpiresAt: undefined, terminalReason: 'evidence_unavailable' }),
@@ -219,7 +220,7 @@ export const purgeLegacySourceCopies = internalMutation({
       return
     }
     const page = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', args.userId).eq('learningVoidId', snapshot.learningVoidId)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-    for (const receipt of page.page) await ctx.db.patch(receipt._id, { requestFingerprint: await digestLegacyFingerprint(receipt.requestFingerprint), response: JSON.stringify({ status: 'unavailable', reasonCode: 'evidence_unavailable' }) })
+    for (const receipt of page.page) await patchBoundedLearn(ctx.db, 'learnPlanCommandReceipts', receipt._id, { requestFingerprint: await digestLegacyFingerprint(receipt.requestFingerprint), response: JSON.stringify({ status: 'unavailable', reasonCode: 'evidence_unavailable' }) })
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, { ...args, cursor: page.continueCursor })
   },
 })
@@ -229,7 +230,7 @@ export const purgeContentCopies = internalMutation({
   handler: async (ctx, args) => {
     const content = await ctx.db.get(args.sessionContentId)
     if (!content || content.userId !== args.userId) return
-    await ctx.db.patch(content._id, { assessmentRubricSnapshot: undefined })
+    await patchBoundedLearn(ctx.db, 'sessionContent', content._id, { assessmentRubricSnapshot: undefined })
     if (args.phase === 'activities') {
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const activity of page.page) await redactActivityCopies(ctx, activity)
@@ -237,13 +238,13 @@ export const purgeContentCopies = internalMutation({
       return
     }
     const page = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-    for (const block of page.page) await ctx.db.patch(block._id, { content: undefined, claimOrdersJson: undefined })
+    for (const block of page.page) await patchBoundedLearn(ctx.db, 'sessionContentBlocks', block._id, { content: undefined, claimOrdersJson: undefined })
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? 'activities' : undefined, cursor: page.isDone ? undefined : page.continueCursor })
   },
 })
 
 async function redactActivityCopies(ctx: MutationCtx, activity: Doc<'learningThreadActivities'>) {
-  await ctx.db.patch(activity._id, { submittedResponse: undefined, canonicalInputSnapshot: '[purged]', primitivePlan: [],
+  await patchBoundedLearn(ctx.db, 'learningThreadActivities', activity._id, { submittedResponse: undefined, canonicalInputSnapshot: '[purged]', primitivePlan: [],
     purpose: 'Evidence unavailable', reasonText: undefined, feedbackProjection: undefined, recoveryFeedback: undefined,
     fallback: { ...activity.fallback, title: 'Evidence unavailable', body: '' },
     accessibilityMetadata: { ...activity.accessibilityMetadata, heading: 'Evidence unavailable', instructions: '' },
@@ -314,14 +315,14 @@ async function invalidateLinkedAdaptiveActivities(
       await writeLearnActivityEvent(ctx, { ...common, eventType: 'evidence_invalidation', eventVersion: 'evidence_invalidation.v1', semanticKey: `activity:${activity.activityId}:evidence:${String(link._id)}:invalidation`, reasonCode: reason, outcomeCode: current ? 'blocked' : 'historical' })
       await writeLearnActivityEvent(ctx, { ...common, eventType: 'evidence_gap', eventVersion: 'evidence_gap.v1', semanticKey: `activity:${activity.activityId}:evidence:${String(link._id)}:gap`, reasonCode: 'required_support_unavailable', outcomeCode: current ? 'blocked' : 'historical' })
       if (current && (activity.status !== 'blocked' || thread.evidenceState !== 'invalidated')) {
-        await ctx.db.patch(activity._id, { status: 'blocked', updatedAt: now })
-        await ctx.db.patch(thread._id, { evidenceState: 'invalidated',
+        await patchBoundedLearn(ctx.db, 'learningThreadActivities', activity._id, { status: 'blocked', updatedAt: now })
+        await patchBoundedLearn(ctx.db, 'learningThreads', thread._id, { evidenceState: 'invalidated',
           unresolvedPoint: (thread.unresolvedPoint ?? thread.originalNeed).slice(0, 240),
           nextAction: { kind: 'recover', label: 'Review your Void', reasonCode: 'source_invalidated', activityId: activity.activityId },
           revision: thread.revision + 1, updatedAt: now })
       }
     }
-    await ctx.db.patch(link._id, { invalidatedAt: now })
+    await patchBoundedLearn(ctx.db, 'learnActivityEvidenceLinks', link._id, { invalidatedAt: now })
   }
   return links.length > 0
 }
@@ -340,7 +341,7 @@ export const purgeAdaptiveCopies = internalMutation({
       // A body-free denial remains the command's result until its original
       // deadline. Clear arbitrary cached results and every error alias.
       const now = Date.now()
-      await ctx.db.patch(receipt._id, retainsSafeAdaptiveRejection(receipt, now)
+      await patchBoundedLearn(ctx.db, 'learnActivityCommandReceipts', receipt._id, retainsSafeAdaptiveRejection(receipt, now)
         ? { errorReference: null }
         : { resultReference: null, errorReference: null, resultRedactedAt: now, redactionStatus: 'redacted' })
     }
@@ -636,13 +637,13 @@ async function purgeExcerpt(ctx: MutationCtx, excerpt: Doc<'learnSourceExcerpts'
     const claim = await ctx.db.get(support.sessionContentClaimId)
     if (claim?.userId === excerpt.userId) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { userId: excerpt.userId, sessionContentId: claim.sessionContentId })
-      await ctx.db.patch(claim._id, { claim: '[purged]' })
+      await patchBoundedLearn(ctx.db, 'sessionContentClaims', claim._id, { claim: '[purged]' })
     }
-    await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
+    await patchBoundedLearn(ctx.db, 'learnClaimSupports', support._id, { evidenceStatus: 'evidence_unavailable' })
   }
   if (supports.length === BATCH_SIZE) return true
   const locator = sanitizePublicSourceLocator(excerpt.locator) ?? 'source-unavailable'
-  await ctx.db.patch(excerpt._id, { locator, excerpt: undefined, privateLocator: undefined, evidencePurgedAt: Date.now() })
+  await patchBoundedLearn(ctx.db, 'learnSourceExcerpts', excerpt._id, { locator, excerpt: undefined, privateLocator: undefined, evidencePurgedAt: Date.now() })
   return false
 }
 
@@ -661,7 +662,7 @@ export const purgeSourceEvidence = internalMutation({
     // already be absent (or even point at a foreign row after damaged legacy
     // state); neither condition may strand this owner's protected descendants.
     if (identity?.userId === args.userId) {
-      await ctx.db.patch(identity._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceIdentities', identity._id, {
         ...(identity.origin === 'user_url'
           ? { externalKey: await tombstonedSourceExternalKey(String(identity._id)) }
           : {}),
@@ -717,7 +718,7 @@ export const purgeSourceEvidence = internalMutation({
       const contributions = await ctx.db.query('learningThreadContributions')
         .withIndex('by_userId_and_evidenceSnapshotId', q => q.eq('userId', args.userId).eq('evidenceSnapshotId', snapshot._id))
         .take(BATCH_SIZE)
-      for (const contribution of contributions) await ctx.db.patch(contribution._id, {
+      for (const contribution of contributions) await patchBoundedLearn(ctx.db, 'learningThreadContributions', contribution._id, {
         sourceIdentity: '[purged]', sourceRevision: '[purged]', evidenceSnapshotId: undefined,
         metadata: {}, sourceStatus: 'source_unavailable',
       })
@@ -757,7 +758,7 @@ export const purgeSourceEvidence = internalMutation({
       const alreadyAuthoritativelyUnavailable = snapshot.effectiveStatus === 'unavailable'
         && snapshot.unavailableReason !== undefined
       const publicLocator = sanitizePublicSourceLocator(snapshot.publicLocator)
-      await ctx.db.patch(snapshot._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceSnapshots', snapshot._id, {
         status: ['user_accepted', 'rejected'].includes(snapshot.status) ? snapshot.status : 'unavailable',
         effectiveStatus: 'unavailable',
         unavailableReason: snapshot.unavailableReason ?? reason,
@@ -791,7 +792,7 @@ export const purgeFolderDocumentSources = internalMutation({
       .withIndex('by_userId_and_sourceFeature_and_sourceIdentity_and_sourceStatus', q => q
         .eq('userId', args.userId).eq('sourceFeature', 'documents').eq('sourceIdentity', String(args.documentId)).eq('sourceStatus', 'available'))
       .take(BATCH_SIZE)
-    for (const contribution of contributions) await ctx.db.patch(contribution._id, {
+    for (const contribution of contributions) await patchBoundedLearn(ctx.db, 'learningThreadContributions', contribution._id, {
       sourceIdentity: '[purged]', sourceRevision: '[purged]', evidenceSnapshotId: undefined,
       metadata: {}, sourceStatus: 'source_unavailable',
     })
@@ -804,7 +805,7 @@ export const purgeFolderDocumentSources = internalMutation({
         .eq('userId', args.userId).eq('folderDocumentId', args.documentId))
       .take(BATCH_SIZE)
     for (const identity of identities) {
-      await ctx.db.patch(identity._id, {
+      await patchBoundedLearn(ctx.db, 'learnSourceIdentities', identity._id, {
         externalKey: `deleted:${identity._id}`,
         canonicalUrl: undefined,
         publicLocator: undefined,

@@ -1,3 +1,4 @@
+import { insertBoundedLearn, patchBoundedLearn } from './lib/learnV2StorageBounds'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
@@ -84,7 +85,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   const prior = await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', prepared.idempotencyKeyHash)).unique()
   if (prior && (prior.commandName !== 'prepareCanvasSession' || prior.requestFingerprint !== prepared.requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
   const complete = async (threadId: Id<'learningThreads'>, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, sessionContentId: Id<'sessionContent'>) => {
-    if (!prior) await ctx.db.insert('learnActivityCommandReceipts', { userId, threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
+    if (!prior) await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', { userId, threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
       requestFingerprint: prepared.requestFingerprint, commandName: 'prepareCanvasSession', targetRevision: args.expectedSessionRevision,
       resultKind: 'ok', resultReference: boundedAdaptiveCommandReference({ assessmentOpportunityId, sessionContentId }), errorReference: null,
       createdAt: Date.now(), resultExpiresAt: Date.now() + RECEIPT_TTL_MS, redactionStatus: 'pending' })
@@ -167,7 +168,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     if (bound.contextPins.kind !== 'session' || !bound.contextPins.canvas) throw new Error('Learn Canvas preparation conflicts')
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) throw new Error('Learn Canvas owner unavailable')
-    if (!owner.learnTodayCheckSurfaceVersion) await ctx.db.patch(owner._id, { learnTodayCheckSurfaceVersion: LEARN_CHECK_SURFACE_VERSION })
+    if (!owner.learnTodayCheckSurfaceVersion) await patchBoundedLearn(ctx.db, 'users', owner._id, { learnTodayCheckSurfaceVersion: LEARN_CHECK_SURFACE_VERSION })
     return await complete(bound.contextPins.canvas.threadId, bound._id, bound.contextPins.sessionContentId)
   }
   if (!await hasLearnDedicatedCheckCapacity(ctx, userId, revision)) {
@@ -175,12 +176,12 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       entryPoint, exclusionReason: 'system_check_capacity' })
     return canvasUnavailable('system_check_capacity')
   }
-  const checkSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: revision._id,
+  const checkSessionId = await insertBoundedLearn(ctx.db, 'studySessions', { userId, studyPlanRevisionId: revision._id,
     primaryObjectiveId: objective._id, status: 'ready', revision: session.revision, scheduledStartAt: now,
     scheduledEndAt: now + protocol.coldWindowMs, timezone, assistanceRevision: session.assistanceRevision ?? 0,
     substantiveHintUsedAt: session.substantiveHintUsedAt, answerRevealedAt: session.answerRevealedAt,
     placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION })
-  const sessionContentId = await ctx.db.insert('sessionContent', { userId, studySessionId: checkSessionId, studyPlanRevisionId: revision._id,
+  const sessionContentId = await insertBoundedLearn(ctx.db, 'sessionContent', { userId, studySessionId: checkSessionId, studyPlanRevisionId: revision._id,
     blueprintRevisionId: blueprint._id, objectiveId: objective._id, revision: content.revision + 1, status: 'published',
     inputDigest: await privacyDigest(['learn-v2.canvas-preparation.v1', content._id, content.inputDigest]), generatorVersion: 'learn-v2.canvas-preparation.v1',
     providerModel: content.providerModel, assessmentPurpose: 'measurement_cold', createdAt: now, publishedAt: now })
@@ -197,7 +198,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       sourceSnapshotRevision: source.revision, sourceRecordRevision: source.recordRevision ?? 1, sourceEffectiveStatus: 'user_accepted',
       verifierVersion: support.verifierVersion, integrityState: 'accepted' })
   }
-  const threadId = await ctx.db.insert('learningThreads', { userId, originalNeed: 'Complete the assigned check.', outcome: 'Assigned check',
+  const threadId = await insertBoundedLearn(ctx.db, 'learningThreads', { userId, originalNeed: 'Complete the assigned check.', outcome: 'Assigned check',
     outcomeProvenance: 'explicit', intent: 'master', availableTime: '15', authorityKind: 'v2_mission', learningVoidId: learningVoid._id,
     sourceScope: { kind: 'none' }, evidenceState: 'ready', lifecycle: 'active', revision: 1, createdAt: now, updatedAt: now })
   const provisional = await composeAdaptiveActivityPlan({ activityId: `preparation:${session._id}`, threadId, boundaryOrdinal: 1, planRevision: 1,
@@ -211,9 +212,9 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       sourceInputs: evidenceReferences.map(ref => ({ sourceSnapshotId: ref.sourceSnapshotId, effectiveStatus: ref.sourceEffectiveStatus, recordRevision: ref.sourceRecordRevision })),
       priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null } })
   const { pins: _pins, threadId: _thread, objectiveId: _objective, evidenceReferences: _evidence, ...fields } = provisional
-  const activityId = await ctx.db.insert('learningThreadActivities', { ...fields, status: 'eligible', userId, threadId, learningVoidId: learningVoid._id,
+  const activityId = await insertBoundedLearn(ctx.db, 'learningThreadActivities', { ...fields, status: 'eligible', userId, threadId, learningVoidId: learningVoid._id,
     blueprintRevisionId: blueprint._id, objectiveId: objective._id, sessionContentId, evidenceReferences, createdAt: now, updatedAt: now })
-  await ctx.db.patch(threadId, { currentActivityId: activityId })
+  await patchBoundedLearn(ctx.db, 'learningThreads', threadId, { currentActivityId: activityId })
   const enrolled = await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: checkSessionId, familyId: manifest.familyId, entryPoint, canvasActivityId: activityId }, session)
   if (enrolled.status !== 'admitted' || !enrolled.assignmentId) {
     await ctx.db.delete(activityId)
@@ -235,10 +236,10 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       item: { itemId: item._id, itemRevision: item.revision, promptDigest: item.promptDigest }, responseSpec: item.responseSpec,
       claims: claims.map(claim => ({ claimId: claim._id, revision: claim.revision, claimDigest: claim.claimDigest })) } })
   const { pins: _finalPins, threadId: _finalThread, objectiveId: _finalObjective, evidenceReferences: _finalEvidence, ...finalFields } = final
-  await ctx.db.patch(activityId, { ...finalFields, evidenceReferences: [] })
-  await ctx.db.patch(opportunity._id, { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } })
-  await ctx.db.patch(sessionContentId, { assessmentOpportunityId: opportunity._id })
-  await ctx.db.patch(checkSessionId, { assessmentOpportunityId: opportunity._id, assessmentPurpose: 'measurement_cold' })
+  await patchBoundedLearn(ctx.db, 'learningThreadActivities', activityId, { ...finalFields, evidenceReferences: [] })
+  await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } })
+  await patchBoundedLearn(ctx.db, 'sessionContent', sessionContentId, { assessmentOpportunityId: opportunity._id })
+  await patchBoundedLearn(ctx.db, 'studySessions', checkSessionId, { assessmentOpportunityId: opportunity._id, assessmentPurpose: 'measurement_cold' })
   return await complete(threadId, opportunity._id, sessionContentId)
 }
 
@@ -305,7 +306,7 @@ export const startCanvasSession = mutation({
       const reason = await postSealApplicationAdmissionForOwner(ctx, userId, cold._id, content._id)
       if (reason) return canvasUnavailable(reason)
     }
-    await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,
+    await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'in_progress', revision: session.revision + 1,
       startedSessionContentId: content._id, startedSessionContentRevision: content.revision, canvasColdCheckId: cold._id })
     const applicationId = await bindSessionApplication(ctx, userId, (await ctx.db.get(session._id))!, content, 'canvas')
     if (!applicationId) throw new Error('Learn Canvas application unavailable')
@@ -316,7 +317,7 @@ export const startCanvasSession = mutation({
     await recordLearnMeasurementInstructionForOwner(ctx, userId, { assignmentId: assignment._id, studySessionId: session._id,
       flow: 'v2_canvas', canvasActivityId: thread.currentActivityId!, projectionDigest: await privacyDigest([content._id, content.revision, content.inputDigest]),
       deliveryReceiptHash: await privacyDigest(['learn-v2.canvas-instruction.v1', assignment._id, session._id, content._id, content.revision, content.inputDigest]) })
-    await ctx.db.insert('learnActivityCommandReceipts', { userId, threadId: attached.threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
+    await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', { userId, threadId: attached.threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
       requestFingerprint: prepared.requestFingerprint, commandName: 'startCanvasSession', targetRevision: args.expectedSessionRevision,
       resultKind: 'ok', resultReference: boundedAdaptiveCommandReference({ threadId: attached.threadId, activityId: attached.activityId }), errorReference: null,
       createdAt: now, resultExpiresAt: now + RECEIPT_TTL_MS, redactionStatus: 'pending' })
@@ -445,10 +446,10 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       if (!reference || opportunity.contextPins.kind !== 'session') throw new Error('Learn Canvas preparation unavailable')
       const plan = await composeAdaptiveActivityPlan({ ...storedPlan(scope.activity), replacesActivityId: undefined, primitiveSequence: [],
         assessmentReference: { ...reference, deliveryGrantId: receipt.deliveryGrantId } })
-      await ctx.db.patch(scope.activity._id, { canonicalInputSnapshot: plan.canonicalInputSnapshot, inputDigest: plan.inputDigest, status: 'started', updatedAt: Date.now() })
-      await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,
+      await patchBoundedLearn(ctx.db, 'learningThreadActivities', scope.activity._id, { canonicalInputSnapshot: plan.canonicalInputSnapshot, inputDigest: plan.inputDigest, status: 'started', updatedAt: Date.now() })
+      await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'in_progress', revision: session.revision + 1,
         startedSessionContentId: content._id, startedSessionContentRevision: content.revision })
-      await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } })
+      await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } })
     }
     const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
     if (delivery.status !== 'delivered') {
@@ -459,7 +460,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       const saved = JSON.parse(prior.resultReference) as { threadId: string, activityId: string }
       if (saved.threadId !== scope.thread._id || saved.activityId !== scope.activity.activityId) return unavailable('receipt_conflict')
     }
-    if (!prior) await ctx.db.insert('learnActivityCommandReceipts', { userId, threadId: scope.thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
+    if (!prior) await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', { userId, threadId: scope.thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
       requestFingerprint: prepared.requestFingerprint, commandName: 'attachReadySession', targetRevision: args.expectedSessionRevision,
       resultKind: 'ok', resultReference: boundedAdaptiveCommandReference({ threadId: scope.thread._id, activityId: scope.activity.activityId }), errorReference: null,
       createdAt: Date.now(), resultExpiresAt: Date.now() + RECEIPT_TTL_MS, redactionStatus: 'pending' })
@@ -471,7 +472,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   if (candidates.length) return unavailable('canvas_unavailable')
   if (!await canvasPilotDecision(userId, opportunity.scoringBinding, 'learn-adaptive.activity-contract.v1', 'learn-adaptive.evaluation.v1', process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST)) return unavailable('canvas_not_admitted')
   const now = Date.now()
-  const threadId = await ctx.db.insert('learningThreads', { userId, originalNeed: 'Complete the assigned check.', outcome: 'Assigned check',
+  const threadId = await insertBoundedLearn(ctx.db, 'learningThreads', { userId, originalNeed: 'Complete the assigned check.', outcome: 'Assigned check',
     outcomeProvenance: 'explicit', intent: 'master', availableTime: '15', authorityKind: 'v2_mission', learningVoidId: learningVoid._id,
     sourceScope: { kind: 'none' }, evidenceState: 'ready', lifecycle: 'active', revision: 1, createdAt: now, updatedAt: now })
   const compose = async (deliveryGrantId: Id<'learnAssessmentExposures'> | null) => await composeAdaptiveActivityPlan({
@@ -490,33 +491,33 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null } })
   const composed = await compose(null)
   const { pins: _pins, threadId: _threadId, objectiveId: _objectiveId, evidenceReferences: _references, ...fields } = composed
-  const activityId = await ctx.db.insert('learningThreadActivities', { ...fields, userId, threadId, status: 'started',
+  const activityId = await insertBoundedLearn(ctx.db, 'learningThreadActivities', { ...fields, userId, threadId, status: 'started',
     objectiveId: opportunity.objectiveId, learningVoidId: learningVoid._id, blueprintRevisionId: opportunity.blueprintRevisionId,
     sessionContentId: content._id, evidenceReferences, createdAt: now, updatedAt: now })
-  await ctx.db.patch(threadId, { currentActivityId: activityId })
+  await patchBoundedLearn(ctx.db, 'learningThreads', threadId, { currentActivityId: activityId })
   const contextPins = { ...opportunity.contextPins, kind: 'session' as const, studySessionId: session._id, sessionRevision: session.revision,
     sessionContentId: content._id, contentRevision: content.revision, contentInputDigest: content.inputDigest, generatorVersion: content.generatorVersion,
     canvas: { threadId, threadRevision: 1, activityId, activityRevision: 1, planVersion: composed.planVersion, replayVersion: composed.replayVersion,
       rendererVersion: composed.rendererVersion, evaluationVersion: composed.evaluationContract.version,
       pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' } }
-  await ctx.db.patch(opportunity._id, { contextPins })
+  await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { contextPins })
   const receipt = await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id, expectedRevision: opportunity.revision,
     idempotencyKey: args.idempotencyKey, flow: 'canvas' })
   if (receipt.status !== 'granted') {
-    await ctx.db.patch(opportunity._id, { contextPins: opportunity.contextPins })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { contextPins: opportunity.contextPins })
     await ctx.db.delete(activityId)
     await ctx.db.delete(threadId)
     return unavailable(receipt.status === 'unavailable' ? receipt.reasonCodes[0] ?? 'canvas_not_admitted' : 'disabled')
   }
   if (session.status === 'ready') {
-    await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,
+    await patchBoundedLearn(ctx.db, 'studySessions', session._id, { status: 'in_progress', revision: session.revision + 1,
       startedSessionContentId: content._id, startedSessionContentRevision: content.revision })
-    await ctx.db.patch(opportunity._id, { contextPins: { ...contextPins, sessionRevision: session.revision + 1 } })
+    await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { contextPins: { ...contextPins, sessionRevision: session.revision + 1 } })
   }
   const sealedPlan = await compose(receipt.deliveryGrantId)
-  await ctx.db.patch(activityId, { canonicalInputSnapshot: sealedPlan.canonicalInputSnapshot, inputDigest: sealedPlan.inputDigest })
+  await patchBoundedLearn(ctx.db, 'learningThreadActivities', activityId, { canonicalInputSnapshot: sealedPlan.canonicalInputSnapshot, inputDigest: sealedPlan.inputDigest })
   if ((await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')).status !== 'delivered') throw new Error('Learn Canvas delivery authority changed')
-  const receiptId = await ctx.db.insert('learnActivityCommandReceipts', { userId, threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
+  const receiptId = await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', { userId, threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: 'attachReadySession', targetRevision: args.expectedSessionRevision,
     resultKind: 'ok', resultReference: boundedAdaptiveCommandReference({ threadId, activityId: composed.activityId }), errorReference: null,
     createdAt: now, resultExpiresAt: now + RECEIPT_TTL_MS, redactionStatus: 'pending' })
@@ -681,7 +682,7 @@ export const attachReadySession = mutation({
     const availableTime = objective.estimatedMinutes && objective.estimatedMinutes <= 15 ? '15' as const
       : objective.estimatedMinutes && objective.estimatedMinutes <= 25 ? '25' as const
         : objective.estimatedMinutes && objective.estimatedMinutes <= 45 ? '45' as const : '60' as const
-    const threadId = await ctx.db.insert('learningThreads', {
+    const threadId = await insertBoundedLearn(ctx.db, 'learningThreads', {
       userId, originalNeed: objective.title, outcome: objective.capability ?? objective.title,
       outcomeProvenance: 'explicit', intent: 'understand', availableTime,
       authorityKind: 'v2_mission', learningVoidId: learningVoid._id,
@@ -705,7 +706,7 @@ export const attachReadySession = mutation({
       generationInputs: { sessionContentRevision: content.revision, sessionContentInputDigest: content.inputDigest, generatorVersion: content.generatorVersion },
       decisionInputs: { intentRevision: 1, routerVersion: 'learn-adaptive.router.v1', availableTime, sourceState: 'ready', sourceInputs, priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
     })
-    const activityDocumentId = await ctx.db.insert('learningThreadActivities', {
+    const activityDocumentId = await insertBoundedLearn(ctx.db, 'learningThreadActivities', {
       userId, threadId, activityId, boundaryOrdinal: 1, planRevision: 1, activityClass: 'factual', status: 'eligible',
       planVersion: composed.planVersion, replayVersion: composed.replayVersion, contractVersion: composed.contractVersion,
       rendererVersion: composed.rendererVersion, validationVersion: composed.validationVersion,
@@ -720,10 +721,10 @@ export const attachReadySession = mutation({
       replacesActivityId: composed.replacesActivityId, canonicalInputSnapshot: composed.canonicalInputSnapshot,
       inputDigest: composed.inputDigest, createdAt: now, updatedAt: now,
     })
-    await ctx.db.patch(threadId, { currentActivityId: activityDocumentId })
-    for (const sourceSnapshotId of sourceIds) await ctx.db.insert('learnActivityEvidenceLinks', { userId, threadId, activityId: activityDocumentId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, boundaryOrdinal: 1, createdAt: now })
+    await patchBoundedLearn(ctx.db, 'learningThreads', threadId, { currentActivityId: activityDocumentId })
+    for (const sourceSnapshotId of sourceIds) await insertBoundedLearn(ctx.db, 'learnActivityEvidenceLinks', { userId, threadId, activityId: activityDocumentId, sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>, boundaryOrdinal: 1, createdAt: now })
     await writeLearnActivityEvent(ctx, { userId, threadId, activityId: activityDocumentId, eventType: 'activity_eligible', eventVersion: 'activity_eligible.v1', sourceVersion: composed.planVersion, contractVersion: composed.contractVersion, semanticKey: `activity:${activityId}:eligible`, occurredAt: now, reasonCode: 'ready_session_attached', outcomeCode: 'eligible', metadata: { activityClass: 'factual', boundaryOrdinal: 1, planRevision: 1 } })
-    const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
+    const receiptId = await insertBoundedLearn(ctx.db, 'learnActivityCommandReceipts', {
       userId, threadId, idempotencyKeyHash: prepared.idempotencyKeyHash,
       requestFingerprint: prepared.requestFingerprint, commandName: 'attachReadySession', targetRevision: args.expectedSessionRevision,
       resultKind: 'ok', resultReference: boundedAdaptiveCommandReference({ threadId, activityId }), errorReference: null,
@@ -1391,11 +1392,11 @@ export const submitCanvasResponse = mutation({
             || validated.value.props.prompt !== prompt) throw new Error('Independent application response is invalid')
         }
         const now = Date.now()
-        await commandCtx.db.patch(activity._id, {
+        await patchBoundedLearn(commandCtx.db, 'learningThreadActivities', activity._id, {
           status: 'submitted', submittedResponse: canonicalResponse, submittedConfidence: args.confidence, updatedAt: now,
         })
         const revision = thread.revision + 1
-        await commandCtx.db.patch(thread._id, { revision, lifecycle: 'active', updatedAt: now })
+        await patchBoundedLearn(commandCtx.db, 'learningThreads', thread._id, { revision, lifecycle: 'active', updatedAt: now })
         return { value: { status: 'submitted' as const, activityId: activity.activityId }, revision }
       },
     })
@@ -1452,7 +1453,7 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
       ...(opportunity.deliveryPins?.confidenceRequested ? { confidence: args.confidence } : {}) },
   } })
   if (receipt.kind === 'accepted' && !opportunity.authoritativeAttemptId) {
-    await ctx.db.patch(activity._id, { status: opportunity.phase === 'reconciliation_required' ? 'reconciling' : 'submitted',
+    await patchBoundedLearn(ctx.db, 'learningThreadActivities', activity._id, { status: opportunity.phase === 'reconciliation_required' ? 'reconciling' : 'submitted',
       submittedResponse: undefined, submittedConfidence: undefined, updatedAt: Date.now() })
   }
   return receipt
@@ -1489,9 +1490,9 @@ export const recordCanvasSubmissionOutcome = internalMutation({
     // response's acceptance pins while keeping its current delivery anchor live.
     if (attempt && opportunity.contextPins.kind === 'session' && scope.session.status === 'completed'
       && scope.session.revision === opportunity.contextPins.sessionRevision + 1) {
-      await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: scope.session.revision } })
+      await patchBoundedLearn(ctx.db, 'learnAssessmentOpportunities', opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: scope.session.revision } })
     }
-    await ctx.db.patch(activity._id, { status: attempt ? 'feedback' : opportunity.phase === 'reconciliation_required' ? 'reconciling'
+    await patchBoundedLearn(ctx.db, 'learningThreadActivities', activity._id, { status: attempt ? 'feedback' : opportunity.phase === 'reconciliation_required' ? 'reconciling'
       : opportunity.phase === 'scoring_pending' ? 'scoring' : 'submitted',
       ...(attempt ? { masteryAttemptId: attempt._id } : {}), updatedAt: Date.now() })
     return null
