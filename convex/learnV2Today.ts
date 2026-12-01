@@ -18,8 +18,9 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
-import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
+import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions,
+  readLearnTodayCarriedSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
+import { CURRENT_V2_FALLBACK_ROUTE, hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
 import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
@@ -483,6 +484,9 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     let dedicatedOverflow = false
+    const gated = todayAdmissionEnabled()
+    const readLimit = { status: 'blocked' as const, reason: 'today_candidate_limit' }
+    const capacity = gated ? { status: 'blocked' as const, reason: 'today_plan_capacity' as const, planRoute: CURRENT_V2_FALLBACK_ROUTE.href } : readLimit
     const native = admissions.find(({ entry }) => entry.surface === 'today')
     if (native) {
       const session = await ctx.db.get(native.entry.studySessionId)
@@ -490,21 +494,32 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     }
     for (const status of native ? [] : ACTIVE_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
-      const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
-      if (rows.length > remaining) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
+      const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining, gated)
+      if (!rows) return readLimit
+      if (rows.length > remaining) return capacity
       sessions.push(...rows)
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
-        const checks = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-          q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1)
+        const range = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
+          q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+        const limit = MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1
+        const checks = gated ? await readTodayPreparationRows(ctx, range, limit) : await range.take(limit)
+        if (!checks) return readLimit
         if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
         else dedicated.push(...checks)
       }
+    }
+    if (gated && !native) {
+      const remaining = MAX_SESSIONS - sessions.length
+      const carries = await readLearnTodayCarriedSessions(ctx, userId, remaining)
+      if (!carries) return readLimit
+      if (carries.length > remaining) return capacity
+      sessions.push(...carries)
     }
     if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
     const now = Date.now()
     const candidates: Candidate[] = []
     for (const session of sessions) {
-      if (todayAdmissionEnabled() && !await hasTodayReadRoom(ctx, 7)) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
+      if (gated && !await hasTodayReadRoom(ctx, 7)) return readLimit
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
         const check = await ctx.db.get(session.assessmentOpportunityId)
         if (check && await usesTodayAdmission(ctx, check) && check._id !== native?.row._id) continue

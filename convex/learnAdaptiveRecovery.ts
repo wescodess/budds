@@ -4,7 +4,8 @@ import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
-import { composeAdaptiveActivityPlan, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { composeAdaptiveActivityPlan, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
+import { storedPlan } from './lib/learnAdaptiveActivityPlan'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
 import { hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
@@ -14,6 +15,8 @@ import { adaptiveActivityStatus, adaptiveControls, adaptiveFallback, adaptiveInt
   nonFactualPrimitive, projectNonFactualPayload } from './lib/learnV2AssessmentDisclosure'
 
 const DIAGNOSTIC_ROUTER_VERSION = 'learn-adaptive.preparing-diagnostic.v1'
+
+export { storedPlan }
 
 export async function liveEvidenceState(ctx: QueryCtx | MutationCtx, thread: Doc<'learningThreads'>): Promise<AdaptiveEvidenceState> {
   if (thread.sourceScope.kind === 'folder') {
@@ -26,28 +29,6 @@ export async function liveEvidenceState(ctx: QueryCtx | MutationCtx, thread: Doc
     if (!document || document.userId !== thread.userId || !folder || folder.userId !== thread.userId) return 'unavailable'
   }
   return thread.evidenceState
-}
-
-export function storedPlan(activity: Doc<'learningThreadActivities'>): ComposedAdaptiveActivityPlan {
-  return {
-    ...(activity.attribution ? { attribution: { ...activity.attribution, contributionId: String(activity.attribution.contributionId) } } : {}),
-    planVersion: activity.planVersion, replayVersion: activity.replayVersion, contractVersion: activity.contractVersion,
-    rendererVersion: activity.rendererVersion, validationVersion: activity.validationVersion,
-    sequenceValidationVersion: activity.sequenceValidationVersion, fallbackVersion: activity.fallbackVersion,
-    activityId: activity.activityId, threadId: String(activity.threadId), boundaryOrdinal: activity.boundaryOrdinal,
-    planRevision: activity.planRevision, activityClass: activity.activityClass, intent: activity.intent,
-    objectiveId: activity.objectiveId ? String(activity.objectiveId) : null, purpose: activity.purpose,
-    reasonCode: activity.reasonCode, primitivePlan: activity.primitivePlan, requiredAction: activity.requiredAction,
-    evaluationContract: activity.evaluationContract, fallback: activity.fallback, accessibilityMetadata: activity.accessibilityMetadata,
-    pins: { learningVoidId: activity.learningVoidId ? String(activity.learningVoidId) : null,
-      blueprintRevisionId: activity.blueprintRevisionId ? String(activity.blueprintRevisionId) : null,
-      objectiveId: activity.objectiveId ? String(activity.objectiveId) : null,
-      sessionContentId: activity.sessionContentId ? String(activity.sessionContentId) : null },
-    evidenceReferences: activity.evidenceReferences.map(reference => ({ ...reference, claimId: String(reference.claimId), supportId: String(reference.supportId), sourceSnapshotId: String(reference.sourceSnapshotId) })),
-    generationInputs: activity.generationInputs, decisionInputs: activity.decisionInputs,
-    replacesActivityId: activity.replacesActivityId, canonicalInputSnapshot: activity.canonicalInputSnapshot,
-    inputDigest: activity.inputDigest,
-  }
 }
 
 export async function isOperableDiagnosticActivity(activity: Doc<'learningThreadActivities'>) {

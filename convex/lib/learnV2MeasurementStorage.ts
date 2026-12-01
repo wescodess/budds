@@ -254,6 +254,7 @@ export const todayAdmissionLedgerFields = {
   entries: v.array(v.object({
     opportunityId: v.id('learnAssessmentOpportunities'), assignmentId: v.id('learnMeasurementAssignments'),
     authorityId: v.id('learnMeasurementTodayAuthorities'), authorityRevision: v.number(), revision: v.number(),
+    availabilityGenerationId: v.optional(v.id('learnMeasurementTodayAvailability')),
     learningVoidId: v.id('learningVoids'), objectiveId: v.id('learnObjectives'),
     studySessionId: v.id('studySessions'), sessionContentId: v.id('sessionContent'), sessionRevision: v.number(),
     surface: v.union(v.literal('today'), v.literal('canvas')), bindingDigest: v.string(),

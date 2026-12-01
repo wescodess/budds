@@ -2,7 +2,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { carryTodayAuthority, invalidateTodayAuthority, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit } from './lib/learnV2FixedChecks'
+import { advanceLearnReflowAuthority, hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit } from './lib/learnV2FixedChecks'
 import { v } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
@@ -221,7 +221,7 @@ export const acceptPlanPreview = mutation({
     await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
     await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
-    await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, updatedAt: now })
+    await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, updatedAt: now })
     const initialSessionIds: Id<'studySessions'>[] = []
     for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
     const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
@@ -399,7 +399,7 @@ export const reflowFutureIncomplete = mutation({
       }
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
-    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, updatedAt: now })
+    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId), updatedAt: now })
     await carryTodayAuthority(ctx, userId, plan, successorId)
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: [...reflow.preservedSessionIds, ...fixed.map(row => String(row._id))], recordRevision: 1 }

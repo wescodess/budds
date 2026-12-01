@@ -2527,3 +2527,153 @@ test.each(['deleted', 'mismatched'] as const)('Today admission rejects a %s Canv
   await f.t.finishAllScheduledFunctions(vi.runAllTimers)
   expect(await f.t.run(ctx => ctx.db.get(opened._id))).toMatchObject({ reasonCode: 'system_today_authority_lost_v1' })
 }, 30_000)
+
+test('Today admission hides a corrupt Canvas activity from every live path and does not record a miss', async () => {
+  const { f, checks: [check] } = await todayAdmissionFixture(1)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
+  if (!check || !shown || shown.destination.kind !== 'canvas') throw new Error('Expected a live Canvas-bound admission')
+  const proof = { assessmentOpportunityId: shown.assessmentOpportunityId, ledgerRevision: shown.ledgerRevision }
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'recorded' })
+  const row = (await f.t.run(ctx => ctx.db.get(check._id)))!
+  if (row.contextPins.kind !== 'session' || !row.contextPins.canvas) throw new Error('Expected a bound check')
+  const { canvas, studySessionId, sessionRevision } = row.contextPins
+  await f.t.run(ctx => ctx.db.patch(canvas.activityId, { inputDigest: 'corrupt-activity-digest' }))
+  const after = await f.owner.query(api.learnV2Today.getToday, {})
+  expect.soft('admittedChecks' in after ? after.admittedChecks ?? [] : []).toEqual([])
+  expect.soft((await f.owner.query(api.learnV2Today.getCheckPointers, {})).checks.map(row => row.reference)).not.toContain(row.delayedCheckId)
+  expect.soft(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'unavailable' })
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId,
+    expectedSessionRevision: sessionRevision, idempotencyKey: 'corrupt_today_activity_1234567890' })).toMatchObject({ kind: 'not_admitted' })
+  vi.setSystemTime(row.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  expect(await f.t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_authority_lost_v1' })
+  expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toMatchObject({ status: 'cancelled' })
+}, 30_000)
+
+test.each([false, true])('Today admission cannot count playability across a Learn shutdown observed after close=%s', async observedAfterClose => {
+  const { f, checks: [check] } = await todayAdmissionFixture(1)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
+  if (!check || !shown) throw new Error('Expected a live admission')
+  const proof = { assessmentOpportunityId: shown.assessmentOpportunityId, ledgerRevision: shown.ledgerRevision }
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'recorded' })
+  const observedAt = (observedAfterClose ? check.closeAt : check.openAt) + 60_000
+  vi.setSystemTime(check.openAt + 60_000)
+  vi.stubEnv('LEARN_V2_ENABLED', 'false')
+  vi.setSystemTime(observedAt)
+  await f.t.mutation(due, { userId, through: check.openAt - 1 })
+  vi.setSystemTime(observedAt + 60_000)
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  expect.soft(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'unavailable' })
+  vi.setSystemTime(Math.max(Date.now(), check.closeAt))
+  await f.t.mutation(due, { userId, through: Date.now() })
+  expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_authority_lost_v1' })
+}, 30_000)
+
+test.each([false, true])('Today delivery control preserves the exact boundary when shutdown follows close=%s', async afterClose => {
+  const { f, checks: [check] } = await todayAdmissionFixture(1)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
+  if (!check || !shown) throw new Error('Expected a live admission')
+  const proof = { assessmentOpportunityId: shown.assessmentOpportunityId, ledgerRevision: shown.ledgerRevision }
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'recorded' })
+  vi.setSystemTime(afterClose ? check.closeAt : check.closeAt - 60_000)
+  const setAvailability = internal.learnV2Access.setTodayDeliveryAvailability
+  expect(await f.t.mutation(setAvailability, { enabled: false })).toEqual({ enabled: false })
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'unavailable' })
+  expect(await f.t.mutation(setAvailability, { enabled: true })).toEqual({ enabled: true })
+  vi.setSystemTime(check.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ phase: 'abandoned',
+    reasonCode: afterClose ? 'missed_window' : 'system_today_authority_lost_v1' })
+}, 30_000)
+
+test('Canvas attachment and Today pointers survive nineteen large reflow revisions', async () => {
+  vi.setSystemTime(NOW - 8 * 60 * 60_000)
+  const f = await fixture()
+  await f.start()
+  const cold = await coldFor(f)
+  if (cold.contextPins.kind !== 'session') throw new Error('Expected dedicated check')
+  const { studySessionId, sessionRevision } = cold.contextPins
+  vi.setSystemTime(Date.now() + 31 * 60_000)
+  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  const history = []
+  let head = f.graph.studyPlanRevisionId
+  for (let index = 0; index < 19; index++) {
+    history.push(head)
+    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+      expectedPlanRecordRevision: 1, idempotencyKey: `wide_canvas_reflow_${index}_1234567890` })
+    expect(reflow.preservedSessionIds).toContain(studySessionId)
+    head = reflow.successorPlanRevisionId!
+  }
+  const snapshot = JSON.stringify({ padding: 'x'.repeat(920_000) })
+  for (const id of history) await f.t.run(ctx => ctx.db.patch(id, { resultSnapshot: snapshot }))
+  const pointerRead = await f.owner.query(async ctx => ({
+    page: await ctx.runQuery(api.learnV2Today.getCheckPointers, {}), metrics: await ctx.meta.getTransactionMetrics(),
+  })).catch((error: unknown) => ({ error: String(error) }))
+  expect.soft(pointerRead).toMatchObject({ page: { checks: [expect.objectContaining({ reference: cold.delayedCheckId, state: 'ready' })] } })
+  const attachment = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId,
+      expectedSessionRevision: sessionRevision, idempotencyKey: 'wide_canvas_attach_1234567890' }), metrics: await ctx.meta.getTransactionMetrics(),
+  })).catch((error: unknown) => ({ error: String(error) }))
+  expect(attachment).toMatchObject({ result: { kind: 'attached' } })
+  for (const result of [pointerRead, attachment]) {
+    if (!('metrics' in result)) throw new Error(result.error)
+    const { bytesRead, documentsRead, databaseQueries } = result.metrics
+    expect(bytesRead.used).toBeLessThan(3 * 1024 * 1024)
+    expect(documentsRead.used).toBeLessThan(600)
+    expect(databaseQueries.used).toBeLessThan(600)
+    console.info('wide-reflow-budget', { bytes: bytesRead.used, documents: documentsRead.used, ranges: databaseQueries.used })
+  }
+  await expect(f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'wide_canvas_final_reflow_1234567890' }))
+    .resolves.toMatchObject({ preservedSessionIds: expect.arrayContaining([studySessionId]) })
+}, 60_000)
+
+test('broken carries leave room for 128 ordinary Today candidates and true overflow keeps admitted checks', async () => {
+  const { f, checks: [check] } = await todayAdmissionFixture(1)
+  const ordinary = { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId, primaryObjectiveId: f.graph.objectiveId,
+    status: 'planned' as const, revision: 1, scheduledStartAt: Date.now() + 86_400_000 }
+  await f.t.run(async ctx => {
+    const { _id, _creationTime, ...plan } = (await ctx.db.get(f.graph.studyPlanRevisionId))!
+    const stale = await ctx.db.insert('studyPlanRevisions', { ...plan, status: 'superseded', recordRevision: 2 })
+    for (let index = 0; index < 40; index++) await ctx.db.insert('studySessions', { ...ordinary, studyPlanRevisionId: stale,
+      status: 'in_progress', carriedPlanRevisionId: _id, assessmentPurpose: 'independent_application',
+      assessmentOpportunityId: check!._id, canvasColdCheckId: check!._id,
+      startedSessionContentId: f.contentId, startedSessionContentRevision: 1 })
+    await ctx.db.patch(f.graph.studySessionId, { status: 'planned', scheduledStartAt: Date.now(), scheduledEndAt: undefined })
+    for (let index = 0; index < 127; index++) await ctx.db.insert('studySessions', ordinary)
+  })
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const admittedChecks = [expect.objectContaining({ reference: check!.delayedCheckId, state: 'ready' })]
+  expect.soft(today).toMatchObject({ status: 'pending', sessionId: f.graph.studySessionId, admittedChecks })
+  await f.t.run(ctx => ctx.db.insert('studySessions', ordinary))
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'blocked', reason: 'today_plan_capacity',
+    planRoute: '/app/learn?legacy=v2', admittedChecks, checkPointers: { checks: expect.arrayContaining(admittedChecks) } })
+}, 30_000)
+
+test.each(['before_open', 'after_capacity'] as const)('Today expiry preserves family retirement %s', async when => {
+  const retire = async (f: Awaited<ReturnType<typeof fixture>>, row: Doc<'learnAssessmentOpportunities'>) => {
+    if (row.assessmentPins.kind !== 'measurement') throw new Error('Expected a measurement item')
+    const { familyId } = row.assessmentPins.itemPins
+    const family = (await f.t.run(ctx => ctx.db.get(familyId)))!
+    await f.t.mutation(invalidateFamily, { tokenIdentifier: userId, familyId,
+      expectedRecordRevision: family.recordRevision, reasonCode: 'retired' })
+  }
+  const { f, checks } = await todayAdmissionFixture(when === 'before_open' ? 1 : 9, when === 'before_open'
+    ? async (f, [check]) => await retire(f, check!) : undefined)
+  const check = checks.at(-1)!
+  if (when === 'after_capacity') {
+    expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ todayAdmission: 'waiting', todayCapacityWaited: true })
+    await retire(f, check)
+  } else expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ todayAdmission: 'deferred', reasonCode: 'family_quarantined' })
+  vi.setSystemTime(check.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  const details = { reasonCode: 'system_today_family_quarantined_v1' }
+  expect.soft(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ phase: 'abandoned', ...details })
+  const terminal = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+    q.eq('userId', userId).eq('fact.assessmentOpportunityId', check._id)).order('desc').first())
+  expect(terminal?.fact).toMatchObject({ status: 'abandoned', ...details })
+}, 30_000)

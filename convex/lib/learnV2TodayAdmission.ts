@@ -8,7 +8,7 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-as
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { isFrozenTodayCanvasAssignment } from '../../shared/learn-v2-today-check'
-import { readAdaptiveAssessmentReference } from '../../shared/learn-adaptive-activity-plan'
+import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
 import { hasLearnV2Access } from './learnV2Access'
@@ -24,6 +24,7 @@ type Entry = Ledger['entries'][number]
 type Authority = Doc<'learnMeasurementTodayAuthorities'>
 type Grant = Doc<'learnAssessmentExposures'>
 type Surface = Entry['surface']
+type Availability = Doc<'learnMeasurementTodayAvailability'>
 
 export const MAX_TODAY_ADMISSIONS = 8
 export const MAX_TODAY_DEPENDENCIES = 512
@@ -32,6 +33,37 @@ export const TODAY_WRITE_HEADROOM = 2 * 1024 * 1024
 export const TODAY_ADMISSION_BYTES = { ledger: 16 * 1024, authority: 144 * 1024, opportunity: 12 * 1024, grant: 4 * 1024 } as const
 export const todayAdmissionEnabled = () => LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery
   && LEARN_MEASUREMENT_CAPABILITIES.enrollment
+
+const readTodayAvailability = (ctx: ReadCtx) => ctx.db.query('learnMeasurementTodayAvailability').order('desc').first()
+
+export async function setTodayAvailability(ctx: MutationCtx, enabled: boolean, operator = false): Promise<Availability['_id'] | null> {
+  if (!todayAdmissionEnabled()) return null
+  const learnEnabled = process.env.LEARN_V2_ENABLED === 'true'
+  if (enabled && !learnEnabled) return null
+  const current = await readTodayAvailability(ctx)
+  const now = Date.now()
+  if (enabled) {
+    if (current && current.endedAt === undefined) return current._id
+    if (current?.operatorPaused && !operator) return null
+    return await ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: now })
+  }
+  if (current) {
+    if (current.endedAt === undefined || operator && !current.operatorPaused) {
+      const endedAt = current.endedAt ?? (learnEnabled ? now : current.startedAt)
+      await ctx.db.patch(current._id, { endedAt, ...(operator ? { operatorPaused: true as const } : {}) })
+    }
+  } else if (operator) await ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: now, endedAt: now, operatorPaused: true })
+  return null
+}
+
+export async function observeTodayShutdown(ctx: MutationCtx) {
+  if (process.env.LEARN_V2_ENABLED !== 'true') await setTodayAvailability(ctx, false)
+}
+
+async function todayAvailabilityCovers(ctx: ReadCtx, entry: Entry, through: number) {
+  const generation = entry.availabilityGenerationId && await ctx.db.get(entry.availabilityGenerationId)
+  return !!generation && generation.startedAt <= entry.admittedAt && (generation.endedAt ?? Infinity) >= through
+}
 
 const retry = makeFunctionReference<'mutation', { userId: string }, null>('learnV2MeasurementDueWork:retryTodayCheckAdmission')
 export async function wakeTodayAdmission(ctx: MutationCtx, userId: string, includeQueued = true) {
@@ -147,11 +179,13 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     || family.evidenceStatus !== 'available' || family.invalidatedAt !== undefined
     || !['provisional_equivalent', 'empirically_supported'].includes(family.status)
     || !session || session.userId !== row.userId || session.assessmentOpportunityId !== row._id || session.revision !== pins.sessionRevision
+    || session.studyPlanRevisionId !== pins.studyPlanRevisionId || session.primaryObjectiveId !== row.objectiveId
     || !(session.status === 'ready' && session.revision === entry.sessionRevision
       || session.status === 'in_progress' && session.revision === entry.sessionRevision + 1
         && session.startedSessionContentId === entry.sessionContentId && session.startedSessionContentRevision === pins.contentRevision)
     || !content || content.userId !== row.userId || content.assessmentOpportunityId !== row._id
     || content.studySessionId !== session._id || content.status !== 'published' || content.revision !== pins.contentRevision
+    || content.studyPlanRevisionId !== pins.studyPlanRevisionId || content.blueprintRevisionId !== row.blueprintRevisionId || content.objectiveId !== row.objectiveId
     || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion) return 'assessment_unavailable'
   if (row.replacesOpportunityId && !await measurementAllocationMatches(ctx, row.userId, row, assignment)) return 'pins_mismatch'
   if (row.phase === 'ready') {
@@ -176,9 +210,11 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
         activityContractVersion: activity.contractVersion, evaluationContractVersion: activity.evaluationContract.version,
         learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', row.userId]),
       }).allowed) return 'canvas_not_admitted'
-    const reference = readAdaptiveAssessmentReference(activity)
+    const reference = await readVerifiedCanvasAssessmentReference(activity, entry.grantId ?? null)
     const item = row.assessmentPins.itemPins
-    if (!reference || reference.assessmentOpportunityId !== row._id || reference.deliveryGrantId !== (entry.grantId ?? null)
+    if (!reference || reference.assessmentOpportunityId !== row._id
+      || activity.generationInputs.sessionContentRevision !== content.revision
+      || activity.generationInputs.sessionContentInputDigest !== content.inputDigest || activity.generationInputs.generatorVersion !== content.generatorVersion
       || reference.item.itemId !== item.itemId || reference.item.itemRevision !== item.itemRevision || reference.item.promptDigest !== item.promptDigest)
       return 'disclosure_unknown'
   }
@@ -194,7 +230,7 @@ export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Oppo
     if (now < entry.openAt || now >= entry.closeAt) return { reason: 'outside_window', entry: null }
     const authority = await ctx.db.get(entry.authorityId)
     if (!sameAuthority(row, entry, authority) || authority.revision !== entry.authorityRevision || authority.invalidatedAt !== undefined
-      || now >= entry.playableUntil) return { reason: 'assessment_unavailable', entry: null }
+      || now >= entry.playableUntil || !await todayAvailabilityCovers(ctx, entry, now + 1)) return { reason: 'assessment_unavailable', entry: null }
     const protocol = getFrozenLearnMeasurementProtocol()
     if (!protocol || entry.protocolDigest !== await measurementWindowPolicyDigest(protocol)
       || !await hasLearnV2Access(ctx, userId) || entry.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, userId)) {
@@ -220,7 +256,8 @@ export async function readLiveTodayAdmissions(ctx: ReadCtx, userId: string) {
 
 type Transition =
   | { kind: 'open', row: Opportunity, assignment: AdmittedAssignment, protocol: LearnMeasurementProtocol,
-    surface: Surface, dependencies: Set<string>, activePlan: Doc<'studyPlanRevisions'>, teachingScope: NonNullable<Authority['teachingScope']> }
+    surface: Surface, dependencies: Set<string>, activePlan: Doc<'studyPlanRevisions'>, teachingScope: NonNullable<Authority['teachingScope']>,
+    availabilityGenerationId: Availability['_id'] }
   | { kind: 'grant', id: Opportunity['_id'], grantId: Grant['_id'] }
   | { kind: 'present', id: Opportunity['_id'], revision: number }
   | { kind: 'release', id: Opportunity['_id'] }
@@ -233,7 +270,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
   let revision = ledger?.revision ?? 0
   let next: Entry[]
   if (transition.kind === 'open') {
-    const { row, assignment, protocol, surface, dependencies, activePlan, teachingScope } = transition
+    const { row, assignment, protocol, surface, dependencies, activePlan, teachingScope, availabilityGenerationId } = transition
     const pins = row.contextPins
     if (entries.length >= MAX_TODAY_ADMISSIONS || entries.some(entry => entry.opportunityId === row._id)
       || row.userId !== userId || pins.kind !== 'session' || !Number.isSafeInteger(revision + 1)) throw new Error('Learn Today admission conflicts')
@@ -253,7 +290,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
       || getDocumentSize(row) > TODAY_ADMISSION_BYTES.opportunity) throw new Error('Learn Today authority size exceeds capacity')
     const authorityId = await ctx.db.insert('learnMeasurementTodayAuthorities', authority)
     revision++
-    next = [...entries, { opportunityId: row._id, assignmentId: assignment._id, authorityId, authorityRevision: 1,
+    next = [...entries, { opportunityId: row._id, assignmentId: assignment._id, authorityId, authorityRevision: 1, availabilityGenerationId,
       revision, learningVoidId: row.learningVoidId, objectiveId: row.objectiveId, surface,
       studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, sessionRevision: pins.sessionRevision,
       bindingDigest: (await bindingDigest(row))!, openAt: row.openAt, closeAt: row.closeAt, admittedAt: Date.now(),
@@ -319,7 +356,8 @@ export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: 
   if (!entry) return row.todayCapacityWaited || row.todayAdmission === 'waiting' ? LEARN_TODAY_SYSTEM_MISSING.capacity
     : row.eligibleAt !== undefined || row.todayAdmission === 'open' ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented
   const authority = await ctx.db.get(entry.authorityId)
-  if (!sameAuthority(row, entry, authority) || entry.playableUntil < entry.closeAt || (authority.invalidatedAt ?? Infinity) < entry.closeAt)
+  if (!sameAuthority(row, entry, authority) || entry.playableUntil < entry.closeAt || (authority.invalidatedAt ?? Infinity) < entry.closeAt
+    || !await todayAvailabilityCovers(ctx, entry, entry.closeAt))
     return LEARN_TODAY_SYSTEM_MISSING.authorityLost
   if (authority.invalidatedAt === undefined) {
     const protocol = getFrozenLearnMeasurementProtocol()

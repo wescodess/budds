@@ -3,11 +3,24 @@ import { internalMutation, query } from './_generated/server'
 import { internal } from './_generated/api'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
-import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
+import { invalidateTodayAuthority, observeTodayShutdown, setTodayAvailability } from './lib/learnV2TodayAdmission'
 
 export const status = query({
   args: {},
   handler: async (ctx) => await getLearnV2PublicStatus(ctx),
+})
+
+export const setTodayDeliveryAvailability = internalMutation({
+  args: { enabled: v.boolean() }, returns: v.object({ enabled: v.boolean() }),
+  handler: async (ctx, { enabled }) => ({ enabled: !!await setTodayAvailability(ctx, enabled, true) }),
+})
+
+export const observeTodayDeliveryShutdown = internalMutation({
+  args: {}, returns: v.null(),
+  handler: async ctx => {
+    await observeTodayShutdown(ctx)
+    return null
+  },
 })
 
 export const setCohortEntitlement = internalMutation({

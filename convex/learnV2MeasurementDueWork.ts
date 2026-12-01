@@ -7,6 +7,7 @@ import { learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBac
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { observeTodayShutdown } from './lib/learnV2TodayAdmission'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -181,6 +182,7 @@ export const materializeDelayedCheckEligibility = internalMutation({
   args: { userId: v.string(), cursor: v.optional(v.union(v.string(), v.null())), through: v.optional(v.number()), expectedSequence: v.optional(v.number()), coverageComplete: v.optional(v.boolean()), fromCron: v.optional(v.boolean()) },
   handler: async (ctx, input) => {
     if (input.fromCron && !learnDueWorkEnabled()) return { status: 'disabled' as const, cursor: null, processed: 0, sequence: 0, complete: false }
+    await observeTodayShutdown(ctx)
     if (input.fromCron) {
       const catalog = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', input.userId)).take(2)
       if (catalog.length !== 1 || catalog[0]?.measurementCapability?.enabled !== true)

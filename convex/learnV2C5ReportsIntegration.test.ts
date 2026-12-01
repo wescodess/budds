@@ -456,7 +456,7 @@ test.each(['parked', 'terminal'] as const)('C6 coverage resolves a %s opening fa
   expect(await f.t.run(ctx => ctx.db.get(after.reportRunId))).toMatchObject({ sourceCoverage: 'complete' })
 }, 30_000)
 
-test('C6 records no presentation for cleared and persistent opening blocks', async () => {
+test('C6 retains the opening reason for cleared and persistent access blocks', async () => {
   const cohort = await cohortJourney(false, 10)
   const f = cohort[0]!
   const cleared = cohort.slice(0, 5)
@@ -477,8 +477,8 @@ test('C6 records no presentation for cleared and persistent opening blocks', asy
   for (const learner of cleared) await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: learner.learnerId, enabled: true })
   vi.setSystemTime(f.original.closeAt)
   await runLearnDueCron(f.t)
-  for (const learner of cleared) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
-  for (const learner of held) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
+  const reasonCode = 'system_today_not_admitted_v1'
+  for (const learner of cohort) expect(await f.t.run(ctx => ctx.db.get(learner.original._id))).toMatchObject({ phase: 'abandoned', reasonCode })
   const report = await beginReport(f, cohort, 'cleared_block_slot_report')
   const input = await sealedMeasurementReportInput(f.t, report.reportRunId)
   for (const group of [cleared, held]) {
@@ -486,11 +486,11 @@ test('C6 records no presentation for cleared and persistent opening blocks', asy
     const episodes = input.rows.filter(row => row.kind === 'episode' && ids.has(String(row.originalOpportunityId)))
     expect(episodes).toHaveLength(5)
     for (const row of episodes) {
-      expect(row).toMatchObject({ disposition: 'missing_delayed', reasonCodes: ['system_today_never_presented_v1'] })
+      expect(row).toMatchObject({ disposition: 'missing_delayed', reasonCodes: [reasonCode] })
     }
     const claims = input.rows.filter(row => row.kind === 'first_check_claim_v2' && row.firstSlot.kind === 'linked' && ids.has(String(row.firstSlot.firstCheckOpportunityId)))
     expect(claims).toHaveLength(5)
-    for (const row of claims) expect(row).toMatchObject({ firstSlot: { unresolvedReason: 'system_today_never_presented_v1' } })
+    for (const row of claims) expect(row).toMatchObject({ firstSlot: { unresolvedReason: reasonCode } })
   }
 }, 60_000)
 

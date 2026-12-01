@@ -702,6 +702,7 @@ test.each([{ ordinary: 32, checks: 129 }, { ordinary: 128, checks: 128 }, { ordi
   })
   const before = await f.owner.query(api.learnV2Today.getToday, {})
   expect(before).not.toMatchObject({ status: 'blocked', reason: 'today_candidate_limit' })
+  expect(before).not.toMatchObject({ status: 'blocked', reason: 'today_plan_capacity' })
   await fillDedicatedPlan(f, checks)
   await f.t.run(async ctx => {
     const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
@@ -713,7 +714,9 @@ test.each([{ ordinary: 32, checks: 129 }, { ordinary: 128, checks: 128 }, { ordi
   await f.t.run(ctx => ctx.db.insert('studySessions', { userId: deliveryIdentity.tokenIdentifier,
     studyPlanRevisionId: f.graph.studyPlanRevisionId, primaryObjectiveId: f.graph.objectiveId,
     status: 'planned', revision: 1, scheduledStartAt: Date.now() + 3 * 86_400_000 }))
-  if (ordinary === 128) expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'blocked', reason: 'today_candidate_limit' })
+  if (ordinary === 128) expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+    status: 'blocked', reason: 'today_plan_capacity', planRoute: '/app/learn?legacy=v2',
+  })
 })
 
 test.each((['hub', 'mission', 'reflow'] as const).flatMap(reader => [129, 512].map(checks => ({ reader, checks }))))(

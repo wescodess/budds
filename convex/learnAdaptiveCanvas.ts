@@ -15,11 +15,12 @@ import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, wr
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
-import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
+import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
 import { localDateAt } from '../shared/learn-v2-mastery'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
-import { liveEvidenceState, storedPlan } from './learnAdaptiveRecovery'
+import { liveEvidenceState } from './learnAdaptiveRecovery'
+import { storedPlan, readVerifiedCanvasAssessmentReference } from './lib/learnAdaptiveActivityPlan'
 import { projectAdaptiveControls, reasonTextForActivity } from '../shared/learn-adaptive-controls'
 import { ADAPTIVE_ACTIVITY_VALIDATION_ANALYTICS_VERSION, validateAdaptiveActivityPrimitive } from '../shared/learn-adaptive-activity-registry'
 import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '../shared/learn-adaptive-source-comparison-response'
@@ -899,14 +900,9 @@ function canvasAssessmentUngranted(opportunity: Doc<'learnAssessmentOpportunitie
 }
 
 async function canvasAssessmentReplayAllowed(scope: NonNullable<Awaited<ReturnType<typeof canvasAssessmentScope>>>) {
-  if (!canvasAssessmentUngranted(scope.opportunity)) return (await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok
-  const reference = readAdaptiveAssessmentReference(scope.activity)
-  if (!reference || reference.deliveryGrantId !== null) return false
-  const plan = storedPlan(scope.activity)
-  const { canonicalInputSnapshot, inputDigest, ...core } = plan
-  if (canonicalAdaptiveActivityJson({ ...core, assessmentReference: reference }) !== canonicalInputSnapshot) return false
-  const rebuilt = await composeAdaptiveActivityPlan({ ...plan, replacesActivityId: undefined, primitiveSequence: [], assessmentReference: reference })
-  return rebuilt.inputDigest === inputDigest && rebuilt.canonicalInputSnapshot === canonicalInputSnapshot
+  if (scope.opportunity.assessmentPins.kind !== 'measurement' && !canvasAssessmentUngranted(scope.opportunity))
+    return (await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok
+  return !!await readVerifiedCanvasAssessmentReference(scope.activity, scope.opportunity.deliveryGrantId ?? null)
 }
 
 async function canvasAssessmentStartReason(ctx: QueryCtx | MutationCtx, userId: string,
@@ -1064,12 +1060,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
     || await measurementScopeReason(ctx, userId, opportunity)) return null
   if (opportunity.assignmentId && (!assignment || assignment.userId !== userId || assignment.status !== 'admitted'
     || learnAssessmentBoundSurface(assignment, opportunity.contextPins) !== 'canvas')) return null
-  if (!opportunity.deliveryGrantId && !opportunity.submissionId) {
-    const reference = readAdaptiveAssessmentReference(scope.activity)
-    if (!reference || reference.deliveryGrantId !== null) return null
-    const rebuilt = await composeAdaptiveActivityPlan({ ...storedPlan(scope.activity), replacesActivityId: undefined, primitiveSequence: [], assessmentReference: reference })
-    if (rebuilt.inputDigest !== scope.activity.inputDigest || rebuilt.canonicalInputSnapshot !== scope.activity.canonicalInputSnapshot) return null
-  } else if (!(await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok) return null
+  if (!await canvasAssessmentReplayAllowed(scope)) return null
   let available = opportunity.evidenceStatus === 'available' && opportunity.invalidatedAt === undefined
   if (opportunity.assessmentPins.kind === 'measurement') {
     const pins = opportunity.assessmentPins.itemPins
