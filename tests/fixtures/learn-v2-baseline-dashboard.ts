@@ -4,7 +4,7 @@ import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_REPORT_SENSITIVITY_POLICY_VERSION, VERIFIED_LEARNING_GAIN_VERSION,
   learnPublishedMeasurementReportSchema, learnPublishedReportMetricSchema, learnReportEstimateSchema, learnReportMetricSchema,
   validateLearnPublishedMeasurementReportCells, type LearnPublishedReportMetric, type LearnReportPopulationAdmission,
-} from '../../shared/learn-v2-measurement-report'
+} from '#shared/learn-v2-measurement-report'
 import type { LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '../../convex/lib/learnV2PublicContract'
 
 export const FIXTURE_START = Date.UTC(2026, 9, 1)
