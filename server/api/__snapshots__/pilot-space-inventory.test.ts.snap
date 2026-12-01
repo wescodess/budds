@@ -1,47 +1,264 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
 exports[`all registered Convex generators and reads use the shared boundary or a reviewed authority path 1`] = `
-"accountDeletion: beginAccountDeletionForAuthUser, cancelActiveAudioJobs, deleteAccountCascade, deleteCurrentUser, drainPendingCleanup, getDeletionTombstone, getPendingCleanup, listPendingCleanupForUser, listPendingCleanupSweep, performConvexStorageCleanup, recordCleanupProgress, recordRetry, removePendingCleanup, resumeStaleDeletionJobs, retryPendingCleanupRow, runDeletionBatch, stageUserEpisodesForDeletion, sweepPendingCleanup
-archiveMultiChat: archiveStaleConversations
-audioOverviewJobs: cleanupTerminalJobs, reconcileStale
-audioOverviewUploads: cleanupExpired, cleanupUserClaims
-audioOverviewV2: getPlaybackByShareToken, getPlaybackByShareTokenDelivery, resolveMediaByShareToken, resolveMediaByShareTokenDelivery, resolveMediaByShareTokenPreparation
-audioOverviews: deleteUserOverviews, getByShareToken, getByShareTokenDelivery, getTurnUrlsByShareToken, getTurnUrlsByShareTokenDelivery
-calendarConnections: beginDisconnectForUser, beginOAuthRevoke, disconnect, expireAccessTokenForCleanup, finalizeOAuthRevocation, getByUser, getConnectedUserPage, getConnectionByIdForCleanup, getConnectionByUser, getConnectionForDisconnectByUser, getTokens, hasConnectionForUser, updatePreferences, updateTokens, upsertConnection
-calendarEventCleanup: purgeTerminal, sweepDue
-calendarEvents: checkMissedSessions, checkMissedSessionsForUser, continueDisconnect, continueSyncCalendar, deleteByUser, disconnectCalendar, getAllByUserPage, getDisconnectBatch, getMissedCandidatesPage, getProjectionDisconnectBatch, listByUser, listScheduled, startDisconnectForUser, syncCalendar
-conversations: listRecentForUser
-courseDeletion: resumeStale
-courses: getCalendarSyncPage, listByUser, listByUserDelivery
-dataExport: getExportMetadata
-documentActions: performCleanupAttempt
-documents: countsByFolder, enqueueFailedDocumentCleanup, generateUploadUrl
-folders: backfillFolderDefaults, createFolder, listAllFolders, listTopLevelFolders
-learnActivityEventRetention: purgeExpiredLearnActivityEvents
-learnAdaptive: listResumeCandidates, listThreadHistory
-learnAdaptiveAccess: adaptiveStatus, setCohortEntitlement, setLocalE2eEntitlement
-learnAdaptiveActivities: replayActivityPlan
-learnAdaptiveCanvas: listDueChecks
-learnAdaptiveCommands: redactExpiredReceiptResults
-learnAdaptiveContributionRetention: purgeUnavailableContributions
-learnAdaptiveEvidence: getActivityEvidence
-learnAdaptiveExperiment: evaluateGuardrails, freezeAnalysisPlan, getRollbackSignal, recordApproval
-learnProfile: getProfile, setTimezone, updateDailyReviewCap
-learnV2Access: setCohortEntitlement, status
-learnV2Blueprints: recoverExpiredBlueprintJobs
-learnV2Calendar: getStatus, listProjections
-learnV2CalendarReconciliation: acceptWebhookHint, checkpointSyncPage, clearStoppedWatch, commitSyncToken, commitWatch, expireProposals, getConnectionForSync, getMaintenanceCandidates, getWatchStopBatch, listProposals, maintainConnections, markAttention, markWatchStopped, purgeStoppedWatches, purgeWebhookReceipts, recordExternalChange, rejectProposal, releaseSync, renewWatch, reserveSync, stopPendingWatches, syncConnection
-learnV2Journey: getCurrentMission, getCurrentMissionDelivery, listHub
-learnV2Lifecycle: listLearningVoids
-learnV2Mastery: cleanupExpiredMasteryScoringRateEvents, recoverExpiredMasteryScoringJobs
-learnV2MeasurementReports: beginReportSnapshot, buildReportBatch, dailyRefresh, downloadReportPage, exportAggregateReport, exportReportPage, failReport, finalizeReport, getReport, getReportCells, pinReportOwners, prepareComputedReport, purgeExpiredAccessAudits, readBuildState, readInventoryPage, readReportCells, readReportManifest, readSourcePage, requestReport, saveCellPage, sealReport
-learnV2Search: cleanupExpiredUndispatched
-learnV2SessionContent: recoverExpiredSessionContentJobs
-learnV2Today: getCheckPointers, getToday
-lib/adaptiveLearnAccess: checkAdaptiveJobAdmission
-migrations: migrateLegacyFlashcards
-rateLimits: cleanupExpired, consume
-reviewItems: completeReviewSession, getReviewBacklogCount, listDueForUser, listDueForUserDelivery, listDueWithContext, listDueWithContextDelivery
-tasks: cleanupTerminalTasks
-users: getDailyQuota, getUser, incrementDailyQuota, upsertUser"
+"accountDeletion
+  No typed scope: beginAccountDeletionForAuthUser, cancelActiveAudioJobs, deleteAccountCascade, deleteCurrentUser, drainPendingCleanup, getDeletionTombstone, getPendingCleanup, listPendingCleanupForUser, listPendingCleanupSweep, performConvexStorageCleanup, recordCleanupProgress, recordRetry, removePendingCleanup, resumeStaleDeletionJobs, retryPendingCleanupRow, runDeletionBatch, stageUserEpisodesForDeletion, sweepPendingCleanup
+
+archiveMultiChat
+  No typed scope: archiveStaleConversations
+
+audioOverviewInterjections
+  Schema: create, deleteInterjection, deleteInterjectionBatch, getTurnUrls, getTurnUrlsDelivery, listByOverview, listByOverviewDelivery
+
+audioOverviewInterjectionsV2
+  Schema: cancelOrDelete, claimRenderingAttempt, claimScripting, deleteInterjectionBatch, expireStaleAttempt, fail, getForOwner, getForOwnerDelivery, getStatusForOwner, publish, reserve, resolveMediaForOwner, resolveMediaForOwnerDelivery, resolveMediaForOwnerPreparation, startRendering
+
+audioOverviewJobUploadActions
+  Schema: abortVerified, completeVerified
+
+audioOverviewJobs
+  Schema: admitTeachingHelp, beginScriptGeneration, beginTurnSynthesis, beginTurnUpload, cancelForTask, claimProviderBudget, cleanupStagedMedia, commitAlignment, commitScript, completeVerifiedTurn, discardVerifiedTurnUpload, fail, finalize, getAlignmentContext, getStepContext, getTurnUploadContext, prepareTurnUpload, releaseScriptGeneration, releaseTurnSynthesis, setProgress
+  No typed scope: cleanupTerminalJobs, reconcileStale
+  adoptLegacyRequest: stored task.audioOverviewRequest.documents[].documentId via teachingDocuments
+  request: stored task.audioOverviewRequest.documents[].documentId via teachingDocuments
+
+audioOverviewRooms
+  Schema: create, ensureLegacyImport, getForConversation, listByFolder, remove
+
+audioOverviewUploadActions
+  Schema: abortVerified, completeVerified
+
+audioOverviewUploads
+  Schema: begin, discard, finalize, finishVerifiedAbort, getAbortContext, getCompletionContext, prepare, reserveVerifiedAbort
+  No typed scope: cleanupExpired, cleanupUserClaims
+
+audioOverviewV2
+  Schema: appendAlignmentSegments, completeAlignment, createPlan, deleteEpisodeBatch, failAlignment, getForWorkflow, getPlaybackForOwner, getPlaybackForOwnerDelivery, listAlignmentSegments, publishFinalArtifact, recordSceneEvaluation, resolveMediaForOwner, resolveMediaForOwnerDelivery, resolveMediaForOwnerPreparation
+  No typed scope: getPlaybackByShareToken, getPlaybackByShareTokenDelivery, resolveMediaByShareToken, resolveMediaByShareTokenDelivery, resolveMediaByShareTokenPreparation
+
+audioOverviews
+  Schema: createCourseScopedOverview, createWithTurns, deleteFolderOverviews, deleteOverview, deleteOverviewBatch, getCourseScopedOverview, getCourseScopedOverviewDelivery, getInterjectionMetadata, getTurnUrls, getTurnUrlsDelivery, getWithTurns, getWithTurnsDelivery, listByFolder, listByRoom, publishOverview, unpublishOverview
+  No typed scope: deleteUserOverviews, getByShareToken, getByShareTokenDelivery, getTurnUrlsByShareToken, getTurnUrlsByShareTokenDelivery
+
+calendarConnections
+  Schema: recordDisconnectBatch
+  No typed scope: beginDisconnectForUser, beginOAuthRevoke, disconnect, expireAccessTokenForCleanup, finalizeOAuthRevocation, getByUser, getConnectedUserPage, getConnectionByIdForCleanup, getConnectionByUser, getConnectionForDisconnectByUser, getTokens, hasConnectionForUser, updatePreferences, updateTokens, upsertConnection
+
+calendarEventCleanup
+  Schema: claim, expedite, getStatus, isOperationAvailable, processOne, recordFailure, recordSuccess, reserve, retryDeadLetter
+  No typed scope: purgeTerminal, sweepDue
+
+calendarEvents
+  Schema: commitCreateWithCompensation, commitReschedule, commitRescheduleWithCompensation, create, createRescheduled, deleteByCourse, listByCourse, reserveOperationAndCalendarSlot, updateStatus
+  No typed scope: checkMissedSessions, checkMissedSessionsForUser, continueDisconnect, continueSyncCalendar, deleteByUser, disconnectCalendar, getAllByUserPage, getDisconnectBatch, getMissedCandidatesPage, getProjectionDisconnectBatch, listByUser, listScheduled, startDisconnectForUser, syncCalendar
+
+contentFlags
+  Schema: flagFlashcard, flagQuizQuestion, getFlagRateForCourse, unflagFlashcard, unflagQuizQuestion
+
+conversations
+  Schema: createConversation, deleteConversation, getConversation, getMostRecentForFolder
+  No typed scope: listRecentForUser
+
+courseDeletion
+  Schema: claimProviderBatch, get, process, recordProviderBatch, runLocalBatch, start
+  No typed scope: resumeStale
+
+courseSections
+  Schema: checkPreFetchStatus, create, markSectionFailed, triggerPreFetch
+  completeSection: stored section.contentBlocks[].entityId via assertSectionTeaching
+  finalizeSectionGeneration: stored section.contentBlocks[].entityId via assertSectionTeaching; audioEntityId via assertBlockInputs; quizData.questions[].sourceDocumentId via teachingDocuments
+  get: stored section.contentBlocks[].entityId via assertSectionTeaching
+  getDelivery: stored section.contentBlocks[].entityId via assertSectionTeaching
+  getForGeneration: stored section.contentBlocks[].entityId via assertSectionTeaching; stored courseSourceDocs.documentId via teachingDocuments
+  getNextSection: stored section.contentBlocks[].entityId via assertSectionTeaching
+  getNextSectionDelivery: stored section.contentBlocks[].entityId via assertSectionTeaching
+  getOfflineCachePayload: stored section.contentBlocks[].entityId via assertSectionTeaching
+  getOfflineCachePayloadDelivery: stored section.contentBlocks[].entityId via assertSectionTeaching
+  listByCourse: stored section.contentBlocks[].entityId via assertSectionTeaching
+  listByCourseDelivery: stored section.contentBlocks[].entityId via assertSectionTeaching
+  markReady: stored section.contentBlocks[].entityId via assertSectionTeaching; contentBlocks[].entityId via assertBlockInputs
+  remove: stored section.contentBlocks[].entityId via assertSectionTeaching
+  reviewSection: stored section.contentBlocks[].entityId via assertSectionTeaching
+  setOfflineAvailable: stored section.contentBlocks[].entityId via assertSectionTeaching
+  updateKnowledgeType: stored section.contentBlocks[].entityId via assertSectionTeaching
+  updateOrder: stored section.contentBlocks[].entityId via assertSectionTeaching
+  updateTitle: stored section.contentBlocks[].entityId via assertSectionTeaching
+
+courseSourceDocs
+  Schema: listByCourse
+
+courses
+  Schema: create, deleteCourse, finalizeOutline, get, getById, getCalendarLinkTarget, getDelivery, listByFolder, listByFolderDelivery, markFailed, startCourse, updateOutline, updatePace
+  No typed scope: getCalendarSyncPage, listByUser, listByUserDelivery
+
+dataExport
+  Schema: authorizePersonalExport, getAttemptAnswersPage, getCourseSourceDocsPage, getDocumentDownloadUrl, getResponseReceiptPage, getUserDataPage
+  No typed scope: getExportMetadata
+
+documentActions
+  Schema: ingestDocument, ingestText, pollIndexingStatus, startDocumentIndexing, updateDocumentAiSearchMetadata
+  No typed scope: performCleanupAttempt
+
+documentImports
+  Schema: importDocumentFromUrl
+
+documents
+  Schema: assignDocumentIndexJob, createDocument, createDocumentFromSource, createDocumentFromText, deleteDocument, finalizeDocumentIndexing, getDocument, getTeachingScope, listDocumentsByFolder, moveDocument, prepareAudioOverviewSourceRepair, removeFailedDocument, updateDocumentFilename, updateDocumentStatus
+  No typed scope: countsByFolder, enqueueFailedDocumentCleanup, generateUploadUrl
+
+flashcardRooms
+  Schema: createCard, createCourseScopedRoom, createRoom, deleteCard, deleteRoom, generateRoomCards, getRoom, getRoomDelivery, getRoomVersion, getRoomVersionDelivery, listRoomVersions, listRoomVersionsDelivery, listRoomsByFolder, renameRoom, reorderCards, restoreRoomVersion, updateCard
+
+folders
+  Schema: createSubfolder, getFolder, getFolderDescendantCounts, listChildFolders, listSubtree, renameFolder, resolveScope, searchScopeItems, setPreferredMainPane, setReferenceScope, updateFolder
+  No typed scope: backfillFolderDefaults, createFolder, listAllFolders, listTopLevelFolders
+
+learnActivityEventRetention
+  No typed scope: purgeExpiredLearnActivityEvents
+
+learnAdaptive
+  Schema: applyOverride, convertContributionToActivity, decideReflectionNextMove, deleteArtifact, endThread, getArtifactCanvas, getArtifactCanvasDelivery, getMemory, getReflectionCanvas, getReflectionCanvasDelivery, getThread, inspectContributionSource, leaveThread, listPromotionProposals, listThreadArtifacts, listThreadContributions, recordContribution, requestPromotion, resumeThread, saveArtifact, setIntent, setMemoryPreference
+  No typed scope: listResumeCandidates, listThreadHistory
+
+learnAdaptiveAccess
+  No typed scope: adaptiveStatus, setCohortEntitlement, setLocalE2eEntitlement
+
+learnAdaptiveActivities
+  Schema: commitActivityPlan
+  No typed scope: replayActivityPlan
+
+learnAdaptiveCanvas
+  Schema: reportRenderFailure, startCanvasSession
+  No typed scope: listDueChecks
+
+learnAdaptiveClarifications
+  Schema: getInitialDecision, prepareInitialDecision, resolveClarification
+
+learnAdaptiveCommands
+  No typed scope: redactExpiredReceiptResults
+
+learnAdaptiveContributionRetention
+  No typed scope: purgeUnavailableContributions
+
+learnAdaptiveDrafts
+  Schema: createThreadDraft, getThreadDraft
+
+learnAdaptiveEvidence
+  Schema: getThreadActivityEvidence, getThreadActivityEvidenceDelivery
+  No typed scope: getActivityEvidence
+
+learnAdaptiveExperiment
+  Schema: assignForThread, getGuardrailStatus, getMyStatus
+  No typed scope: evaluateGuardrails, freezeAnalysisPlan, getRollbackSignal, recordApproval
+
+learnAdaptiveRecovery
+  Schema: continueDraft, getDiagnosticCanvas, recordDiagnosticRendered, submitDiagnosticResponse
+
+learnAdaptiveRouting
+  Schema: decideNextActivity, replayDecision
+
+learnProfile
+  No typed scope: getProfile, setTimezone, updateDailyReviewCap
+
+learnV2Access
+  No typed scope: setCohortEntitlement, status
+
+learnV2ArtifactLineage
+  Schema: resolve, resolveForRecord
+
+learnV2Assistance
+  Schema: authorizeAssistance
+
+learnV2Blueprints
+  Schema: beginBlueprintGeneration, blockBlueprintGeneration, commitBlueprintCandidate, configureBlueprintIntent, executeBlueprintGeneration, failBlueprintGeneration, getBlueprintGenerationInput, getBlueprintGenerationJob, getBlueprintMap, leaseBlueprintGeneration, markBlueprintProviderDispatchStarted, resolveProviderOutcomeUnknown, startBlueprintGeneration, terminalizeBlueprintGeneration
+  No typed scope: recoverExpiredBlueprintJobs
+
+learnV2Calendar
+  Schema: claimProviderCreate, commitProjection, getProjectionInput, markProjectionFailed, markProjectionReconciliationNeeded, markProviderCreateAmbiguous, projectSession, reserveProjection
+  No typed scope: getStatus, listProjections
+
+learnV2CalendarReconciliation
+  No typed scope: acceptWebhookHint, checkpointSyncPage, clearStoppedWatch, commitSyncToken, commitWatch, expireProposals, getConnectionForSync, getMaintenanceCandidates, getWatchStopBatch, listProposals, maintainConnections, markAttention, markWatchStopped, purgeStoppedWatches, purgeWebhookReceipts, recordExternalChange, rejectProposal, releaseSync, renewWatch, reserveSync, stopPendingWatches, syncConnection
+
+learnV2FolderManifests
+  Schema: continueCapture, freezeManifest, getLatestManifestForBlueprint, getManifest, listManifestEntries, listManifestFolders
+
+learnV2Journey
+  Schema: getMission, getMissionDelivery, getSessionCandidate
+  No typed scope: getCurrentMission, getCurrentMissionDelivery, listHub
+
+learnV2Lifecycle
+  Schema: createBlueprintDraft, createLearningVoid, forkBlueprintDraft, getBlueprintRevision, getLearningVoid, transitionBlueprintRevision, transitionLearningVoid, updateLearningVoidDraft
+  No typed scope: listLearningVoids
+
+learnV2MapCalibration
+  Schema: acceptBlueprintMap, acceptCalibrationSubmission, completeCalibration, finishCalibrationScoringFailure, getCalibrationScoringInput, markCalibrationScoringDispatched, recordCalibrationAttempt, replaceDraftMap, reserveCalibrationScoring, submitCalibrationAttempt
+
+learnV2Mastery
+  Schema: acceptCompatibilityMasterySubmission, authorizeMasteryScoringIo, beginMasteryScoring, finishMasteryScoringFailure, getMasteryScoringInput, markMasteryScoringDispatched, recordMasteryAttempt, recordMasteryScoringPayload, submitMasteryAttempt
+  No typed scope: cleanupExpiredMasteryScoringRateEvents, recoverExpiredMasteryScoringJobs
+
+learnV2MeasurementReports
+  Schema: commitBuildBatch, readInventoryRecord, saveSourcePage
+  No typed scope: beginReportSnapshot, buildReportBatch, dailyRefresh, downloadReportPage, exportAggregateReport, exportReportPage, failReport, finalizeReport, getReport, getReportCells, pinReportOwners, prepareComputedReport, purgeExpiredAccessAudits, readBuildState, readInventoryPage, readReportCells, readReportManifest, readSourcePage, requestReport, saveCellPage, sealReport
+
+learnV2Plans
+  Schema: acceptPlanPreview, createPlanPreview, editPlanPreview, getPlanPreview, markExpiredSessionsMissed, markStudySessionMissed, reflowFutureIncomplete
+
+learnV2Search
+  Schema: acquireDispatchLease, authorizeDispatch, consume, markAmbiguous, quotaStatus, reconcileFromUsageEvidence, reconcileUsageUnavailable, releasePreDispatch, replayOrReserve
+  No typed scope: cleanupExpiredUndispatched
+
+learnV2SearchActions
+  Schema: reconcileSearchReservation, searchPublicWeb
+
+learnV2SessionContent
+  Schema: beginSessionContentGeneration, executeSessionContentGeneration, getSessionContentGenerationInput, leaseSessionContentGeneration, markSessionContentDispatchStarted, markSessionContentVerifierDispatchStarted, recordSessionContentProviderResponse, retrySessionContentGeneration, terminalizeSessionContentGeneration
+  No typed scope: recoverExpiredSessionContentJobs
+
+learnV2SourceActions
+  Schema: fetchAndPrepareSourceForReview, fetchSource
+
+learnV2Sources
+  Schema: acceptSource, commitFetchResult, getSource, listSourceReview, listSourceReviewDelivery, listSources, markUnavailable, prepareFetchedSourceForReview, prepareFolderSource, prepareFolderSourceForReview, recordEvaluation, registerCandidate, rejectSource, releaseFetchLease, replayOrAcquireFetch
+
+learnV2Today
+  No typed scope: getCheckPointers, getToday
+
+learnV2Upgrade
+  Schema: upgradeLegacyCourse
+
+lib/adaptiveLearnAccess
+  No typed scope: checkAdaptiveJobAdmission
+
+messages
+  Schema: appendMessage, listByConversation, replayByConversation
+
+migrations
+  No typed scope: migrateLegacyFlashcards
+
+quizAnswerAssessments
+  Schema: claimBatch, claimShadowBatch, listPendingForAttempt, listPendingForShadowAttempt, recordAvailable, recordShadowAvailable, recordShadowUnavailable, recordUnavailable
+
+quizGrading
+  Schema: claimBatch, commitBatch, dispatchBatch, failBatch, gradeAttempt, markDispatched, recoverBatch, requestGradingRetry, selfAssess
+
+quizzes
+  Schema: abandonAttempt, addQuestion, completeAttempt, deleteQuestion, deleteQuiz, drainQuizDeletion, getAttemptResults, getAttemptResultsDelivery, getQuizHistory, getWithQuestions, getWithQuestionsDelivery, listAttempts, listByFolder, startAttempt, submitAllAnswers, submitAnswer, submitAttempt, updateQuestion, updateQuiz
+  createCourseScopedQuiz: questions[].sourceDocumentId via teachingDocuments
+  createWithQuestions: questions[].sourceDocumentId via teachingDocuments
+
+rateLimits
+  No typed scope: cleanupExpired, consume
+
+reviewItems
+  Schema: extractFromSection, listBySection, listBySectionDelivery, submitReview
+  No typed scope: completeReviewSession, getReviewBacklogCount, listDueForUser, listDueForUserDelivery, listDueWithContext, listDueWithContextDelivery
+
+tasks
+  Schema: cancel, claimAudioOverviewGeneration, complete, create, createInternal, dismiss, fail, failAudioOverviewGeneration, get, listByFolder, markComplete, markFailed, requestAudioOverview, retry, setProgress, updateProgress
+  No typed scope: cleanupTerminalTasks
+
+users
+  No typed scope: getDailyQuota, getUser, incrementDailyQuota, upsertUser"
 `;

@@ -1,6 +1,7 @@
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
+import { internalMutation as retentionMutation } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
@@ -12,7 +13,7 @@ const THREAD_DELETION_BATCH_SIZE = 8
 const THREAD_DELETION_MAX_ATTEMPTS = 3
 const THREAD_DELETION_RETRY_DELAYS_MS = [1_000, 5_000] as const
 
-export const detachV2CanvasHistory = internalMutation({
+export const detachV2CanvasHistory = retentionMutation({
   args: { userId: v.string(), threadId: v.id('learningThreads'), table: v.union(v.literal('learnResponses'), v.literal('learnResponseSlots'), v.literal('learnAssessmentOpportunities')), cursor: v.optional(v.string()) },
   returns: v.boolean(),
   handler: async (ctx, args): Promise<boolean> => {
@@ -307,7 +308,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
   return { jobId, status: 'queued' as const }
 }
 
-export const runThreadDeletionJob = internalMutation({
+export const runThreadDeletionJob = retentionMutation({
   args: { jobId: v.id('learnAdaptiveThreadDeletionJobs') },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)

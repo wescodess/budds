@@ -786,9 +786,11 @@ const getOfflineCachePayloadRead = defineTeachingRead({
     const section = await ctx.db.get(args.sectionId)
     if (!section || section.userId !== userId) return null
     if (section.status !== 'completed') return null
-    if (args.folderId || args.courseId) {
-      const course = await ctx.db.get(section.courseId)
-      if (!args.folderId || !args.courseId || course?.userId !== userId || course._id !== args.courseId || course.folderId !== args.folderId) return null
+    const scoped = args.folderId !== undefined || args.courseId !== undefined
+    if (scoped) {
+      if (!args.folderId || !args.courseId) return null
+      const [course, folder] = await Promise.all([ctx.db.get(section.courseId), ctx.db.get(args.folderId)])
+      if (course?.userId !== userId || course._id !== args.courseId || course.folderId !== folder?._id || folder?.userId !== userId) return null
     }
     await assertSectionTeaching(ctx, section)
 
@@ -882,6 +884,7 @@ const getOfflineCachePayloadRead = defineTeachingRead({
     return {
       sectionId: args.sectionId,
       courseId: section.courseId,
+      ...(args.folderId ? { scope: { folderId: args.folderId, kind: 'ordinary' as const } } : {}),
       title: section.title,
       contentBlocks: blocks,
     }

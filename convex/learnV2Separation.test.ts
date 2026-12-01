@@ -175,19 +175,26 @@ test('teach first receives exact proof at the reservation commit and can open pr
   expect(fetch).not.toHaveBeenCalled()
 })
 
-test('Canvas can open its first practice after a lost scoring response before attempt commit', async () => {
+async function attachPilotCanvas() {
   const f = await pilot(true)
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
   })
   await f.reserve()
-  await f.publish(f.candidate)
+  const contentId = await f.publish()
+  expect(await f.t.run(ctx => ctx.db.get(contentId))).not.toHaveProperty('providerModel')
   const request = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2 }
-  expect(await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, { ...request,
-    idempotencyKey: 'equal_groups_prepare_canvas_123456' })).toMatchObject({ kind: 'prepared' })
+  const prepared = await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, { ...request,
+    idempotencyKey: 'equal_groups_prepare_canvas_123456' })
+  if (prepared.kind !== 'prepared') throw new Error(JSON.stringify(prepared))
   const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...request, idempotencyKey: 'equal_groups_attach_canvas_123456' })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+  return { f, attached }
+}
+
+test('Canvas can open its first practice after a lost scoring response before attempt commit', async () => {
+  const { f, attached } = await attachPilotCanvas()
   const thread = { threadId: attached.threadId, activityId: attached.activityId }
   await expect(f.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, { activityId: thread.activityId })).rejects.toThrow('pilot_space_generation_off')
   await expect(f.owner.query(internal.learnAdaptiveEvidence.getActivityEvidence, { activityId: thread.activityId })).rejects.toThrow('pilot_space_generation_off')
@@ -320,6 +327,7 @@ test('check key drift takes precedence over an apparent collision at family vali
 })
 
 test('direct lesson delivery requires the current publication and all pairs, including hidden blocks', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'test-only-lesson-delivery-signing')
   const f = await pilot(false, 'ABCD')
   await f.reserve()
   const contentId = await f.publish()
@@ -509,4 +517,77 @@ test('the policy rejects concrete overlaps and restricted origins, and abstains 
   expect(compareLearnSeparation({ teaching: [projection()], checks: [badKey] })).toEqual({ decision: 'unknown', coverage: 'unknown' })
   expect(compareLearnSeparation({ teaching: [{ ...projection(), sources: [] }], checks: [check] }).decision).toBe('unknown')
   expect(compareLearnSeparation({ teaching: [projection()], checks: [check, check] }).decision).toBe('reject')
+})
+
+
+test('pilot Canvas deletion is owner-scoped and the folder cascade detaches history before removing its thread', async () => {
+  const { f, attached } = await attachPilotCanvas()
+  const threadId = attached.threadId
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const cold = await f.t.run(async ctx => (await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId', q => q.eq('userId', userId)).take(4)).find(row => row.purpose.kind === 'measurement_cold'))
+  if (cold?.contextPins.kind !== 'session') throw new Error('Expected Canvas-bound cold check')
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+    threadId, activityId: attached.activityId, studySessionId: cold.contextPins.studySessionId,
+    expectedRevision: 1, expectedSessionRevision: 3, response: '26 items', confidence: 3,
+    idempotencyKey: 'pilot_delete_canvas_answer_123456',
+  })).toMatchObject({ kind: 'accepted' })
+
+  await expect(f.t.withIdentity({ tokenIdentifier: 'another-owner' })
+    .mutation(api.learnAdaptive.requestThreadDeletion, { threadId })).rejects.toThrow()
+  policy.enabled = false
+  await f.owner.mutation(api.folders.deleteFolder, { id: space.folderId })
+  await f.t.mutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId: space.folderId })
+  const job = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId })
+  expect(job).toMatchObject({ status: 'queued' })
+  await f.t.mutation(internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId: job.jobId })
+  const retained = await f.t.run(ctx => ctx.db.get(cold._id))
+  expect(retained?.contextPins).toMatchObject({ kind: 'session' })
+  expect(retained?.contextPins).not.toHaveProperty('canvas')
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await f.t.run(async ctx => {
+    expect(await ctx.db.get(threadId)).toBeNull()
+    expect(await ctx.db.get(space.learningVoidId)).toBeNull()
+    expect(await ctx.db.get(space.folderId)).toBeNull()
+  })
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('Hub and current mission retain all 32 ordinary Voids when a pilot also exists', async () => {
+  const f = await pilot()
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const ids = await f.t.run(async ctx => {
+    const ids = []
+    for (let i = 0; i < 32; i++) ids.push(await ctx.db.insert('learningVoids', {
+      userId, folderId, title: `Ordinary Void ${i + 1}`, status: 'draft', revision: 1, createdAt: now, updatedAt: now,
+    }))
+    return ids.reverse()
+  })
+  expect((await f.owner.query(api.learnV2Journey.listHub, {})).items.map(row => row._id)).toEqual(ids)
+  expect(await f.owner.query(api.learnV2Journey.getCurrentMission, {})).toMatchObject({ learningVoid: { _id: ids[0] } })
+  expect(await f.owner.mutation(api.learnV2Journey.getCurrentMissionDelivery, { idempotencyKey: 'ordinary_hub_capacity_123456' }))
+    .toMatchObject({ value: { learningVoid: { _id: ids[0] } } })
+})
+
+test.each([false, true])('section finalization and offline download enforce indirect pilot scope with responses %s', async (enabled) => {
+  const f = await pilot()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const { courseId } = await f.owner.mutation(api.courses.create, { folderId, title: 'Ordinary course', sourceType: 'web-only' })
+  const { sectionId, audioId } = await f.t.run(async ctx => {
+    const sectionId = await ctx.db.insert('courseSections', { courseId, userId, title: 'Ordinary section', order: 0,
+      status: 'completed', knowledgeType: 'factual', masteryLevel: 'new', contentBlocks: [] })
+    const audioId = await ctx.db.insert('audioOverviews', { userId, folderId: space.folderId, title: 'Pilot audio', turns: [], status: 'ready',
+      voiceProfile: { hostA: 'a', hostB: 'b' }, totalDurationMs: 0 })
+    return { sectionId, audioId }
+  })
+  policy.enabled = enabled
+  const download = { sectionId, courseId, folderId }
+  const payload = await f.owner.query(api.courseSections.getOfflineCachePayload, download)
+  expect(payload).toMatchObject({ sectionId, courseId, scope: { folderId, kind: 'ordinary' } })
+  expect(await f.owner.query(api.courseSections.getOfflineCachePayload, { ...download, folderId: await f.owner.mutation(api.folders.createFolder, { name: 'Other folder' }) })).toBeNull()
+  await expect(f.owner.mutation(api.courseSections.finalizeSectionGeneration, { sectionId, audioEntityId: String(audioId) }))
+    .rejects.toThrow('pilot_space_generation_off')
+  await f.t.run(ctx => ctx.db.patch(sectionId, { contentBlocks: [{ type: 'audio', order: 0, entityId: String(audioId) }] }))
+  await expect(f.owner.query(api.courseSections.getOfflineCachePayload, download)).rejects.toThrow('pilot_space_generation_off')
 })

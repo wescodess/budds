@@ -4,7 +4,8 @@ import { ZodError } from 'zod'
 import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib/learnV2MeasurementItems'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
-import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import { readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
+import { assertPilotGenerationAllowed, isPilotTarget } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { v } from 'convex/values'
@@ -144,13 +145,17 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const item = await ctx.db.get(member.pins.itemId)
     if (!item || item.responseSpec.kind !== 'bounded_rubric' || !assessmentPrimitive(item.prompt).ok) return canvasUnavailable('response_format_unavailable')
   }
-  if (!await canvasPilotDecision(userId, protocol.scoringBinding, 'learn-adaptive.activity-contract.v1', 'learn-adaptive.evaluation.v1', process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST)
-    || !adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: content.providerModel ?? '', now,
+  const pilotTeaching = await isPilotTarget(ctx, [{ table: 'sessionContent', id: content._id }])
+  const teachingAdmitted = pilotTeaching
+    ? content.pilotSpaceId === learningVoid._id && Boolean(await readPilotSessionProofs(ctx, userId, content))
+    : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: content.providerModel ?? '', now,
       activityContractVersion: 'learn-adaptive.activity-contract.v1', evaluationContractVersion: 'learn-adaptive.evaluation.v1',
-      learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed) return canvasUnavailable(entryPoint === 'canvas' ? 'canvas_not_admitted' : 'pilot_not_admitted')
+      learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed
+  if (!teachingAdmitted || !await canvasPilotDecision(userId, protocol.scoringBinding, 'learn-adaptive.activity-contract.v1', 'learn-adaptive.evaluation.v1', process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST)) return canvasUnavailable(entryPoint === 'canvas' ? 'canvas_not_admitted' : 'pilot_not_admitted')
   if (protocol.scoringBinding.kind !== 'model') return canvasUnavailable('scorer_unavailable')
   const scorer = await getLearnMeasurementScorer(protocol.scoringBinding)
   if (!scorer.saved || await privacyDigest((await scorer.registry.verifySaved(scorer.saved)).binding) !== await privacyDigest(protocol.scoringBinding)) return canvasUnavailable('scorer_unavailable')
+  const providerModel = pilotTeaching ? protocol.scoringBinding.requestedModel : content.providerModel
   if (entryPoint !== 'canvas') {
     const enrolled = await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: session._id, familyId: manifest.familyId, entryPoint,
       checkSurface: { version: LEARN_CHECK_SURFACE_VERSION, surface: 'canvas', measurementFlow: 'v2_today' } })
@@ -159,7 +164,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const opportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
       q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique()
     if (assignment.status !== 'admitted' || !opportunity) throw new Error('Learn Canvas preparation conflicts')
-    const binding = await bindLearnDelayedCheck(ctx, assignment, opportunity, undefined, { providerModel: content.providerModel,
+    const binding = await bindLearnDelayedCheck(ctx, assignment, opportunity, undefined, { providerModel,
       pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' })
     if (binding.kind !== 'ready') {
       if (binding.reasonCode === 'system_check_capacity') return canvasUnavailable(binding.reasonCode)
@@ -185,7 +190,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   const sessionContentId = await ctx.db.insert('sessionContent', { userId, studySessionId: checkSessionId, studyPlanRevisionId: revision._id,
     blueprintRevisionId: blueprint._id, objectiveId: objective._id, revision: content.revision + 1, status: 'published',
     inputDigest: await privacyDigest(['learn-v2.canvas-preparation.v1', content._id, content.inputDigest]), generatorVersion: 'learn-v2.canvas-preparation.v1',
-    providerModel: content.providerModel, assessmentPurpose: 'measurement_cold', createdAt: now, publishedAt: now })
+    providerModel, assessmentPurpose: 'measurement_cold', createdAt: now, publishedAt: now })
   const evidenceReferences: Doc<'learningThreadActivities'>['evidenceReferences'] = []
   const teachingClaims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q =>
     q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)

@@ -2,14 +2,15 @@ import { readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { isPilotScopedTable } from '../../convex/lib/learnV2PilotBoundary'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
 const alternateAuthority = {
   folders: ['deleteFolder'],
-  learnAdaptive: ['submitResponse'],
+  learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
+  learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
   learnV2Assessments: ['getFeatureReadiness', 'grantAssessmentDelivery', 'getAssessment', 'getAssessmentState', 'getPostSealTeaching'],
   learnV2Assistance: ['admitHelp', 'deliverHelp', 'authorizePracticeAssistance'],
@@ -22,6 +23,38 @@ const alternateAuthority = {
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
   learnV2Retention: ['purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery'],
+}
+
+const storedBlocks = 'stored section.contentBlocks[].entityId via assertSectionTeaching'
+const indirectAuthority: Record<string, Record<string, string>> = {
+  courseSections: {
+    updateTitle: storedBlocks,
+    updateKnowledgeType: storedBlocks,
+    remove: storedBlocks,
+    updateOrder: storedBlocks,
+    completeSection: storedBlocks,
+    setOfflineAvailable: storedBlocks,
+    reviewSection: storedBlocks,
+    get: storedBlocks,
+    getDelivery: storedBlocks,
+    listByCourse: storedBlocks,
+    listByCourseDelivery: storedBlocks,
+    getNextSection: storedBlocks,
+    getNextSectionDelivery: storedBlocks,
+    getOfflineCachePayload: storedBlocks,
+    getOfflineCachePayloadDelivery: storedBlocks,
+    markReady: `${storedBlocks}; contentBlocks[].entityId via assertBlockInputs`,
+    getForGeneration: `${storedBlocks}; stored courseSourceDocs.documentId via teachingDocuments`,
+    finalizeSectionGeneration: `${storedBlocks}; audioEntityId via assertBlockInputs; quizData.questions[].sourceDocumentId via teachingDocuments`,
+  },
+  quizzes: {
+    createWithQuestions: 'questions[].sourceDocumentId via teachingDocuments',
+    createCourseScopedQuiz: 'questions[].sourceDocumentId via teachingDocuments',
+  },
+  audioOverviewJobs: {
+    request: 'stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
+    adoptLegacyRequest: 'stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
+  },
 }
 
 function visit(node: ts.Node, inspect: (node: ts.Node) => void) {
@@ -44,7 +77,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
   const raw: string[] = []
   const convex = resolve(root, 'convex')
   const files = ts.sys.readDirectory(convex, ['.ts', '.js', '.mjs'], ['_generated', '**/*.test.ts'], ['**/*'])
-  const unscoped: string[] = []
+  const guardedRegistrations: string[] = []
   for (const path of files) {
     const file = relative(convex, path)
     const module = file.replace(/\.(?:[jt]s|mjs)$/u, '')
@@ -86,12 +119,26 @@ test('all registered Convex generators and reads use the shared boundary or a re
       return [{ name, args: JSON.parse(value.exportArgs()) as unknown }]
     })
     expect(exports.map(({ name }) => name).sort(), module).toEqual([...registered].sort())
-    const opaque = exports.flatMap(({ name, args }) => guarded.has(name) && !hasTypedScope(args) ? [name] : []).sort()
-    if (opaque.length) unscoped.push(`${module}: ${opaque.join(', ')}`)
+    for (const name of Object.keys(indirectAuthority[module] ?? {})) expect(guarded.has(name), `${module}.${name}`).toBe(true)
+    const scoped: string[] = []
+    const unscoped: string[] = []
+    const indirect: string[] = []
+    for (const { name, args } of exports) {
+      if (!guarded.has(name)) continue
+      const authority = indirectAuthority[module]?.[name]
+      if (authority) indirect.push(`  ${name}: ${authority}`)
+      else if (hasTypedScope(args)) scoped.push(name)
+      else unscoped.push(name)
+    }
+    if (scoped.length || unscoped.length || indirect.length) guardedRegistrations.push([
+      module,
+      ...(scoped.length ? [`  Schema: ${scoped.sort().join(', ')}`] : []),
+      ...(unscoped.length ? [`  No typed scope: ${unscoped.sort().join(', ')}`] : []),
+      ...indirect.sort(),
+    ].join('\n'))
   }
   expect(raw.sort()).toEqual(expected.sort())
-  // Caller-owned lists, token lookups and global operations need explicit review when they add no typed space reference.
-  expect(unscoped.sort().join('\n')).toMatchSnapshot()
+  expect(guardedRegistrations.sort().join('\n\n')).toMatchSnapshot()
 })
 
 const routes = {
@@ -125,7 +172,7 @@ const routes = {
 
 test('each Nitro API route has an audited scope boundary or a non-teaching purpose', () => {
   const server = resolve(root, 'server')
-  const files = ts.sys.readDirectory(server, ['.ts', '.js', '.mjs'], ['**/*.test.ts'], ['api/**/*', 'routes/**/*'])
+  const files = ts.sys.readDirectory(server, ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx'], ['**/*.test.ts'], ['api/**/*', 'routes/**/*'])
   expect(files.map(path => relative(server, path)).sort()).toEqual(Object.keys(routes).sort())
   for (const [path, boundary] of Object.entries(routes)) {
     const source = readFileSync(resolve(server, path), 'utf8')
@@ -134,19 +181,18 @@ test('each Nitro API route has an audited scope boundary or a non-teaching purpo
   }
 })
 
-test('Convex HTTP registers only auth and the calendar webhook', () => {
-  const path = resolve(root, 'convex/http.ts')
-  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
-  const calls: string[] = []
-  visit(source, node => {
-    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return
-    if (node.expression.name.text === 'registerRoutes') calls.push(node.expression.getText(source))
-    if (node.expression.name.text !== 'route') return
-    const registration = node.arguments[0]
-    if (!registration || !ts.isObjectLiteralExpression(registration)) throw new Error('Unclassified Convex HTTP route')
-    const path = registration.properties.find(property => ts.isPropertyAssignment(property) && property.name.getText(source) === 'path')
-    if (!path || !ts.isPropertyAssignment(path) || !ts.isStringLiteral(path.initializer)) throw new Error('Unclassified Convex HTTP route')
-    calls.push(path.initializer.text)
-  })
-  expect(calls).toEqual(['authComponent.registerRoutes', '/learn-v2/calendar/webhook'])
+test('Convex HTTP registers only auth and the calendar webhook', async () => {
+  vi.stubEnv('SITE_URL', 'https://inventory.example')
+  vi.stubEnv('BETTER_AUTH_SECRET', 'inventory-test-secret-only-00000000')
+  try {
+    const { default: http } = await import('../../convex/http')
+    expect(http.getRoutes().map(([path, method]) => `${method} ${path}`).sort()).toEqual([
+      'GET /.well-known/openid-configuration',
+      'GET /api/auth/*',
+      'POST /api/auth/*',
+      'POST /learn-v2/calendar/webhook',
+    ])
+  } finally {
+    vi.unstubAllEnvs()
+  }
 })

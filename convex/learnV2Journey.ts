@@ -238,6 +238,11 @@ const journeyValidator = v.object({
   mastery: v.array(v.object({ objectiveId: v.id('learnObjectives'), record: v.union(masterySummary, v.null()), attempts: v.array(attemptSummary) })),
 })
 
+function readOrdinaryVoids(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string) {
+  return ctx.db.query('learningVoids').withIndex('by_userId_and_pilotPack', q =>
+    q.eq('userId', userId).eq('pilotPack', undefined)).order('desc').take(MAX_VOIDS + 1)
+}
+
 export const listHub = query({
   args: {},
   returns: v.object({ items: v.array(v.object({ _id: v.id('learningVoids'), title: v.string(), status: voidSummary.fields.status,
@@ -245,7 +250,7 @@ export const listHub = query({
   handler: async (ctx) => {
     const userId = await requireLearnV2QueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
+    const rows = await readOrdinaryVoids(ctx, userId)
     if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
     const items = []
     for (const row of await outsidePilotSpace(ctx, 'learningVoids', rows)) {
@@ -275,13 +280,20 @@ const getMissionTeaching = defineTeachingRead({name:'learnV2Journey.getMission',
 export const getMission = query(getMissionTeaching.query)
 export const getMissionDelivery = mutation(getMissionTeaching.delivery)
 
-const getCurrentMissionTeaching = defineTeachingRead({name:'learnV2Journey.getCurrentMission',scope:async(ctx,userId)=>{const rows=await ctx.db.query('learningVoids').withIndex('by_userId',q=>q.eq('userId',userId)).order('desc').take(33);if(rows.length>32)return null;const row=(await outsidePilotSpace(ctx, 'learningVoids', rows)).find(row=>!['completed','archived'].includes(row.status));return row?await teachingReadScope(ctx,userId,[{kind:'learning_void',id:row._id}]):null},
+const getCurrentMissionTeaching = defineTeachingRead({
+  name: 'learnV2Journey.getCurrentMission',
+  scope: async (ctx, userId) => {
+    const rows = await readOrdinaryVoids(ctx, userId)
+    if (rows.length > MAX_VOIDS) return null
+    const row = (await outsidePilotSpace(ctx, 'learningVoids', rows)).find(row => !['completed', 'archived'].includes(row.status))
+    return row ? await teachingReadScope(ctx, userId, [{ kind: 'learning_void', id: row._id }]) : null
+  },
   args: {},
   returns: v.union(journeyValidator, v.null()),
   handler: async (ctx) => {
     const userId = await requireLearnV2QueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
+    const rows = await readOrdinaryVoids(ctx, userId)
     if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
     const current = (await outsidePilotSpace(ctx, 'learningVoids', rows)).find(row => !['completed', 'archived'].includes(row.status))
     if (!current) return null

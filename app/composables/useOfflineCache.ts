@@ -22,6 +22,7 @@ const PRIMARY_KEY = 'primary'
 export interface CachedSection {
   sectionId: string
   courseId: string
+  scope?: { folderId: string, kind: 'ordinary' | 'pilot' }
   title: string
   contentBlocks: Array<{
     type: 'text' | 'quiz' | 'flashcard' | 'audio'
@@ -439,7 +440,7 @@ function sectionReplayAuthority(): SectionReplayAuthority {
 
 export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
   const cacheStatus = ref<Map<string, boolean>>(new Map())
-  const authorizeReplay = LEARN_MEASUREMENT_CAPABILITIES.responses ? readAuthority ?? sectionReplayAuthority() : null
+  const authorizeReplay = readAuthority ?? sectionReplayAuthority()
 
   async function cacheSectionContent(
     sectionId: string,
@@ -447,6 +448,7 @@ export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
     title: string,
     contentBlocks: CachedSection['contentBlocks'],
     audioUrls: string[],
+    scope?: CachedSection['scope'],
   ): Promise<void> {
     const revision = courseRevisions.get(courseId)
     const cleared = clearRevision
@@ -454,20 +456,23 @@ export function useOfflineCache(readAuthority?: SectionReplayAuthority) {
     const deletion = courseDeletions.get(courseId)
     if (deletion) await deletion
     if (!current()) return
-    await storeSection({ sectionId, courseId, title, contentBlocks, cachedAt: Date.now() }, current)
+    await storeSection({ sectionId, courseId, ...(scope ? { scope } : {}), title, contentBlocks, cachedAt: Date.now() }, current)
     await cacheAudioUrls(audioUrls, current)
     if (!current()) return
     revokedCourses.delete(courseId)
     cacheStatus.value.set(sectionId, true)
   }
 
-  async function getCachedSection(sectionId: string): Promise<CachedSection | null> {
-    if (!authorizeReplay) return await getSection(sectionId)
+  async function getCachedSection(sectionId: string, routeScope?: { folderId: string, courseId: string }): Promise<CachedSection | null> {
     const revision = cacheRevision
     const cached = await getSection(sectionId)
     if (!cached) return null
+    if (routeScope && (cached.courseId !== routeScope.courseId || cached.scope && cached.scope.folderId !== routeScope.folderId)) return null
+    if (cached.scope?.kind !== 'pilot') return cached
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
     const current = await authorizeReplay(sectionId).catch(() => null)
     if (!current || revision !== cacheRevision || cached.sectionId !== current.sectionId || cached.courseId !== current.courseId
+      || current.scope?.kind !== 'pilot' || cached.scope.folderId !== current.scope.folderId
       || cached.title !== current.title || JSON.stringify(cached.contentBlocks) !== JSON.stringify(current.contentBlocks)) return null
     return cached
   }

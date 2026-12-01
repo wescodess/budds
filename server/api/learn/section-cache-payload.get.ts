@@ -18,14 +18,14 @@ export default definePilotRoute(async (event) => {
 
   const enabled = needsTeachingDelivery()
   let scope = {}
-  if (enabled && (query.folderId !== undefined || query.courseId !== undefined)) {
+  if (query.folderId !== undefined || query.courseId !== undefined) {
     if (typeof query.folderId !== 'string' || typeof query.courseId !== 'string') throw createError({ statusCode: 400, statusMessage: 'Invalid replay scope' })
     setResponseHeader(event, 'Cache-Control', 'private, no-store')
     scope = { folderId: query.folderId as Id<'folders'>, courseId: query.courseId as Id<'courses'> }
   }
   const payload = enabled ? teachingDeliveryValue(await client.mutation(api.courseSections.getOfflineCachePayloadDelivery, {
     sectionId: sectionId as Id<'courseSections'>, ...scope, idempotencyKey: `section_cache_${crypto.randomUUID()}`,
-  })) : await client.query(api.courseSections.getOfflineCachePayload, { sectionId: sectionId as Id<'courseSections'> })
+  })) : await client.query(api.courseSections.getOfflineCachePayload, { sectionId: sectionId as Id<'courseSections'>, ...scope })
 
   return payload
 })

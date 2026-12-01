@@ -66,7 +66,7 @@ describe('section page while responses are off', () => {
     const Page = await import(pagePath)
     const wrapper = await mountSuspended(Page.default)
     await vi.waitFor(() => expect(wrapper.text()).toContain('Cached explanation of inertia'))
-    expect(getCachedSection).toHaveBeenCalledWith('section_1')
+    expect(getCachedSection).toHaveBeenCalledWith('section_1', { folderId: 'folder_1', courseId: 'course_1' })
     expect(wrapper.find('[data-testid="section-page-read-paused"]').exists()).toBe(false)
     expect(forgetCachedCourse).not.toHaveBeenCalled()
     await flushPromises()

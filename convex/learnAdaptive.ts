@@ -7,7 +7,7 @@ import { v, type Infer } from 'convex/values'
 import { paginationOptsValidator } from 'convex/server'
 import { api, internal } from './_generated/api'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
-import { action as pilotAction } from './_generated/server'
+import { action as pilotAction, mutation as retentionMutation } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { AdaptiveCommandRejection, executeAdaptiveThreadCommand, initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess, CURRENT_V2_FALLBACK_ROUTE, CLASSIC_LEARN_FALLBACK_ROUTE, type AdaptiveLearnFallbackRoute, type AdaptiveLearnPublicStatus } from './lib/adaptiveLearnAccess'
@@ -1433,7 +1433,7 @@ export const listThreadHistory = query({
 // It is not an adaptive domain command: expectedRevision, idempotencyKey, and
 // AdaptiveResult do not apply. The durable owner+thread job is the idempotency
 // authority for initiation; its internal worker owns bounded continuation.
-export const requestThreadDeletion = mutation({
+export const requestThreadDeletion = retentionMutation({
   args: { threadId: v.id('learningThreads') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)

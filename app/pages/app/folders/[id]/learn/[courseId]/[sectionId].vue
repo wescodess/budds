@@ -47,8 +47,8 @@ const authorityCourseId = computed(() => enforceTeachingAuthority ? courseId.val
 const authoritySectionId = computed(() => enforceTeachingAuthority ? sectionId.value : null)
 let contentGeneration = 0
 onScopeDispose(() => { if (enforceTeachingAuthority) contentGeneration++ })
-watch([revokedFailure, authorityCourseId, authoritySectionId], ([revoked], previous) => {
-  if (!revoked && previous && authorityCourseId.value === previous[1] && authoritySectionId.value === previous[2]) return
+watch([revokedFailure, authorityCourseId, authoritySectionId, folderId], ([revoked], previous) => {
+  if (!revoked && previous && authorityCourseId.value === previous[1] && authoritySectionId.value === previous[2] && folderId.value === previous[3]) return
   contentGeneration++
   offlineRevoked.value = !!revoked
   offlineData.value = null
@@ -58,11 +58,11 @@ watch([revokedFailure, authorityCourseId, authoritySectionId], ([revoked], previ
 const course = computed(() => courseQuery.data?.value ?? null)
 const section = computed(() => sectionQuery.data?.value ?? null)
 
-watch([isOnline, section, authorityCourseId, authoritySectionId, revokedFailure, offlineRevoked], async ([online, sec], _previous, onCleanup) => {
+watch([isOnline, section, folderId, authorityCourseId, authoritySectionId, revokedFailure, offlineRevoked], async ([online, sec], _previous, onCleanup) => {
   let cancelled = false
   onCleanup(() => { cancelled = true })
   if (!online && !sec && import.meta.client && !revokedFailure.value && !offlineRevoked.value) {
-    const cached = await getCachedSection(sectionId.value)
+    const cached = await getCachedSection(sectionId.value, { folderId: folderId.value, courseId: courseId.value })
     if (cached && !revokedFailure.value && (!enforceTeachingAuthority || (!cancelled && cached.sectionId === sectionId.value && cached.courseId === courseId.value))) {
       offlineData.value = cached
       usingOfflineData.value = true
@@ -125,8 +125,8 @@ const completionData = ref<{
   feedbackText: string
 } | null>(null)
 
-watch([revokedFailure, authorityCourseId, authoritySectionId], ([revoked], previous) => {
-  if (!revoked && previous && authorityCourseId.value === previous[1] && authoritySectionId.value === previous[2]) return
+watch([revokedFailure, authorityCourseId, authoritySectionId, folderId], ([revoked], previous) => {
+  if (!revoked && previous && authorityCourseId.value === previous[1] && authoritySectionId.value === previous[2] && folderId.value === previous[3]) return
   currentBlockIndex.value = 0
   quizResults.value = null
   showCompletionCard.value = false
@@ -148,10 +148,15 @@ async function cacheForOffline() {
   const generation = contentGeneration
   const requestedSectionId = sectionId.value
   const requestedCourseId = courseId.value
+  const requestedFolderId = folderId.value
   const superseded = () => generation !== contentGeneration || !!revokedFailure.value
+    || requestedFolderId !== folderId.value || requestedCourseId !== courseId.value || requestedSectionId !== sectionId.value
   try {
-    const payload = await $fetch<Omit<CachedSection, 'cachedAt'>>(`/api/learn/section-cache-payload?sectionId=${requestedSectionId}`)
-    if (!payload || superseded() || (enforceTeachingAuthority && (payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId))) return
+    const payload = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
+      query: { sectionId: requestedSectionId, courseId: requestedCourseId, folderId: requestedFolderId },
+    })
+    if (!payload || superseded() || payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId
+      || payload.scope?.folderId !== requestedFolderId || payload.scope.kind !== 'ordinary') return
 
     const audioUrls: string[] = []
     for (const block of payload.contentBlocks) {
@@ -164,6 +169,7 @@ async function cacheForOffline() {
       payload.title,
       payload.contentBlocks,
       audioUrls,
+      payload.scope,
     )
 
     if (superseded()) return

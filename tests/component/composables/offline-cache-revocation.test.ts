@@ -30,7 +30,7 @@ describe('offline cache operations racing teaching revocation', () => {
   })
 
   function cache(cache = useOfflineCache(), data = section, audioUrls: string[] = []) {
-    return cache.cacheSectionContent(data.sectionId, data.courseId, data.title, data.contentBlocks, audioUrls)
+    return cache.cacheSectionContent(data.sectionId, data.courseId, data.title, data.contentBlocks, audioUrls, data.scope)
   }
 
   it('cannot restore a section whose encryption started before another caller revoked its course', async () => {
@@ -94,10 +94,25 @@ describe('offline cache operations racing teaching revocation', () => {
     expect((await writer.getCachedSection('s2'))?.courseId).toBe('c2')
   })
 
-  it('withholds an old cached section when live replay authority is unavailable', async () => {
-    const reader = useOfflineCache(async () => null)
-    await cache(reader)
-    expect(await reader.getCachedSection('s1')).toBeNull()
+  it('replays ordinary downloads and older ordinary copies without contacting the server', async () => {
+    const authorize = vi.fn().mockRejectedValue(new Error('Offline'))
+    const reader = useOfflineCache(authorize)
+    const scope = { kind: 'ordinary', folderId: 'f1' } as const
+    await cache(reader, { ...section, scope })
+    await cache(reader, { ...section, sectionId: 's2' })
+    expect(await reader.getCachedSection('s1', { folderId: 'f1', courseId: 'c1' })).toMatchObject({ scope })
+    expect(await reader.getCachedSection('s1', { folderId: 'f2', courseId: 'c1' })).toBeNull()
+    expect(await reader.getCachedSection('s1', { folderId: 'f1', courseId: 'c2' })).toBeNull()
+    expect(await reader.getCachedSection('s2')).toMatchObject({ sectionId: 's2' })
+    expect(authorize).not.toHaveBeenCalled()
+  })
+
+  it('withholds a pilot copy when live replay authority is unavailable', async () => {
+    const authorize = vi.fn().mockRejectedValue(new Error('Offline'))
+    const reader = useOfflineCache(authorize)
+    await cache(reader, { ...section, scope: { folderId: 'pilot', kind: 'pilot' } })
+    expect(await reader.getCachedSection('s1', { folderId: 'pilot', courseId: 'c1' })).toBeNull()
+    expect(authorize).toHaveBeenCalledOnce()
   })
 
   it('does not recreate cleared offline data from an in-flight write', async () => {
