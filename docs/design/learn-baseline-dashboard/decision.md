@@ -63,3 +63,13 @@ Resolve these against the real report API before building:
 
 - Every number in the mockups is synthetic fixture data.
 - The mockup control strip at the top is not part of the design.
+
+## Amendments
+
+### 2026-12-01: not-admitted column without counts
+
+**Reason:** privacy. The report contract (#614, #616) withholds considered counts, because counts for overlapping runs could be differenced to expose a small group. The approved "N considered, 0 admitted" line can never be shown.
+
+**Owner's selected answer (verbatim):** "\"Not admitted\" plus the reason (Recommended)"
+
+**Change:** the dashed not-admitted column shows the "Not admitted" chip and one line, "Canvas joins only after owner approval.", with no counts. `approved.html` is unchanged; this amendment overrides its not-admitted column copy.

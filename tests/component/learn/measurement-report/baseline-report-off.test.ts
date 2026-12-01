@@ -5,11 +5,11 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '~~/shared/learn-v2-measurement-s
 import { SidebarProvider } from '~/components/ui/sidebar'
 import SidebarItem from '~/components/learn/measurement-report/SidebarItem.vue'
 
-const query = vi.fn(() => ({ data: ref(null), pending: ref(false) }))
+const query = vi.fn(() => ({ query: vi.fn(), mutation: vi.fn() }))
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
 const mutation = vi.fn(() => ({ mutate: vi.fn(), error: ref(null), isLoading: ref(false) }))
-mockNuxtImport('useConvexQuery', () => (...args: unknown[]) => query(...(args as [])))
+mockNuxtImport('useConvex', () => (...args: unknown[]) => query(...(args as [])))
 mockNuxtImport('useConvexMutation', () => (...args: unknown[]) => mutation(...(args as [])))
 
 describe('Baseline report while reports are off', () => {

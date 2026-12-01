@@ -37,7 +37,7 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
 }
 const sealedRun = (id = 'run_sealed'): RunRef => ({ reportRunId: id, status: 'sealed' })
 const text = (wrapper: Awaited<ReturnType<typeof mount>>['wrapper'], id: string) => wrapper.get(`[data-testid="${id}"]`).text()
-const FULL = admission(['published', 41, 36], ['not_admitted', 6, 0], ['not_admitted', 9, 0])
+const FULL = admission(['published', null, null], ['not_admitted', null, 0], ['not_admitted', null, 0])
 
 afterEach(() => { document.body.innerHTML = '' })
 
@@ -62,8 +62,8 @@ describe('Baseline report: sealed results', () => {
     expect(wrapper.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
     expect(text(wrapper, 'baseline-versions')).toContain('learn-v2.report-code.c6.2.v9')
     expect(text(wrapper, 'baseline-versions')).toContain('sha256:7d10…7d10')
-    expect(wrapper.get('[data-testid="baseline-population-today_canvas-not_admitted"]').text()).toContain('6 considered, 0 admitted')
-    expect(wrapper.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).toContain('9 considered, 0 admitted')
+    expect(wrapper.get('[data-testid="baseline-population-today_canvas-not_admitted"]').text()).toBe('Not admittedToday with Canvas check joins only after owner approval.')
+    expect(wrapper.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).toBe('Not admittedCanvas joins only after owner approval.')
     wrapper.unmount()
   })
 
@@ -109,7 +109,7 @@ describe('Baseline report: sealed results', () => {
 
   it('marks synthetic-only and mixed evidence on every tile and in a banner', async () => {
     for (const marker of ['synthetic_only', 'contains_synthetic'] as const) {
-      const all = admission(['published', 30, 30], ['published', 30, 30], ['published', 30, 30])
+      const all = admission(['published', null, null], ['published', null, null], ['published', null, null])
       const { wrapper } = await mount(discovery({ latestRun: sealedRun(), latestSealedRun: sealedRun() }),
         { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: all, syntheticEvidence: marker }), cells: SCENARIOS.synthetic() } })
       expect(text(wrapper, 'baseline-banner-synthetic')).toContain(marker === 'synthetic_only' ? 'Synthetic evidence only' : 'Includes synthetic evidence')
@@ -129,8 +129,7 @@ describe('Baseline report: sealed results', () => {
     expect(wrapper.get('[data-testid="baseline-population-today_canvas-withheld"]').text()).toContain('Under 5 learners')
     expect(wrapper.get('[data-testid="baseline-population-today_canvas-withheld"]').text()).not.toMatch(/considered|admitted/)
     const canvas = wrapper.get('[data-testid="baseline-population-canvas-not_admitted"]').text()
-    expect(canvas).toContain('Counts withheld')
-    expect(canvas).not.toMatch(/\d+ considered/)
+    expect(canvas).toBe('Not admittedCanvas joins only after owner approval.')
     wrapper.unmount()
 
     const legacy = await mount(discovery({ latestRun: sealedRun(), latestSealedRun: sealedRun() }),
@@ -161,13 +160,21 @@ describe('Baseline report: unavailable states keep the grid', () => {
   })
 
   it('shows no eligible population with its range and the server’s population statuses, never zeros', async () => {
-    const manifest = unavailableManifest('failed', ['no_eligible_population'], admission(['withheld', null, null], ['not_admitted', 0, 0], ['not_admitted', 0, 0]))
+    const manifest = unavailableManifest('failed', ['no_eligible_population'], admission(['withheld', null, null], ['not_admitted', null, 0], ['not_admitted', null, 0]))
     const { wrapper } = await mount(discovery({ latestRun: { reportRunId: 'run_x', status: 'failed' } }), { run_x: { manifest } })
     expect(text(wrapper, 'baseline-banner-no-eligible')).toContain('for enrollment 1 Oct 2026 to 1 Nov 2026')
     expect(text(wrapper, 'baseline-banner-no-eligible')).toContain('not a zero result')
     expect(wrapper.find('[data-testid="baseline-population-today-withheld"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).toContain('0 considered, 0 admitted')
+    expect(wrapper.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).not.toMatch(/considered|\d/)
     expect(wrapper.text()).not.toContain('0.0%')
+    wrapper.unmount()
+  })
+
+  it('treats any completed run without releasable groups like no eligible population', async () => {
+    const manifest = unavailableManifest('failed', ['no_released_group'], admission(['withheld', null, null], ['withheld', null, null], ['withheld', null, null]))
+    const { wrapper } = await mount(discovery({ latestRun: { reportRunId: 'run_x', status: 'failed' } }), { run_x: { manifest } })
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_eligible_population')
+    expect(wrapper.findAll('[data-testid="baseline-matrix"] [data-testid$="-withheld"]')).toHaveLength(3)
     wrapper.unmount()
   })
 
@@ -193,28 +200,34 @@ describe('Baseline report: unavailable states keep the grid', () => {
 
 describe('Baseline report: refresh and export', () => {
   it('requests a refresh with the shown range, keeps the sealed report visible while building and announces the result', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
     const runs: Record<string, Run> = {
-      run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() },
-      run_next: { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() },
+      run_sealed: { manifest: previous, cells: SCENARIOS.partial() },
+      run_next: { manifest: previous, cells: SCENARIOS.partial() },
     }
-    const { wrapper, api } = await mount(discovery({ latestRun: sealedRun(), latestSealedRun: sealedRun() }), runs)
+    let found = discovery({ latestRun: sealedRun(), latestSealedRun: sealedRun() })
+    const reloadDiscovery = vi.fn(async () => { await wrapper.setProps({ discovery: found }) })
+    const api = transport(runs)
+    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: found, transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
+    await flushPromises()
+    found = discovery({ latestRun: { reportRunId: 'run_next', status: 'building', cutoff: FIXTURE_NOW }, latestSealedRun: sealedRun() })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
     expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ viewerGrantId: 'grant_fixture', enrollmentStartAt: FIXTURE_START, enrollmentEndAt: FIXTURE_END, cutoff: FIXTURE_NOW }))
     expect((api.request.mock.calls[0] as unknown as [{ idempotencyKey: string }])[0].idempotencyKey).toMatch(/^[A-Za-z0-9._~-]{16,128}$/)
+    expect(api.readManifest).toHaveBeenLastCalledWith('run_next')
     expect(text(wrapper, 'baseline-banner-building')).toContain('stays unchanged until the new one seals')
     expect(text(wrapper, 'baseline-live')).toContain('Building a new report')
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('+25.0 pp')
 
-    await wrapper.setProps({ discovery: discovery({ latestRun: { reportRunId: 'run_next', status: 'building', cutoff: FIXTURE_NOW }, latestSealedRun: sealedRun() }) })
+    runs.run_next = { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() }
+    await vi.advanceTimersByTimeAsync(15_000)
     await flushPromises()
-    expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('+25.0 pp')
-    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
-
-    await wrapper.setProps({ discovery: discovery({ latestRun: { reportRunId: 'run_next', status: 'sealed', cutoff: FIXTURE_NOW }, latestSealedRun: { reportRunId: 'run_next', status: 'sealed', cutoff: FIXTURE_NOW } }) })
-    await flushPromises()
+    vi.useRealTimers()
+    expect(reloadDiscovery).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('+14.2 pp')
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')

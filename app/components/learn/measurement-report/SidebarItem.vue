@@ -2,7 +2,7 @@
 import { ChartColumn } from '@lucide/vue'
 import { useReportDiscovery } from './useReportDiscovery'
 
-const { hasGrant } = useReportDiscovery()
+const { hasGrant } = useReportDiscovery({ reload: true })
 const route = useRoute()
 const to = '/app/learn/internal/baseline-report'
 const active = computed(() => route.path === to)

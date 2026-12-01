@@ -7,8 +7,8 @@ import {
 } from './model'
 import { useBaselineReport } from './useBaselineReport'
 
-const props = defineProps<{ discovery: ReportDiscovery | null | undefined, transport: ReportTransport, now?: () => number }>()
-const report = useBaselineReport(toRef(props, 'discovery'), props.transport, props.now)
+const props = defineProps<{ discovery: ReportDiscovery | null | undefined, transport: ReportTransport, now?: () => number, reloadDiscovery?: () => Promise<void> }>()
+const report = useBaselineReport(toRef(props, 'discovery'), props.transport, { now: props.now, reloadDiscovery: props.reloadDiscovery })
 const { view, notice, announcement, building, requesting, exporting, canRefresh, canExport, refreshBlock, grant } = report
 
 const selected = ref<string | null>(null)
@@ -114,7 +114,7 @@ async function copyReference() {
       <div class="min-w-0">
         <nav aria-label="Breadcrumb" class="font-inter text-xs font-medium text-muted-foreground">
           <ol class="flex items-center gap-1">
-            <li><NuxtLink to="/app/learn" class="hover:text-foreground">Learn</NuxtLink></li>
+            <li><NuxtLink to="/app/learn" class="inline-flex min-h-6 items-center hover:text-foreground">Learn</NuxtLink></li>
             <li aria-hidden="true"><ChevronRight class="size-3" /></li>
             <li>Internal</li>
             <li aria-hidden="true"><ChevronRight class="size-3" /></li>

@@ -209,7 +209,7 @@ export function placeholderOf(manifest: UnavailableManifest): PlaceholderKind {
   if (manifest.status === 'disabled' || manifest.reasonCodes.includes('protocol_not_frozen')) return 'protocol_not_frozen'
   if (manifest.status === 'stale') return 'stale'
   if (manifest.status === 'building') return 'building'
-  if (manifest.reasonCodes.some(code => EMPTY_REASONS.has(code))) return 'no_eligible_population'
+  if (manifest.reasonCodes.some(code => EMPTY_REASONS.has(code)) || manifest.populationAdmission) return 'no_eligible_population'
   return 'failed'
 }
 export const PLACEHOLDER_TILE: Record<PlaceholderKind, { status: StatusKey, note: string }> = {

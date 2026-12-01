@@ -1,7 +1,7 @@
-import { computed, ref, shallowRef, watch, type Ref } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
-  EMPTY_REASONS, placeholderOf, reasonText,
+  placeholderOf, reasonText,
   type PlaceholderKind, type ReportCell, type ReportDiscovery, type ReportTransport, type RunSummary, type SealedManifest, type UnavailableManifest,
 } from './model'
 
@@ -9,33 +9,33 @@ export type ReportView =
   | { kind: 'loading' }
   | { kind: 'denied' }
   | { kind: 'error' }
-  | { kind: 'sealed', manifest: SealedManifest, cells: ReportCell[], run: RunSummary }
+  | { kind: 'sealed', manifest: SealedManifest, cells: ReportCell[] }
   | { kind: 'placeholder', placeholder: PlaceholderKind, manifest: UnavailableManifest | null, run: RunSummary | null }
 
 export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
+type BuildingRun = { reportRunId: string, cutoff: number }
 
+const POLL_MS = 15_000
 const isDenied = (error: unknown) => error instanceof Error && /access denied/i.test(error.message)
 
-export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefined>, transport: ReportTransport, now: () => number = Date.now) {
+export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefined>, transport: ReportTransport,
+  options: { now?: () => number, reloadDiscovery?: () => Promise<void> } = {}) {
+  const now = options.now ?? (() => Date.now())
   const grant = computed(() => discovery.value?.status === 'available' ? discovery.value.grants[0] ?? null : null)
   const latestRun = computed(() => grant.value?.latestRun ?? null)
   const latestSealedRun = computed(() => grant.value?.latestSealedRun ?? null)
   const view = shallowRef<ReportView>({ kind: 'loading' })
   const notice = ref<RefreshNotice | null>(null)
   const announcement = ref('')
-  const pending = ref<{ reportRunId: string, cutoff: number } | null>(null)
+  const pending = ref<BuildingRun | null>(null)
+  const buildingRun = ref<BuildingRun | null>(null)
   const requesting = ref(false)
   const exporting = ref(false)
   const denied = ref(false)
   let load = 0
+  let poll: ReturnType<typeof setTimeout> | undefined
 
-  const building = computed(() => {
-    if (latestRun.value?.status === 'building') return latestRun.value
-    if (pending.value && latestRun.value?.reportRunId !== pending.value.reportRunId) {
-      return { ...pending.value, status: 'building' as const, enrollmentStartAt: 0, enrollmentEndAt: 0 }
-    }
-    return null
-  })
+  const building = computed(() => pending.value ?? buildingRun.value)
 
   async function readCells(manifest: SealedManifest) {
     const cells: ReportCell[] = []
@@ -50,35 +50,49 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     throw new Error('Report pages did not finish')
   }
 
+  async function sealedView(manifest: SealedManifest, run: RunSummary): Promise<ReportView> {
+    const cells = await readCells(manifest)
+    return Array.isArray(cells) ? { kind: 'sealed', manifest, cells } : { kind: 'placeholder', placeholder: placeholderOf(cells), manifest: cells, run }
+  }
   async function show(run: RunSummary): Promise<ReportView> {
     const manifest = await transport.readManifest(run.reportRunId)
-    if (manifest.status !== 'sealed') return { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run }
-    const cells = await readCells(manifest)
-    if (!Array.isArray(cells)) return { kind: 'placeholder', placeholder: placeholderOf(cells), manifest: cells, run }
-    return { kind: 'sealed', manifest, cells, run }
+    return manifest.status === 'sealed' ? sealedView(manifest, run) : { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run }
   }
 
-  async function resolve(): Promise<ReportView> {
+  async function resolve(): Promise<{ view: ReportView, building: BuildingRun | null }> {
     const latest = latestRun.value
     const sealed = latestSealedRun.value
-    if (!latest) return { kind: 'placeholder', placeholder: building.value ? 'building' : 'no_report', manifest: null, run: null }
-    if (latest.status === 'building') {
-      return sealed ? show(sealed) : { kind: 'placeholder', placeholder: 'building', manifest: null, run: latest }
+    if (!latest) return { view: { kind: 'placeholder', placeholder: pending.value ? 'building' : 'no_report', manifest: null, run: null }, building: null }
+    const manifest = await transport.readManifest(latest.reportRunId)
+    const current = { reportRunId: latest.reportRunId, cutoff: latest.cutoff }
+    if (manifest.status === 'sealed') {
+      return { view: await sealedView(manifest, latest), building: manifest.reportRunId === latest.reportRunId ? null : current }
     }
-    const current = await show(latest)
-    if (latest.status === 'sealed' || current.kind !== 'placeholder' || !sealed || sealed.reportRunId === latest.reportRunId) return current
-    const reasons = current.manifest?.reasonCodes ?? []
-    if (reasons.some(code => EMPTY_REASONS.has(code))) return current
-    notice.value = { tone: 'warning', title: 'The latest refresh didn’t finish', body: `${reasonText(reasons[0] ?? 'source_incomplete')}. The last sealed report is shown instead.` }
-    return show(sealed)
+    if (manifest.status === 'building') {
+      if (sealed && sealed.reportRunId !== latest.reportRunId) return { view: await show(sealed), building: current }
+      return { view: { kind: 'placeholder', placeholder: 'building', manifest, run: latest }, building: current }
+    }
+    const placeholder = placeholderOf(manifest)
+    const final = { view: { kind: 'placeholder', placeholder, manifest, run: latest } as ReportView, building: null }
+    if (placeholder === 'no_eligible_population' || placeholder === 'protocol_not_frozen' || !sealed || sealed.reportRunId === latest.reportRunId) return final
+    notice.value = { tone: 'warning', title: 'The latest refresh didn’t finish', body: `${reasonText(manifest.reasonCodes[0] ?? 'source_incomplete')}. The last sealed report is shown instead.` }
+    return { view: await show(sealed), building: null }
   }
 
   async function reload() {
-    if (!grant.value) return
+    if (!grant.value || denied.value) return
     const token = ++load
+    const wasBuilding = building.value !== null
     try {
       const next = await resolve()
-      if (token === load) view.value = next
+      if (token !== load) return
+      view.value = next.view
+      buildingRun.value = next.building
+      if (pending.value && latestRun.value?.reportRunId === pending.value.reportRunId && !next.building) pending.value = null
+      if (wasBuilding && !building.value) {
+        announcement.value = next.view.kind === 'sealed' && next.view.manifest.reportRunId === latestRun.value?.reportRunId
+          ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
+      }
     } catch (error) {
       if (token !== load) return
       if (isDenied(error)) { denied.value = true; view.value = { kind: 'denied' } }
@@ -86,26 +100,26 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     }
   }
 
-  const target = computed(() => {
-    if (!grant.value) return null
-    const latest = latestRun.value
-    return JSON.stringify([grant.value.viewerGrantId, latest?.reportRunId ?? null, latest?.status ?? null, latestSealedRun.value?.reportRunId ?? null])
-  })
-  watch(target, (value, previous) => {
+  const target = computed(() => grant.value ? JSON.stringify([grant.value.viewerGrantId, latestRun.value?.reportRunId ?? null, latestSealedRun.value?.reportRunId ?? null]) : null)
+  watch(target, value => { if (value) void reload() }, { immediate: true })
+
+  watch(building, value => {
+    clearTimeout(poll)
     if (!value || denied.value) return
-    const wasBuilding = previous ? JSON.parse(previous)[2] === 'building' : false
-    const status = latestRun.value?.status
-    if (wasBuilding && status === 'sealed') announcement.value = 'The new report sealed and is now shown.'
-    else if (wasBuilding && status && status !== 'building') announcement.value = 'The refresh didn’t finish.'
-    if (pending.value && latestRun.value?.reportRunId === pending.value.reportRunId && status !== 'building') pending.value = null
-    void reload()
-  }, { immediate: true })
+    const tick = async () => {
+      await options.reloadDiscovery?.()
+      await reload()
+      if (building.value && !denied.value) poll = setTimeout(tick, POLL_MS)
+    }
+    poll = setTimeout(tick, POLL_MS)
+  })
+  onScopeDispose(() => clearTimeout(poll))
 
   const displayedRange = computed(() => {
     const current = view.value
     if (current.kind === 'sealed') return { start: current.manifest.query.enrollmentStartAt, end: current.manifest.query.enrollmentEndAt }
     const run = (current.kind === 'placeholder' ? current.run : null) ?? latestSealedRun.value ?? latestRun.value
-    return run && run.enrollmentEndAt > 0 ? { start: run.enrollmentStartAt, end: run.enrollmentEndAt } : null
+    return run ? { start: run.enrollmentStartAt, end: run.enrollmentEndAt } : null
   })
 
   const refreshBlock = computed<string | null>(() => {
@@ -131,6 +145,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
       if (result.status === 'requested') {
         pending.value = { reportRunId: result.reportRunId, cutoff }
         announcement.value = 'Building a new report. The sealed report stays visible until it finishes.'
+        await options.reloadDiscovery?.()
       } else {
         const reason = result.reasonCodes[0] ?? result.status
         notice.value = reason === 'protocol_not_frozen'
@@ -139,7 +154,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
         announcement.value = notice.value.title
       }
     } catch (error) {
-      if (isDenied(error)) { denied.value = true; view.value = { kind: 'denied' }; announcement.value = 'You don’t have access to this report.' }
+      if (isDenied(error)) { denied.value = true; view.value = { kind: 'denied' }; pending.value = null; announcement.value = 'You don’t have access to this report.' }
       else {
         notice.value = { tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed. Try again in a moment.' }
         announcement.value = notice.value.title

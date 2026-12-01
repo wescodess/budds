@@ -3,7 +3,7 @@ import { defineComponent, h, ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
 import { convexTest } from 'convex-test'
-import { getFunctionName, type FunctionReference } from 'convex/server'
+import type { FunctionReference } from 'convex/server'
 import { api } from '~~/convex/_generated/api'
 import schema from '~~/convex/schema'
 import type { Id } from '~~/convex/_generated/dataModel'
@@ -22,27 +22,21 @@ vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal
 
 const VIEWER = { tokenIdentifier: 'https://report.example|project-owner', subject: 'project-owner' }
 const OWNER = 'https://learner.example|learner-1'
-const server: { client: any, t: any, requested: unknown } = { client: null, t: null, requested: null }
-const discovery = ref<unknown>(null)
+const server: { client: any, t: any } = { client: null, t: null }
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
-mockNuxtImport('useConvexQuery', () => () => ({ data: discovery, pending: ref(false) }))
+mockNuxtImport('useConvex', () => () => ({ query: (reference: FunctionReference<'query'>, args: unknown) => server.client.query(reference, args) }))
 mockNuxtImport('useConvexMutation', () => (reference: FunctionReference<'mutation'>) => {
   const error = ref<Error | null>(null)
   return {
     error, isLoading: ref(false),
     mutate: async (args: unknown) => {
-      try {
-        const result = await server.client.mutation(reference, args)
-        if (getFunctionName(reference) === 'learnV2MeasurementReports:requestReport') server.requested = await server.client.query(api.learnV2MeasurementReports.discoverReports, { version })
-        return result
-      } catch (cause) { error.value = cause as Error; return undefined }
+      try { return await server.client.mutation(reference, args) }
+      catch (cause) { error.value = cause as Error; return undefined }
     },
   }
 })
-async function discover() {
-  discovery.value = await server.client.query(api.learnV2MeasurementReports.discoverReports, { version })
-}
+const discover = () => server.client.query(api.learnV2MeasurementReports.discoverReports, { version })
 
 async function seed(options: { learners?: number, grant?: boolean, live?: boolean } = {}) {
   const learners = options.learners ?? 11
@@ -91,11 +85,12 @@ async function seed(options: { learners?: number, grant?: boolean, live?: boolea
   return { t, viewer, grantId, sealed, settle }
 }
 
-async function until(check: () => boolean) {
+async function until(check: () => boolean, fake = false) {
   for (let attempt = 0; attempt < 300; attempt++) {
     await flushPromises()
     if (check()) return
-    await new Promise(resolve => setTimeout(resolve, 10))
+    if (fake) await flushPromises()
+    else await new Promise(resolve => setTimeout(resolve, 10))
   }
   throw new Error('Page did not settle')
 }
@@ -115,8 +110,6 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(REPORT_NOW)
   showError.mockClear()
-  server.requested = null
-  discovery.value = null
 })
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) wrapper.unmount()
@@ -128,32 +121,33 @@ afterEach(() => {
 describe('Baseline report against the registered report endpoints', () => {
   it('hides the sidebar item and the route without a viewer grant', async () => {
     await seed({ learners: 5, grant: false })
-    await discover()
-    expect(discovery.value).toMatchObject({ status: 'available', grants: [] })
-    const sidebar = await mountSuspended(Sidebar)
-    mounted.push(sidebar)
-    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    expect(await discover()).toMatchObject({ status: 'available', grants: [] })
     const page = await mountPage(false)
+    await until(() => showError.mock.calls.length > 0)
     expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
     expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    const sidebar = await mountSuspended(Sidebar)
+    mounted.push(sidebar)
+    await flushPromises()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
   }, 120_000)
 
   it('renders a sealed real report with not-admitted and withheld populations, synthetic evidence and a safe export', async () => {
     const f = await seed()
     const runId = await f.sealed()
-    await discover()
-    const sidebar = await mountSuspended(Sidebar)
-    mounted.push(sidebar)
-    expect(sidebar.get('[data-testid="sidebar-baseline-report"]').attributes('href')).toBe('/app/learn/internal/baseline-report')
     const page = await mountPage()
     expect(showError).not.toHaveBeenCalled()
+    const sidebar = await mountSuspended(Sidebar)
+    mounted.push(sidebar)
+    await until(() => sidebar.find('[data-testid="sidebar-baseline-report"]').exists())
+    expect(sidebar.get('[data-testid="sidebar-baseline-report"]').attributes('href')).toBe('/app/learn/internal/baseline-report')
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     const tile = page.get('[data-testid="baseline-tile-today-vlg-7"]').text()
     expect(tile).toContain('Complete coverage')
     expect(tile).toContain('−20.0 pp')
     expect(tile).toContain('5 of 5 episodes paired')
     expect(page.get('[data-testid="baseline-population-today_canvas-withheld"]').text()).toContain('Under 5 learners')
-    expect(page.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).toContain('5 considered, 0 admitted')
+    expect(page.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).toBe('Not admittedCanvas joins only after owner approval.')
     expect(page.get('[data-testid="baseline-banner-synthetic"]').text()).toContain('Synthetic evidence only')
     expect(page.findAll('[data-testid="baseline-matrix"] [data-testid="baseline-synthetic-chip"]').length).toBeGreaterThan(0)
 
@@ -162,7 +156,7 @@ describe('Baseline report against the registered report endpoints', () => {
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     await page.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
-    await flushPromises()
+    await until(() => !!document.querySelector('[data-testid="baseline-export-json"]'))
     ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
     await until(() => created.length > 0)
     const exported = await created[0]!.text()
@@ -176,7 +170,6 @@ describe('Baseline report against the registered report endpoints', () => {
   it('shows that provenance is not recorded when the server omits the synthetic marker', async () => {
     const f = await seed({ learners: 5, live: true })
     await f.sealed()
-    await discover()
     const page = await mountPage()
     expect(page.get('[data-testid="baseline-banner-provenance"]').text()).toContain('Evidence provenance not recorded')
     expect(page.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
@@ -186,7 +179,6 @@ describe('Baseline report against the registered report endpoints', () => {
     const f = await seed({ learners: 5 })
     const runId = await f.sealed()
     await f.t.run((ctx: any) => ctx.db.patch(runId, { codeVersion: 'learn-v2.report-code.c6.2.v5' }))
-    await discover()
     const page = await mountPage()
     expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('stale')
     expect(page.get('[data-testid="baseline-banner-stale"]').text()).toContain('The computation changed')
@@ -197,27 +189,29 @@ describe('Baseline report against the registered report endpoints', () => {
   it('refreshes with the sealed range, keeps the sealed report visible while building, then shows the new report', async () => {
     const f = await seed({ learners: 5 })
     const first = await f.sealed()
-    await discover()
     const page = await mountPage()
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     vi.setSystemTime(REPORT_NOW + 60_000)
     await page.get('[data-testid="baseline-refresh"]').trigger('click')
-    await until(() => page.find('[data-testid="baseline-banner-building"]').exists())
+    await until(() => page.find('[data-testid="baseline-banner-building"]').exists(), true)
     const runs = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())
     const next = runs.find((run: { _id: string }) => run._id !== first)!
-    expect(next).toMatchObject({ enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END, cutoff: REPORT_NOW + 60_000 })
+    expect(next, JSON.stringify({ status: next.status, reason: next.reasonCode })).toMatchObject({ status: 'building', enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END, cutoff: REPORT_NOW + 60_000 })
+    expect(await discover()).toMatchObject({ grants: [{ latestRun: { reportRunId: next._id }, latestSealedRun: { reportRunId: first } }] })
     expect(page.get('[data-testid="baseline-banner-building"]').text()).toContain('stays unchanged until the new one seals')
     expect(page.get('[data-testid="baseline-live"]').text()).toContain('Building a new report')
-    expect(server.requested).toMatchObject({ grants: [{ latestRun: { reportRunId: next._id, status: 'building' }, latestSealedRun: { reportRunId: first } }] })
-    discovery.value = server.requested
-    await until(() => page.find('[data-testid="baseline-tile-today-vlg-7"]').exists())
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
-    expect(page.get('[data-testid="baseline-banner-building"]').exists()).toBe(true)
     expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
 
-    expect(await f.settle(next._id)).toMatchObject({ status: 'sealed' })
-    await discover()
-    await until(() => page.find('[data-testid="baseline-meta"]').exists() && page.get('[data-testid="baseline-meta"]').text().includes('00:01 UTC'))
+    for (let step = 0; step < 200; step++) {
+      await vi.advanceTimersByTimeAsync(100)
+      const run = await f.t.run((ctx: any) => ctx.db.get(next._id))
+      if (run.status !== 'building') break
+    }
+    expect(await f.t.run((ctx: any) => ctx.db.get(next._id))).toMatchObject({ status: 'sealed' })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await until(() => page.find('[data-testid="baseline-meta"]').exists() && page.get('[data-testid="baseline-meta"]').text().includes('00:01 UTC'), true)
     expect(page.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
     expect(page.get('[data-testid="baseline-meta"]').text()).toBe('Enrollment 30 Sep 2026 to 2 Oct 2026 · Cutoff 10 Oct 2026, 00:01 UTC · Extracted 10 Oct 2026, 00:01 UTC')
@@ -225,8 +219,7 @@ describe('Baseline report against the registered report endpoints', () => {
 
   it('shows a direct grant denial from the server and stops showing results', async () => {
     const f = await seed({ learners: 5 })
-    await f.sealed()
-    await discover()
+    const runId = await f.sealed()
     const page = await mountPage()
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
     await f.t.run((ctx: any) => ctx.db.patch(f.grantId!, { status: 'revoked', revokedAt: REPORT_NOW }))
@@ -235,10 +228,7 @@ describe('Baseline report against the registered report endpoints', () => {
     await until(() => page.find('[data-testid="baseline-banner-denied"]').exists())
     expect(page.get('[data-testid="baseline-banner-denied"]').attributes('role')).toBe('alert')
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
-    await expect(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: (discovery.value as any).grants[0].latestSealedRun.reportRunId, cursor: null }))
-      .rejects.toThrow('Learn access denied')
-    await discover()
-    expect(discovery.value).toMatchObject({ grants: [] })
+    await expect(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).rejects.toThrow('Learn access denied')
+    expect(await discover()).toMatchObject({ grants: [] })
   }, 120_000)
 })
-

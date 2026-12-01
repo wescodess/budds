@@ -22,13 +22,13 @@ const state: State = states.find(value => value === route.query.state) ?? states
 const ready = ref(false)
 const failed = ref<string | null>(null)
 
-const FULL = admission(['published', 41, 36], ['not_admitted', 6, 0], ['not_admitted', 9, 0])
+const FULL = admission(['published', null, null], ['not_admitted', null, 0], ['not_admitted', null, 0])
 const sealed = { reportRunId: 'run_sealed', status: 'sealed' as const }
 type Run = { manifest: LearnV2Report, cells?: ReturnType<typeof SCENARIOS.complete> }
 const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<string, Run | Error>, ready: string }> = {
   'complete': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
   'partial': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
-  'synthetic': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission(['published', 30, 30], ['published', 30, 30], ['published', 30, 30]), syntheticEvidence: 'synthetic_only' }), cells: SCENARIOS.synthetic() } }, ready: '[data-view=sealed]' },
+  'synthetic': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission(['published', null, null], ['published', null, null], ['published', null, null]), syntheticEvidence: 'synthetic_only' }), cells: SCENARIOS.synthetic() } }, ready: '[data-view=sealed]' },
   'mixed-synthetic': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL, syntheticEvidence: 'contains_synthetic' }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
   'withheld': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission(['published', null, null], ['withheld', null, null], ['not_admitted', null, 0]) }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
   'unreported': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed'), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
@@ -40,7 +40,7 @@ const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<
   'building': { discovery: discovery({ latestRun: { reportRunId: 'run_next', status: 'building', cutoff: FIXTURE_NOW }, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
   'building-first': { discovery: discovery({ latestRun: { reportRunId: 'run_next', status: 'building', cutoff: FIXTURE_NOW } }), runs: {}, ready: '[data-placeholder=building]' },
   'denied': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: new Error('Learn access denied') }, ready: '[data-view=denied]' },
-  'refresh-declined': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-testid=baseline-banner-notice]' },
+  'refresh-declined': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
   'drawer': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } }, ready: '[data-view=sealed]' },
   'loading': { discovery: discovery({ latestRun: sealed, latestSealedRun: sealed }), runs: {}, ready: '[data-view=loading]' },
 }
