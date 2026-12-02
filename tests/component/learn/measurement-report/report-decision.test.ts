@@ -62,6 +62,11 @@ const ROWS: Row[] = [
     then: () => ({ ...idle, view: 'report', reportable: true, settle: true, announcement: ANNOUNCEMENTS.displaced }),
   },
   {
+    name: 'a building request replaced by a run that ended settles as ended',
+    when: i => inFlight(i) && i.discovery === 'run_other' && ['unavailable', 'fallback_ended'].includes(i.manifest),
+    then: i => ({ ...plain({ ...i, watching: false }), settle: true, announcement: ANNOUNCEMENTS.ended }),
+  },
+  {
     name: 'a building request whose own seal is readable settles as sealed',
     when: i => inFlight(i) && i.discovery !== 'run_other' && i.manifest === 'seal',
     then: () => ({ ...idle, view: 'report', reportable: true, settle: true, announcement: ANNOUNCEMENTS.sealed }),
@@ -170,7 +175,8 @@ describe('resolveReportView properties', () => {
     for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && !input.stalled)) {
       const pending = input.requested === 'building' || input.requested === 'unknown'
       const shownBuilding = ['building', 'fallback_building'].includes(input.manifest) || (input.manifest === 'fallback_unknown' && input.watching)
-      const pendingBuild = pending && input.manifest !== 'seal' && input.manifest !== 'protocol'
+      const replacementEnded = input.discovery === 'run_other' && ['unavailable', 'fallback_ended'].includes(input.manifest)
+      const pendingBuild = pending && input.manifest !== 'seal' && input.manifest !== 'protocol' && !replacementEnded
       if (shownBuilding || pendingBuild) {
         expect(decision.poll).toBe(true)
         expect(decision.exportable).toBe(false)
@@ -187,6 +193,15 @@ describe('resolveReportView properties', () => {
   it('never announces a visible seal over a placeholder', () => {
     for (const { decision } of results.filter(({ decision }) => decision.view !== 'building_over_seal')) {
       expect(decision.announcement).not.toBe(ANNOUNCEMENTS.building)
+    }
+  })
+
+  it('settles a pending request whose replacing run ended, whatever the original run is doing', () => {
+    for (const { decision } of results.filter(({ input }) => input.authority === 'live' && !input.stalled && input.discovery === 'run_other'
+      && ['unavailable', 'fallback_ended'].includes(input.manifest))) {
+      expect(decision.settle).toBe(true)
+      expect(decision.poll).toBe(false)
+      expect(decision.announcement).toBe(ANNOUNCEMENTS.ended)
     }
   })
 

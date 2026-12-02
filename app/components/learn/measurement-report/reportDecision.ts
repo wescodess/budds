@@ -89,6 +89,9 @@ function resolveLive(input: DecisionInput): Decision {
   if (!ownsTarget && input.manifest === 'seal') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.displaced })
 
   if (pending) {
+    if (!ownsTarget && (input.manifest === 'unavailable' || input.manifest === 'fallback_ended')) {
+      return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.ended })
+    }
     if (ownsTarget && input.manifest === 'seal') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.sealed })
     if (input.manifest === 'protocol') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.ended })
     const overSeal = ['seal', 'fallback_building', 'fallback_unknown', 'fallback_ended'].includes(input.manifest)

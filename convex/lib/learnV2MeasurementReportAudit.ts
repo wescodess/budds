@@ -24,6 +24,12 @@ export type ReportErrorData = { code: ReportErrorCode, message: string }
 export function reportOperationalFailure(message = 'Report operation failed') {
   return new ConvexError<ReportErrorData>({ code: 'report_operational_failure', message })
 }
+export function failedReportAccess(error: unknown) {
+  const failure = reportAccessError(error)
+  if ((failure.data as ReportErrorData).code === 'report_operational_failure') console.info({ status: 'failed' })
+  else deniedReportAccess()
+  return failure
+}
 export function reportAccessError(error: unknown) {
   if (error instanceof ConvexError) return error
   const message = error instanceof Error ? error.message : ''

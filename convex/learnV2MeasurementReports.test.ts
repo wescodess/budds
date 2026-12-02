@@ -12,6 +12,7 @@ import { LEARN_REPORT_APPROVALS, reportControl } from './lib/learnV2MeasurementR
 import * as measurementProtocol from './lib/learnV2MeasurementAssignment'
 import * as source from './lib/learnV2MeasurementReportSource'
 import * as reportAudit from './lib/learnV2MeasurementReportAudit'
+import * as responsePrivacy from './lib/learnV2ResponsePrivacy'
 import { appendLearnMeasurementFact, writeLearnMeasurementEnrollmentFact } from './lib/learnV2MeasurementFacts'
 import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION as version, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION as queryVersion,
@@ -1598,16 +1599,19 @@ describe('report access audits', () => {
     const reportRunId = await f.begin()
     await f.complete(reportRunId)
     const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string, message?: string } }) => error.data ?? null)
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
     expect(await codeOf(f.t.mutation(api.learnV2MeasurementReports.discoverReports, { version })))
       .toEqual({ code: 'report_unauthenticated', message: 'Unauthenticated' })
     expect(await codeOf(f.t.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })))
       .toEqual({ code: 'report_unauthenticated', message: 'Unauthenticated' })
     expect(await codeOf(f.t.withIdentity(FOREIGN).mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })))
       .toEqual({ code: 'report_access_denied', message: 'Learn access denied' })
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'denied' }])
     vi.spyOn(reportAccess, 'requireReportRun').mockRejectedValueOnce(new Error('private-handler-canary'))
     const unexpected = await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }))
     expect(unexpected).toEqual({ code: 'report_operational_failure', message: 'Report operation failed' })
-    vi.spyOn(console, 'info').mockImplementation(() => {})
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'failed' }])
+    expect(JSON.stringify(log.mock.calls)).not.toContain('canary')
     vi.spyOn(reportAudit, 'writeReportAccessAudit').mockRejectedValueOnce(new Error('private-audit-canary'))
     expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null })))
       .toEqual({ code: 'report_operational_failure', message: 'Report audit unavailable' })
@@ -1616,6 +1620,21 @@ describe('report access audits', () => {
       .toEqual({ code: 'report_account_deletion', message: 'Account deletion is in progress' })
     expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version })))
       .toEqual({ code: 'report_account_deletion', message: 'Account deletion is in progress' })
+  })
+
+  test('a digest failure during the grant check is an operational failure, not a denial', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string } }) => error.data?.code ?? null)
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    vi.spyOn(responsePrivacy, 'privacyDigest').mockRejectedValueOnce(new Error('private-digest-canary'))
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBe('report_operational_failure')
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'failed' }])
+    vi.spyOn(responsePrivacy, 'privacyDigest').mockRejectedValueOnce(new Error('private-digest-canary'))
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))).toBe('report_operational_failure')
+    expect(JSON.stringify(log.mock.calls)).not.toContain('canary')
+    expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBeNull()
   })
 
   test('an unavailable audit store fails closed without returning cells or logging a payload', async () => {

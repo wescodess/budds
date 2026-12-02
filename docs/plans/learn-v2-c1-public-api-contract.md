@@ -335,7 +335,7 @@ Report endpoints and discovery throw errors as `ConvexError` with `data: { code,
 | `report_invalid_request` | Input failed request validation. | Not a refusal. |
 | `report_operational_failure` | Audit store unavailable or an unexpected handler error. Details are not exposed. | Retryable. |
 
-Any other error, or one without a recognized code, is a retryable operational failure. Unexpected handler errors are never reported as access denied. [C1.4 #614](https://github.com/wescodess/budds/issues/614)
+Any other error, or one without a recognized code, is a retryable operational failure. Unexpected handler errors, including failures while checking a live grant, are never reported as access denied. Failures before the handler runs, such as argument validation or authentication by the platform, can arrive without a report code; clients treat them as retryable. [C1.4 #614](https://github.com/wescodess/budds/issues/614)
 
 Direct personal export returns an empty terminal page for report runs, cached source rows and cells before querying those collections. The ZIP includes empty arrays for those entries. Owner watermark metadata retains the identity, sequence, source version and history coverage without timestamps. Owner facts remain available through their existing allowlist. This applies with reports enabled, disabled or rolled back. It deliberately removes metadata that the previous off-state export exposed, since report row order and watermark updates can depend on another learner. [C4 off-state parity](../qa/c4-off-parity.md#c14-personal-export)
 

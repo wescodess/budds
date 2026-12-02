@@ -25,10 +25,11 @@ const OWNER = 'https://learner.example|learner-1'
 const server: { client: any, t: any } = { client: null, t: null }
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
-const VIEWER_TOKEN = ['header', btoa(JSON.stringify({ sub: 'project-owner', exp: 4_000_000_000 })).replace(/=+$/, ''), 'signature'].join('.')
+const token = { iat: null as number | null }
+const viewerToken = () => ['header', btoa(JSON.stringify({ sub: 'project-owner', exp: 4_000_000_000, ...(token.iat ? { iat: token.iat } : {}) })).replace(/=+$/, ''), 'signature'].join('.')
 mockNuxtImport('useUserSession', () => () => ({ user: ref({ id: VIEWER.subject }), loggedIn: ref(true), ready: ref(true), fetchSession: async () => {} }))
 mockNuxtImport('useConvex', () => () => ({
-  getAuth: () => ({ token: VIEWER_TOKEN, decoded: { sub: VIEWER.subject } }),
+  getAuth: () => ({ token: viewerToken(), decoded: { sub: VIEWER.subject } }),
   mutation: (reference: FunctionReference<'mutation'>, args: unknown) => server.client.mutation(reference, args),
 }))
 mockNuxtImport('useConvexMutation', () => (reference: FunctionReference<'mutation'>) => {
@@ -120,7 +121,8 @@ const Sidebar = defineComponent({ setup: () => () => h(SidebarProvider, null, { 
 beforeEach(() => {
   authRef('convexAuthReady', true)
   authRef('convexAuthenticated', true)
-  authRef('convexToken', { subject: VIEWER.subject, expiresAt: 4_000_000_000_000 })
+  token.iat = null
+  authRef('convexToken', { subject: VIEWER.subject, expiresAt: 4_000_000_000_000, issuedAt: null })
   useState('learn-report-denied-account').value = null
   LEARN_REPORT_APPROVALS.splice(0)
   vi.useFakeTimers({ toFake: ['Date'] })
@@ -267,6 +269,24 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('Complete coverage')
     expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
     expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
+  }, 180_000)
+
+  it('sends an integer cutoff capped by the token issue time when the browser clock runs ahead', async () => {
+    const f = await seed({ learners: 5 })
+    await f.sealed()
+    token.iat = REPORT_NOW / 1000
+    authRef('convexToken', { subject: VIEWER.subject, expiresAt: 4_000_000_000_000, issuedAt: REPORT_NOW })
+    const page = await mountPage()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(REPORT_NOW + 60_000)
+    await page.get('[data-testid="baseline-refresh"]').trigger('click')
+    await until(() => page.find('[data-testid="baseline-banner-building"]').exists(), true)
+    expect(page.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+    const runs = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())
+    const next = runs.find((run: { status: string }) => run.status === 'building')!
+    expect(Number.isInteger(next.cutoff)).toBe(true)
+    expect(next.cutoff).toBeGreaterThan(REPORT_NOW)
+    expect(next.cutoff).toBeLessThan(REPORT_NOW + 60_000)
   }, 180_000)
 
   it('refreshes with the sealed range, keeps the sealed report visible while building, then shows the new report', async () => {
