@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import { invalidateTodayAuthority } from './learnV2TodayAdmission'
 import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
@@ -164,7 +165,7 @@ export async function requireFamilyJob(ctx: QueryCtx | MutationCtx, userId: stri
   if (!job || job.userId !== userId || job.type !== MEASUREMENT_JOB_TYPE || job.leaseToken !== leaseToken || job.revision !== revision
     || !['leased', 'running'].includes(job.status) || (job.leaseExpiresAt ?? 0) <= Date.now() || !job.familyId || !job.studySessionId) fail('measurement_lease_unavailable')
   const family = await ctx.db.get(job.familyId)
-  const session = await ctx.db.get(job.studySessionId)
+  const session = await getLearnSession(ctx, job.studySessionId)
   if (!family || family.userId !== userId || !session || session.userId !== userId || session.revision !== job.expectedSessionRevision
     || session.status !== 'planned') fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
@@ -177,7 +178,7 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
   coreFormCount: 2 | 3, equivalenceVersion: string, equivalenceDescriptorJson: string, idempotencyKey: string,
 }) {
   const catalog = await requireMeasurementCapability(ctx, userId)
-  const session = await ctx.db.get(args.studySessionId)
+  const session = await getLearnSession(ctx, args.studySessionId)
   if (!session || session.userId !== userId || session.status !== 'planned' || session.revision !== args.expectedSessionRevision) fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
   parseLearnContract(z.strictObject({ familyKey: learnVersionSchema, revision: z.number().int().positive(), equivalenceVersion: learnVersionSchema,

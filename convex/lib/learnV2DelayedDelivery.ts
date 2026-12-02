@@ -1,3 +1,4 @@
+import { deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession } from './learnV2SessionStates'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -15,7 +16,7 @@ import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWo
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
+import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
 import { hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
 import { validateAdaptiveActivityPrimitive } from '../../shared/learn-adaptive-activity-registry'
 
@@ -29,7 +30,7 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
   const cold = row.purpose.kind === 'measurement_cold' && row.contextPins.kind === 'session' && (row.contextPins.checkSurface?.surface === 'canvas' || canvasCold)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || row.userId !== userId || row.purpose.kind !== 'measurement_delayed' && !cold
     || row.contextPins.kind !== 'session' || row.contextPins.generatorVersion !== VERSION && !canvasCold) return null
-  const session = current ?? await ctx.db.get(row.contextPins.studySessionId)
+  const session = current ?? await getLearnSession(ctx, row.contextPins.studySessionId, legacyLearnSessionReads(ctx))
   if (!session || session.userId !== userId || session._id !== row.contextPins.studySessionId
     || session.assessmentOpportunityId !== row._id || session.assessmentPurpose !== row.purpose.kind
     || canvasCold && session.schedulerVersion !== VERSION
@@ -47,6 +48,8 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
 
 export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
   current?: Doc<'studySessions'>): Promise<'completed' | 'missed' | 'cancelled' | null> {
+  if (row.userId !== userId) return null
+  if (row.assignmentId && (await ctx.db.get(row.assignmentId))?.userId !== userId) return null
   const now = Date.now()
   const systemLate = isLearnSystemMissingReason(row.reasonCode)
   if (row.userId === userId && row.todayAdmission === 'open' && (row.submissionId || ['invalid', 'cancelled', 'abandoned'].includes(row.phase))) {
@@ -60,8 +63,9 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
+  if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
   // Operational closure keeps the accepted content and assistance revision pinned.
-  await ctx.db.patch(session._id, { status, ...(status === 'missed' ? { missedAt: now, auditReasonCode: 'session_expired' }
+  await patchLearnSession(ctx, session._id, { status, ...(status === 'missed' ? { missedAt: now, auditReasonCode: 'session_expired' }
     : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(systemLate ? { missedAt: undefined } : {}) } : {}) })
   return status
 }
@@ -110,7 +114,7 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
     ?? (await (dependencies ? todayMeasurementCaseExposed : measurementCaseExposed)(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
   if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
-  const existing = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.studySessionId) : null
+  const existing = row.contextPins.kind === 'session' ? await getLearnSession(ctx, row.contextPins.studySessionId, legacyLearnSessionReads(ctx)) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
   if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
     if (!['ready', 'in_progress'].includes(existing.status) || priorContent.status !== 'published'
@@ -146,7 +150,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, dependencies)
   if (reason) return blocked(reason)
   if (row.userId !== assignment.userId || row.contextPins.kind === 'calibration') return blocked('pins_mismatch')
-  const existing = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.studySessionId) : null
+  const existing = row.contextPins.kind === 'session' ? await getLearnSession(ctx, row.contextPins.studySessionId, legacyLearnSessionReads(ctx)) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
   if (existing?.userId !== assignment.userId || existing.assessmentOpportunityId !== row._id || priorContent?.assessmentOpportunityId !== row._id) {
     if (dependencies && !await hasTodayReadRoom(ctx, 3)) return blocked('today_preparation_budget')
@@ -187,7 +191,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     target = undefined
   }
   const now = Date.now()
-  const sessionId = target?._id ?? await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
+  const sessionId = target?._id ?? await insertLearnSession(ctx, { userId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     primaryObjectiveId: row.objectiveId, status: 'ready', revision: 1, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
     timezone, placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: VERSION })
   const sessionRevision = target ? target.revision + 1 : 1
@@ -224,7 +228,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
       replayVersion: plan.replayVersion, rendererVersion: plan.rendererVersion, evaluationVersion: plan.evaluationContract.version,
       pilotConfigurationVersion: pilotConfigurationVersion! }
   }
-  await ctx.db.patch(sessionId, { status: 'ready', revision: sessionRevision, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
+  await patchLearnSession(ctx, sessionId, { status: 'ready', revision: sessionRevision, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
     timezone, assistanceRevision: 0, assessmentOpportunityId: row._id, assessmentPurpose: purpose,
     schedulerVersion: VERSION, auditReasonCode: undefined })
   await ctx.db.patch(row._id, { contextPins: { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }, revision: row.revision + 1,
@@ -234,7 +238,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
 }
 
 export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string, sessionId: Id<'studySessions'> | null, basisAttemptId: Id<'masteryAttempts'>) {
-  const session = sessionId ? (await ctx.db.get(sessionId))! : null
+  const session = sessionId ? (await getLearnSession(ctx, sessionId))! : null
   const basis = (await ctx.db.get(basisAttemptId))!
   const protocol = getFrozenLearnMeasurementProtocol()
   let reasonCode = 'no_item'
@@ -256,12 +260,12 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
           else {
             const bound = await bindLearnDelayedCheck(ctx, assignment, first, session ?? undefined)
             if (bound.kind === 'ready') {
-              if (sessionId && bound.sessionId !== sessionId) await ctx.db.delete(sessionId)
+              if (sessionId && bound.sessionId !== sessionId) await deleteLearnSession(ctx, sessionId)
               return { sessionId: bound.sessionId, scheduledStartAt: bound.scheduledStartAt }
             }
             reasonCode = bound.reasonCode
             if (reasonCode === LEARN_SYSTEM_CHECK_CAPACITY || await usesTodayAdmission(ctx, first, assignment)) {
-              if (sessionId) await ctx.db.delete(sessionId)
+              if (sessionId) await deleteLearnSession(ctx, sessionId)
               return null
             }
           }
@@ -270,6 +274,6 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
     }
   }
   if (!sessionId || !session) return null
-  await ctx.db.patch(sessionId, { status: 'blocked', assessmentPurpose: 'retained_transfer', auditReasonCode: reasonCode, revision: session.revision + 1 })
+  await patchLearnSession(ctx, sessionId, { status: 'blocked', assessmentPurpose: 'retained_transfer', auditReasonCode: reasonCode, revision: session.revision + 1 })
   return { sessionId, scheduledStartAt: session.scheduledStartAt }
 }

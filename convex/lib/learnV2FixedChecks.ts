@@ -3,11 +3,13 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import { privacyRead, remainingPrivacyReadBudget } from './learnV2PrivacyReadContext'
+import { privacyRead } from './learnV2PrivacyReadContext'
 import { hasTodayReadRoom, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
-  requireLearnAuthorityReadRoom, TODAY_WRITE_HEADROOM } from './learnV2AuthorityReads'
+  requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
+import { getLearnSession, hasCompactOrdinarySessions, hasLegacyFixedSessionInventory, legacyLearnSessionReads, LEARN_DELAYED_DELIVERY_VERSION, projectLearnSessionState,
+  readLegacyLearnSessionRange } from './learnV2SessionStates'
 
-export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
+export { LEARN_DELAYED_DELIVERY_VERSION }
 const MAX_REFLOWS = 32
 export const MAX_LEARN_DEDICATED_CHECKS = 128
 type ReadCtx = QueryCtx | MutationCtx
@@ -23,34 +25,61 @@ export function learnSessionReadLimit(ordinaryLimit: number, dedicatedLimit = MA
   return ordinaryLimit + (LEARN_MEASUREMENT_CAPABILITIES.responses ? dedicatedLimit : 0) + 1
 }
 
+function sessionOrder(a: Doc<'studySessions'>, b: Doc<'studySessions'>) {
+  return a.scheduledStartAt - b.scheduledStartAt || a._creationTime - b._creationTime || String(a._id).localeCompare(String(b._id))
+}
+
 export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string, planId: Id<'studyPlanRevisions'>, limit: number) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
-    q.eq('userId', userId).eq('studyPlanRevisionId', planId)).take(limit + 1)
-  const before = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('studyPlanRevisionId', planId).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
-  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('studyPlanRevisionId', planId).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
-  return [...before, ...after].sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || a._creationTime - b._creationTime || String(a._id).localeCompare(String(b._id)))
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const rows = await ctx.db.query('studySessions').withIndex('by_user_compact_plan_start', q =>
+      q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId)).take(limit + 1)
+    if (rows.length > limit) return rows
+    const states = await ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
+      q.eq('userId', userId).eq('studyPlanRevisionId', planId)).take(limit - rows.length + 1)
+    return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
+  }
+  const compact = await ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
+    q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('fixed', false)).take(limit + 1)
+  if (compact.length > limit) return compact.map(projectLearnSessionState)
+  limit -= compact.length
+  const before = await ctx.db.query('studySessions').withIndex('by_user_compact_plan_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
+  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_user_compact_plan_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
+  return [...compact.map(projectLearnSessionState), ...before, ...after].sort(sessionOrder)
 }
 
 export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number, skipCarried = false) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
-    q.eq('userId', userId).eq('status', status)).take(limit + 1)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const rows = await ctx.db.query('studySessions').withIndex('by_user_compact_status_start', q =>
+      q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status)).take(limit + 1)
+    if (rows.length > limit) return rows
+    const states = await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q =>
+      q.eq('userId', userId).eq('status', status)).take(limit - rows.length + 1)
+    return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
+  }
+  const states = await hasCompactOrdinarySessions(ctx, userId) ? await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q => {
+    const range = q.eq('userId', userId).eq('status', status).eq('fixed', false)
+    return skipCarried ? range.eq('carriedPlanRevisionId', undefined) : range
+  }).take(limit + 1) : []
+  const compact = states.map(projectLearnSessionState)
+  if (compact.length > limit) return compact
+  limit -= compact.length
   if (skipCarried) {
     const before = await readTodayPreparationRows(ctx, ctx.db.query('studySessions')
-      .withIndex('by_userId_status_carriedPlanRevisionId_schedulerVersion', q =>
-        q.eq('userId', userId).eq('status', status).eq('carriedPlanRevisionId', undefined).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), limit + 1)
-    if (!before || before.length > limit) return before
+      .withIndex('by_user_compact_status_carry_scheduler', q =>
+        q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).eq('carriedPlanRevisionId', undefined).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), limit + 1)
+    if (!before || before.length > limit) return before && [...compact, ...before]
     const after = await readTodayPreparationRows(ctx, ctx.db.query('studySessions')
-      .withIndex('by_userId_status_carriedPlanRevisionId_schedulerVersion', q =>
-        q.eq('userId', userId).eq('status', status).eq('carriedPlanRevisionId', undefined).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), limit - before.length + 1)
-    return after && [...before, ...after]
+      .withIndex('by_user_compact_status_carry_scheduler', q =>
+        q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).eq('carriedPlanRevisionId', undefined).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), limit - before.length + 1)
+    return after && [...compact, ...before, ...after]
   }
-  const before = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('status', status).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
-  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('status', status).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
-  return [...before, ...after].sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || a._creationTime - b._creationTime || String(a._id).localeCompare(String(b._id)))
+  const before = await ctx.db.query('studySessions').withIndex('by_user_compact_status_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
+  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_user_compact_status_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
+  return [...compact, ...before, ...after].sort(sessionOrder)
 }
 
 function samePlanScope(left: Plan, right: Plan, userId: string) {
@@ -70,18 +99,17 @@ function currentReflowAuthority(root: PlanRoot, active?: Plan) {
   return authority
 }
 
-export function advanceLearnReflowAuthority(root: PlanRoot, previous: Plan, successorId: Plan['_id']): PlanRoot['reflowAuthority'] {
+export function advanceLearnReflowAuthority(root: PlanRoot, previous: Plan, successorId: Plan['_id'], lineage?: LearnPlanLineage | null): PlanRoot['reflowAuthority'] {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !previous.blueprintRevisionId || previous.blueprintRecordRevision === undefined
     || previous.recordRevision === undefined || previous.acceptedAt === undefined) return undefined
-  const prior = currentReflowAuthority(root, previous)
+  const ancestors = lineage ? [...lineage.revisions.values()].filter(pin => pin.id !== previous._id) : currentReflowAuthority(root, previous)?.ancestors ?? []
   return { headRevisionId: successorId, blueprintRevisionId: previous.blueprintRevisionId, blueprintRecordRevision: previous.blueprintRecordRevision,
-    ancestors: [...(prior?.ancestors ?? []).slice(1 - MAX_REFLOWS),
+    ancestors: [...ancestors.slice(1 - MAX_REFLOWS),
       { id: previous._id, revision: previous.revision, acceptedRecordRevision: previous.recordRevision }] }
 }
 
-export function evictedLearnReflowPin(root: PlanRoot, previous: Plan) {
-  const ancestors = currentReflowAuthority(root, previous)?.ancestors
-  return ancestors?.length === MAX_REFLOWS ? ancestors[0]!.id : undefined
+export function evictedLearnReflowPin(lineage: LearnPlanLineage) {
+  return lineage.revisions.size > MAX_REFLOWS ? lineage.revisions.keys().next().value : undefined
 }
 
 async function readReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>) {
@@ -89,15 +117,16 @@ async function readReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan,
     || plan.acceptedAt === undefined || pinnedRecordRevision !== undefined && plan.recordRevision !== pinnedRecordRevision + 1) return null
   const root = await ctx.db.get(plan.studyPlanId)
   if (!root || root.userId !== userId || root.learningVoidId !== plan.learningVoidId) return null
-  const authority = currentReflowAuthority(root)
-  if (!authority || authority.blueprintRevisionId !== plan.blueprintRevisionId || authority.blueprintRecordRevision !== plan.blueprintRecordRevision
-    || !authority.ancestors.some(entry => entry.id === plan._id && entry.revision === plan.revision
-      && entry.acceptedRecordRevision + 1 === plan.recordRevision)) return null
-  if (dependencies && !await hasTodayReadRoom(ctx, 1)) return null
-  const active = await ctx.db.get(authority.headRevisionId)
-  if (!active || !currentReflowAuthority(root, active)) return null
-  dependencies?.add(authority.headRevisionId)
-  return { root, authority, active }
+  const head = root.activeRevisionId
+  if (!head || dependencies && !await hasTodayReadRoom(ctx, 1)) return null
+  const active = await ctx.db.get(head)
+  if (!active || !samePlanScope(plan, active, userId) || active.status !== 'accepted' || active.acceptedAt === undefined) return null
+  const lineage = await readLearnPlanLineage(ctx, root, active)
+  const pin = lineage?.revisions.get(plan._id)
+  if (!lineage || !pin || pin.id === lineage.activeId || pin.revision !== plan.revision
+    || pin.acceptedRecordRevision + 1 !== plan.recordRevision) return null
+  dependencies?.add(head)
+  return { root, lineage, active }
 }
 
 export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>) {
@@ -139,7 +168,39 @@ export function resolveLearnPlanLineage(root: PlanRoot, active?: Plan) {
     acceptedRecordRevision: active ? active.recordRevision ?? 0 : 1 })
   return { studyPlanId: root._id, activeId, learningVoidId: root.learningVoidId,
     blueprintRevisionId: active?.blueprintRevisionId ?? proof?.blueprintRevisionId,
-    blueprintRecordRevision: active?.blueprintRecordRevision ?? proof?.blueprintRecordRevision, revisions }
+    blueprintRecordRevision: active?.blueprintRecordRevision ?? proof?.blueprintRecordRevision, revisions, legacyParentRevisionId: proof?.legacyParentRevisionId }
+}
+
+export async function readLearnPlanLineage(ctx: ReadCtx, root: PlanRoot, active: Plan) {
+  const lineage = resolveLearnPlanLineage(root, active)
+  if (!lineage || root.reflowAuthority && !lineage.legacyParentRevisionId
+    || active.changeReason !== 'future_incomplete_reflow' || root.activeRevisionId !== active._id) return lineage
+  const ancestors: Array<{ id: Plan['_id'], revision: number, acceptedRecordRevision: number }> = []
+  const oldest = lineage.revisions.values().next().value!
+  let parentId = lineage.legacyParentRevisionId ?? active.parentRevisionId
+  let expectedRevision = oldest.revision - 1
+  while (parentId && ancestors.length + lineage.revisions.size <= MAX_REFLOWS) {
+    if (!await hasTodayReadRoom(ctx, 1)) break
+    const parent = await ctx.db.get(parentId)
+    if (!parent || parent.status !== 'superseded' || parent.revision !== expectedRevision || parent.acceptedAt === undefined
+      || parent.recordRevision === undefined || parent.recordRevision < 2 || !samePlanScope(parent, active, root.userId)) {
+      parentId = undefined
+      break
+    }
+    ancestors.push({ id: parent._id, revision: parent.revision, acceptedRecordRevision: parent.recordRevision - 1 })
+    expectedRevision--
+    parentId = parent.changeReason === 'future_incomplete_reflow' ? parent.parentRevisionId : undefined
+  }
+  return { ...lineage, legacyParentRevisionId: ancestors.length + lineage.revisions.size <= MAX_REFLOWS ? parentId : undefined,
+    revisions: new Map([...ancestors.reverse().map(pin => [pin.id, pin] as const), ...lineage.revisions]) }
+}
+
+export async function checkpointLearnPlanLineage(ctx: MutationCtx, root: PlanRoot, lineage: LearnPlanLineage) {
+  if (!lineage.blueprintRevisionId || lineage.blueprintRecordRevision === undefined) return
+  const ancestors = [...lineage.revisions.values()].filter(pin => pin.id !== lineage.activeId)
+  if (!ancestors.length) return
+  await ctx.db.patch(root._id, { reflowAuthority: { headRevisionId: lineage.activeId, blueprintRevisionId: lineage.blueprintRevisionId,
+    blueprintRecordRevision: lineage.blueprintRecordRevision, ancestors, legacyParentRevisionId: lineage.legacyParentRevisionId } })
 }
 
 function currentPlanPins(lineage: LearnPlanLineage, pins: { studyPlanId: Id<'studyPlans'>, studyPlanRevisionId: Id<'studyPlanRevisions'>,
@@ -149,7 +210,7 @@ function currentPlanPins(lineage: LearnPlanLineage, pins: { studyPlanId: Id<'stu
     && expected.acceptedRecordRevision === pins.planRecordRevision
 }
 
-export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, lineage: LearnPlanLineage, source?: Plan) {
+export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, lineage: LearnPlanLineage, source?: Plan, legacy = legacyLearnSessionReads(ctx), plans?: Map<Plan['_id'], Plan | null>) {
   if (!isLearnCanvasColdContinuation(session) || session.userId !== userId || !['in_progress', 'completed'].includes(session.status)
     || !session.startedSessionContentId || session.startedSessionContentRevision === undefined) return null
   const opportunity = await readLearnAuthorityDocument(ctx, session.assessmentOpportunityId!)
@@ -185,7 +246,7 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
       || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas || cold.contextPins.studySessionId === session._id
       || cold.contextPins.planRevision > pins.planRevision || !currentPlanPins(lineage, cold.contextPins)) return null
     const assignment = await readLearnAuthorityDocument(ctx, cold.assignmentId)
-    const check = await readLearnAuthorityDocument(ctx, cold.contextPins.studySessionId)
+    const check = await getLearnSession(ctx, cold.contextPins.studySessionId, legacy)
     if (assignment?.userId !== userId || assignment.status !== 'admitted' || assignment.flow !== 'v2_canvas'
       || assignment.learningVoidId !== cold.learningVoidId || assignment.blueprintRevisionId !== cold.blueprintRevisionId || assignment.objectiveId !== cold.objectiveId
       || !check || check.userId !== userId || !isDedicatedLearnCheck(check) || check.assessmentPurpose !== 'measurement_cold'
@@ -203,7 +264,9 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
     const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
     if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== opportunity.assessmentPins.promptDigest
       || !await isLearnV2ContentEvidenceReady(ctx, userId, content, lineage.learningVoidId, opportunity.assessmentPins.supportManifestDigest)) return null
-    const plan = source ?? await readLearnAuthorityDocument(ctx, session.studyPlanRevisionId)
+    if (!source && plans && !plans.has(session.studyPlanRevisionId))
+      plans.set(session.studyPlanRevisionId, await readLearnAuthorityDocument(ctx, session.studyPlanRevisionId))
+    const plan = source ?? (plans ? plans.get(session.studyPlanRevisionId) : await readLearnAuthorityDocument(ctx, session.studyPlanRevisionId))
     const active = pins.studyPlanRevisionId === lineage.activeId
     if (!plan || plan._id !== pins.studyPlanRevisionId || plan.userId !== userId || plan.learningVoidId !== lineage.learningVoidId
       || plan.studyPlanId !== lineage.studyPlanId || plan.blueprintRevisionId !== lineage.blueprintRevisionId
@@ -219,9 +282,8 @@ export async function hasLearnCarriedSessionAuthority(ctx: ReadCtx, userId: stri
   const reflow = await readReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision)
   if (!reflow) return false
   if (session.carriedPlanRevisionId !== reflow.active._id && (session.status !== 'completed'
-    || !reflow.authority.ancestors.some(entry => entry.id === session.carriedPlanRevisionId && entry.revision > plan.revision))) return false
-  const lineage = resolveLearnPlanLineage(reflow.root, reflow.active)
-  try { return lineage !== null && !!await readLearnStartedSessionBinding(ctx, userId, session, lineage, plan) }
+    || (reflow.lineage.revisions.get(session.carriedPlanRevisionId)?.revision ?? 0) <= plan.revision)) return false
+  try { return !!await readLearnStartedSessionBinding(ctx, userId, session, reflow.lineage, plan) }
   catch (error) { if (!(error instanceof LearnAuthorityReadLimit)) throw error; return false }
 }
 
@@ -230,53 +292,59 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
     || await hasLearnCarriedSessionAuthority(ctx, userId, session, plan, pinnedRecordRevision)
 }
 
-export async function readLearnTodayCarriedSessions(ctx: ReadCtx, userId: string, limit: number) {
-  const sessions: Doc<'studySessions'>[] = []
-  const range = ctx.db.query('studySessions').withIndex('by_userId_status_carriedPlanRevisionId_schedulerVersion', q =>
-    q.eq('userId', userId).eq('status', 'in_progress').gt('carriedPlanRevisionId', undefined))
-  const iterator = range[Symbol.asyncIterator]()
-  const roots = new Map<Id<'studyPlanRevisions'>, PlanRoot | null>()
-  try {
-    while (sessions.length <= limit) {
-      const { bytesRead, documentsRead, databaseQueries } = await ctx.meta.getTransactionMetrics()
-      if (bytesRead.remaining < 2 * 1024 * 1024 + TODAY_WRITE_HEADROOM || documentsRead.remaining < 16 || databaseQueries.remaining < 16
-        || remainingPrivacyReadBudget(ctx) < 16) return null
-      const next = await iterator.next()
-      if (next.done) break
-      const session = next.value
-      const destination = session.carriedPlanRevisionId
-      if (!destination || !isLearnCanvasColdContinuation(session) || !session.startedSessionContentId) continue
-      if (!roots.has(destination)) roots.set(destination, await ctx.db.query('studyPlans').withIndex('by_userId_and_activeRevisionId', q =>
-        q.eq('userId', userId).eq('activeRevisionId', destination)).unique())
-      const root = roots.get(destination)
-      const authority = root && currentReflowAuthority(root)
-      if (!authority?.ancestors.some(entry => entry.id === session.studyPlanRevisionId)) continue
-      if (!await hasTodayReadRoom(ctx, 10)) return null
-      const plan = await ctx.db.get(session.studyPlanRevisionId)
-      if (plan && await hasLearnCarriedSessionAuthority(ctx, userId, session, plan)) sessions.push(session)
-    }
-    return sessions
-  } finally {
-    await iterator.return?.()
-  }
+async function* compactSessions(rows: AsyncIterable<Doc<'learnSessionStates'>>) {
+  for await (const row of rows) yield projectLearnSessionState(row)
 }
 
-export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, lineage: LearnPlanLineage, limit: number) {
+async function* carriedSessionRows(ctx: ReadCtx, userId: string, lineage: LearnPlanLineage, legacy: ReturnType<typeof legacyLearnSessionReads>) {
+  yield* compactSessions(ctx.db.query('learnSessionStates').withIndex('by_user_carry', q =>
+    q.eq('userId', userId).eq('carriedPlanRevisionId', lineage.activeId)))
+  yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_user_compact_carry', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('carriedPlanRevisionId', lineage.activeId)), legacy)
+}
+
+export async function readLearnTodayCarriedSessions(ctx: ReadCtx, userId: string, limit: number, legacy = legacyLearnSessionReads(ctx)) {
+  const sessions: Doc<'studySessions'>[] = []
+  const compact = compactSessions(ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q =>
+    q.eq('userId', userId).eq('status', 'in_progress').eq('fixed', false).gt('carriedPlanRevisionId', undefined)))
+  const unprojected = readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_user_compact_status_carry_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', 'in_progress').gt('carriedPlanRevisionId', undefined)), legacy)
+  const lineages = new Map<Id<'studyPlanRevisions'>, LearnPlanLineage | null>()
+  const plans = new Map<Plan['_id'], Plan | null>()
+  try {
+    const ranges = await hasCompactOrdinarySessions(ctx, userId) ? [compact, unprojected] : [unprojected]
+    for (const range of ranges) for await (const session of range) {
+      const destination = session.carriedPlanRevisionId
+      if (!destination || !isLearnCanvasColdContinuation(session) || !session.startedSessionContentId) continue
+      if (!lineages.has(destination)) {
+        const root = await ctx.db.query('studyPlans').withIndex('by_userId_and_activeRevisionId', q =>
+          q.eq('userId', userId).eq('activeRevisionId', destination)).unique()
+        const compactLineage = root && resolveLearnPlanLineage(root)
+        const active = root && !compactLineage ? await readLearnAuthorityDocument(ctx, destination) : null
+        lineages.set(destination, compactLineage ?? (root && active ? await readLearnPlanLineage(ctx, root, active) : null))
+      }
+      const lineage = lineages.get(destination)
+      if (lineage && lineage.revisions.has(session.studyPlanRevisionId)
+        && await readLearnStartedSessionBinding(ctx, userId, session, lineage, undefined, legacy, plans)) sessions.push(session)
+      if (sessions.length > limit) break
+    }
+  } catch (error) {
+    if (!(error instanceof LearnAuthorityReadLimit)) throw error
+  }
+  return sessions
+}
+
+export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, lineage: LearnPlanLineage, limit: number,
+  legacy = legacyLearnSessionReads(ctx)) {
   const sessions: Doc<'studySessions'>[] = []
   const livePlanIds = new Set<Plan['_id']>()
+  const plans = new Map<Plan['_id'], Plan | null>()
   let skipped = false
   let readLimited = false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { sessions, skipped, readLimited, livePlanIds }
-  const rows = ctx.db.query('studySessions').withIndex('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', q =>
-    q.eq('userId', userId).eq('carriedPlanRevisionId', lineage.activeId))
-  const iterator = rows[Symbol.asyncIterator]()
   try {
-    for (;;) {
-      await requireLearnAuthorityReadRoom(ctx)
-      const next = await iterator.next()
-      if (next.done) break
-      const row = next.value
-      const binding = row.studyPlanRevisionId === lineage.activeId ? null : await readLearnStartedSessionBinding(ctx, userId, row, lineage)
+    for await (const row of carriedSessionRows(ctx, userId, lineage, legacy)) {
+      const binding = row.studyPlanRevisionId === lineage.activeId ? null : await readLearnStartedSessionBinding(ctx, userId, row, lineage, undefined, legacy, plans)
       if (!binding) {
         skipped = true
         continue
@@ -292,46 +360,70 @@ export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, lin
     if (!(error instanceof LearnAuthorityReadLimit)) throw error
     skipped = true
     readLimited = true
-  } finally {
-    await iterator.return?.()
   }
   sessions.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
   return { sessions, skipped, readLimited, livePlanIds }
 }
 
+export async function readLearnExpiringCarries(ctx: ReadCtx, userId: string, lineage: LearnPlanLineage, now: number,
+  legacy: ReturnType<typeof legacyLearnSessionReads>) {
+  const sessions: Doc<'studySessions'>[] = []
+  for await (const row of carriedSessionRows(ctx, userId, lineage, legacy)) {
+    if (isLearnCanvasColdContinuation(row) && row.status === 'in_progress' && lineage.revisions.has(row.studyPlanRevisionId)
+      && row.scheduledEndAt !== undefined && row.scheduledEndAt < now) sessions.push(row)
+  }
+  return sessions
+}
+
 async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan | LearnPlanLineage) {
-  if ('revisions' in active) return [...active.revisions.keys()].reverse()
+  if ('revisions' in active) return active
   const root = await ctx.db.get(active.studyPlanId)
-  const lineage = root?.userId === userId ? resolveLearnPlanLineage(root, active) : null
-  return lineage ? [...lineage.revisions.keys()].reverse() : [active._id]
+  return root?.userId === userId ? await readLearnPlanLineage(ctx, root, active) : null
+}
+
+async function* fixedPlanSessions(ctx: ReadCtx, userId: string, activeId: Plan['_id'], lineage: LearnPlanLineage | null, legacy: ReturnType<typeof legacyLearnSessionReads>) {
+  const plans = lineage ? [...lineage.revisions.keys()].reverse() : [activeId]
+  for (const id of plans) yield* compactSessions(ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
+    q.eq('userId', userId).eq('studyPlanRevisionId', id).eq('fixed', true)))
+  if (!await hasLegacyFixedSessionInventory(ctx, userId, legacy)) return
+  for (const id of plans) yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_user_compact_plan_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), legacy)
 }
 
 export async function hasLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: string, source: Plan, activePlan?: Plan) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
   const active = activePlan ?? await requireLearnActiveWorkPlan(ctx, userId, source)
-  const plans = await fixedPlanLineage(ctx, userId, active)
+  const legacy = legacyLearnSessionReads(ctx)
+  const lineage = await fixedPlanLineage(ctx, userId, active)
+  if (lineage?.legacyParentRevisionId) return null
   let remaining = MAX_LEARN_DEDICATED_CHECKS
-  for (const planId of plans) {
-    const query = ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
-      q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
-    const rows = activePlan ? await readTodayPreparationRows(ctx, query, remaining) : await query.take(remaining)
-    if (!rows) return null
-    remaining -= rows.length
-    if (!remaining) return false
+  for await (const _ of fixedPlanSessions(ctx, userId, active._id, lineage, legacy)) {
+    if (--remaining === 0) return false
   }
-  return true
+  return legacy.remaining > 0
 }
 
-export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, active: Plan | LearnPlanLineage) {
+export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, active: Plan | LearnPlanLineage, legacy = legacyLearnSessionReads(ctx)) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
   const checks: Doc<'studySessions'>[] = []
   let remaining = MAX_LEARN_DEDICATED_CHECKS
-  for (const planId of await fixedPlanLineage(ctx, userId, active)) {
-    if (!remaining) break
-    const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_schedulerVersion', q =>
-      q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remaining)
-    remaining -= rows.length
-    checks.push(...rows.filter(isDedicatedLearnCheck))
+  const lineage = await fixedPlanLineage(ctx, userId, active)
+  for await (const row of fixedPlanSessions(ctx, userId, 'activeId' in active ? active.activeId : active._id, lineage, legacy)) {
+    if (isDedicatedLearnCheck(row)) checks.push(row)
+    if (--remaining === 0) break
   }
   return checks.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
+}
+
+export async function readLearnFixedStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number,
+  legacy: ReturnType<typeof legacyLearnSessionReads>) {
+  const rows = (await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q =>
+    q.eq('userId', userId).eq('status', status).eq('fixed', true)).take(limit)).map(projectLearnSessionState)
+  const previous = ctx.db.query('studySessions').withIndex('by_user_compact_status_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
+  if (rows.length < limit && await hasLegacyFixedSessionInventory(ctx, userId, legacy)) for await (const row of readLegacyLearnSessionRange(ctx, previous, legacy)) {
+    rows.push(row)
+    if (rows.length === limit) break
+  }
+  return rows
 }

@@ -1,3 +1,4 @@
+import { getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
   generateCompletion } from '../server/utils/ai-gateway'
@@ -277,7 +278,7 @@ type TodayContentGate =
 async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<'studySessions'>, delivery: boolean): Promise<TodayContentGate> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { kind: 'ordinary', lesson: null };
   const userId = await requireLearnV2QueryAccess(ctx);
-  const session = await ctx.db.get(studySessionId);
+  const session = await getLearnSession(ctx, studySessionId);
   if (!session || session.userId !== userId) return { kind: 'ordinary', lesson: null };
   const lesson = await resolveTodayLesson(ctx, userId, session);
   const assessment = lesson.assessment;
@@ -314,7 +315,7 @@ async function inputs(
     !job.blueprintRevisionId
   )
     throw new LearnSessionContentInputError("Session-content job is incomplete");
-  const session = await ctx.db.get(job.studySessionId);
+  const session = await getLearnSession(ctx, job.studySessionId);
   const plan = await ctx.db.get(job.studyPlanRevisionId);
   const blueprint = await ctx.db.get(job.blueprintRevisionId);
   if (
@@ -674,9 +675,9 @@ export const terminalizeSessionContentGeneration = internalMutation({
     )
       return null;
     if (job.studySessionId) {
-      const session = await ctx.db.get(job.studySessionId);
+      const session = await getLearnSession(ctx, job.studySessionId);
       if (session?.status === "planned")
-        await ctx.db.patch(session._id, {
+        await patchLearnSession(ctx, session._id, {
           status: args.sessionStatus,
           revision: session.revision + 1,
           auditReasonCode: args.reason,
@@ -754,9 +755,9 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         continue;
       }
       if (job.studySessionId) {
-        const session = await ctx.db.get(job.studySessionId);
+        const session = await getLearnSession(ctx, job.studySessionId);
         if (session?.status === "planned")
-          await ctx.db.patch(session._id, {
+          await patchLearnSession(ctx, session._id, {
             status: "blocked",
             revision: session.revision + 1,
             auditReasonCode: "provider_outcome_unknown",
@@ -820,7 +821,7 @@ export const commitSessionContentCandidate = internalMutation({
         inputDigest: job.inputDigest, candidateDigest: await digest(input.assessment.itemPins), generatorVersion: "learn-v2.validated-item.v1",
         createdAt: now, publishedAt: now,
       });
-      await ctx.db.patch(input.session._id, { status: "ready", revision: input.session.revision + 1 });
+      await patchLearnSession(ctx, input.session._id, { status: "ready", revision: input.session.revision + 1 });
       await ctx.db.patch(job._id, { status: "succeeded", revision: job.revision + 1, leaseToken: undefined,
         leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
       return { status: "ready" as const, sessionContentId: contentId };
@@ -834,10 +835,10 @@ export const commitSessionContentCandidate = internalMutation({
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError || error instanceof SyntaxError)) throw error
       const session = job.studySessionId
-        ? await ctx.db.get(job.studySessionId)
+        ? await getLearnSession(ctx, job.studySessionId)
         : null;
       if (session?.status === "planned")
-        await ctx.db.patch(session._id, {
+        await patchLearnSession(ctx, session._id, {
           status: "generation_failed",
           revision: session.revision + 1,
           auditReasonCode: "candidate_validation_failed",
@@ -902,8 +903,8 @@ export const commitSessionContentCandidate = internalMutation({
       );
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError || error instanceof SyntaxError)) throw error
-      const session = job.studySessionId ? await ctx.db.get(job.studySessionId) : null;
-      if (session?.status === "planned") await ctx.db.patch(session._id, {
+      const session = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : null;
+      if (session?.status === "planned") await patchLearnSession(ctx, session._id, {
         status: "generation_failed", revision: session.revision + 1,
         auditReasonCode: "entailment_verification_failed",
       });
@@ -1008,7 +1009,7 @@ export const commitSessionContentCandidate = internalMutation({
         });
       }
     }
-    await ctx.db.patch(input.session._id, {
+    await patchLearnSession(ctx, input.session._id, {
       status: "ready",
       revision: input.session.revision + 1,
     });
@@ -1344,7 +1345,7 @@ export const retrySessionContentGeneration = mutation({
         throw new LearnSessionContentInputError("Idempotency key was already used for a different request");
       return JSON.parse(prior.response) as { status: "pending"; sessionRevision: number; jobId: Id<"learnJobs"> };
     }
-    const session = await ctx.db.get(args.studySessionId);
+    const session = await getLearnSession(ctx, args.studySessionId);
     if (session && isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment generation cannot be retried");
     if (!session || session.userId !== userId || session.revision !== args.expectedSessionRevision || !["blocked", "generation_failed"].includes(session.status))
       throw new LearnSessionContentInputError("Study session is not retryable");
@@ -1382,7 +1383,7 @@ export const retrySessionContentGeneration = mutation({
       revision: priorJob.revision + 1,
       updatedAt: now,
     });
-    await ctx.db.patch(session._id, {
+    await patchLearnSession(ctx, session._id, {
       status: "planned",
       revision: sessionRevision,
       auditReasonCode: undefined,
@@ -1438,7 +1439,7 @@ export const startStudySession = mutation({
     ctx = measurementReadContext(ctx, userId);
     if (!args.idempotencyKey.trim() || args.idempotencyKey.length > 128)
       throw new LearnSessionContentInputError("Idempotency key is invalid");
-    const session = await ctx.db.get(args.studySessionId);
+    const session = await getLearnSession(ctx, args.studySessionId);
     if (!session || session.userId !== userId)
       throw new LearnSessionContentInputError("Study session is not ready");
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment delivery is unavailable");
@@ -1496,7 +1497,7 @@ export const startStudySession = mutation({
             expectedRevision: opportunity.revision, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7), flow: 'today' });
         if (grant.status === 'granted' && session.status === 'ready' && opportunity.contextPins.kind === 'session'
           && opportunity.contextPins.studySessionId === session._id) {
-          await ctx.db.patch(session._id, { status: 'in_progress', revision: session.revision + 1,
+          await patchLearnSession(ctx, session._id, { status: 'in_progress', revision: session.revision + 1,
             startedSessionContentId: content._id, startedSessionContentRevision: content.revision });
           await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } });
         }
@@ -1564,13 +1565,13 @@ export const startStudySession = mutation({
     const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
       : null;
-    await ctx.db.patch(session._id, {
+    await patchLearnSession(ctx, session._id, {
       status: "in_progress",
       revision: session.revision + 1,
       startedSessionContentId: content._id,
       startedSessionContentRevision: content.revision,
     });
-    await bindSessionApplication(ctx, userId, (await ctx.db.get(session._id))!, content);
+    await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
     const meaningfulAdaptive = adaptive?.activity.status === "eligible"
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content) ? adaptive : null;
     if (adaptive?.activity.boundaryOrdinal === 1) {
@@ -1649,7 +1650,7 @@ export const recordMeaningfulActivityStarted = mutation({
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx);
     if (!(await hasAdaptiveExperienceAccess(ctx, userId))) throw new LearnSessionContentInputError("Adaptive Learn access denied");
-    const session = await ctx.db.get(args.studySessionId);
+    const session = await getLearnSession(ctx, args.studySessionId);
     if (!session || session.userId !== userId || !["in_progress", "completed"].includes(session.status)
       || session.startedSessionContentRevision !== args.expectedContentRevision
       || !session.startedSessionContentId) throw new LearnSessionContentInputError("Study session is not in progress");
@@ -1691,7 +1692,7 @@ const getSessionContentRead = defineTeachingRead({
   args: { studySessionId: v.id("studySessions") },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx);
-    const session = await ctx.db.get(args.studySessionId);
+    const session = await getLearnSession(ctx, args.studySessionId);
     if (!session || session.userId !== userId) return null;
     if (isTestOnlyMeasurementSession(session)) return null;
     if (session.status !== "ready" && session.status !== "in_progress") return null;

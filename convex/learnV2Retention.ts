@@ -1,3 +1,4 @@
+import { deleteLearnSession, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -137,7 +138,7 @@ async function jobDependsOnSource(ctx: MutationCtx, job: Doc<'learnJobs'>, sourc
   }
   let objectiveId: Id<'learnObjectives'> | null = null
   if (job.studySessionId) {
-    const session = await ctx.db.get(job.studySessionId)
+    const session = await getLearnSession(ctx, job.studySessionId)
     if (session?.userId === job.userId) objectiveId = session.primaryObjectiveId
   }
   for (const encoded of [job.checkpoint, job.requestFingerprint]) {
@@ -158,7 +159,7 @@ async function jobDependsOnSource(ctx: MutationCtx, job: Doc<'learnJobs'>, sourc
 }
 
 async function startedContentUsesSource(ctx: MutationCtx, job: Doc<'learnJobs'>, sourceSnapshotId: Id<'learnSourceSnapshots'>) {
-  const session = job.studySessionId && await ctx.db.get(job.studySessionId)
+  const session = job.studySessionId && await getLearnSession(ctx, job.studySessionId)
   if (!session || session.userId !== job.userId || !session.startedSessionContentId) return true
   const contentId = session.startedSessionContentId
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', job.userId).eq('sessionContentId', contentId)).take(33)
@@ -180,9 +181,9 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
   const scoringContinues = !terminal && job.type === 'mastery_scoring' && !await startedContentUsesSource(ctx, job, sourceSnapshotId)
   const stopsGeneration = !terminal && job.status !== 'blocked' && job.type === 'session_content_generation'
   if (stopsGeneration && job.studySessionId) {
-    const session = await ctx.db.get(job.studySessionId)
+    const session = await getLearnSession(ctx, job.studySessionId)
     if (session?.userId === job.userId && session.status === 'planned' && session.revision === job.expectedSessionRevision) {
-      await ctx.db.patch(session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
+      await patchLearnSession(ctx, session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
     }
   }
   await ctx.db.patch(job._id, {
@@ -525,7 +526,7 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
           await ctx.db.delete(content._id)
           return true
         }
-        await ctx.db.delete(session._id)
+        await deleteLearnSession(ctx, session._id)
         return true
       }
       await ctx.db.delete(planRevision._id)

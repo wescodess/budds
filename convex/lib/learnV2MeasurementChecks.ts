@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import type { LearnMeasurementItemPins } from '../../shared/learn-v2-measurement'
@@ -34,7 +35,7 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   if (pins.kind === 'calibration') return 'pins_mismatch'
   const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
   const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
-    ? await ctx.db.get(pins.studySessionId) : null
+    ? await getLearnSession(ctx, pins.studySessionId) : null
   const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
     && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies)
     || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))

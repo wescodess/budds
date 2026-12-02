@@ -25,7 +25,7 @@ import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDu
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
-  setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
+  freezeTodayWindow, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
@@ -70,9 +70,10 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
   const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
-  const faulted = !entry && !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
-  const blocker = entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)
+  const faulted = !row.todayWindowOutcome && !row.todaySystemRefusal && !entry && !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
+  const blocker = row.todayWindowOutcome || row.todaySystemRefusal || entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)
   const reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? await todayExpiryReason(ctx, row, entry)
+  await freezeTodayWindow(ctx, row, reasonCode)
   await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode,
     ...(row.todayAdmission !== 'open' ? { todayAdmission: 'closed' as const } : {}) })
   return reasonCode === 'missed_window'

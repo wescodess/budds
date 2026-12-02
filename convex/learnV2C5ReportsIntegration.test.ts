@@ -1,3 +1,4 @@
+import { getLearnSession } from './lib/learnV2SessionStates'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { makeFunctionReference } from 'convex/server'
 import { api, internal } from './_generated/api'
@@ -204,7 +205,7 @@ test('unpresented Today checks remain missing outcomes in a sealed C6 report', a
     expect(originals.every(row => row.reasonCode === 'system_today_never_presented_v1')).toBe(true)
     expect(originals.some(row => row.contextPins.kind === 'session' && row.contextPins.generatorVersion === 'learn-v2.delayed-delivery.v1')).toBe(true)
     for (const row of originals) if (row.contextPins.kind === 'session' && row.contextPins.generatorVersion === 'learn-v2.delayed-delivery.v1') {
-      const session = await f.t.run(ctx => ctx.db.get(row.contextPins.kind === 'session' ? row.contextPins.studySessionId : learner.graph.studySessionId))
+      const session = await f.t.run(ctx => getLearnSession(ctx, row.contextPins.kind === 'session' ? row.contextPins.studySessionId : learner.graph.studySessionId))
       expect(session).toMatchObject({ status: 'cancelled', auditReasonCode: 'system_today_never_presented_v1' })
       expect(session).not.toHaveProperty('missedAt')
     }
@@ -358,9 +359,10 @@ test.each([{ reserve: false, score: 100 }, { reserve: false, score: 0 }, { reser
       expect(replacement).toMatchObject({ originalSlot: false, checkSequence: 0 })
       expect(replacement).not.toHaveProperty('firstCheckClaim')
     }
-    const fixed = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_assessmentPurpose', q =>
-      q.eq('userId', userId).eq('studyPlanRevisionId', f.graph.studyPlanRevisionId).eq('assessmentPurpose', 'measurement_delayed')).take(4))
-    expect(fixed.find(row => row.assessmentOpportunityId === played.targetId)).toMatchObject({ status: 'completed' })
+    const target = (await f.opportunities()).find(row => row._id === played.targetId)!
+    if (target.contextPins.kind !== 'session') throw new Error('Expected fixed session')
+    const studySessionId = target.contextPins.studySessionId
+    expect(await f.t.run(ctx => getLearnSession(ctx, studySessionId))).toMatchObject({ status: 'completed' })
     await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId: played.accepted.submissionId })
     expect(await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
       q.eq('userId', userId).eq('fact.kind', 'integrity')).take(2))).toHaveLength(1)

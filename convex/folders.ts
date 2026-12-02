@@ -344,6 +344,8 @@ export const deleteFolder = mutation({
       new Set(folderIds.map(String)),
     )
 
+    await invalidateTodayAuthority(ctx, userId, folderIds)
+
     let deletedDocuments = 0
     let anyCleanupEnqueued = false
 
@@ -387,7 +389,6 @@ export const deleteFolder = mutation({
     for (let i = descendants.length - 1; i >= 0; i--) {
       await ctx.db.delete(descendants[i]!._id)
     }
-    await invalidateTodayAuthority(ctx, userId, folderIds)
     await ctx.db.delete(args.id)
     await ctx.scheduler.runAfter(0, internal.learnAdaptiveContributionRetention.purgeUnavailableContributions, { userId })
 

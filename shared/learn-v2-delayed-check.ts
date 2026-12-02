@@ -174,6 +174,7 @@ export const LEARN_TODAY_SYSTEM_MISSING = {
   presentedTooLate: 'system_today_presented_too_late_v1',
   authorityLost: 'system_today_authority_lost_v1',
   capacity: 'system_today_capacity_v1',
+  responseRefused: 'system_today_response_refused_v1',
 } as const
 const todayAdmissionBlockers = new Map<string, string>([
   'not_admitted', 'canvas_not_admitted', 'pilot_not_admitted', 'protocol_not_frozen', 'flow_mismatch', 'pins_mismatch',

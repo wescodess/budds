@@ -1,3 +1,4 @@
+import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc } from './_generated/dataModel'
 import { v } from 'convex/values'
@@ -18,13 +19,13 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION, readLearnOrdinaryStatusSessions,
+import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, readLearnFixedStatusSessions, readLearnOrdinaryStatusSessions,
   readLearnTodayCarriedSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 import { CURRENT_V2_FALLBACK_ROUTE, hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
 import { LEARN_TODAY_CHECK_LIMIT, LEARN_TODAY_CLOSED_CHECK_DAYS, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
-import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
+import { PrivacyReadBudgetExceeded, remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
@@ -248,7 +249,7 @@ export async function prepareTodayAssessment(ctx: MutationCtx, userId: string, s
   if (todayCanvasChecksEnabled() && await hasAdaptiveExperienceAccess(ctx, userId)) {
     const prepared = await prepareCanvasSessionForOwner(ctx, { studySessionId: session._id, expectedSessionRevision: session.revision,
       idempotencyKey: `today_canvas_${(await privacyDigest([session._id, entryPoint])).slice(7)}` }, entryPoint)
-    if (prepared.kind === 'prepared') return await resolveTodayAssessment(ctx, userId, (await ctx.db.get(session._id))!)
+    if (prepared.kind === 'prepared') return await resolveTodayAssessment(ctx, userId, (await getLearnSession(ctx, session._id))!)
     const current = await resolveTodayAssessment(ctx, userId, session)
     if (current.kind !== 'unprepared') return current
     if (TRANSIENT_TODAY_CHECK_REASONS.has(prepared.reasonCode)) return { kind: 'ordinary' as const }
@@ -490,9 +491,10 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const gated = todayAdmissionEnabled()
     const readLimit = { status: 'blocked' as const, reason: 'today_candidate_limit' }
     const capacity = gated ? { status: 'blocked' as const, reason: 'today_plan_capacity' as const, planRoute: CURRENT_V2_FALLBACK_ROUTE.href } : readLimit
+    const legacy = legacyLearnSessionReads(ctx)
     const native = admissions.find(({ entry }) => entry.surface === 'today')
     if (native) {
-      const session = await ctx.db.get(native.entry.studySessionId)
+      const session = await getLearnSession(ctx, native.entry.studySessionId, legacy)
       if (session) sessions.push(session)
     }
     for (const status of native ? [] : ACTIVE_SESSION_STATUSES) {
@@ -502,18 +504,15 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       if (rows.length > remaining) return capacity
       sessions.push(...rows)
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
-        const range = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-          q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
         const limit = MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1
-        const checks = gated ? await readTodayPreparationRows(ctx, range, limit) : await range.take(limit)
-        if (!checks) return readLimit
+        const checks = await readLearnFixedStatusSessions(ctx, userId, status, limit, legacy)
         if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
         else dedicated.push(...checks)
       }
     }
     if (gated && !native) {
       const remaining = MAX_SESSIONS - sessions.length
-      const carries = await readLearnTodayCarriedSessions(ctx, userId, remaining)
+      const carries = await readLearnTodayCarriedSessions(ctx, userId, remaining, legacy)
       if (!carries) return readLimit
       if (carries.length > remaining) return capacity
       sessions.push(...carries)
@@ -634,11 +633,14 @@ export const getToday = query({
     const today = await projectToday(ctx, userId, admissions)
     const rows = admittedChecks.length ? { admittedChecks } : {}
     if (!await surfaceCanvasPointers(ctx, userId) && !canvas.length) return { ...today, ...rows }
-    const checks = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6
-      ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, canvas)
-      : canvas.length ? { status: 'available' as const, reasonCode: null, checks: canvas, isDone: false,
+    let checks: Awaited<ReturnType<typeof readTodayCheckPointers>> = canvas.length
+      ? { status: 'available', reasonCode: null, checks: canvas, isDone: false,
         continueCursor: `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(pointerCursorReference(null)))}` }
-        : { status: 'unavailable' as const, reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null }
+      : { status: 'unavailable', reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null }
+    if (remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6) {
+      try { checks = await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, canvas) }
+      catch (error) { if (!(error instanceof PrivacyReadBudgetExceeded)) throw error }
+    }
     return { ...today, ...rows, checkPointers: checks }
   },
 })

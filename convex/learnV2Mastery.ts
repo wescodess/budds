@@ -1,3 +1,4 @@
+import { getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
@@ -254,7 +255,7 @@ function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection
 }
 
 async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, sessionId: Id<'studySessions'>) {
-  const session = await ctx.db.get(sessionId)
+  const session = await getLearnSession(ctx, sessionId)
   if (!session || session.userId !== userId) throw new Error('Study session not found')
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   const root = plan && await ctx.db.get(plan.studyPlanId)
@@ -611,7 +612,7 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
     if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision) throw new Error('Study session revision conflict')
     const now = Date.now()
-    await ctx.db.patch(scope.session._id, {
+    await patchLearnSession(ctx, scope.session._id, {
       ...(args.kind === 'substantive_hint' ? { substantiveHintUsedAt: now } : { answerRevealedAt: now }),
       assistanceRevision: (scope.session.assistanceRevision ?? 0) + 1, revision: scope.session.revision + 1,
     })
@@ -1105,7 +1106,7 @@ export async function acceptMasterySubmissionForOwner(
   if (existed && !response.masteryAtAcceptance) return receipt
   if (!response.masteryAtAcceptance) {
     const { record } = await getScopedMasteryRecord(ctx, tokenIdentifier, response.blueprintRevisionId, response.objectiveId)
-    const session = response.contextPins.kind === 'session' ? await ctx.db.get(response.contextPins.studySessionId) : null
+    const session = response.contextPins.kind === 'session' ? await getLearnSession(ctx, response.contextPins.studySessionId) : null
     const revision = response.contextPins.kind !== 'calibration' ? await ctx.db.get(response.contextPins.studyPlanRevisionId) : null
     const performanceTimezone = learnTimezoneSchema.parse('clock' in opportunity.purpose
       ? record?.firstIndependentTimezone ?? opportunity.purpose.clock.timezone : session?.timezone ?? revision?.timezone ?? 'UTC')
@@ -1404,8 +1405,8 @@ export const commitSealedMasteryAttempt = internalMutation({
           schedulingPriority: outcome.remediation ? 'remediation' : 'standard', nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined, lastAttemptAt: response.acceptedAt, lastAttemptId: attemptId,
           ...(outcome.setFirstIndependent ? { firstIndependentPassAt: response.acceptedAt, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}), updatedAt: now } })
       if (!measured && kind !== 'calibration' && pins.kind === 'session') {
-        const session = await ctx.db.get(pins.studySessionId)
-        if (session) await ctx.db.patch(session._id, { status: 'completed', revision: session.revision + 1 })
+        const session = await getLearnSession(ctx, pins.studySessionId)
+        if (session) await patchLearnSession(ctx, session._id, { status: 'completed', revision: session.revision + 1 })
       }
     }
     const protocol = getFrozenLearnMeasurementProtocol()
@@ -1533,7 +1534,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
       await projectAdaptiveFeedback(ctx, scoringJob, attemptId, controlledFeedback)
       await emitAdaptiveAttemptEvents(ctx, { job: scoringJob, attemptId, now, scorePercent, kind, assistanceLevel: scope.session.answerRevealedAt !== undefined ? 'reveal' : scope.session.substantiveHintUsedAt !== undefined ? 'hint' : 'none', outcome, scorerVersion: args.scorerVerdict.scorerVersion })
     }
-    await ctx.db.patch(scope.session._id, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
+    await patchLearnSession(ctx, scope.session._id, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
     await ctx.db.insert('learnPlanAuditEvents', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, reasonCode: 'mastery_attempt_recorded', details: JSON.stringify({ attemptId, kind, scorePercent, state: outcome.state, assisted }), createdAt: now })
     return { attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: controlledFeedback, replayed: false }
 }

@@ -1,8 +1,9 @@
+import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
 import { query, mutation } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
@@ -157,12 +158,13 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
     if (accepted && (accepted.userId !== userId || accepted.studyPlanId !== root._id || accepted.learningVoidId !== voidRow._id))
       throw new Error('Learn V2 plan scope is unavailable')
   }
-  const lineage = compact ?? (enabled && accepted ? resolveLearnPlanLineage(root, accepted) : null)
+  const lineage = compact ?? (enabled && accepted ? await readLearnPlanLineage(ctx, root, accepted) : null)
+  const legacy = legacyLearnSessionReads(ctx)
   const activeId = lineage?.activeId ?? accepted?._id
   const sessions = activeId ? await readLearnOrdinaryPlanSessions(ctx, userId, activeId, MAX_SESSIONS) : []
   if (sessions.length > MAX_SESSIONS) throw new Error('Learn V2 sessions exceed their bounded contract')
-  const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage) : []
-  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length) : { sessions: [], skipped: false }
+  const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy) : []
+  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy) : { sessions: [], skipped: false }
   return { root: projectFields(planRootSummary.fields, root), preview: preview ? projectPlan(preview, true) : null,
     accepted: accepted ? projectPlan(accepted, true) : null, sessions: [...sessions, ...carried.sessions].map(row => projectFields(sessionSummary.fields, row)),
     brokenCarries: carried.skipped, ...(enabled ? { fixedChecks: fixed.map(row => ({ ...projectFields(sessionSummary.fields, row),
@@ -338,10 +340,10 @@ export const getSessionCandidate = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
     if (!owned) return null
-    const session = await ctx.db.get(args.studySessionId)
+    const session = await getLearnSession(ctx, args.studySessionId)
     if (!session || session.userId !== userId) return null
     const plan = await ctx.db.get(session.studyPlanRevisionId)
-    if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id || plan.status !== 'accepted' && !await hasLearnSessionReflowAuthority(ctx, userId, session, plan)) return null
+    if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id) return null
     const stablePlan = await ctx.db.get(plan.studyPlanId)
     if (!stablePlan || (stablePlan.activeRevisionId !== plan._id || plan.status !== 'accepted')
       && !(await hasLearnSessionReflowAuthority(ctx, userId, session, plan))) return null

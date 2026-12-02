@@ -1,3 +1,4 @@
+import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -38,7 +39,7 @@ import {
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
-import { hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
+import { hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, recordTodayResponseRefusal, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
 import { todayMeasurementCaseExposed } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
@@ -124,7 +125,7 @@ async function currentScope(ctx: ReadCtx, userId: string, row: Target) {
   const context = pins.contextPins
   if (context.kind === 'calibration') return { pins, session: null, content: null }
   const [plan, revision] = await Promise.all([ctx.db.get(context.studyPlanId), ctx.db.get(context.studyPlanRevisionId)])
-  const carriedSession = context.kind === 'session' ? await ctx.db.get(context.studySessionId) : null
+  const carriedSession = context.kind === 'session' ? await getLearnSession(ctx, context.studySessionId) : null
   const frozenPlan = revision && ('purpose' in row && (row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
     && await hasLearnReflowPlanAuthority(ctx, userId, revision, context.planRecordRevision)
     || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, context.planRecordRevision))
@@ -133,7 +134,7 @@ async function currentScope(ctx: ReadCtx, userId: string, row: Target) {
     || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
     || revision.revision !== context.planRevision) reject('pins_mismatch')
   if (context.kind === 'planned_measurement') return { pins, session: null, content: null }
-  const [session, content] = await Promise.all([ctx.db.get(context.studySessionId), ctx.db.get(context.sessionContentId)])
+  const [session, content] = await Promise.all([getLearnSession(ctx, context.studySessionId), ctx.db.get(context.sessionContentId)])
   if (!session || !content || session.status !== 'in_progress' || session.revision !== context.sessionRevision
     || content.status !== 'published' || content.revision !== context.contentRevision || content.inputDigest !== context.contentInputDigest
     || content.generatorVersion !== context.generatorVersion || content.studyPlanRevisionId !== revision._id
@@ -329,9 +330,8 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
   let previous: boolean
   if (today) previous = await todayMeasurementCaseExposed(ctx, userId, caseId, row._id)
   else {
-    const exposures = await ctx.db.query('learnAssessmentExposures')
-      .withIndex('by_userId_and_caseId_and_serverTime', q => q.eq('userId', userId).eq('caseId', caseId)).take(65)
-    if (exposures.length > 64) reject('unavailable')
+    const exposures = await responseExposureHistory(ctx, userId, { caseId })
+    if (!exposures || exposures.length > 64) reject('unavailable')
     previous = exposures.some(exposure => exposure.status !== 'requested_denied' && exposure.serverTime <= now && exposure.assessmentOpportunityId !== row._id)
   }
   const novel = previous ? 'no' : historyKnown && caseRow.identityValidationId ? 'yes' as const : 'unknown' as const
@@ -367,9 +367,8 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
     const basis = await ctx.db.get(purpose.basisAttemptId)
     if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId) reject('pins_mismatch')
   }
-  const teachings = today ? [] : await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', row.learningVoidId)).take(65)
-  const coldBeforeTeaching = teachings.length <= 64 && !teachings.some(exposure => exposure.objectiveId === row.objectiveId
+  const teachings = today ? [] : await responseExposureHistory(ctx, userId, { learningVoidId: row.learningVoidId })
+  const coldBeforeTeaching = teachings !== null && teachings.length <= 64 && !teachings.some(exposure => exposure.objectiveId === row.objectiveId
     && exposure.serverTime <= now && exposure.status !== 'requested_denied' && ['teaching', 'practice', 'feedback'].includes(exposure.purpose))
   const eligibility = evaluateLearnAssessmentEligibility({ purpose, acceptedAt: now, acceptedT0: true, evidenceAvailable: true,
     pinsMatch: true, deliveryGranted: true, historyKnown, novelCase: novel, inAssignedWindow: true,
@@ -410,6 +409,26 @@ async function practiceHelpTimestamps(ctx: ReadCtx, userId: string, row: Doc<'le
   return { hint, reveal }
 }
 
+async function responseExposureHistory(ctx: ReadCtx, userId: string, scope: { opportunity: Doc<'learnAssessmentOpportunities'> }
+  | { learningVoidId: Id<'learningVoids'> } | { caseId: Id<'learnAssessmentCases'> }) {
+  const lower = 'opportunity' in scope ? ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
+    q.eq('userId', userId).eq('assessmentOpportunityId', scope.opportunity._id).lt('status', 'requested_denied'))
+    : 'learningVoidId' in scope ? ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_learningVoidId_and_status', q =>
+      q.eq('userId', userId).eq('learningVoidId', scope.learningVoidId).lt('status', 'requested_denied'))
+      : ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
+        q.eq('userId', userId).eq('caseId', scope.caseId).lt('status', 'requested_denied'))
+  const before = await readTodayPreparationRows(ctx, lower, 65)
+  if (!before || before.length === 65) return before
+  const upper = 'opportunity' in scope ? ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
+    q.eq('userId', userId).eq('assessmentOpportunityId', scope.opportunity._id).eq('status', 'unknown'))
+    : 'learningVoidId' in scope ? ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_learningVoidId_and_status', q =>
+      q.eq('userId', userId).eq('learningVoidId', scope.learningVoidId).eq('status', 'unknown'))
+      : ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
+        q.eq('userId', userId).eq('caseId', scope.caseId).eq('status', 'unknown'))
+  const after = await readTodayPreparationRows(ctx, upper, 65 - before.length)
+  return after && [...before, ...after]
+}
+
 async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: Target, now: number) {
   if (row.submissionId) reject('already_accepted')
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
@@ -422,10 +441,7 @@ async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: 
   await requireDelivery(ctx, userId, row, now)
   const dependencies = await responseDependencies(ctx, userId, authority, row)
   const observation = resolveLearnInstrumentation(entry.instrumentation)
-  const exposureQuery = 'assessmentPins' in row ? ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', userId).eq('assessmentOpportunityId', row._id)) : null
-  const exposures = !exposureQuery ? [] : 'assessmentPins' in row && row.todayAdmission === 'open'
-    ? await readTodayPreparationRows(ctx, exposureQuery, 65) : await exposureQuery.take(65)
+  const exposures = 'assessmentPins' in row ? await responseExposureHistory(ctx, userId, { opportunity: row }) : []
   if (!exposures || exposures.length > 64) reject('unavailable')
   const priorExposures = exposures.filter(value => value._id !== ('deliveryGrantId' in row ? row.deliveryGrantId : undefined)
     && value.serverTime <= now && value.status !== 'requested_denied' && value.purpose !== 'assistance_requested_denied')
@@ -501,6 +517,7 @@ async function findLiveCommandReceipt(ctx: MutationCtx, userId: string, key: str
 }
 
 async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key: string, requestDigest: string, reason: Rejection) {
+  if ('assessmentPins' in row) await recordTodayResponseRefusal(ctx, userId, row, reason)
   const { idempotencyKeyHash, receipt } = await findLiveCommandReceipt(ctx, userId, key)
   if (!receipt) {
     const now = Date.now()
@@ -521,8 +538,21 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   const entries = 'response' in request ? [request.response] : [request.teachBack, request.application]
   const rows: Target[] = []
   for (const entry of entries) {
-    const row = await requireOwnedResponseTarget(ctx, userId, entry.target)
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !await liveResponseAggregate(ctx, userId, row)) return rejected('unavailable')
+    let row: Target
+    try {
+      row = await requireOwnedResponseTarget(ctx, userId, entry.target)
+    } catch (error) {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !(error instanceof LearnAccessError)
+        || !('assessmentOpportunityId' in entry.target) || (await ctx.auth.getUserIdentity())?.tokenIdentifier !== userId) throw error
+      const opportunity = await ctx.db.get(entry.target.assessmentOpportunityId)
+      if (!opportunity || opportunity.revision !== entry.expectedRevision
+        || !await recordTodayResponseRefusal(ctx, userId, opportunity, 'unavailable')) throw error
+      return rejected('unavailable')
+    }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !await liveResponseAggregate(ctx, userId, row)) {
+      if ('assessmentPins' in row && row.revision === entry.expectedRevision) await recordTodayResponseRefusal(ctx, userId, row, 'unavailable')
+      return rejected('unavailable')
+    }
     if ('stage' in row && row.stage === 'diagnostic') {
       try { learnSerializedBytes(entry.payload, LEARN_V2_RESPONSE_LIMITS.maxDiagnosticBytes) }
       catch (error) {
@@ -752,8 +782,8 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
       projectionDigest: await digest({ kind: request.kind, opportunity: row._id }), deliveryReceiptHash: receiptHash, serverTime: now,
       policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION, provenanceVersion: 'learn-v2.assistance-authorization.v1' })
     if (!denied && !row.submissionId && row.contextPins.kind === 'session') {
-      const session = (await ctx.db.get(row.contextPins.studySessionId))!
-      await ctx.db.patch(session._id, { assistanceRevision: (session.assistanceRevision ?? 0) + 1,
+      const session = (await getLearnSession(ctx, row.contextPins.studySessionId))!
+      await patchLearnSession(ctx, session._id, { assistanceRevision: (session.assistanceRevision ?? 0) + 1,
         ...(request.kind === 'reveal' ? { answerRevealedAt: session.answerRevealedAt ?? now } : { substantiveHintUsedAt: session.substantiveHintUsedAt ?? now }) })
     }
     return denied ? deny('test_open') : { version: LEARN_V2_PUBLIC_API_VERSION, status: 'authorized', authorizationId: id, assessmentOpportunityId: row._id }

@@ -1,3 +1,4 @@
+import { patchLearnSession } from './learnV2SessionStates'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -49,7 +50,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
     checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } })
-  await ctx.db.patch(session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
+  await patchLearnSession(ctx, session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
     assistanceRevision: session.assistanceRevision ?? (historyKnown ? 0 : undefined) })
   if (surface === 'canvas') return id
   const grant = await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: id, expectedRevision: 1,

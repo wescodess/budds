@@ -1,3 +1,4 @@
+import { getLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
@@ -334,7 +335,7 @@ test('assignment faults preserve unopened checks and an in-progress check, then 
     entryPoint: 'today', idempotencyKey: 'assignment_fault_live_check' })).toMatchObject({ status: 'assessment' })
   const before = await f.opportunities()
   expect(before.find(row => row._id === slot._id)).toMatchObject({ phase: 'test_open' })
-  const session = await f.t.run(ctx => ctx.db.get(sessionId))
+  const session = await f.t.run(ctx => getLearnSession(ctx, sessionId))
   expect(session).toMatchObject({ status: 'in_progress' })
   await f.t.run(ctx => enqueueLearnDueWork(ctx, { userId, assignmentId: slot.assignmentId, learningVoidId: slot.learningVoidId,
     key: `assignment:${slot.assignmentId}`, kind: 'assignment', dueAt: Date.now() }))
@@ -346,7 +347,7 @@ test('assignment faults preserve unopened checks and an in-progress check, then 
     work = (await f.work()).find(row => row.kind === 'assignment')!
     expect(work.attempts).toBe(attempt)
     expect(await f.opportunities()).toEqual(before)
-    expect(await f.t.run(ctx => ctx.db.get(sessionId))).toEqual(session)
+    expect(await f.t.run(ctx => getLearnSession(ctx, sessionId))).toEqual(session)
   }
   expect(work).toMatchObject({ state: 'parked', reasonCode: 'retries_exhausted' })
   expect(before.find(row => row.horizonDays === 30)!.openAt).toBeGreaterThan(Date.now())

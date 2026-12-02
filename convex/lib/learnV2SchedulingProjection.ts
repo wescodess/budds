@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { StudyPlanSchedulingInput, StudyPlanScheduleResult, StudyPlacement, StudySessionReflowResult } from '../../shared/learn-v2-scheduling'
-import { learnLocalDateSchema, learnTimezoneSchema } from '../../shared/learn-v2-responses'
+import { validateStudyPlanSchedulingInput } from '../../shared/learn-v2-scheduling'
 
 // Writers validate scheduling policy. Readers allowlist its data without adding policy limits.
 export const schedulingPreferences = z.object({
@@ -24,22 +24,15 @@ const schedulingInput = completeSchedulingInput.extend({
   retainedReviews: completeSchedulingInput.shape.retainedReviews.optional().catch(undefined),
 })
 
-const clockTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
-const reflowSchedulingInput = completeSchedulingInput.extend({
-  timezone: learnTimezoneSchema, startLocalDate: learnLocalDateSchema, targetLocalDate: z.union([learnLocalDateSchema, z.literal(''), z.null()]),
-  availability: z.array(z.object({ weekday: z.number().int().min(1).max(7), start: clockTime, end: clockTime })
-    .refine(window => window.start < window.end)).min(1),
-  blackoutDates: z.array(learnLocalDateSchema), sessionMinutes: z.number().int().min(15).max(60),
-  minRestMinutes: z.number().int().min(0).max(24 * 60), reviewIntervalsDays: z.array(z.number().int().positive()),
-}).refine(input => !input.targetLocalDate || input.startLocalDate <= input.targetLocalDate)
-
 export function readReflowSchedulingSnapshot(value: string | undefined) {
   if (!value) return null
   try {
     const input: unknown = JSON.parse(value)
-    return reflowSchedulingInput.safeParse(input).success ? input as StudyPlanSchedulingInput : null
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error
+    const parsed = completeSchedulingInput.safeParse(input)
+    if (!parsed.success) return null
+    validateStudyPlanSchedulingInput(parsed.data)
+    return parsed.data
+  } catch {
     return null
   }
 }

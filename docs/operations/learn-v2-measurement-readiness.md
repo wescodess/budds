@@ -206,3 +206,24 @@ The following registered-endpoint fixtures ran with Convex transaction limits en
 | Reflow | 32 revisions with 920 KB scheduler snapshots and 15 broken carries | 2,827,632 | 43 | 63 |
 
 These are fixture measurements. Production contention and arbitrary ordinary payload sizes remain outside this proof. Item 3 stays subject to the final-head checks and independent review before activation.
+
+### Stage A round 3
+
+Fixed checks and carried Canvas sessions keep mutable scheduling and binding fields in `learnSessionStates`. Each record is limited to 2 KiB and points to the existing Study Session ID. The assessment and lineage records retain the frozen digests, evidence pins and surface. Session writers update the compact state in the transaction that makes the change. Hub, Mission, Today, admission, expiry and reflow use these records for inventory reads. For 32 Hub plans at 128 fixed checks each, the compact fixed-session records contribute at most 8 MiB. Per-session content and historical source plan reads have their own bounds.
+
+The compatibility path covers at most four full fixed or carried session reads per transaction. Dev has parent-linked carries, so existing sessions can use that path until a write promotes their state. Expiry and reflow can promote the legacy rows they encounter in the requested plan. A reflow that exhausts its legacy allowance returns `unavailable` and can be retried after that batch has been promoted. Compact records are removed with the owner or the session. Personal export reads the current session state through its original ID.
+
+A plan without compact lineage can resolve up to 32 verified parent links. When a wide history needs more than one transaction, reflow saves the verified portion on the root and returns a recoverable result. Retrying resumes at the next parent. Reflow advances the plan after the proof is complete. Reflow preserves a live carry's source pin until the carry ends. Bulk expiry and addressed expiry can close an overdue carry on a superseded plan and release its pin. An unsubmitted expired application closes without a learner miss. Legacy fixed-check expiry verifies the assignment owner before classifying the flow. Reflow uses the scheduler's validation for stored availability, including overlapping windows.
+
+Response history ranges exclude denied help before applying the 64-exposure bound. A system refusal on a presented check records the first refusal time and reason. If the check remains unanswered at close, its disposition is `system_today_response_refused_v1`. The close writer freezes the terminal reason at the deadline. When a registered authority withdrawal arrives after the deadline and the close writer is pending, the withdrawal transaction freezes the closing decision before changing the authority. Evidence and disclosure may be withdrawn afterwards while the opportunity's recorded outcome stays fixed.
+
+The native-limit fixture exercises 128 fixed checks, 32 historical revisions, near-990 KiB session and plan documents, and 15 carried applications that pass identity and plan pin validation before failing the rubric digest. It uses 32 countable sessions for the Hub and Mission reads, then exercises reflow at 600 ordinary sessions. The earlier 31-plan Hub inventory and the oversized carried block and claim regressions also remain in the focused suites. These fixtures cover the registered paths with native transaction limits enabled. Deployed contention and production activation remain unverified.
+
+| Registered path and fixture | Bytes read | Documents read | Read ranges |
+| --- | ---: | ---: | ---: |
+| Hub across 31 deep histories | 1,893,664 | 1,179 | 1,796 |
+| Mission delivery with 128 fixed checks | 2,338,174 | 287 | 144 |
+| Today with 128 fixed checks and carried applications | 2,318,162 | 257 | 152 |
+| Bulk expiry with 128 fixed checks | 2,219,620 | 493 | 329 |
+| Compact reflow with 600 ordinary sessions and 32 ancestors | 3,435,252 | 740 | 51 |
+| First compatibility reflow through a wide parent-linked history | 14,216,863 | 23 | 26 |

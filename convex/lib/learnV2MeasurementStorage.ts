@@ -240,6 +240,8 @@ export const assessmentOpportunityFields = {
   dueAt: v.optional(v.number()), openAt: v.number(), closeAt: v.number(), eligibleAt: v.optional(v.number()), reasonCode: v.optional(v.string()),
   todayAdmission: v.optional(v.union(v.literal('scheduled'), v.literal('queued'), v.literal('waiting'), v.literal('deferred'), v.literal('open'), v.literal('closed'))),
   todayCapacityWaited: v.optional(v.literal(true)),
+  todaySystemRefusal: v.optional(v.object({ refusedAt: v.number(), reasonCode: v.string() })),
+  todayWindowOutcome: v.optional(v.object({ closedAt: v.number(), reasonCode: v.string() })),
   deliveryGrantId: v.optional(v.id('learnAssessmentExposures')), submissionId: v.optional(v.id('learnResponses')),
   scoringJobId: v.optional(v.id('learnJobs')), authoritativeAttemptId: v.optional(v.id('masteryAttempts')),
   replacesOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), replacementReason: v.optional(v.string()),

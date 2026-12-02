@@ -1,3 +1,4 @@
+import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates'
 import { makeFunctionReference } from 'convex/server'
 import { getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -89,6 +90,7 @@ export async function usesTodayAdmission(ctx: ReadCtx, row: Opportunity, assignm
   if (!todayAdmissionEnabled()) return false
   if (row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface?.measurementFlow === 'v2_today') return true
   assignment ??= row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+  if (assignment && (assignment.userId !== row.userId || assignment._id !== row.assignmentId)) return false
   return !assignment || assignment.status !== 'admitted' || isTodayDelayedAssignment(assignment, row)
 }
 
@@ -157,7 +159,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   const itemPins = item.data
   await requireLearnAuthorityReadRoom(ctx, 5)
   const [assignment, root, session, content, family] = await Promise.all([
-    ctx.db.get(entry.assignmentId), ctx.db.get(authority.studyPlanId), ctx.db.get(entry.studySessionId),
+    ctx.db.get(entry.assignmentId), ctx.db.get(authority.studyPlanId), getLearnSession(ctx, entry.studySessionId, legacyLearnSessionReads(ctx)),
     ctx.db.get(entry.sessionContentId), ctx.db.get(itemPins.familyId),
   ])
   if (!assignment || assignment.userId !== row.userId || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
@@ -338,6 +340,47 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
   return true
 }
 
+export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: string, row: Opportunity, reasonCode: string) {
+  if (!todayAdmissionEnabled() || row.userId !== userId || row.todayAdmission !== 'open' || row.submissionId
+    || !['unavailable', 'pins_mismatch', 'evidence_unavailable', 'disclosure_unknown', 'not_admitted', 'not_delivered',
+      'source_scope_too_large', 'item_evidence_limit', 'item_payload_limit', 'item_scoring_request_limit', 'provider_payload_unavailable'].includes(reasonCode)) return false
+  const refusedAt = Date.now()
+  if (refusedAt < row.openAt || refusedAt >= row.closeAt || row.todayWindowOutcome) return false
+  const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(value => value.opportunityId === row._id)
+  if (entry?.presentedAt === undefined || entry.presentedAt > refusedAt || entry.assignmentId !== row.assignmentId) return false
+  const assignment = await ctx.db.get(entry.assignmentId)
+  if (assignment?.userId !== userId || assignment.status !== 'admitted') return false
+  if (!row.todaySystemRefusal) await ctx.db.patch(row._id, { todaySystemRefusal: { refusedAt, reasonCode } })
+  return true
+}
+
+export async function freezeTodayWindow(ctx: MutationCtx, row: Opportunity, reasonCode: string) {
+  if (row.todayWindowOutcome || row.submissionId || Date.now() < row.closeAt) return
+  await ctx.db.patch(row._id, { todayWindowOutcome: { closedAt: row.closeAt, reasonCode } })
+}
+
+async function freezeBeforeAuthorityChange(ctx: MutationCtx, userId: string, entry: Entry, at: number) {
+  if (at < entry.closeAt) return
+  const row = await ctx.db.get(entry.opportunityId)
+  if (row?.userId !== userId || row.assignmentId !== entry.assignmentId || row.closeAt !== entry.closeAt
+    || row.submissionId || row.todayWindowOutcome || !['ready', 'test_open'].includes(row.phase)) return
+  const assignment = await ctx.db.get(entry.assignmentId)
+  if (assignment?.userId !== userId || assignment.status !== 'admitted') return
+  await freezeTodayWindow(ctx, row, await todayExpiryReason(ctx, row, entry))
+}
+
+export async function freezeTodayBeforeAuthorityChange(ctx: MutationCtx, userId: string, key: string, at = Date.now()) {
+  if (!todayAdmissionEnabled()) return
+  const ledger = await readTodayAdmissionLedger(ctx, userId)
+  if (!ledger || ledger.entries.length > MAX_TODAY_ADMISSIONS) return
+  for (const entry of ledger.entries) {
+    if (entry.closeAt > at) continue
+    const authority = await ctx.db.get(entry.authorityId)
+    if (authority?.userId === userId && authority.opportunityId === entry.opportunityId && authority.dependencyKeys.includes(key))
+      await freezeBeforeAuthorityChange(ctx, userId, entry, at)
+  }
+}
+
 export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(),
   except?: Id<'learnAssessmentOpportunities'>) {
   if (!todayAdmissionEnabled()) return
@@ -350,6 +393,7 @@ export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string,
     const authority = await ctx.db.get(entry.authorityId)
     if (!authority || authority.userId !== userId || authority.opportunityId !== entry.opportunityId
       || authority.invalidatedAt !== undefined || !authority.dependencyKeys.some(key => changed.has(key)) && !(entry.grantId && changed.has(entry.grantId))) continue
+    await freezeBeforeAuthorityChange(ctx, userId, entry, at)
     await ctx.db.patch(authority._id, { revision: authority.revision + 1, invalidatedAt: at })
     released ||= at < entry.closeAt
   }
@@ -366,11 +410,16 @@ export async function carryTodayAuthority(ctx: MutationCtx, userId: string, prev
       || authority.invalidatedAt !== undefined || authority.activePlanRevisionId !== previous._id) continue
     if (authority.planDistance < 32)
       await ctx.db.patch(authority._id, { activePlanRevisionId: nextId, planDistance: authority.planDistance + 1 })
-    else await ctx.db.patch(authority._id, { revision: authority.revision + 1, invalidatedAt: Date.now() })
+    else {
+      await freezeBeforeAuthorityChange(ctx, userId, entry, Date.now())
+      await ctx.db.patch(authority._id, { revision: authority.revision + 1, invalidatedAt: Date.now() })
+    }
   }
 }
 
 export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: Entry) {
+  if (row.todayWindowOutcome?.closedAt === row.closeAt) return row.todayWindowOutcome.reasonCode
+  if (row.todaySystemRefusal && row.todaySystemRefusal.refusedAt < row.closeAt) return LEARN_TODAY_SYSTEM_MISSING.responseRefused
   if (!entry) return row.todayCapacityWaited || row.todayAdmission === 'waiting' ? LEARN_TODAY_SYSTEM_MISSING.capacity
     : row.eligibleAt !== undefined || row.todayAdmission === 'open' ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented
   try {

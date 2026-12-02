@@ -1,0 +1,194 @@
+import { getDocumentSize } from 'convex/values'
+import type { Doc, Id } from '../_generated/dataModel'
+import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+
+export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
+export const MAX_LEGACY_FIXED_SESSION_READS = 4
+export const MAX_LEARN_SESSION_STATE_BYTES = 2048
+
+type ReadCtx = QueryCtx | MutationCtx
+type Session = Doc<'studySessions'>
+type SessionFields = Omit<Session, '_id' | '_creationTime' | 'hasCompactState'>
+type Range = AsyncIterable<Session>
+type LegacyReads = { remaining: number, sessions: Map<Session['_id'], Session>, fixedInventory?: boolean, compactOrdinaryInventory?: boolean }
+
+function bounded(value: string | undefined, limit = 128) {
+  return value !== undefined && value.length <= limit ? value : undefined
+}
+
+function stateFields(row: SessionFields, sessionId: Session['_id'], sessionCreatedAt: number) {
+  const state = {
+    sessionId, sessionCreatedAt, fixed: row.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION,
+    userId: row.userId, studyPlanRevisionId: row.studyPlanRevisionId, carriedPlanRevisionId: row.carriedPlanRevisionId,
+    primaryObjectiveId: row.primaryObjectiveId, canvasColdCheckId: row.canvasColdCheckId,
+    status: row.status, revision: row.revision, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt,
+    assessmentOpportunityId: row.assessmentOpportunityId, assessmentPurpose: row.assessmentPurpose,
+    startedSessionContentId: row.startedSessionContentId, startedSessionContentRevision: row.startedSessionContentRevision,
+    substantiveHintUsedAt: row.substantiveHintUsedAt, answerRevealedAt: row.answerRevealedAt,
+    assistanceRevision: row.assistanceRevision, missedAt: row.missedAt, placementKind: row.placementKind, offsetMinutes: row.offsetMinutes,
+    placementId: bounded(row.placementId, 256), timezone: bounded(row.timezone), schedulingPriority: bounded(row.schedulingPriority),
+    schedulerVersion: bounded(row.schedulerVersion), auditReasonCode: bounded(row.auditReasonCode),
+  }
+  const definedFields = Object.fromEntries(Object.entries(state).flatMap(([key, value]) => value === undefined ? [] : [[key, value] as const]))
+  if (getDocumentSize(definedFields) + 128 > MAX_LEARN_SESSION_STATE_BYTES) throw new Error('Learn session state is outside the bounded contract')
+  return state
+}
+
+export function projectLearnSessionState(row: Doc<'learnSessionStates'>): Session {
+  const { _id, _creationTime, sessionId, sessionCreatedAt, fixed, ...fields } = row
+  return { ...fields, _id: sessionId, _creationTime: sessionCreatedAt, hasCompactState: true }
+}
+
+const FULL_SESSION_BYTES = 1024 * 1024
+const transactionLegacyReads = new WeakMap<ReadCtx['meta'], LegacyReads>()
+const transactionStates = new WeakMap<ReadCtx['meta'], Map<Session['_id'], Promise<Doc<'learnSessionStates'> | null>>>()
+
+export function legacyLearnSessionReads(ctx: ReadCtx): LegacyReads {
+  const existing = transactionLegacyReads.get(ctx.meta)
+  if (existing) return existing
+  const legacy = { remaining: MAX_LEGACY_FIXED_SESSION_READS, sessions: new Map<Session['_id'], Session>() }
+  transactionLegacyReads.set(ctx.meta, legacy)
+  return legacy
+}
+
+async function compactSession(ctx: ReadCtx, id: Id<'studySessions'>) {
+  let states = transactionStates.get(ctx.meta)
+  if (!states) {
+    states = new Map()
+    transactionStates.set(ctx.meta, states)
+  }
+  let state = states.get(id)
+  if (!state) {
+    state = ctx.db.query('learnSessionStates').withIndex('by_session', q => q.eq('sessionId', id)).unique()
+    states.set(id, state)
+  }
+  return await state
+}
+
+function clearReadSessionState(ctx: MutationCtx, id: Session['_id']) {
+  transactionStates.get(ctx.meta)?.delete(id)
+}
+
+export async function readLearnSessionFromOriginal(ctx: ReadCtx, row: Session) {
+  if (!row.hasCompactState) return row
+  const state = await compactSession(ctx, row._id)
+  return state ? projectLearnSessionState(state) : null
+}
+
+export async function getLearnSession(ctx: ReadCtx, id: Id<'studySessions'>, legacy?: LegacyReads) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const raw = await ctx.db.get(id)
+    return raw && await readLearnSessionFromOriginal(ctx, raw)
+  }
+  const state = await compactSession(ctx, id)
+  if (state) return projectLearnSessionState(state)
+  const cached = legacy?.sessions.get(id)
+  if (cached) return cached
+  if (legacy) {
+    if (legacy.remaining <= 0 || !await reserveLegacySessionRead(ctx)) return null
+    legacy.remaining--
+  }
+  const row = await ctx.db.get(id)
+  if (row && !row.hasCompactState && (legacy || row.canvasColdCheckId || row.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION))
+    (legacy ?? legacyLearnSessionReads(ctx)).sessions.set(id, row)
+  return row?.hasCompactState ? null : row
+}
+
+async function reserveLegacySessionRead(ctx: ReadCtx) {
+  const { bytesRead, documentsRead } = await ctx.meta.getTransactionMetrics()
+  return bytesRead.remaining >= 2 * FULL_SESSION_BYTES && documentsRead.remaining > 1
+}
+
+export async function* readLegacyLearnSessionRange(ctx: ReadCtx, range: Range, legacy: LegacyReads) {
+  const rows = range[Symbol.asyncIterator]()
+  try {
+    while (legacy.remaining > 0 && await reserveLegacySessionRead(ctx)) {
+      const next = await rows.next()
+      if (next.done) return
+      legacy.remaining--
+      legacy.sessions.set(next.value._id, next.value)
+      yield next.value
+    }
+  } finally {
+    await rows.return?.()
+  }
+}
+
+export async function hasCompactOrdinarySessions(ctx: ReadCtx, userId: string) {
+  const reads = legacyLearnSessionReads(ctx)
+  reads.compactOrdinaryInventory ??= !!await ctx.db.query('learnSessionStates').withIndex('by_user_fixed', q =>
+    q.eq('userId', userId).eq('fixed', false)).first()
+  return reads.compactOrdinaryInventory
+}
+
+export async function hasLegacyFixedSessionInventory(ctx: ReadCtx, userId: string, legacy: LegacyReads) {
+  if (legacy.fixedInventory !== undefined) return legacy.fixedInventory
+  if (legacy.remaining <= 0 || !await reserveLegacySessionRead(ctx)) return false
+  const row = await ctx.db.query('studySessions').withIndex('by_user_compact_scheduler', q =>
+    q.eq('userId', userId).eq('hasCompactState', undefined).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).first()
+  if (row) {
+    legacy.remaining--
+    legacy.sessions.set(row._id, row)
+  }
+  legacy.fixedInventory = row !== null
+  return legacy.fixedInventory
+}
+
+export async function promoteReadLearnLegacySessions(ctx: MutationCtx, userId: string, revisions: ReadonlyMap<Id<'studyPlanRevisions'>, unknown>) {
+  for (const row of legacyLearnSessionReads(ctx).sessions.values()) {
+    if (row.userId === userId && revisions.has(row.studyPlanRevisionId)
+      && (row.carriedPlanRevisionId || row.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION) && await reserveLegacySessionRead(ctx))
+      await promoteLearnSession(ctx, row)
+  }
+}
+
+export async function promoteLearnSession(ctx: MutationCtx, row: Session) {
+  if (row.hasCompactState || await compactSession(ctx, row._id)) return
+  await ctx.db.insert('learnSessionStates', stateFields(row, row._id, row._creationTime))
+  await ctx.db.patch(row._id, { hasCompactState: true })
+  clearReadSessionState(ctx, row._id)
+}
+
+export async function insertLearnSession(ctx: MutationCtx, fields: SessionFields) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || fields.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION && !fields.canvasColdCheckId && !fields.carriedPlanRevisionId)
+    return await ctx.db.insert('studySessions', fields)
+  const sessionId = await ctx.db.insert('studySessions', { ...fields, hasCompactState: true })
+  const row = (await ctx.db.get(sessionId))!
+  await ctx.db.insert('learnSessionStates', stateFields(fields, sessionId, row._creationTime))
+  clearReadSessionState(ctx, sessionId)
+  return sessionId
+}
+
+export async function patchLearnSession(ctx: MutationCtx, id: Id<'studySessions'>, patch: Partial<SessionFields>) {
+  const state = await compactSession(ctx, id)
+  if (state) {
+    await ctx.db.patch(state._id, stateFields({ ...state, ...patch }, id, state.sessionCreatedAt))
+    clearReadSessionState(ctx, id)
+    return
+  }
+  const reads = transactionLegacyReads.get(ctx.meta)
+  const previous = reads?.sessions.get(id)
+  const updated = previous ? { ...previous, ...patch } : null
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && updated && (updated.canvasColdCheckId || updated.carriedPlanRevisionId
+    || updated.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
+    await ctx.db.insert('learnSessionStates', stateFields(updated, id, updated._creationTime))
+    await ctx.db.patch(id, { hasCompactState: true })
+    clearReadSessionState(ctx, id)
+    return
+  }
+  await ctx.db.patch(id, patch)
+  if (updated) reads?.sessions.set(id, updated)
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && (patch.canvasColdCheckId || patch.carriedPlanRevisionId || patch.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
+    const row = await ctx.db.get(id)
+    if (row) await promoteLearnSession(ctx, row)
+  }
+}
+
+export async function deleteLearnSession(ctx: MutationCtx, id: Id<'studySessions'>) {
+  const state = await compactSession(ctx, id)
+  if (state) await ctx.db.delete(state._id)
+  await ctx.db.delete(id)
+  clearReadSessionState(ctx, id)
+  transactionLegacyReads.get(ctx.meta)?.sessions.delete(id)
+}

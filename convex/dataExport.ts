@@ -1,3 +1,4 @@
+import { readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection } from '../shared/learn-v2-measurement-storage-manifest'
@@ -105,6 +106,11 @@ export const getUserDataPage = query({
     if (args.collection === 'learnActivityDecisions') {
       const result = await ctx.db.query('learnActivityDecisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       return { ...result, page: result.page.map(exportDecision) }
+    }
+    if (args.collection === 'studySessions') {
+      const result = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      const rows = await Promise.all(result.page.map(row => readLearnSessionFromOriginal(ctx, row)))
+      return { ...result, page: rows.flatMap(row => row?.userId === userId ? [privateFields(row, PERSONAL_METADATA.studySessions)] : []) }
     }
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
@@ -281,7 +287,6 @@ export const getUserDataPage = query({
       case 'masteryRecords': return await ctx.db.query('masteryRecords').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'studyPlans': return await ctx.db.query('studyPlans').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'studyPlanRevisions': return await ctx.db.query('studyPlanRevisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'studySessions': return await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'studySessionRetrievalObjectives': return await ctx.db.query('studySessionRetrievalObjectives').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'sessionContent': return await ctx.db.query('sessionContent').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'sessionContentBlocks': return await ctx.db.query('sessionContentBlocks').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)

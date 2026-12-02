@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
@@ -31,7 +32,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
     if (!plan || plan.userId !== userId || plan.learningVoidId !== learningVoid._id
       || !revision || revision.userId !== userId || revision.studyPlanId !== plan._id || revision.learningVoidId !== learningVoid._id) deny()
     if (pins.kind === 'session') {
-      const [session, content] = await Promise.all([ctx.db.get(pins.studySessionId), ctx.db.get(pins.sessionContentId)])
+      const [session, content] = await Promise.all([getLearnSession(ctx, pins.studySessionId), ctx.db.get(pins.sessionContentId)])
       if (!session || session.userId !== userId || session.studyPlanRevisionId !== revision._id
         || !content || content.userId !== userId || content.studySessionId !== session._id
         || content.blueprintRevisionId !== blueprint._id) deny()

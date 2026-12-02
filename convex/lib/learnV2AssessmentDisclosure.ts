@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import { z } from 'zod'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
@@ -238,7 +239,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
   if (contextPins.kind !== 'calibration') {
     const [root, plan] = await Promise.all([ctx.db.get(contextPins.studyPlanId), ctx.db.get(contextPins.studyPlanRevisionId)])
     const carriedSession = contextPins.kind === 'session' && (row.purpose.kind === 'independent_application' || row.purpose.kind === 'retained_transfer')
-      ? await ctx.db.get(contextPins.studySessionId) : null
+      ? await getLearnSession(ctx, contextPins.studySessionId) : null
     const frozenPlan = plan && ((row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
       && await hasLearnReflowPlanAuthority(ctx, userId, plan, contextPins.planRecordRevision)
       || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, plan, contextPins.planRecordRevision))
@@ -247,7 +248,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
       && plan.blueprintRevisionId === row.blueprintRevisionId && plan.revision === contextPins.planRevision
       && (plan.recordRevision === contextPins.planRecordRevision || frozenPlan) && plan.blueprintRecordRevision === row.blueprintRecordRevision)
     if (contextPins.kind === 'session') {
-      const [session, content] = await Promise.all([ctx.db.get(contextPins.studySessionId), ctx.db.get(contextPins.sessionContentId)])
+      const [session, content] = await Promise.all([getLearnSession(ctx, contextPins.studySessionId), ctx.db.get(contextPins.sessionContentId)])
       pinsMatch &&= Boolean(session?.userId === userId && content?.userId === userId
         && session.studyPlanRevisionId === contextPins.studyPlanRevisionId && session.primaryObjectiveId === row.objectiveId
         && content.studySessionId === session._id && content.studyPlanRevisionId === contextPins.studyPlanRevisionId
