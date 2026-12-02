@@ -19,7 +19,6 @@ const server = vi.hoisted(() => ({
   discover: (async () => null) as (principal: string | null) => Promise<unknown>,
   download: null as null | ((principal: string | null) => Promise<void>),
   fetchSession: null as null | (() => Promise<void>),
-  reauthenticate: null as null | (() => Promise<{ subject: string, expiresAt: number } | null>),
   deny: false,
   calls: [] as { name: string, principal: string | null }[],
 }))
@@ -145,12 +144,8 @@ beforeEach(() => {
   convex.ready = authRef('convexAuthReady', true)
   convex.authenticated = authRef('convexAuthenticated', true)
   convex.token = authRef<ConvexTokenClaims | null>('convexToken', null)
-  if (!('$convexReauthenticate' in useNuxtApp())) {
-    useNuxtApp().provide('convexReauthenticate', () => server.reauthenticate?.() ?? Promise.resolve(convex.token.value))
-  }
   useState('learn-report-denied-account').value = null
   server.fetchSession = null
-  server.reauthenticate = null
   server.deny = false
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(FIXTURE_NOW)
@@ -312,6 +307,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     const before = calls(user, 'discoverReports').length
     const releases: ((value: LearnV2ReportDiscovery) => void)[] = []
     server.discover = () => new Promise(resolve => { releases.push(resolve) })
+    window.dispatchEvent(new Event('pagehide'))
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
     expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
@@ -393,28 +389,32 @@ describe('Baseline report restore from the back/forward cache', () => {
     const before = server.calls.length
     return { first, second, page, sidebar, before }
   }
+  const reads = (from: number) => server.calls.slice(from).filter(call => !call.name.endsWith('discoverReports'))
 
-  it('refetches the session and token before reopening after another tab switched accounts', async () => {
-    const { first, second, page, sidebar, before } = await cachedThenSwitched()
+  it('never reopens the page when the refetched session names another account than the installed token', async () => {
+    const { second, page, sidebar, before } = await cachedThenSwitched()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW)
     const network = deferred()
-    server.fetchSession = () => network.promise.then(() => session(second))
-    server.reauthenticate = async () => {
-      token(second)
-      return convex.token.value
-    }
+    const fetchSession = vi.fn(() => network.promise.then(() => session(second)))
+    server.fetchSession = fetchSession
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
     expect(status(page)).toBe('waiting')
     expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
-    expect(server.calls.slice(before)).toHaveLength(0)
+    expect(reads(before)).toHaveLength(0)
 
     network.resolve()
     await settle()
-    expect(server.calls.slice(before).filter(call => call.principal === first)).toHaveLength(0)
-    expect(calls(second, 'discoverReports').length).toBeGreaterThan(0)
-    expect(calls(second, 'readReportManifest')).toHaveLength(0)
-    expect(status(page)).toBe('not_found')
+    expect(status(page)).toBe('waiting')
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(20_000)
+    await settle()
+    expect(status(page)).toBe('unconfirmed')
+    expect(page.get('[data-testid="baseline-banner-unconfirmed"]').text()).toBe('Couldn’t confirm your sign-inCheck your connection, then try again.')
+    expect(page.text()).not.toMatch(/baseline|report/i)
+    expect(fetchSession).toHaveBeenCalledTimes(5)
+    expect(reads(before)).toHaveLength(0)
   })
 
   it('keeps the neutral shell while offline and reopens once confirmation succeeds online', async () => {
@@ -427,7 +427,7 @@ describe('Baseline report restore from the back/forward cache', () => {
     expect(fetchSession).not.toHaveBeenCalled()
     expect(status(page)).toBe('waiting')
     expect(page.find('[data-testid="baseline-report-pending"]').exists()).toBe(true)
-    expect(server.calls.slice(before)).toHaveLength(0)
+    expect(reads(before)).toHaveLength(0)
 
     online.mockReturnValue(true)
     window.dispatchEvent(new Event('online'))
@@ -525,10 +525,9 @@ describe('Baseline report restore coordination', () => {
 
   it('waits for the account to finish Convex readiness before reopening', async () => {
     const { user, page } = await restoredPage()
-    server.reauthenticate = async () => {
+    server.fetchSession = async () => {
       convex.ready.value = false
-      token(user)
-      return convex.token.value
+      session(user)
     }
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
@@ -556,46 +555,99 @@ describe('Baseline report restore coordination', () => {
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
   })
 
-  it('runs one restore for the page and the sidebar together', async () => {
-    const { user, page, sidebar } = await restoredPage()
-    const fetchSession = vi.fn(async () => session(user))
-    const reauthenticate = vi.fn(async () => convex.token.value)
+  it('bounds a hung confirmation, then offers a retry that reopens the page', async () => {
+    const { user, page } = await restoredPage()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const fetchSession = vi.fn(() => new Promise<void>(() => {}))
     server.fetchSession = fetchSession
-    server.reauthenticate = reauthenticate
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
+    for (const wait of [20_000, 1_000, 20_000, 2_000, 20_000, 4_000, 20_000, 8_000]) {
+      expect(status(page)).toBe('waiting')
+      await vi.advanceTimersByTimeAsync(wait)
+    }
+    expect(status(page)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(20_000)
+    await settle()
+    expect(fetchSession).toHaveBeenCalledTimes(5)
+    expect(status(page)).toBe('unconfirmed')
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(fetchSession).toHaveBeenCalledTimes(5)
+
+    server.fetchSession = async () => session(user)
+    await page.get('[data-testid="baseline-unconfirmed-retry"]').trigger('click')
+    await settle()
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+  })
+
+  it('runs one confirmation at a time for the page and never runs auth work from the sidebar', async () => {
+    const { user, page, sidebar } = await restoredPage()
+    const network = deferred()
+    const fetchSession = vi.fn(() => network.promise.then(() => session(user)))
+    server.fetchSession = fetchSession
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    window.dispatchEvent(new Event('online'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('pageshow'))
+    await settle()
     expect(fetchSession).toHaveBeenCalledTimes(1)
-    expect(reauthenticate).toHaveBeenCalledTimes(1)
+    network.resolve()
+    await settle()
+    expect(fetchSession).toHaveBeenCalledTimes(1)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
   })
 
-  it('does not reauthenticate for a restore superseded by another pagehide', async () => {
+  it('lets the sidebar alone hide on pagehide and come back through ordinary discovery', async () => {
+    const user = nextUser()
+    server.discover = async () => grantFor()
+    signIn(user)
+    const fetchSession = vi.fn(async () => {})
+    server.fetchSession = fetchSession
+    const sidebar = await mountSuspended(defineComponent({ setup: () => () => h(SidebarProvider, null, { default: () => h(SidebarItem) }) }))
+    mounted.push(sidebar)
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    const before = calls(user, 'discoverReports').length
+    window.dispatchEvent(new Event('pagehide'))
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    expect(calls(user, 'discoverReports').length).toBe(before + 1)
+    expect(fetchSession).not.toHaveBeenCalled()
+  })
+
+  it('drops a confirmation superseded by another pagehide', async () => {
     const { user, page } = await restoredPage()
     const network = deferred()
-    server.fetchSession = () => network.promise.then(() => session(user))
-    const reauthenticate = vi.fn(async () => convex.token.value)
-    server.reauthenticate = reauthenticate
+    const fetchSession = vi.fn(() => network.promise.then(() => session(user)))
+    server.fetchSession = fetchSession
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
     window.dispatchEvent(new Event('pagehide'))
     network.resolve()
     await settle()
-    expect(reauthenticate).not.toHaveBeenCalled()
     expect(status(page)).toBe('waiting')
+    expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
   })
 
-  it('does not reauthenticate after the page and sidebar unmount mid-restore', async () => {
+  it('stops confirming once the page unmounts mid-restore', async () => {
     const { user } = await restoredPage()
     const network = deferred()
-    server.fetchSession = () => network.promise.then(() => session(user))
-    const reauthenticate = vi.fn(async () => convex.token.value)
-    server.reauthenticate = reauthenticate
+    const fetchSession = vi.fn(() => network.promise.then(() => session(user)))
+    server.fetchSession = fetchSession
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await settle()
     for (const wrapper of mounted.splice(0)) wrapper.unmount()
+    const before = server.calls.length
     network.resolve()
     await settle()
-    expect(reauthenticate).not.toHaveBeenCalled()
+    window.dispatchEvent(new Event('online'))
+    await settle()
+    expect(fetchSession).toHaveBeenCalledTimes(1)
+    expect(server.calls.slice(before)).toHaveLength(0)
   })
 })

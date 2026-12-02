@@ -18,6 +18,7 @@ export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, bo
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
 export type SessionEnd = 'authority' | 'expired' | 'clock' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
 type BuildingRun = { reportRunId: string, cutoff: number }
+type Snapshot = { latest: RunSummary | null, complete: boolean, discovered: boolean }
 
 export type ReportSessionDeps = {
   authority: ReportAuthority
@@ -230,8 +231,9 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (commit(() => {})) destroy('grant_changed')
       return false
     }
+    const expiresAt = firstGrant(next)!.expiresAt
     if (!commit(() => {
-      grantDeadline = deadlineAt(firstGrant(next)!.expiresAt)
+      if (expiresAt !== grant.value?.expiresAt || !grantDeadline) grantDeadline = deadlineAt(expiresAt)
       state.discovery = next
       if (state.pending) pendingDiscovered = true
     })) return false
@@ -260,10 +262,10 @@ export function createReportSession(deps: ReportSessionDeps) {
     guard(at)
     return exactRun ? deps.transport!.readManifest(reportRunId, true) : deps.transport!.readManifest(reportRunId)
   }
-  async function resolve(at: number): Promise<{ view: ReportView, building: BuildingRun | null }> {
-    const latest = latestRun.value
+  async function resolve(at: number, snapshot: Snapshot): Promise<{ view: ReportView, building: BuildingRun | null }> {
+    const latest = snapshot.latest
     if (!latest) {
-      const placeholder = state.pending ? 'building' : listComplete.value ? 'no_report' : 'list_incomplete'
+      const placeholder = state.pending ? 'building' : snapshot.complete ? 'no_report' : 'list_incomplete'
       return { view: { kind: 'placeholder', placeholder, manifest: null, run: null }, building: null }
     }
     const manifest = await readManifest(latest.reportRunId, at)
@@ -277,25 +279,31 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (manifest.status === 'sealed') return { view: await sealedView(manifest, latest, at), building: null }
     return { view: { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run: latest }, building: manifest.status === 'building' ? current : null }
   }
-  async function pendingOutcome(requested: BuildingRun | null, next: { view: ReportView, building: BuildingRun | null }, at: number) {
+  async function pendingOutcome(requested: BuildingRun | null, next: { view: ReportView, building: BuildingRun | null }, at: number, snapshot: Snapshot) {
     if (!requested) return null
-    const latest = latestRun.value
-    if (latest?.reportRunId === requested.reportRunId) {
+    if (snapshot.latest?.reportRunId === requested.reportRunId) {
       if (next.building) return null
       return next.view.kind === 'sealed' && next.view.manifest.reportRunId === requested.reportRunId ? 'sealed' : 'ended'
     }
-    if (!pendingDiscovered || !latest || latest.cutoff < requested.cutoff) return null
+    if (!snapshot.discovered) return null
     const exact = await readManifest(requested.reportRunId as RunSummary['reportRunId'], at, true)
     guard(at)
-    return exact.status === 'building' ? null : 'ended'
+    return exact.status === 'building' ? null : 'displaced'
   }
+
+  const SETTLED = {
+    sealed: 'The new report sealed and is now shown.',
+    ended: 'The refresh didn’t finish.',
+    displaced: 'A newer report replaced this refresh.',
+  } as const
 
   async function loadOnce(at: number) {
     const wasBuilding = building.value !== null
     const requested = state.pending
+    const snapshot: Snapshot = { latest: latestRun.value, complete: listComplete.value, discovered: pendingDiscovered }
     try {
-      const next = await resolve(at)
-      const outcome = await pendingOutcome(requested, next, at)
+      const next = await resolve(at, snapshot)
+      const outcome = await pendingOutcome(requested, next, at, snapshot)
       guard(at)
       commit(() => {
         state.clock = now()
@@ -303,10 +311,9 @@ export function createReportSession(deps: ReportSessionDeps) {
         state.buildingRun = next.building
         if (requested && outcome && state.pending === requested) {
           state.pending = null
-          state.announcement = outcome === 'sealed' ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
+          state.announcement = SETTLED[outcome]
         } else if (!requested && wasBuilding && !building.value) {
-          state.announcement = next.view.kind === 'sealed' && next.view.manifest.reportRunId === latestRun.value?.reportRunId
-            ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
+          state.announcement = next.view.kind === 'sealed' && next.view.manifest.reportRunId === snapshot.latest?.reportRunId ? SETTLED.sealed : SETTLED.ended
         }
       })
     } catch (error) {

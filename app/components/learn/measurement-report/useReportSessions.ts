@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, shallowRef, watch, type ComputedRef, type ShallowRef } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch, type ComputedRef, type ShallowRef } from 'vue'
 import { api } from '#convex/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
@@ -8,7 +8,7 @@ import { createReportSession, type ReportSession, type SessionEnd } from './repo
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
 
-export type ReportStatus = 'off' | 'waiting' | 'active' | 'not_found' | 'failed' | 'denied'
+export type ReportStatus = 'off' | 'waiting' | 'unconfirmed' | 'active' | 'not_found' | 'failed' | 'denied'
 export type ReportSessions = { status: ComputedRef<ReportStatus>, session: ShallowRef<ReportSession | null>, retry: () => void }
 export type ReportSessionOptions = {
   full: boolean
@@ -35,8 +35,9 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const transport = active && options.full ? options.transport ?? useReportTransport() : null
   const id = ++controllers
   const denied = computed(() => !!viewer?.account.value && deniedAccount.value === viewer.account.value)
-  const restoring = viewer ? useReportRestore(viewer.revalidate, () => session.value?.destroy('suspended')) : null
-  const suspended = computed(() => restoring?.suspended.value ?? false)
+  const restoring = viewer && options.full ? useReportRestore(viewer.revalidate, () => session.value?.destroy('suspended')) : null
+  const hidden = ref(false)
+  const suspended = computed(() => restoring ? restoring.suspended.value : hidden.value)
   let closed = false
 
   function end(target: ReportSession, reason: SessionEnd) {
@@ -44,8 +45,8 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     session.value = null
     if (reason === 'denied') deniedAccount.value = viewer?.account.value ?? null
     if (reason === 'expired' || reason === 'grant_changed') invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id }
-    if (reason === 'clock') queueMicrotask(() => restoring?.reconfirm())
-    else if (RESTART.includes(reason)) queueMicrotask(open)
+    if (reason === 'clock' && restoring) queueMicrotask(restoring.reconfirm)
+    else if (reason === 'clock' || RESTART.includes(reason)) queueMicrotask(open)
   }
 
   function open() {
@@ -84,14 +85,28 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     watch(() => invalidation.value.epoch, () => {
       if (invalidation.value.origin !== id && session.value) open()
     })
-    watch(() => restoring!.confirmed.value, () => open())
+    if (restoring) watch(restoring.confirmed, () => open())
     const resumed = () => {
       if (document.visibilityState !== 'hidden' && !suspended.value) session.value?.verify()
     }
+    const leave = () => {
+      if (restoring) return
+      hidden.value = true
+      session.value?.destroy('suspended')
+    }
+    const back = () => {
+      if (restoring || !hidden.value) return
+      hidden.value = false
+      open()
+    }
     document.addEventListener('visibilitychange', resumed)
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', back)
     onScopeDispose(() => {
       closed = true
       document.removeEventListener('visibilitychange', resumed)
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', back)
       session.value?.destroy('closed')
     })
   }
@@ -100,7 +115,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!enabled) return 'off'
     if (denied.value) return 'denied'
     const current = session.value
-    if (!current) return 'waiting'
+    if (!current) return restoring?.exhausted.value ? 'unconfirmed' : 'waiting'
     return ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase]
   })
   return { status, session, retry }

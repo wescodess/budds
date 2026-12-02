@@ -1164,3 +1164,111 @@ describe('Baseline report: monotonic expiry and the requested run', () => {
     wrapper.unmount()
   })
 })
+
+describe('Baseline report: refresh settlement and deadlines', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('settles a refresh displaced by a later-created run with an earlier cutoff', async () => {
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: failedReceipt(), exact: failedReceipt() },
+      run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL }), cells: SCENARIOS.partial() },
+    }
+    const { wrapper, api, discover, setFound } = await mount(discovery(sealedRun()), runs)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_CUTOFF }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.readManifest).toHaveBeenCalledWith('run_next', true)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-live')).toBe('A newer report replaced this refresh.')
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    const calls = discover.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(discover.mock.calls.length).toBe(calls)
+    wrapper.unmount()
+  })
+
+  it('settles a refresh from one discovery snapshot when a manual retry races the load', async () => {
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() },
+    }
+    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    discover.mockRejectedValueOnce(new Error('network'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    const session = reports().session.value!
+    const gate = deferred()
+    const original = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementationOnce(async (id, exactRun) => {
+      await gate.promise
+      return original(id, exactRun)
+    })
+    const first = session.load()
+    await flushPromises()
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const retry = session.retryList()
+    await flushPromises()
+    gate.resolve()
+    await Promise.all([first, retry])
+    await flushPromises()
+    expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not extend the grant deadline when rediscovery returns the same grant', async () => {
+    const expiring = { ...BUILDING_FOUND(), grants: BUILDING_FOUND().grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const { wrapper, discover, reports } = await mount(expiring, buildingRuns())
+    const session = reports().session.value!
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(discover.mock.calls.length).toBeGreaterThanOrEqual(4)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('reconfirms and reopens after a sleep pauses the monotonic clock', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const { wrapper, reports, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now())
+    const session = reports().session.value!
+    vi.setSystemTime(FIXTURE_NOW + 10 * 60_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(session.alive).toBe(false)
+    expect(revalidate).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(reports().session.value).not.toBe(session)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: matrix semantics', () => {
+  it('spans a collapsed population across all measure rows and keeps every cell under its column header', async () => {
+    const { wrapper } = await mount(discovery(sealedRun()),
+      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: admission('published', 'withheld', 'not_admitted') }), cells: SCENARIOS.complete() } })
+    const table = wrapper.get('[data-testid="baseline-matrix"]')
+    expect(table.attributes('aria-colcount')).toBe('4')
+    expect(table.attributes('aria-rowcount')).toBe('5')
+    const headers = table.findAll('[role="columnheader"]')
+    expect(headers.map(header => header.attributes('aria-colindex'))).toEqual(['1', '2', '3', '4'])
+    const rows = table.findAll('[role="row"]')
+    expect(rows.map(row => row.attributes('aria-rowindex'))).toEqual(['1', '2', '3', '4', '5'])
+    const spanning = table.findAll('[role="cell"][aria-rowspan]')
+    expect(spanning.map(cell => [cell.attributes('aria-rowspan'), cell.attributes('aria-colindex')])).toEqual([['4', '3'], ['4', '4']])
+    expect(spanning[0]!.find('[data-testid="baseline-population-today_canvas-withheld"]').exists()).toBe(true)
+    for (const row of rows.slice(1)) {
+      expect(row.get('[role="rowheader"]').attributes('aria-colindex')).toBe('1')
+      expect(row.find('[role="cell"][aria-colindex="2"] [data-testid^="baseline-tile-today-"]').exists()).toBe(true)
+    }
+    for (const row of rows.slice(2)) expect(row.findAll('[role="cell"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+})

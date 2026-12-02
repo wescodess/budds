@@ -6,10 +6,8 @@ export type ReportViewer = {
   authority: ComputedRef<ReportAuthority | null>
   account: ComputedRef<string | null>
   current: () => ReportAuthority | null
-  revalidate: (isCurrent?: () => boolean) => Promise<boolean>
+  revalidate: (signal: AbortSignal) => Promise<boolean>
 }
-const READY_TIMEOUT_MS = 15_000
-
 export type ConvexAuthSource = { getAuth?: () => { token?: string } | undefined }
 
 export function useReportViewer(client: ConvexAuthSource): ReportViewer {
@@ -18,7 +16,6 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
   const convexReady = (nuxtApp.$convexAuthReady as Ref<boolean> | undefined) ?? ref(false)
   const convexAuthenticated = (nuxtApp.$convexAuthenticated as Ref<boolean> | undefined) ?? ref(false)
   const convexToken = (nuxtApp.$convexToken as Ref<ConvexTokenClaims | null> | undefined) ?? ref(null)
-  const reauthenticate = nuxtApp.$convexReauthenticate as (() => Promise<ConvexTokenClaims | null>) | undefined
 
   const account = computed(() => ready.value && loggedIn.value ? user.value?.id ?? null : null)
   const authority = computed<ReportAuthority | null>(() => {
@@ -35,36 +32,34 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     return { principal: expected.principal, expiresAt: live.expiresAt }
   }
 
-  function readiness(isCurrent: () => boolean) {
-    const settled = () => !isCurrent() ? false : convexReady.value ? convexAuthenticated.value : null
+  function readiness(signal: AbortSignal) {
+    const settled = () => signal.aborted ? false : convexReady.value ? convexAuthenticated.value : null
     const initial = settled()
     if (initial !== null) return Promise.resolve(initial)
     return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => finish(false), READY_TIMEOUT_MS)
       const stop = watch([convexReady, convexAuthenticated], () => {
         const value = settled()
         if (value !== null) finish(value)
       })
+      const abort = () => finish(false)
+      signal.addEventListener('abort', abort)
       function finish(value: boolean) {
-        clearTimeout(timer)
         stop()
-        resolve(value && isCurrent())
+        signal.removeEventListener('abort', abort)
+        resolve(value && !signal.aborted)
       }
     })
   }
 
-  async function revalidate(isCurrent: () => boolean = () => true) {
-    if (!isCurrent()) return false
+  async function revalidate(signal: AbortSignal) {
+    if (signal.aborted) return false
     try {
       await fetchSession({ force: true })
     } catch {
       return false
     }
     const id = account.value
-    if (!id || !reauthenticate || !isCurrent()) return false
-    const fresh = await reauthenticate()
-    if (!fresh || fresh.subject !== id || !isCurrent()) return false
-    if (!await readiness(isCurrent)) return false
+    if (!id || signal.aborted || !await readiness(signal)) return false
     return account.value === id && current()?.principal === id
   }
 

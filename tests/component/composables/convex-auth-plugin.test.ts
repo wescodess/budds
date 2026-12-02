@@ -11,7 +11,7 @@ mockNuxtImport('useUserSession', () => () => state.session)
 const HOUR = 3_600_000
 const jwt = (sub: string, expiresAt: number) => ['header', btoa(JSON.stringify({ sub, exp: Math.floor(expiresAt / 1000) })).replace(/=+$/, ''), 'signature'].join('.')
 type FetchToken = (options: { forceRefreshToken: boolean }) => Promise<string | null>
-type Provided = { convexToken: Ref<ConvexTokenClaims | null>, convexAuthenticated: Ref<boolean>, convexReauthenticate: () => Promise<ConvexTokenClaims | null> }
+type Provided = { convexToken: Ref<ConvexTokenClaims | null>, convexAuthenticated: Ref<boolean> }
 
 async function setup(userId = 'user-a') {
   state.session = { user: ref({ id: userId }), loggedIn: ref(true), ready: ref(true) }
@@ -63,36 +63,25 @@ describe('Convex auth plugin token claims', () => {
     expect(provide.convexToken.value?.expiresAt).toBe(first)
   })
 
-  it('reconfigures Convex auth when the signed-in user changes while staying logged in', async () => {
+  it('keeps the existing auth flow when the signed-in user changes while staying logged in', async () => {
     const { provide, configs, install } = await setup()
     install(jwt('user-a', Date.now() + HOUR))
     configs[0]!.onChange(true)
-    expect(provide.convexToken.value?.subject).toBe('user-a')
     state.session.user.value = { id: 'user-b' }
     await nextTick()
-    expect(configs).toHaveLength(2)
-    expect(provide.convexToken.value).toBeNull()
-    expect(provide.convexAuthenticated.value).toBe(false)
-    configs[0]!.onChange(true)
-    expect(provide.convexToken.value).toBeNull()
-    install(jwt('user-b', Date.now() + HOUR))
-    configs[1]!.onChange(true)
-    expect(provide.convexToken.value?.subject).toBe('user-b')
+    expect(configs).toHaveLength(1)
+    expect(provide.convexToken.value?.subject).toBe('user-a')
+    expect('convexReauthenticate' in provide).toBe(false)
   })
 
-  it('resolves a reauthentication with the newly installed claims', async () => {
-    const { provide, configs, install } = await setup()
+  it('clears the claims on sign-out', async () => {
+    const { provide, configs, install, convex } = await setup()
     install(jwt('user-a', Date.now() + HOUR))
     configs[0]!.onChange(true)
-    const pending = provide.convexReauthenticate()
-    expect(configs).toHaveLength(2)
-    install(jwt('user-a', Date.now() + 2 * HOUR))
-    configs[1]!.onChange(true)
-    expect((await pending)?.subject).toBe('user-a')
-
-    const failed = provide.convexReauthenticate()
-    install(null)
-    configs[2]!.onChange(false)
-    expect(await failed).toBeNull()
+    state.session.loggedIn.value = false
+    await nextTick()
+    expect(provide.convexToken.value).toBeNull()
+    expect(provide.convexAuthenticated.value).toBe(false)
+    expect(convex.client.clearAuth).toHaveBeenCalledTimes(1)
   })
 })

@@ -149,3 +149,13 @@ Resolve these against the real report API before building:
 **Residual:** in an open, resumed or restored tab of a browser where a viewer was signed in, report data that was already loaded, or that the tab's still-valid viewer credential can read, may remain visible until the tab's next check detects a session change. The server never returns report data to a principal without a live grant. Every new read is authorized server-side. It is also listed under the C1.4 viewer-grant residuals in `docs/plans/learn-v2-c1-public-api-contract.md`.
 
 **Kept mitigations:** the `pagehide` wipe, network revalidation on restore, session expiry measured on a monotonic clock, the account-keyed denial and authority read from the installed Convex credential. No cross-tab broadcast or extra refetching is added.
+
+### 2026-12-01: restore confined to the dashboard page (provisional)
+
+**Status:** provisional, on the same basis as the entries above. It replaces the restore details in the suspension entry above.
+
+**Change:**
+- Only the mounted dashboard page confirms a restored tab. It refetches the Better Auth session and waits for the account's Convex readiness, with one attempt at a time, a 20-second limit per attempt and four retries. It does not re-authenticate Convex; the installed token must already name the refetched account.
+- When the retries run out, the page shows a neutral state with no route-specific text: "Couldn’t confirm your sign-in", "Check your connection, then try again." and the existing "Try again" button.
+- The sidebar never runs auth work. It hides its link on `pagehide` and shows it again through ordinary discovery when the page is shown.
+- A refresh that a newer run replaced settles with the live announcement "A newer report replaced this refresh."

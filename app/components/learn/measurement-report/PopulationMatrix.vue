@@ -21,30 +21,30 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
 
 <template>
   <div>
-    <div role="table" aria-label="Measures by population and horizon" class="hidden gap-3 md:grid md:grid-cols-[minmax(150px,180px)_repeat(3,minmax(0,1fr))]" data-testid="baseline-matrix">
-      <div role="row" class="contents">
-        <span role="columnheader" class="sr-only" style="grid-row: 1; grid-column: 1">Measure</span>
-        <div v-for="(population, index) in POPULATIONS" :key="population.key" role="columnheader" class="px-1 pb-1" :style="{ gridRow: 1, gridColumn: index + 2 }">
+    <div role="table" aria-label="Measures by population and horizon" :aria-colcount="POPULATIONS.length + 1" :aria-rowcount="ROWS.length + 1" class="hidden gap-3 md:grid md:grid-cols-[minmax(150px,180px)_repeat(3,minmax(0,1fr))]" data-testid="baseline-matrix">
+      <div role="row" aria-rowindex="1" class="contents">
+        <span role="columnheader" aria-colindex="1" class="sr-only" style="grid-row: 1; grid-column: 1">Measure</span>
+        <div v-for="(population, index) in POPULATIONS" :key="population.key" role="columnheader" :aria-colindex="index + 2" class="px-1 pb-1" :style="{ gridRow: 1, gridColumn: index + 2 }">
           <p class="font-medium">{{ population.label }}</p>
           <p class="font-inter text-xs font-medium text-muted-foreground">{{ population.sub }}</p>
         </div>
       </div>
-      <div v-for="([metric, horizon], rowIndex) in ROWS" :key="`${metric}-${horizon}`" role="row" class="contents">
-        <div role="rowheader" class="flex items-center pr-2" :style="{ gridRow: rowIndex + 2, gridColumn: 1 }">
+      <div v-for="([metric, horizon], rowIndex) in ROWS" :key="`${metric}-${horizon}`" role="row" :aria-rowindex="rowIndex + 2" class="contents">
+        <div role="rowheader" aria-colindex="1" class="flex items-center pr-2" :style="{ gridRow: rowIndex + 2, gridColumn: 1 }">
           <div>
             <p class="font-medium">{{ rowLabel(metric, horizon).name }}</p>
             <p class="font-inter text-xs font-medium text-muted-foreground">{{ rowLabel(metric, horizon).detail }}</p>
           </div>
         </div>
         <template v-for="(population, index) in POPULATIONS" :key="population.key">
-          <div v-if="collapsed(population.key) && rowIndex === 0" role="cell" :style="{ gridRow: '2 / span 4', gridColumn: index + 2 }">
+          <div v-if="collapsed(population.key) && rowIndex === 0" role="cell" :aria-rowspan="ROWS.length" :aria-colindex="index + 2" :style="{ gridRow: `2 / span ${ROWS.length}`, gridColumn: index + 2 }">
             <LearnMeasurementReportPopulationNotice :column="column(population.key)" />
           </div>
           <template v-else-if="collapsed(population.key)" />
-          <div v-else-if="placeholder" role="cell" :style="{ gridRow: rowIndex + 2, gridColumn: index + 2 }">
+          <div v-else-if="placeholder" role="cell" :aria-colindex="index + 2" :style="{ gridRow: rowIndex + 2, gridColumn: index + 2 }">
             <LearnMeasurementReportPlaceholderTile :status="PLACEHOLDER_TILE[placeholder].status" :note="PLACEHOLDER_TILE[placeholder].note" />
           </div>
-          <div v-else role="cell" :style="{ gridRow: rowIndex + 2, gridColumn: index + 2 }">
+          <div v-else role="cell" :aria-colindex="index + 2" :style="{ gridRow: rowIndex + 2, gridColumn: index + 2 }">
             <LearnMeasurementReportMeasureTile
               v-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"

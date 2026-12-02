@@ -1,107 +1,104 @@
-import { onScopeDispose, ref, type Ref } from 'vue'
+import { onScopeDispose, ref } from 'vue'
 
-export type Revalidate = (isCurrent: () => boolean) => Promise<boolean>
-type Consumer = { revalidate: Revalidate, suspend: () => void }
-type Coordinator = {
-  suspended: Ref<boolean>
-  confirmed: Ref<number>
-  consumers: Set<Consumer>
-  attempt: number
-  running: number | null
-  retry: ReturnType<typeof setTimeout> | undefined
-  detach: () => void
+export type Revalidate = (signal: AbortSignal) => Promise<boolean>
+
+const RETRY_MS = [1_000, 2_000, 4_000, 8_000]
+export const CONFIRM_TIMEOUT_MS = 20_000
+
+function sleep(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done)
+  })
 }
 
-const RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000]
-const coordinators = new WeakMap<object, Coordinator>()
+function confirmOnce(revalidate: Revalidate, parent: AbortSignal) {
+  const attempt = new AbortController()
+  const stop = () => attempt.abort()
+  parent.addEventListener('abort', stop)
+  const timer = setTimeout(stop, CONFIRM_TIMEOUT_MS)
+  const aborted = new Promise<boolean>((resolve) => { attempt.signal.addEventListener('abort', () => resolve(false)) })
+  return Promise.race([revalidate(attempt.signal).catch(() => false), aborted]).then((confirmed) => {
+    clearTimeout(timer)
+    parent.removeEventListener('abort', stop)
+    const result = confirmed && !attempt.signal.aborted
+    attempt.abort()
+    return result
+  })
+}
 
-function create(key: object): Coordinator {
-  const coordinator: Coordinator = {
-    suspended: ref(false), confirmed: ref(0), consumers: new Set(), attempt: 0, running: null, retry: undefined, detach: () => {},
+export function useReportRestore(revalidate: Revalidate, onSuspend: () => void) {
+  const suspended = ref(false)
+  const exhausted = ref(false)
+  const confirmed = ref(0)
+  let current: AbortController | null = null
+  let disposed = false
+
+  function cancel() {
+    current?.abort()
+    current = null
   }
-  const hidden = () => suspend(coordinator)
+
+  function suspend() {
+    cancel()
+    exhausted.value = false
+    suspended.value = true
+    onSuspend()
+  }
+
+  async function restore() {
+    if (disposed || current || !suspended.value || !navigator.onLine) return
+    const run = new AbortController()
+    current = run
+    exhausted.value = false
+    for (let index = 0; ; index++) {
+      const ok = await confirmOnce(revalidate, run.signal)
+      if (run.signal.aborted) return
+      if (ok) {
+        current = null
+        suspended.value = false
+        confirmed.value++
+        return
+      }
+      if (index >= RETRY_MS.length || !navigator.onLine) break
+      await sleep(RETRY_MS[index]!, run.signal)
+      if (run.signal.aborted) return
+    }
+    current = null
+    exhausted.value = navigator.onLine
+  }
+
+  function reconfirm() {
+    suspend()
+    void restore()
+  }
+
+  const hidden = () => suspend()
   const shown = (event: PageTransitionEvent) => {
-    if (event.persisted) suspend(coordinator)
-    if (coordinator.suspended.value) void restore(coordinator)
-  }
-  const restart = () => {
-    if (!coordinator.suspended.value) return
-    cancel(coordinator)
-    void restore(coordinator)
+    if (event.persisted) reconfirm()
+    else void restore()
   }
   const resumed = () => {
-    if (document.visibilityState !== 'hidden') restart()
+    if (document.visibilityState !== 'hidden') void restore()
   }
-  const online = () => restart()
+  const online = () => void restore()
   window.addEventListener('pagehide', hidden)
   window.addEventListener('pageshow', shown)
   window.addEventListener('online', online)
   document.addEventListener('visibilitychange', resumed)
-  coordinator.detach = () => {
+  onScopeDispose(() => {
+    disposed = true
+    cancel()
     window.removeEventListener('pagehide', hidden)
     window.removeEventListener('pageshow', shown)
     window.removeEventListener('online', online)
     document.removeEventListener('visibilitychange', resumed)
-    coordinators.delete(key)
-  }
-  return coordinator
-}
-
-function cancel(coordinator: Coordinator) {
-  coordinator.attempt++
-  coordinator.running = null
-  clearTimeout(coordinator.retry)
-  coordinator.retry = undefined
-}
-
-function suspend(coordinator: Coordinator) {
-  cancel(coordinator)
-  coordinator.suspended.value = true
-  for (const consumer of coordinator.consumers) consumer.suspend()
-}
-
-async function restore(coordinator: Coordinator) {
-  if (coordinator.running === coordinator.attempt) return
-  cancel(coordinator)
-  const attempt = coordinator.attempt
-  coordinator.running = attempt
-  const isCurrent = () => coordinator.attempt === attempt && coordinator.consumers.size > 0
-  for (let index = 0; isCurrent(); index++) {
-    const consumer = coordinator.consumers.values().next().value
-    if (!consumer || !navigator.onLine) break
-    const confirmed = await consumer.revalidate(isCurrent).catch(() => false)
-    if (!isCurrent()) return
-    if (confirmed) {
-      coordinator.running = null
-      coordinator.suspended.value = false
-      coordinator.confirmed.value++
-      return
-    }
-    if (index >= RETRY_MS.length) break
-    await new Promise<void>((resolve) => { coordinator.retry = setTimeout(resolve, RETRY_MS[index]) })
-  }
-  if (isCurrent()) coordinator.running = null
-}
-
-export function useReportRestore(revalidate: Revalidate, onSuspend: () => void) {
-  const key = useNuxtApp()
-  const coordinator = coordinators.get(key) ?? create(key)
-  coordinators.set(key, coordinator)
-  const consumer = { revalidate, suspend: onSuspend }
-  coordinator.consumers.add(consumer)
-  onScopeDispose(() => {
-    coordinator.consumers.delete(consumer)
-    if (coordinator.consumers.size) return
-    cancel(coordinator)
-    coordinator.detach()
   })
-  return {
-    suspended: coordinator.suspended,
-    confirmed: coordinator.confirmed,
-    restore: () => restore(coordinator),
-    reconfirm: () => {
-      suspend(coordinator)
-      void restore(coordinator)
-    },
-  }
+
+  return { suspended, exhausted, confirmed, restore, reconfirm }
 }
