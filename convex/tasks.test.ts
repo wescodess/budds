@@ -426,6 +426,27 @@ describe('tasks.fail (internal)', () => {
 })
 
 describe('tasks.cleanupTerminalTasks', () => {
+  test('preserves the creation-order stop and leaves retiring tasks for the cascade', async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const { beyondBatch, retiring, expired } = await t.run(async ctx => {
+      const userId = USER_A.tokenIdentifier
+      const now = Date.now()
+      const old = now - 25 * 60 * 60 * 1000
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Retiring pilot', documentCount: 0 })
+      await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, retirement: { phase: 'discover', table: 0, cursor: null, found: false } })
+      const task = { userId, type: 'quiz-generation', title: 'Terminal task', createdAt: now, updatedAt: now }
+      for (let i = 0; i < 100; i++) await ctx.db.insert('tasks', { ...task, status: 'completed', completedAt: now })
+      const beyondBatch = await ctx.db.insert('tasks', { ...task, status: 'completed', completedAt: old })
+      const retiring = await ctx.db.insert('tasks', { ...task, folderId, status: 'failed', completedAt: old })
+      const expired = await ctx.db.insert('tasks', { ...task, status: 'failed', completedAt: old })
+      return { beyondBatch, retiring, expired }
+    })
+    expect(await t.mutation(internal.tasks.cleanupTerminalTasks, {})).toEqual({ deleted: 1 })
+    expect(await t.run(ctx => ctx.db.get(beyondBatch))).not.toBeNull()
+    expect(await t.run(ctx => ctx.db.get(retiring))).not.toBeNull()
+    expect(await t.run(ctx => ctx.db.get(expired))).toBeNull()
+  })
+
   test('[P0] deletes old terminal tasks', async () => {
     const t = convexTest(schema, modules)
     const asUser = t.withIdentity(USER_A)

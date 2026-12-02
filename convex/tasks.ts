@@ -577,22 +577,28 @@ export const get = query({
 })
 
 export const cleanupTerminalTasks = internalMutation({
-  args: { cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
-  handler: async (ctx, args) => {
-    const cutoff = args.cutoff ?? Date.now() - 24 * 60 * 60 * 1000
-    const page = await ctx.db.query('tasks').withIndex('by_completedAt', q => q.gt('completedAt', undefined).lt('completedAt', cutoff))
-      .paginate({ cursor: args.cursor ?? null, numItems: 100, maximumBytesRead: 4 * 1024 * 1024 })
-    const terminal = page.page.filter(task => task.completedAt && ['completed', 'failed', 'cancelled'].includes(task.status))
+  args: {},
+  handler: async (ctx) => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000
     let deleted = 0
-    for (const task of await outsidePilotSpace(ctx, 'tasks', terminal, true)) {
-      if (task.type === 'audio-overview-generation') {
-        const durableJob = await ctx.db.query('audioOverviewJobs').withIndex('by_taskId', q => q.eq('taskId', task._id)).unique()
-        if (durableJob) continue
+
+    for (const status of ['completed', 'failed', 'cancelled']) {
+      while (true) {
+        const batch = await ctx.db.query('tasks').withIndex('by_status', q => q.eq('status', status)).take(100)
+        const old = batch.filter(task => task.completedAt && task.completedAt < cutoff)
+        let deletedThisBatch = 0
+        for (const task of await outsidePilotSpace(ctx, 'tasks', old, true)) {
+          if (task.type === 'audio-overview-generation') {
+            const durableJob = await ctx.db.query('audioOverviewJobs').withIndex('by_taskId', q => q.eq('taskId', task._id)).unique()
+            if (durableJob) continue
+          }
+          await ctx.db.delete(task._id)
+          deletedThisBatch++
+        }
+        deleted += deletedThisBatch
+        if (batch.length < 100 || deletedThisBatch === 0) break
       }
-      await ctx.db.delete(task._id)
-      deleted++
     }
-    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.tasks.cleanupTerminalTasks, { cutoff, cursor: page.continueCursor })
     return { deleted }
   },
 })

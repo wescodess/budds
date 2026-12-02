@@ -60,32 +60,48 @@ function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSav
 }
 
 function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, table: TableNames, rows: Doc<TableNames>[]) {
-  const pageRows = new Map<string, InventoryTarget[]>(rows.map(row => [row._id, inventoryReferences(table, row)]))
-  const cached = new Map<string, true | InventoryTarget[] | null>()
+  const stored = new Map<string, InventoryTarget[] | null>(rows.map(row => [row._id, inventoryReferences(table, row)]))
+  const scope = new Map<string, true | InventoryTarget[] | null>()
   let remaining = inventoryLinkReads
   const canRead = async () => remaining-- > 0 && (await ctx.meta.getTransactionMetrics()).bytesRead.used < inventoryReadBytes
-  const readTarget = async (id: Id<TableNames>, table: TableNames) => {
-    const prior = cached.get(id)
+  const readStoredTarget = async (id: Id<TableNames>, table: TableNames) => {
+    const prior = stored.get(id)
+    if (prior !== undefined) return prior
+    if (!await canRead()) return null
+    const row = await ctx.db.get(table, id)
+    const references = row ? inventoryReferences(table, row) : null
+    stored.set(id, references)
+    return references
+  }
+  const readScopeTarget = async (id: Id<TableNames>, table: TableNames) => {
+    const prior = scope.get(id)
     if (prior !== undefined) return prior
     if (!await canRead()) return null
     const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
       q.eq('markerId', markerId).eq('table', table).eq('rowId', id)).first()
-    if (member) { cached.set(id, true); return true as const }
-    let references = pageRows.get(id)
-    if (!references) {
-      if (!await canRead()) return null
-      const row = await ctx.db.get(id)
-      if (row) references = inventoryReferences(table, row)
-    }
-    let result = references ?? null
+    if (member) { scope.set(id, true); return true as const }
+    let result = await readStoredTarget(id, table)
     if (result === null && await canRead()) {
       const otherMember = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
       if (otherMember?.table === table) result = []
     }
-    cached.set(id, result)
+    scope.set(id, result)
     return result
   }
-  return async (targets: InventoryTarget[]) => {
+  const referencesExist = async (targets: InventoryTarget[]) => {
+    const visited = new Set<string>()
+    for (const target of targets) {
+      if (!Object.hasOwn(schema.tables, target.table)) continue
+      const table = target.table as TableNames
+      const id = ctx.db.normalizeId(table, target.id)
+      if (!id) { if (target.encoded) return false; continue }
+      if (roots.has(id) || visited.has(id)) continue
+      if (visited.size >= inventoryLinksPerRow || await readStoredTarget(id, table) === null) return false
+      visited.add(id)
+    }
+    return true
+  }
+  const resolve = async (targets: InventoryTarget[]) => {
     const visited = new Set<string>()
     const queued = new Map<Id<TableNames>, TableNames>()
     let linked = false
@@ -105,13 +121,14 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     }
     enqueue(targets)
     for (const [id, table] of queued) {
-      const references = await readTarget(id, table)
+      const references = await readScopeTarget(id, table)
       if (references === true) linked = true
       else if (references === null) complete = false
       else enqueue(references)
     }
     return { linked, complete }
   }
+  return { referencesExist, resolve }
 }
 
 export const readActivationInventoryPage = internalQuery({
@@ -142,7 +159,7 @@ export const readActivationInventoryPage = internalQuery({
     }
 
     const page = await ctx.db.query(table).paginate({ cursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes })
-    const resolve = inventoryResolver(ctx, markerId, new Set(roots.keys()), table, page.page)
+    const { referencesExist, resolve } = inventoryResolver(ctx, markerId, new Set(roots.keys()), table, page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0
@@ -151,17 +168,15 @@ export const readActivationInventoryPage = internalQuery({
       const references = inventoryReferences(table, row, true)
       const extraObjective = references.some(target => target.table === 'learnObjectives' && target.id !== marker.objectiveId
         && ctx.db.normalizeId('learnObjectives', target.id) !== null)
-      if (root && table !== 'folders') {
-        if (extraObjective) matches.extraObjectives++
-        continue
-      }
-      if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) { unresolvedRows++; continue }
+      if (!root && (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) { unresolvedRows++; continue }
       const entries = root ? [] : await membership(row._id).take(2)
       const member = root || entries.length > 0
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
-      if (table !== 'learnObjectives' && owned && allowedPilotTable && verified) {
+      if (root || table !== 'learnObjectives' && owned && allowedPilotTable && verified) {
+        if (!await referencesExist(references)) unresolvedRows++
         if (extraObjective) matches.extraObjectives++
+        if (table === 'folders' && (row as Doc<'folders'>).referenceScope) matches.savedScopes++
         continue
       }
       const { linked, complete } = await resolve(references)
@@ -173,7 +188,7 @@ export const readActivationInventoryPage = internalQuery({
       else if (table === 'learningThreadContributions') matches.contributionSources++
       else if (table === 'pendingCleanup') matches.cleanupReferences++
       else if (table === 'folders' && !(row as Doc<'folders'>).parentId && (row as Doc<'folders'>).referenceScope) matches.savedScopes++
-      else if (!root) matches.classicOrForeignRows++
+      else matches.classicOrForeignRows++
     }
     const next = !page.isDone ? { tableIndex, cursor: page.continueCursor }
       : tableIndex + 1 < inventoryTables.length ? { tableIndex: tableIndex + 1, cursor: null } : null
