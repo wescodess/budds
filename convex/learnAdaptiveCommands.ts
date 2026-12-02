@@ -1,4 +1,4 @@
-import { freezeTodayBeforeAuthorityChange, invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
+import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -143,7 +143,6 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
     return await persistRejection(new AdaptiveCommandRejection('blocked', 'thread_not_active', 'Thread lifecycle does not accept this command'))
   }
 
-  if (thread.authorityKind === 'v2_mission') await freezeTodayBeforeAuthorityChange(ctx, userId, thread._id)
   let committed: { value: T, revision: number }
   try {
     committed = await input.apply(ctx, thread, userId, { idempotencyKeyHash: prepared.idempotencyKeyHash })

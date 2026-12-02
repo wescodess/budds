@@ -3,7 +3,7 @@ import { internalMutation, query } from './_generated/server'
 import { internal } from './_generated/api'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
-import { invalidateTodayAuthority, observeTodayShutdown, setTodayAvailability } from './lib/learnV2TodayAdmission'
+import { invalidateTodayAuthority, observeTodayShutdown, setTodayAvailability, todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
 
 export const status = query({
   args: {},
@@ -42,12 +42,13 @@ export const setCohortEntitlement = internalMutation({
       enabled: args.enabled,
       updatedAt: Date.now(),
     }
-    if (!args.enabled) await invalidateTodayAuthority(ctx, args.tokenIdentifier, ['learn-entitlement'], learnV2Entitlement.updatedAt)
     await ctx.db.patch(user._id, { learnV2Entitlement })
     if (!args.enabled) {
-      const postSeal = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).take(1)
-      const practice = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).take(1)
-      if (postSeal.length || practice.length) await ctx.scheduler.runAfter(0, internal.learnV2PostSealTeaching.purgeAccess, { userId: args.tokenIdentifier, table: 0, cursor: null })
+      await invalidateTodayAuthority(ctx, args.tokenIdentifier, ['learn-entitlement'], learnV2Entitlement.updatedAt)
+      const purge = todayAdmissionEnabled()
+        || !!await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()
+        || !!await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()
+      if (purge) await ctx.scheduler.runAfter(0, internal.learnV2PostSealTeaching.purgeAccess, { userId: args.tokenIdentifier, table: 0, cursor: null })
     }
     return learnV2Entitlement
   },

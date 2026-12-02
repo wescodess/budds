@@ -23,8 +23,8 @@ function expectPinned(key: string, value: unknown) {
   }
 }
 
-async function fixture(placementKind: 'learning' | 'retained_review' = 'learning', started = true) {
-  const t = convexTest(schema, modules)
+async function fixture(placementKind: 'learning' | 'retained_review' = 'learning', started = true, transactionLimits = false) {
+  const t = convexTest({ schema, modules, transactionLimits })
   const owner = t.withIdentity({ tokenIdentifier: userId })
   const ids = await t.run(async ctx => {
     const now = Date.now()
@@ -48,6 +48,31 @@ async function fixture(placementKind: 'learning' | 'retained_review' = 'learning
   })
   return { t, owner, ids }
 }
+
+test('off-state Today preserves dev projection at sixteen maximum-width ordinary sessions', async () => {
+  const f = await fixture('learning', false, true)
+  const now = Date.now()
+  await f.t.run(async ctx => {
+    await ctx.db.patch(f.ids.studySessionId, { status: 'planned' })
+    for (let index = 1; index < 16; index++) await ctx.db.insert('studySessions', {
+      userId, studyPlanRevisionId: f.ids.studyPlanRevisionId, primaryObjectiveId: f.ids.objectiveId,
+      status: 'planned', revision: 1, scheduledStartAt: now + index,
+    })
+  })
+  const before = await f.owner.query(api.learnV2Today.getToday, {})
+  expect(before).toMatchObject({ status: 'pending', sessionId: f.ids.studySessionId })
+  const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
+    q.eq('userId', userId).eq('status', 'planned')).take(16))
+  for (const row of sessions) await f.t.run(ctx => ctx.db.patch(row._id, { auditReasonCode: 'x'.repeat(990 * 1024) }))
+  const after = await f.owner.query(async ctx => ({
+    today: await ctx.runQuery(api.learnV2Today.getToday, {}), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(after.today).toEqual(before)
+  expect(after.metrics.bytesRead.used).toBeGreaterThan(15 * 1024 * 1024)
+  expect(after.metrics.bytesRead.remaining).toBeGreaterThan(0)
+  console.info('round-5-budget', 'responses-off Today', after.metrics.bytesRead.used,
+    after.metrics.documentsRead.used, after.metrics.databaseQueries.used)
+}, 30_000)
 
 test.each([false, true])('off-state retained content matches pinned dev when started=%s', async started => {
   const f = await fixture('retained_review', started)

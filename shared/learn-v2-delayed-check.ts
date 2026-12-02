@@ -175,13 +175,14 @@ export const LEARN_TODAY_SYSTEM_MISSING = {
   authorityLost: 'system_today_authority_lost_v1',
   capacity: 'system_today_capacity_v1',
   responseRefused: 'system_today_response_refused_v1',
+  unavailable: 'system_today_unavailable_v1',
 } as const
 const todayAdmissionBlockers = new Map<string, string>([
   'not_admitted', 'canvas_not_admitted', 'pilot_not_admitted', 'protocol_not_frozen', 'flow_mismatch', 'pins_mismatch',
   'evidence_unavailable', 'family_quarantined', 'novel_item_unavailable', 'disclosure_unknown', 'unknown_history',
-  'contaminated', 'response_format_unavailable', 'scorer_unavailable', 'today_preparation_budget',
+  'contaminated', 'response_format_unavailable', 'scorer_unavailable',
 ].map(reason => [reason, `system_today_${reason}_v1`]))
-const todaySystemMissingBlockers = new Set(todayAdmissionBlockers.values())
+const todaySystemMissingBlockers = new Set([...todayAdmissionBlockers.values(), 'system_today_today_preparation_budget_v1'])
 
 export function todaySystemMissingForBlocker(reason: string | null | undefined) {
   return reason ? todayAdmissionBlockers.get(reason) ?? null : null

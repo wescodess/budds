@@ -24,6 +24,7 @@ import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
+import { throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
   freezeTodayWindow, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
@@ -63,16 +64,21 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
 }
 
-export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>) {
+export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
   if (row.userId !== userId || !await usesTodayAdmission(ctx, row) || Date.now() < row.closeAt) return false
   if (row.phase === 'abandoned' && row.reasonCode === 'missed_window' && row.todayAdmission === 'closed') return true
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
-  const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
-  const faulted = !row.todayWindowOutcome && !row.todaySystemRefusal && !entry && !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
-  const blocker = row.todayWindowOutcome || row.todaySystemRefusal || entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)
-  const reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? await todayExpiryReason(ctx, row, entry)
+  let reasonCode: string
+  if (row.todayWindowOutcome || row.todaySystemRefusal) reasonCode = await todayExpiryReason(ctx, row)
+  else if (verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
+  else {
+    const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
+    const faulted = !entry && !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
+    const blocker = entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)
+    reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? await todayExpiryReason(ctx, row, entry)
+  }
   await freezeTodayWindow(ctx, row, reasonCode)
   await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode,
     ...(row.todayAdmission !== 'open' ? { todayAdmission: 'closed' as const } : {}) })
@@ -81,7 +87,8 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
 
 async function unadmittedTodayExpiryBlocker(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   const recorded = todaySystemMissingForBlocker(row.reasonCode)
-  if (recorded || row.todayAdmission !== 'waiting' && row.todayAdmission !== 'queued') return recorded
+  if (recorded || row.todayAdmission !== 'waiting' && row.todayAdmission !== 'queued'
+    && row.todayAdmission !== 'scheduled') return recorded
   if (row.assessmentPins.kind === 'measurement') {
     const family = await ctx.db.get(row.assessmentPins.itemPins.familyId)
     if (family?.userId === row.userId && (family.status === 'retired' || family.status === 'quarantined')) {
@@ -90,12 +97,14 @@ async function unadmittedTodayExpiryBlocker(ctx: MutationCtx, assignment: Admitt
     }
   }
   const blocker = await learnDelayedCheckBindingBlock(ctx, assignment, row, undefined, new Set())
-  return blocker === 'today_preparation_budget' ? null : todaySystemMissingForBlocker(blocker)
+  if (blocker === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
+  return todaySystemMissingForBlocker(blocker)
 }
 
 export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, reasonCode: string) {
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id
     || row.submissionId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
+  if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
   if (await usesTodayAdmission(ctx, row, assignment)) {
     if (Date.now() >= row.closeAt) { await finalizeExpiredTodayAdmission(ctx, row.userId, row); return }
     const blocker = row.todayAdmission === 'open' ? null : todaySystemMissingForBlocker(reasonCode) ?? todaySystemMissingForBlocker(row.reasonCode)
@@ -152,7 +161,8 @@ async function readTodayQueueHead(ctx: MutationCtx, userId: string, now: number)
   const iterator = scheduled[Symbol.asyncIterator]()
   let complete = false
   try {
-    while (promote.length < TODAY_QUEUE_PAGE_SIZE && await hasTodayReadRoom(ctx, 1)) {
+    while (promote.length < TODAY_QUEUE_PAGE_SIZE) {
+      if (!await hasTodayReadRoom(ctx, 1)) throwLearnReadBudgetExceeded()
       const next = await iterator.next()
       if (next.done) { complete = true; break }
       promote.push(next.value)
@@ -161,10 +171,11 @@ async function readTodayQueueHead(ctx: MutationCtx, userId: string, now: number)
     await iterator.return?.()
   }
   for (const row of promote) await ctx.db.patch(row._id, { todayAdmission: 'queued' })
-  if (!complete || !await hasTodayReadRoom(ctx, 2)) {
+  if (!complete) {
     await wakeTodayAdmission(ctx, userId)
     return { head: null, complete: false }
   }
+  if (!await hasTodayReadRoom(ctx, 2)) throwLearnReadBudgetExceeded()
   const heads = (await Promise.all((['queued', 'waiting'] as const).map(state =>
     ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
       q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now)).first()))).filter(row => row !== null)
@@ -212,7 +223,8 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
   row: Doc<'learnAssessmentOpportunities'>, observedAt: number) {
   if (row.todayAdmission === 'open') {
     const decision = await readTodayAdmission(ctx, row.userId, row)
-    if (!decision.entry && decision.reason !== TODAY_PLAYABILITY_READ_LIMIT) await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
+    if (decision.reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
+    if (!decision.entry) await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
     return
   }
   if (!row.todayAdmission && (row.eligibleAt !== undefined || row.phase !== 'preparing' || row.deliveryGrantId !== undefined)) {
@@ -232,14 +244,16 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
       ...(waiting && reasonCode === LEARN_TODAY_SYSTEM_MISSING.capacity ? { todayCapacityWaited: true as const } : {}) })
     if (!waiting && reasonCode !== 'today_admission_pending') await wakeTodayAdmission(ctx, row.userId)
   }
-  if (inventory.limited) { await block(TODAY_PLAYABILITY_READ_LIMIT, true); return }
+  if (inventory.limited) throwLearnReadBudgetExceeded()
   const others = await collectNonLedgerOpenChecks(ctx, row.userId, observedAt, null)
-  if (live.length >= MAX_TODAY_ADMISSIONS || others.kind === 'limit' || live.length + others.open.length >= LEARN_HELP_LIMITS.openOpportunities) {
+  if (others.kind === 'incomplete') throwLearnReadBudgetExceeded()
+  if (live.length >= MAX_TODAY_ADMISSIONS || others.kind === 'capacity' || live.length + others.open.length >= LEARN_HELP_LIMITS.openOpportunities) {
     await block(LEARN_TODAY_SYSTEM_MISSING.capacity, true)
     return
   }
   const { head, complete } = await readTodayQueueHead(ctx, row.userId, observedAt)
-  if (!complete || head && todayAdmissionOrder(head, row) < 0) {
+  if (!complete) return
+  if (head && todayAdmissionOrder(head, row) < 0) {
     await block('today_admission_pending', row.todayAdmission === 'waiting')
     return
   }
@@ -266,6 +280,7 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
   if (!teachingScope) { await block('disclosure_unknown'); return }
   const binding = await bindLearnDelayedCheck(ctx, assignment, row, undefined, undefined, dependencies)
   if (binding.kind === 'blocked') {
+    if (binding.reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
     if (binding.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) await wakeTodayAdmission(ctx, row.userId)
     else await block(binding.reasonCode)
     return
@@ -293,9 +308,9 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
-  if (todayAdmissionEnabled() && isTodayDelayedAssignment(assignment, row)) {
+  if (await usesTodayAdmission(ctx, row, assignment)) {
     if (observedAt >= row.closeAt) await finalizeExpiredTodayAdmission(ctx, row.userId, row)
-    else await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
+    else if (todayAdmissionEnabled()) await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
     return
   }
   if (observedAt >= row.closeAt) {
@@ -305,6 +320,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
     const reasonCode = !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
       : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
+    if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
     await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
     return
   }
@@ -318,6 +334,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery) {
     const binding = await bindLearnDelayedCheck(ctx, assignment, row)
     if (binding.kind === 'blocked') {
+      if (binding.reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
       if (binding.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) return
       await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: binding.reasonCode })
       await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: assignment._id,

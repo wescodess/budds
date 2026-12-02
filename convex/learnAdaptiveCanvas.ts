@@ -4,7 +4,7 @@ import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } f
 import { ZodError } from 'zod'
 import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib/learnV2MeasurementItems'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
-import { budgetLearnMutation, learnReadContext, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
@@ -44,7 +44,7 @@ import { getLearnMeasurementScorer } from './lib/learnV2MeasurementScorerInvento
 import { readSavedLearnScoringState } from './lib/learnV2MeasurementScoring'
 import { readMeasurementClaims } from './lib/learnV2MeasurementEvidenceReads'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, type LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
+import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { canvasCheckTiming, todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import { readTodayAdmission, recordTodayResponseRefusal, TODAY_PLAYABILITY_READ_LIMIT, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
@@ -342,27 +342,38 @@ export const listDueChecks = query({
       sessionRevision: v.number(), contentRevision: v.number(), horizonDays: v.union(v.literal(7), v.literal(30)), dueAt: v.number(), closeAt: v.number() })) }),
   handler: async ctx => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const unavailable = (reasonCode: string) => ({ status: 'unavailable' as const, reasonCode, checks: [] })
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [] }
-    const checks = []
-    for (const phase of ['ready', 'test_open'] as const) {
-      const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase', q => q.eq('userId', userId).eq('phase', phase)).take(33)
-      if (rows.length > 32) return unavailable('discovery_limit')
-      for (const row of rows) {
-        if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt
-          || row.contextPins.kind !== 'session' || !row.contextPins.canvas) continue
-        const scope = await canvasAssessmentScope(ctx, userId, row.contextPins.canvas.threadId)
-        if (!scope || scope.opportunity._id !== row._id) return unavailable('pins_mismatch')
-        if (!await canvasPilotAllowed(userId, scope)) return unavailable('canvas_not_admitted')
-        const state = await readLearnAssessmentStateForOwner(ctx, userId, row._id, 'canvas')
-        if (state.status !== 'available') return unavailable(state.status === 'disabled' ? 'disabled' : state.reasonCodes[0] ?? 'assessment_unavailable')
-        checks.push({ assessmentOpportunityId: row._id, studySessionId: scope.session._id, sessionRevision: scope.session.revision,
-          contentRevision: scope.content.revision, horizonDays: row.purpose.horizonDays, dueAt: row.dueAt!, closeAt: row.closeAt })
-        if (checks.length > 32) return unavailable('discovery_limit')
+    const checks: Array<{ assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, studySessionId: Id<'studySessions'>,
+      sessionRevision: number, contentRevision: number, horizonDays: 7 | 30, dueAt: number, closeAt: number }> = []
+    const order = () => checks.sort((a, b) => a.dueAt - b.dueAt || String(a.assessmentOpportunityId).localeCompare(String(b.assessmentOpportunityId)))
+    const unavailable = (reasonCode: string) => ({ status: 'unavailable' as const, reasonCode, checks: [] })
+    const incomplete = () => ({ status: 'unavailable' as const, reasonCode: 'assessment_unavailable', checks: order() })
+    try {
+      for (const phase of ['ready', 'test_open'] as const) {
+        const rows = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase', q => q.eq('userId', userId).eq('phase', phase))
+        let visited = 0
+        for await (const row of rows) {
+          if (++visited > 32) return unavailable('discovery_limit')
+          if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt
+            || row.contextPins.kind !== 'session' || !row.contextPins.canvas) continue
+          const scope = await canvasAssessmentScope(ctx, userId, row.contextPins.canvas.threadId)
+          if (!scope || scope.opportunity._id !== row._id) return unavailable('pins_mismatch')
+          if (!await canvasPilotAllowed(userId, scope)) return unavailable('canvas_not_admitted')
+          const state = await readLearnAssessmentStateForOwner(ctx, userId, row._id, 'canvas')
+          if (state.status !== 'available') {
+            const reason = state.status === 'disabled' ? 'disabled' : state.reasonCodes[0] ?? 'assessment_unavailable'
+            return reason === TODAY_PLAYABILITY_READ_LIMIT ? incomplete() : unavailable(reason)
+          }
+          checks.push({ assessmentOpportunityId: row._id, studySessionId: scope.session._id, sessionRevision: scope.session.revision,
+            contentRevision: scope.content.revision, horizonDays: row.purpose.horizonDays, dueAt: row.dueAt!, closeAt: row.closeAt })
+          if (checks.length > 32) return unavailable('discovery_limit')
+        }
       }
+    } catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      return incomplete()
     }
-    checks.sort((a, b) => a.dueAt - b.dueAt || String(a.assessmentOpportunityId).localeCompare(String(b.assessmentOpportunityId)))
-    return { status: 'available' as const, reasonCode: null, checks }
+    return { status: 'available' as const, reasonCode: null, checks: order() }
   }, { status: 'unavailable' as const, reasonCode: 'assessment_unavailable', checks: [] }),
 })
 
@@ -1059,6 +1070,19 @@ async function savedCanvasCheckForThread(ctx: QueryCtx | MutationCtx, userId: st
   return null
 }
 
+export async function projectVerifiedTodayCanvasCheckPointer(ctx: QueryCtx | MutationCtx, userId: string,
+  row: Doc<'learnAssessmentOpportunities'>, pointerVersion: string = LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION) {
+  const threadId = row.contextPins.kind === 'session' ? row.contextPins.canvas?.threadId : undefined
+  if (!threadId) throw new Error('Verified Today Canvas check has no thread')
+  const label = await todayCheckLabel(ctx, userId, row, pointerVersion, true).catch((error: unknown) => {
+    if (!isLearnReadIncomplete(error)) throw error
+    return todayCanvasChecksEnabled() && pointerVersion === LEARN_TODAY_CHECK_POINTER_VERSION
+      ? { version: LEARN_TODAY_CHECK_POINTER_VERSION, timing: 'earlier' as const } : { version: LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION }
+  })
+  return learnTodayCheckPointerSchema.parse({ ...label, reference: row.delayedCheckId, state: 'ready',
+    destination: { kind: 'canvas', threadId, route: learnTodayCheckRoute(threadId, row.delayedCheckId) } })
+}
+
 export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx, userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>,
   pointerVersion: typeof LEARN_TODAY_CHECK_POINTER_VERSION | typeof LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION = LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION): Promise<LearnTodayCheckPointer | null> {
@@ -1076,9 +1100,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
     const { entry, reason } = await readTodayAdmission(ctx, userId, opportunity)
     if (reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
     if (entry?.surface !== 'canvas') return null
-    const threadId = opportunity.contextPins.canvas.threadId
-    return learnTodayCheckPointerSchema.parse({ ...await todayCheckLabel(ctx, userId, opportunity, pointerVersion, true),
-      reference: opportunity.delayedCheckId, state: 'ready', destination: { kind: 'canvas', threadId, route: learnTodayCheckRoute(threadId, opportunity.delayedCheckId) } })
+    return await projectVerifiedTodayCanvasCheckPointer(ctx, userId, opportunity, pointerVersion)
   }
   const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
   if (!todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null

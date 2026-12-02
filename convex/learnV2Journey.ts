@@ -6,7 +6,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
 import { internalMutation, query, mutation } from './_generated/server'
-import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -274,23 +274,32 @@ export const listHub = query({
   args: {},
   returns: v.object({ status: v.optional(v.literal('unavailable')), items: v.array(v.object({ _id: v.id('learningVoids'), title: v.string(), status: voidSummary.fields.status,
     revision: v.number(), folderId: v.id('folders'), blueprintRevisionId: v.union(v.id('learnBlueprintRevisions'), v.null()), nextAction: nextActionValidator, nextScheduledAt: v.union(v.number(), v.null()) })) }),
-  handler: async (ctx) => await withLearnReadBudget(ctx, async ctx => {
-    const userId = await requireLearnV2QueryAccess(ctx)
-    ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
-    if (rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
+  handler: async ctx => {
     const items = []
-    for (const row of rows) {
-      const owned = await ownedVoid(ctx, userId, row._id)
-      if (!owned) continue
-      const blueprint = await currentBlueprint(ctx, userId, row)
-      const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true)
-      const plan = await planProjection(ctx, userId, row, true)
-      const scheduled = [...plan.sessions, ...(plan.fixedChecks ?? [])]
-      items.push({ _id: row._id, title: row.title, status: row.status, revision: row.revision, folderId: row.folderId, blueprintRevisionId: blueprint?._id ?? null, nextAction: nextAction(row, blueprint, sources, plan), nextScheduledAt: plan.incomplete ? null : scheduled.filter(session => session.status === 'planned' || session.status === 'ready').map(session => session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null })
+    let incomplete = false
+    try {
+      ctx = learnReadContext(ctx)
+      const userId = await requireLearnV2QueryAccess(ctx)
+      ctx = createResponsePrivacyReadContext(ctx, userId).ctx
+      const rows = ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
+      let visited = 0
+      for await (const row of rows) {
+        if (++visited > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
+        const owned = await ownedVoid(ctx, userId, row._id)
+        if (!owned) continue
+        const blueprint = await currentBlueprint(ctx, userId, row)
+        const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true)
+        const plan = await planProjection(ctx, userId, row, true)
+        incomplete ||= !!plan.incomplete
+        const scheduled = [...plan.sessions, ...(plan.fixedChecks ?? [])]
+        items.push({ _id: row._id, title: row.title, status: row.status, revision: row.revision, folderId: row.folderId, blueprintRevisionId: blueprint?._id ?? null, nextAction: nextAction(row, blueprint, sources, plan), nextScheduledAt: plan.incomplete ? null : scheduled.filter(session => session.status === 'planned' || session.status === 'ready').map(session => session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null })
+      }
+    } catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      incomplete = true
     }
-    return { items }
-  }, { items: [], status: 'unavailable' as const }),
+    return incomplete ? { items, status: 'unavailable' as const } : { items }
+  },
 })
 
 async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?: Id<'learningVoids'> | null, requireBrokenCarry = false) {

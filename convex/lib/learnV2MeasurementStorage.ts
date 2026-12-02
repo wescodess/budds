@@ -263,6 +263,7 @@ export const todayAdmissionLedgerFields = {
     openAt: v.number(), closeAt: v.number(), admittedAt: v.number(), minimumPlayableMs: v.number(),
     protocolDigest: v.string(), playableUntil: v.number(),
     grantId: v.optional(v.id('learnAssessmentExposures')), presentedAt: v.optional(v.number()),
+    presentationAfterRevision: v.optional(v.number()),
   })),
 }
 

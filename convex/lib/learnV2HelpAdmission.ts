@@ -10,6 +10,7 @@ import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-respon
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { hasTodayReadRoom, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
+import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference } from './learnV2HelpContract'
 
@@ -28,6 +29,7 @@ function relevant(left: Scope, right: Scope) {
 // Only owned metadata is used here. No source body, prompt or answer is hashed,
 // returned, logged, or used as an authority supplied by a client.
 function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
+  ctx = learnReadContext(ctx)
   const voidSources = new Map<string, Promise<Doc<'learnSourceSnapshots'>[]>>()
   async function folder(scope: Scope, id: Id<'folders'>) {
     scope.folders.add(id)
@@ -36,7 +38,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
     while (current) {
       if (seen.has(current) || seen.size >= LEARN_HELP_LIMITS.folderDepth) throw new ScopeUnknown()
       seen.add(current)
-      if (bounded && !await hasTodayReadRoom(ctx, 1)) throw new ScopeUnknown()
+      if (bounded && !await hasTodayReadRoom(ctx, 1)) throwLearnReadBudgetExceeded()
       const row: Doc<'folders'> | null = await ctx.db.get(current)
       if (!row || row.userId !== userId) throw new ScopeUnavailable()
       scope.ancestors.add(current)
@@ -51,7 +53,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
   }
   async function source(scope: Scope, row: Doc<'learnSourceSnapshots'>) {
     if (row.userId !== userId) throw new ScopeUnavailable()
-    if (bounded && !await hasTodayReadRoom(ctx, 2)) throw new ScopeUnknown()
+    if (bounded && !await hasTodayReadRoom(ctx, 2)) throwLearnReadBudgetExceeded()
     scope.sources.add(`snapshot:${row._id}`)
     const identity = await ctx.db.get(row.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== row.learningVoidId || identity.tombstonedAt !== undefined) throw new ScopeUnavailable()
@@ -72,7 +74,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
     if (!pending) {
       const query = ctx.db.query('learnSourceSnapshots').withIndex('by_userId_and_learningVoidId_and_status', q => q.eq('userId', userId).eq('learningVoidId', id))
       pending = bounded ? readTodayPreparationRows(ctx, query, LEARN_HELP_LIMITS.sources + 1).then(rows => {
-        if (!rows) throw new ScopeUnknown()
+        if (!rows) throwLearnReadBudgetExceeded()
         return rows
       }) : query.take(LEARN_HELP_LIMITS.sources + 1)
       voidSources.set(id, pending)
@@ -125,10 +127,11 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
       case 'conversation': {
         const row = await ctx.db.get(reference.id)
         if (!row || row.userId !== userId) throw new ScopeUnavailable()
-        const messages = await ctx.db.query('messages').withIndex('by_conversationId', q => q.eq('conversationId', row._id)).take(501)
-        if (messages.length > 500) throw new ScopeUnknown()
+        const messages = ctx.db.query('messages').withIndex('by_conversationId', q => q.eq('conversationId', row._id))
         const references = new Map<string, LearnHelpReference>()
-        for (const message of messages) {
+        let count = 0
+        for await (const message of messages) {
+          if (++count > 500) throw new ScopeUnknown()
           const proof = await inspectStoredMessageProof(userId, message)
           if (proof.state === 'invalid') throw new ScopeUnknown()
           if (message.role === 'user' && !message.sources?.length && !message.interjectionContext && message.model === undefined) continue
@@ -233,14 +236,14 @@ export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, i
 export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
   const checks = await collectOpenChecks(ctx, userId, Date.now(), null)
-  return checks.kind === 'limit' || checks.open.length > 0 || checks.future.length > 0
+  return checks.kind !== 'rows' || checks.open.length > 0 || checks.future.length > 0
 }
 
 export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
   const resolver = scopeResolver(ctx, userId)
   const scope = emptyScope()
   const collected = await collectOpenChecks(ctx, userId, Date.now(), null)
-  if (collected.kind === 'limit') return 'unknown'
+  if (collected.kind !== 'rows') return 'unknown'
   try {
     await resolver.learningVoid(scope, opportunity.learningVoidId)
     if (opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas) await resolver.thread(scope, opportunity.contextPins.canvas.threadId)
@@ -250,7 +253,7 @@ export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, oppor
     }
     return 'no'
   } catch (error) {
-    if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
+    if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable) && !isLearnReadIncomplete(error)) throw error
     return 'unknown'
   }
 }
@@ -270,45 +273,52 @@ export async function inspectLearnHelpForAudioJob(ctx: ReadCtx, job: Doc<'audioO
     idempotencyKey: `audio_read_${job._id}`, scope: { references: [{ kind: 'audio_job', id: job._id }] }, ordinaryOnly: true }, false, true)
 }
 
-type OpenChecks = { kind: 'limit' | 'rows', open: Doc<'learnAssessmentOpportunities'>[], future: Doc<'learnAssessmentOpportunities'>[] }
+type OpenChecks = { kind: 'incomplete' | 'capacity' | 'rows', open: Doc<'learnAssessmentOpportunities'>[], future: Doc<'learnAssessmentOpportunities'>[] }
 
 export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, now: number,
   baselineSessionContent: Id<'sessionContent'> | null): Promise<OpenChecks> {
+  ctx = learnReadContext(ctx)
   const open: Doc<'learnAssessmentOpportunities'>[] = []
   const future: Doc<'learnAssessmentOpportunities'>[] = []
-  const admitted = todayAdmissionEnabled()
-  const nativeCanvas = admitted && await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_flow_and_entryPoint_and_status', q =>
-    q.eq('userId', userId).eq('flow', 'v2_canvas').eq('entryPoint', 'canvas').eq('status', 'admitted')).first()
-  for (const phase of LEARN_HELP_OPEN_PHASES) {
-    const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
-    let rows: Doc<'learnAssessmentOpportunities'>[] | null
-    if (!admitted) {
-      rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase_and_closeAt', q =>
-        q.eq('userId', userId).eq('phase', phase).gt('closeAt', now)).take(limit)
-    } else {
-      rows = []
-      const purposes = ['calibration', 'independent_application', 'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
-      for (const purpose of purposes) {
-        const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_phase_purpose_closeAt', q =>
-          q.eq('userId', userId).eq('todayAdmission', undefined).eq('phase', phase).eq('purpose.kind', purpose).gt('closeAt', now))
-        const batch = await readTodayPreparationRows(ctx, range, limit - rows.length)
-        if (!batch) return { kind: 'limit', open, future }
-        rows.push(...batch)
-        if (rows.length === limit) break
+  try {
+    const admitted = todayAdmissionEnabled()
+    const nativeCanvas = admitted && await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_flow_and_entryPoint_and_status', q =>
+      q.eq('userId', userId).eq('flow', 'v2_canvas').eq('entryPoint', 'canvas').eq('status', 'admitted')).first()
+    for (const phase of LEARN_HELP_OPEN_PHASES) {
+      const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
+      let rows: Doc<'learnAssessmentOpportunities'>[] | null
+      if (!admitted) {
+        rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase_and_closeAt', q =>
+          q.eq('userId', userId).eq('phase', phase).gt('closeAt', now)).take(limit)
+      } else {
+        rows = []
+        const purposes = ['calibration', 'independent_application', 'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
+        for (const purpose of purposes) {
+          const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_phase_purpose_closeAt', q =>
+            q.eq('userId', userId).eq('todayAdmission', undefined).eq('phase', phase).eq('purpose.kind', purpose).gt('closeAt', now))
+          const batch = await readTodayPreparationRows(ctx, range, limit - rows.length)
+          if (!batch) return { kind: 'incomplete', open, future }
+          rows.push(...batch)
+          if (rows.length === limit) break
+        }
       }
+      const limited = rows.length === limit
+      for (const row of rows) {
+        if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
+          && row.contextPins.sessionContentId === baselineSessionContent) continue
+        if (!Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt)) return { kind: 'incomplete', open, future }
+        if (await usesTodayAdmission(ctx, row)) continue
+        if (futureUnopened(row, now)) future.push(row)
+        else open.push(row)
+      }
+      if (open.length > LEARN_HELP_LIMITS.openOpportunities) return { kind: 'capacity', open, future }
+      if (limited || future.length > FUTURE_OPPORTUNITY_LIMIT) return { kind: 'incomplete', open, future }
     }
-    const limited = rows.length === limit
-    for (const row of rows) {
-      if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
-        && row.contextPins.sessionContentId === baselineSessionContent) continue
-      if (!Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt)) return { kind: 'limit', open, future }
-      if (await usesTodayAdmission(ctx, row)) continue
-      if (futureUnopened(row, now)) future.push(row)
-      else open.push(row)
-    }
-    if (limited || open.length > LEARN_HELP_LIMITS.openOpportunities || future.length > FUTURE_OPPORTUNITY_LIMIT) return { kind: 'limit', open, future }
+    return { kind: 'rows', open, future }
+  } catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+    return { kind: 'incomplete', open, future }
   }
-  return { kind: 'rows', open, future }
 }
 
 async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null,
@@ -316,13 +326,14 @@ async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, base
   const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent)
   const { live, limited } = await readTodayAdmissionInventory(ctx, userId)
   const open = [...live.map(({ row }) => row), ...other.open]
-  if (limited || other.kind === 'limit' || open.length > LEARN_HELP_LIMITS.openOpportunities) return { ...other, open, kind: 'limit' }
+  if (limited || other.kind === 'incomplete') return { ...other, open, kind: 'incomplete' }
+  if (other.kind === 'capacity' || open.length > LEARN_HELP_LIMITS.openOpportunities) return { ...other, open, kind: 'capacity' }
   const future = other.future
   if (todayAdmissionEnabled()) {
     const rows = await readTodayPreparationRows(ctx, ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
       q.eq('userId', userId).eq('todayAdmission', 'scheduled').gt('closeAt', now)), FUTURE_OPPORTUNITY_LIMIT - future.length + 1)
     if (!rows || rows.length + future.length > FUTURE_OPPORTUNITY_LIMIT
-      || rows.some(row => !Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt))) return { kind: 'limit', open, future }
+      || rows.some(row => !Number.isFinite(row.openAt) || !Number.isFinite(row.closeAt))) return { kind: 'incomplete', open, future }
     future.push(...rows.filter(row => includeInWindowPending || row.openAt > now))
   }
   return { kind: 'rows', open, future }
@@ -357,7 +368,8 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
   readScope: () => Promise<LearnHelpRequest['scope']>): Promise<TeachingDisclosureChecks> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { status: 'known', checks: [] }
   const collected = await collectOpenChecks(ctx, userId, Date.now(), baselineSessionContent)
-  if (collected.kind === 'limit') return { status: 'unknown', reasonCode: 'disclosure_unknown', open: collected.open }
+  const incomplete = { status: 'unknown' as const, reasonCode: 'disclosure_unknown' as const, open: collected.open }
+  if (collected.kind !== 'rows') return incomplete
   if (!collected.open.length) return { status: 'known', checks: [] }
   const request = await readScope()
   if (!request) return { status: 'unscoped' }
@@ -366,6 +378,7 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
   try {
     for (const reference of request.references) await resolver.reference(scope, reference)
   } catch (error) {
+    if (isLearnReadIncomplete(error)) return incomplete
     if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
     return { status: 'unknown', reasonCode: error instanceof ScopeUnknown ? 'disclosure_unknown' : 'unavailable', open: collected.open }
   }
@@ -374,6 +387,7 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
     try {
       if (await matchesOpenCheck(ctx, userId, resolver, scope, row)) checks.push({ row, resolved: true })
     } catch (error) {
+      if (isLearnReadIncomplete(error)) return incomplete
       if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
       checks.push({ row, resolved: false })
     }
@@ -391,7 +405,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
   const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent, delivery)
-  if (collected.kind === 'limit') return deny('disclosure_unknown')
+  if (collected.kind !== 'rows') return deny('disclosure_unknown')
   const { open, future } = collected
   if (todayAdmissionEnabled() && delivery) for (const state of ['queued', 'waiting', 'deferred'] as const) {
     const candidates = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
@@ -415,6 +429,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     for (const reference of request.scope.references) await resolver.reference(scope, reference)
     for (const row of open) if (await matchesOpenCheck(ctx, userId, resolver, scope, row)) matches.push(row)
   } catch (error) {
+    if (isLearnReadIncomplete(error)) return deny('disclosure_unknown')
     if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
     if (!open.length) return ordinary
     const reason = error instanceof ScopeUnknown ? 'disclosure_unknown' : 'unavailable'
@@ -429,6 +444,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
       await resolver.learningVoid(assessment, row.learningVoidId)
       if (row.contextPins.kind === 'session' && row.contextPins.canvas) await resolver.thread(assessment, row.contextPins.canvas.threadId)
     } catch (error) {
+      if (isLearnReadIncomplete(error)) return deny('disclosure_unknown')
       if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
       continue
     }

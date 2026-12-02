@@ -2,17 +2,19 @@ import { ConvexError, v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
-import { materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
+import { closeUnplayableLearnCheck, finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
 import { learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { observeTodayShutdown } from './lib/learnV2TodayAdmission'
-import { budgetLearnMutation, isLearnReadBudgetExceeded, learnReadContext } from './lib/learnV2AuthorityReads'
+import { applyTodayAuthorityChangeWork, observeTodayShutdown, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
 export const LEARN_DUE_WORK_IDLE_PASSES = 8
+const MAX_INCOMPLETE_TODAY_CLOSES = 4
+const TODAY_CLOSE_RETRY_HORIZON_MS = 24 * LEARN_DUE_WORK_HOUR_MS
 type Chain = { leaseId: string, target: number, idlePasses?: number }
 type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean }
 type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'complete', visited: number, scheduledLearners: number, continued: boolean }
@@ -88,10 +90,39 @@ const retryAdmission = budgetLearnMutation('learnV2MeasurementDueWork:retryAdmis
 export const retryAdmissionWithinBudget = internalMutation({ ...retryAdmission.internal, returns: v.null() })
 export const retryTodayCheckAdmission = internalMutation({ ...retryAdmission.public, returns: v.null() })
 
-async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, closeAt: number) {
+export const applyTodayAuthorityChange = internalMutation({
+  args: { workId: v.id('learnMeasurementDueWork') }, returns: v.null(),
+  handler: async (ctx, { workId }) => {
+    ctx = learnReadContext(ctx)
+    const work = await ctx.db.get(workId)
+    if (work) await applyTodayAuthorityChangeWork(ctx, work)
+    return null
+  },
+})
+
+const closeInvalidated = budgetLearnMutation('learnV2MeasurementDueWork:closeInvalidatedTodayWithinBudget', {
+  args: { userId: v.string(), opportunityId: v.id('learnAssessmentOpportunities'), authorityId: v.id('learnMeasurementTodayAuthorities') },
+  handler: async (ctx, { userId, opportunityId, authorityId }) => {
+    if (await hasAccountDeletionTombstone(ctx, userId)) return null
+    const authority = await ctx.db.get(authorityId)
+    if (authority?.userId !== userId || authority.opportunityId !== opportunityId || authority.invalidatedAt === undefined) return null
+    const row = await ctx.db.get(opportunityId)
+    if (!row?.assignmentId || row.userId !== userId) return null
+    const assignment = await ctx.db.get(row.assignmentId)
+    if (assignment?.userId === userId && assignment.status === 'admitted')
+      await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
+    return null
+  },
+}, null)
+export const closeInvalidatedTodayWithinBudget = internalMutation({ ...closeInvalidated.internal, returns: v.null() })
+export const closeInvalidatedTodayAdmission = internalMutation({ ...closeInvalidated.public, returns: v.null() })
+
+async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, retryBy: number, incomplete = false) {
   const domainChecks = Math.min((work.domainChecks ?? 0) + 1, 7)
+  const now = Date.now()
   await ctx.db.patch(work._id, { state: 'pending', inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
-    domainChecks, nextAttemptAt: Math.min(Date.now() + learnDueWorkBackoff(domainChecks), closeAt), updatedAt: Date.now() })
+    domainChecks, ...(incomplete ? { incompleteChecks: Math.min((work.incompleteChecks ?? 0) + 1, MAX_INCOMPLETE_TODAY_CLOSES) } : {}),
+    nextAttemptAt: Math.min(now + learnDueWorkBackoff(domainChecks), retryBy > now ? retryBy : Infinity), updatedAt: now })
 }
 
 const errorClass = (error: unknown) => {
@@ -133,8 +164,9 @@ export const processDelayedCheckWork = internalMutation({
     }
     try { await ctx.runMutation(applyWork, input) }
     catch (error) {
-      if (isLearnReadBudgetExceeded(error)) {
-        await waitForDomain(ctx, work, Number.POSITIVE_INFINITY)
+      if (isLearnReadIncomplete(error)) {
+        const closing = work.kind === 'close'
+        await waitForDomain(ctx, work, closing ? work.dueAt + TODAY_CLOSE_RETRY_HORIZON_MS : Infinity, closing)
         return null
       }
       const job = work.kind === 'open' && work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
@@ -144,45 +176,63 @@ export const processDelayedCheckWork = internalMutation({
   },
 })
 
+async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkArgs): Promise<null> {
+  ctx = learnReadContext(ctx)
+  if (!learnDueWorkEnabled()) return null
+  const work = await ctx.db.get(input.workId)
+  if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
+  if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
+  if (work.kind === 'today_authority') {
+    await applyTodayAuthorityChangeWork(ctx, work)
+    return null
+  }
+  if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
+  if (work.kind === 'owner') {
+    const through = work.through ?? Date.now()
+    const result = await materializeLearnMeasurementDueBatch(ctx, work.userId, { cursor: work.cursor ?? null, through,
+      expectedSequence: work.expectedSequence, coverageComplete: work.coverageComplete })
+    if (result.cursor) {
+      const generation = work.generation + 1
+      const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, { userId: work.userId, workId: work._id, generation, recovering: input.recovering })
+      await ctx.db.patch(work._id, { cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete,
+        generation, scheduledFunctionId, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
+      return null
+    }
+    if (!result.complete) throw new Error('Learn due-work owner scan is incomplete')
+  } else {
+    const assignment = work.assignmentId ? await ctx.db.get(work.assignmentId) : null
+    if (assignment && assignment.userId !== work.userId) throw new Error('Learn due-work assignment scope conflicts')
+    if (assignment?.status === 'admitted') {
+      const opportunity = work.assessmentOpportunityId ? await ctx.db.get(work.assessmentOpportunityId) : null
+      if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
+      if (opportunity?.purpose.kind === 'measurement_delayed') {
+        const now = Date.now()
+        const attempts = work.incompleteChecks ?? 0
+        const closeUnverified = work.kind === 'close' && now >= opportunity.closeAt && attempts > 0
+          && (attempts >= MAX_INCOMPLETE_TODAY_CLOSES || now >= opportunity.closeAt + TODAY_CLOSE_RETRY_HORIZON_MS)
+        if (closeUnverified && await usesTodayAdmission(ctx, opportunity, assignment))
+          await finalizeExpiredTodayAdmission(ctx, work.userId, opportunity, true)
+        else await processLearnMeasurementDueOpportunity(ctx, assignment, getFrozenLearnMeasurementProtocol()!, opportunity, now)
+      } else await materializeLearnMeasurementAssignment(ctx, assignment, getFrozenLearnMeasurementProtocol()!, Date.now())
+      const current = opportunity ? await ctx.db.get(opportunity._id) : null
+      if (current && !current.submissionId && ['preparing', 'ready', 'test_open'].includes(current.phase)
+        && current.operationalEligibility === 'blocked' && Date.now() < current.closeAt) { await waitForDomain(ctx, work, current.closeAt); return null }
+    }
+  }
+  await retireLearnMeasurementDueWork(ctx, work)
+  const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', work.userId)).unique()
+  if (watermark) await extendLearnDueWorkCoverage(ctx, watermark, Date.now())
+  return null
+}
+
 export const applyDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
-  handler: async (ctx, input): Promise<null> => {
-    ctx = learnReadContext(ctx)
-    if (!learnDueWorkEnabled()) return null
-    const work = await ctx.db.get(input.workId)
-    if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
-    if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
-    if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
-    if (work.kind === 'owner') {
-      const through = work.through ?? Date.now()
-      const result = await materializeLearnMeasurementDueBatch(ctx, work.userId, { cursor: work.cursor ?? null, through,
-        expectedSequence: work.expectedSequence, coverageComplete: work.coverageComplete })
-      if (result.cursor) {
-        const generation = work.generation + 1
-        const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, { userId: work.userId, workId: work._id, generation, recovering: input.recovering })
-        await ctx.db.patch(work._id, { cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete,
-          generation, scheduledFunctionId, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
-        return null
-      }
-      if (!result.complete) throw new Error('Learn due-work owner scan is incomplete')
-    } else {
-      const assignment = work.assignmentId ? await ctx.db.get(work.assignmentId) : null
-      if (assignment && assignment.userId !== work.userId) throw new Error('Learn due-work assignment scope conflicts')
-      if (assignment?.status === 'admitted') {
-        const opportunity = work.assessmentOpportunityId ? await ctx.db.get(work.assessmentOpportunityId) : null
-        if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
-        if (opportunity?.purpose.kind === 'measurement_delayed') {
-          await processLearnMeasurementDueOpportunity(ctx, assignment, getFrozenLearnMeasurementProtocol()!, opportunity, Date.now())
-        } else await materializeLearnMeasurementAssignment(ctx, assignment, getFrozenLearnMeasurementProtocol()!, Date.now())
-        const current = opportunity ? await ctx.db.get(opportunity._id) : null
-        if (current && !current.submissionId && ['preparing', 'ready', 'test_open'].includes(current.phase)
-          && current.operationalEligibility === 'blocked' && Date.now() < current.closeAt) { await waitForDomain(ctx, work, current.closeAt); return null }
-      }
+  handler: async (ctx, input) => {
+    try { return await applyDelayedCheckWorkWithinBudget(ctx, input) }
+    catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      throwLearnReadBudgetExceeded()
     }
-    await retireLearnMeasurementDueWork(ctx, work)
-    const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', work.userId)).unique()
-    if (watermark) await extendLearnDueWorkCoverage(ctx, watermark, Date.now())
-    return null
   },
 })
 
@@ -190,7 +240,6 @@ const materializeDue = budgetLearnMutation('learnV2MeasurementDueWork:materializ
   args: { userId: v.string(), cursor: v.optional(v.union(v.string(), v.null())), through: v.optional(v.number()), expectedSequence: v.optional(v.number()), coverageComplete: v.optional(v.boolean()), fromCron: v.optional(v.boolean()) },
   handler: async (ctx, input) => {
     if (input.fromCron && !learnDueWorkEnabled()) return { status: 'disabled' as const, cursor: null, processed: 0, sequence: 0, complete: false }
-    await observeTodayShutdown(ctx)
     if (input.fromCron) {
       const catalog = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', input.userId)).take(2)
       if (catalog.length !== 1 || catalog[0]?.measurementCapability?.enabled !== true)
@@ -203,14 +252,20 @@ const materializeDue = budgetLearnMutation('learnV2MeasurementDueWork:materializ
   },
 }, { status: 'unavailable' as const, cursor: null, processed: 0, sequence: 0, complete: false })
 export const materializeEligibilityWithinBudget = internalMutation(materializeDue.internal)
-export const materializeDelayedCheckEligibility = internalMutation(materializeDue.public)
+export const materializeDelayedCheckEligibility = internalMutation({
+  ...materializeDue.public,
+  handler: async (ctx, input) => {
+    if (!input.fromCron) await observeTodayShutdown(ctx)
+    return await materializeDue.public.handler(ctx, input)
+  },
+})
 
 const faultState = v.union(v.literal('parked'), v.literal('terminal'))
 const OPERATOR_PAGE = 100
 
 export const listDelayedCheckFaults = internalQuery({
   args: { state: faultState, limit: v.optional(v.number()) },
-  returns: v.array(v.object({ workId: v.id('learnMeasurementDueWork'), kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close')),
+  returns: v.array(v.object({ workId: v.id('learnMeasurementDueWork'), kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority')),
     state: faultState, assignmentId: v.union(v.id('learnMeasurementAssignments'), v.null()), assessmentOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
     attempts: v.number(), recoveryAttempts: v.number(), dueAt: v.number(), nextAttemptAt: v.number(), windowFaultAt: v.union(v.number(), v.null()), updatedAt: v.number() })),
   handler: async (ctx, input) => {
@@ -231,7 +286,7 @@ export const requeueDelayedCheckWork = internalMutation({
     for (const workId of new Set(input.workIds)) {
       const work = await ctx.db.get(workId)
       if (!work || !['parked', 'terminal'].includes(work.state)) continue
-      await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, reasonCode: undefined, generation: work.generation + 1,
+      await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, incompleteChecks: undefined, reasonCode: undefined, generation: work.generation + 1,
         ...(work.kind === 'open' ? { undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
         inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now(), updatedAt: Date.now() })
       requeued++

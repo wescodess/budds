@@ -4,7 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
-import { hasTodayReadRoom, learnReadContext, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
+import { hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
   requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { getLearnSession, hasCompactOrdinarySessions, hasLegacyFixedSessionInventory, legacyLearnSessionReads, LEARN_DELAYED_DELIVERY_VERSION, projectLearnSessionState,
   readLegacyLearnSessionRange } from './learnV2SessionStates'
@@ -51,7 +51,6 @@ export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string
 }
 
 export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number, skipCarried = false) {
-  ctx = learnReadContext(ctx)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const rows = await ctx.db.query('studySessions').withIndex('by_user_compact_status_start', q =>
       q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status)).take(limit + 1)
@@ -60,6 +59,7 @@ export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: stri
       q.eq('userId', userId).eq('status', status)).take(limit - rows.length + 1)
     return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
   }
+  ctx = learnReadContext(ctx)
   const states = await hasCompactOrdinarySessions(ctx, userId) ? await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q => {
     const range = q.eq('userId', userId).eq('status', status).eq('fixed', false)
     return skipCarried ? range.eq('carriedPlanRevisionId', undefined) : range
@@ -409,7 +409,7 @@ export async function readLearnCarriedSessions(ctx: ReadCtx, userId: string, lin
       sessions.push(row)
     }
   } catch (error) {
-    if (!(error instanceof LearnAuthorityReadLimit)) throw error
+    if (!isLearnReadIncomplete(error)) throw error
     skipped = true
     readLimited = true
   }
@@ -466,13 +466,20 @@ export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, act
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { checks, complete: true }
   const incomplete = legacy.incomplete
   let remaining = MAX_LEARN_DEDICATED_CHECKS
-  const lineage = await fixedPlanLineage(ctx, userId, active)
-  for await (const row of fixedPlanSessions(ctx, userId, 'activeId' in active ? active.activeId : active._id, lineage, legacy, reserve)) {
-    if (isDedicatedLearnCheck(row)) checks.push(row)
-    if (--remaining === 0) break
+  let complete: boolean
+  try {
+    const lineage = await fixedPlanLineage(ctx, userId, active)
+    for await (const row of fixedPlanSessions(ctx, userId, 'activeId' in active ? active.activeId : active._id, lineage, legacy, reserve)) {
+      if (isDedicatedLearnCheck(row)) checks.push(row)
+      if (--remaining === 0) break
+    }
+    complete = legacy.incomplete === incomplete && !lineage?.legacyParentRevisionId
+  } catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+    complete = false
   }
   checks.sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || String(a._id).localeCompare(String(b._id)))
-  return { checks, complete: legacy.incomplete === incomplete && !lineage?.legacyParentRevisionId }
+  return { checks, complete }
 }
 
 export async function readLearnFixedStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number,

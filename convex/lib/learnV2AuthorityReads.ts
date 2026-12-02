@@ -2,7 +2,7 @@ import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { makeFunctionReference, type DefaultFunctionArgs, type PaginationOptions } from 'convex/server'
 import { ConvexError, getDocumentSize, type ObjectType, type PropertyValidators, type Value } from 'convex/values'
-import { remainingPrivacyReadBudget } from './learnV2PrivacyReadContext'
+import { PrivacyReadBudgetExceeded, remainingPrivacyReadBudget } from './learnV2PrivacyReadContext'
 
 type ReadCtx = QueryCtx | MutationCtx
 const DOCUMENT_BYTES = 1024 * 1024
@@ -21,6 +21,10 @@ export function throwLearnReadBudgetExceeded(): never {
 export function isLearnReadBudgetExceeded(error: unknown) {
   return error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
     && 'code' in error.data && error.data.code === budgetCode
+}
+
+export function isLearnReadIncomplete(error: unknown) {
+  return error instanceof LearnAuthorityReadLimit || error instanceof PrivacyReadBudgetExceeded || isLearnReadBudgetExceeded(error)
 }
 
 type ReadMetrics = Awaited<ReturnType<ReadCtx['meta']['getTransactionMetrics']>>
@@ -135,7 +139,13 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
 ) {
   const operation = makeFunctionReference<'mutation', DefaultFunctionArgs, Result>(name)
   return {
-    internal: { ...definition, handler: (ctx: MutationCtx, args: ObjectType<Args>) => definition.handler(learnReadContext(ctx), args) },
+    internal: { ...definition, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
+      try { return await definition.handler(learnReadContext(ctx), args) }
+      catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
+        throwLearnReadBudgetExceeded()
+      }
+    } },
     public: { args: definition.args, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
       // Convex rolls back the inner mutation before the public endpoint returns unavailable.
       try { return await ctx.runMutation(operation, args) }
@@ -192,6 +202,9 @@ export async function readTodayPreparationRows<T>(ctx: ReadCtx, query: AsyncIter
       rows.push(item.value)
     }
     return rows
+  } catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+    return null
   } finally {
     await iterator.return?.()
   }
