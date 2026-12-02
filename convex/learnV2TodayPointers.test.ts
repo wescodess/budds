@@ -3660,15 +3660,40 @@ test('a system refusal during the window survives recovery and closes as system-
   expect(await f.t.run(ctx => getLearnSession(ctx, stage.studySessionId))).toMatchObject({ status: 'cancelled' })
 }, 120_000)
 
-test.each([false, true])('a post-deadline source withdrawal preserves the outcome with close already processed=%s', async closeFirst => {
-  const { f, check } = await presentedTodayCheck()
-  await seedCompleteCoverage(f, check)
-  vi.setSystemTime(check.closeAt)
-  if (closeFirst) await f.t.mutation(due, { userId, through: Date.now() })
-  vi.setSystemTime(check.closeAt + 1)
+async function withdrawDeadlineSource(f: TodayFixture, purgeFirst: boolean) {
   const source = (await f.t.run(ctx => ctx.db.get(f.graph.sourceSnapshotId)))!
   await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
     idempotencyKey: 'post_close_source_withdrawal_12345', reason: 'access_lost' })
+  if (!purgeFirst) return
+  let pending = true
+  for (let batch = 0; pending && batch < 16; batch++) {
+    ({ pending } = await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, {
+      userId, sourceIdentityId: source.sourceIdentityId, reason: 'access_lost', reportRevokedAt: null,
+    }))
+  }
+  expect(pending).toBe(false)
+  await f.t.mutation(internal.learnV2Retention.purgeLegacyObjectiveCopies, {
+    userId, sourceSnapshotId: source._id, objectiveId: f.graph.objectiveId,
+  })
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.sourceExcerptId))).toMatchObject({ evidencePurgedAt: expect.any(Number) })
+}
+
+test.each(['close', 'withdrawal', 'purge'] as const)('a post-deadline source withdrawal preserves the outcome with %s first', async first => {
+  const { f, check } = await presentedTodayCheck()
+  await seedCompleteCoverage(f, check)
+  vi.setSystemTime(check.closeAt)
+  if (first === 'close') await f.t.mutation(due, { userId, through: Date.now() })
+  vi.setSystemTime(check.closeAt + 1)
+  await withdrawDeadlineSource(f, first === 'purge')
+  if (first === 'purge') {
+    if (check.assessmentPins.kind !== 'measurement') throw new Error('Expected an assigned measurement form')
+    const pins = check.assessmentPins.itemPins
+    const item = await f.t.run(ctx => ctx.db.get(pins.itemId))
+    const spec = await f.t.run(ctx => ctx.db.get(pins.scoringSpecId))
+    expect(item).toMatchObject({ evidenceStatus: 'evidence_unavailable' })
+    expect(item?.prompt).toBeUndefined()
+    expect(spec?.payload).toBeUndefined()
+  }
   await f.t.mutation(due, { userId, through: Date.now() })
   await f.t.finishAllScheduledFunctions(vi.runAllTimers)
   const reasonCode = 'missed_window'
@@ -3885,6 +3910,7 @@ const deadlineCases: Record<string, DeadlineCase> = {
   'playable before start': { result: 'missed_window' },
   'playable after grant': { granted: true, result: 'missed_window' },
   'no presentation': { presented: false, result: 'system_today_never_presented_v1' },
+  'no presentation with a coverage gap': { presented: false, coverage: 'gap', result: 'system_today_never_presented_v1' },
   'gap in coverage': { coverage: 'gap', result: systemLoss },
   'off sample in coverage': { granted: true, coverage: 'off', result: systemLoss },
   'render failure before start': { interruption: 'render', result: systemLoss },
@@ -3902,7 +3928,23 @@ const deadlineCases: Record<string, DeadlineCase> = {
   'Canvas manifest off after close': { lateGate: 'LEARN_ADAPTIVE_V2_PILOT_MANIFEST', result: 'missed_window' },
 }
 
-test.each(Object.entries(deadlineCases))('all expiry routes commit the same deadline proof for %s', async (_name, scenario) => {
+const lateChanges = ['none', 'purge', 'revocation applied', 'reflow after applied revocation', 'archive', 'rollback'] as const
+const deadlineOrderings = Object.entries(deadlineCases).flatMap(([name, scenario]) => lateChanges.map(change => ({ name, scenario, change })))
+
+async function applyLateCanvasRevocation(f: TodayFixture, entry: NonNullable<Awaited<ReturnType<typeof readTodayDomainState>>['ledger']>['entries'][number]) {
+  await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  const work = await f.t.run(async ctx => {
+    const row = (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_todayAuthorityId_and_dueAt', q =>
+      q.eq('userId', userId).eq('todayAuthorityId', entry.authorityId)).first())!
+    const generation = row.generation + 1
+    await ctx.db.patch(row._id, { inFlight: true, generation })
+    return { userId, workId: row._id, generation }
+  })
+  await f.t.mutation(processDue, work)
+  expect(await f.t.run(ctx => ctx.db.get(entry.authorityId))).toMatchObject({ invalidatedAt: Date.now() })
+}
+
+test.each(deadlineOrderings)('all expiry routes preserve $name when the deadline is followed by $change', async ({ scenario, change }) => {
   const outcomes = []
   const paths = ['addressed', 'bulk', 'worker'] as const
   for (const path of paths) {
@@ -3912,11 +3954,16 @@ test.each(Object.entries(deadlineCases))('all expiry routes commit the same dead
       : await presentedTodayCheck('canvas', 4)
     const before = await readTodayDomainState(f, check)
     const session = before.session!
-    if (scenario.lineage) {
+    const reflowAfterDeadline = change === 'reflow after applied revocation'
+    let head = session.studyPlanRevisionId
+    if (scenario.lineage || reflowAfterDeadline) {
       await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
-      const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: session.studyPlanRevisionId,
+    }
+    if (scenario.lineage) {
+      const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
         expectedPlanRecordRevision: 1, idempotencyKey: 'deadline_proof_matrix_reflow_12345' })
       expect(reflow.preservedSessionIds).toContain(session._id)
+      head = reflow.successorPlanRevisionId!
     }
     const attached = scenario.granted ? await attach(f, check, true) : undefined
     const binding = (await readTodayDomainState(f, check)).row.contextPins
@@ -3950,7 +3997,19 @@ test.each(Object.entries(deadlineCases))('all expiry routes commit the same dead
       }
     }
     vi.setSystemTime(check.closeAt + paths.indexOf(path) + 1)
-    if (scenario.lateRevocation) await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    if (change === 'revocation applied' || reflowAfterDeadline) await applyLateCanvasRevocation(f, before.ledger!.entries[0]!)
+    else if (scenario.lateRevocation) await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    if (reflowAfterDeadline) {
+      const result = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+        expectedPlanRecordRevision: 1, idempotencyKey: 'deadline_proof_matrix_late_reflow_12345' })
+      expect(result.successorPlanRevisionId).toBeDefined()
+    }
+    if (change === 'purge') await withdrawDeadlineSource(f, true)
+    if (change === 'archive') {
+      const scope = (await f.t.run(ctx => ctx.db.get(check.learningVoidId)))!
+      expect(await f.owner.mutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: scope._id,
+        expectedRevision: scope.revision, idempotencyKey: 'deadline_proof_matrix_archive_12345', status: 'archived' })).toMatchObject({ status: 'archived' })
+    }
     if (scenario.lineage === 'wrong_pin') await f.t.run(ctx => ctx.db.patch(session.studyPlanRevisionId, { recordRevision: 99 }))
     if (scenario.lineage === 'missing') await f.t.run(ctx => ctx.db.delete(session.studyPlanRevisionId))
     const beforeClose = await readTodayDomainState(f, check)
@@ -3967,7 +4026,8 @@ test.each(Object.entries(deadlineCases))('all expiry routes commit the same dead
         expect(bulk.missedSessionIds?.includes(session._id)).toBe(missed)
       } else expect(await processTodayClose(f, check)).toBeNull()
     }
-    if (scenario.lateGate) await duringTodayGateOutage(scenario.lateGate, expire)
+    if (change === 'rollback') await duringTodayGateOutage('responses', expire)
+    else if (scenario.lateGate) await duringTodayGateOutage(scenario.lateGate, expire)
     else await expire()
 
     const { row, ledger, facts } = await readTodayDomainState(f, check)
@@ -3988,7 +4048,7 @@ test.each(Object.entries(deadlineCases))('all expiry routes commit the same dead
       fact: facts.at(-1)?.fact, occurredAt: facts.at(-1)?.occurredAt })
   }
   expect(outcomes.slice(1)).toEqual([outcomes[0], outcomes[0]])
-}, 45_000)
+}, 120_000)
 
 test('Canvas due checks keep verified rows when a later activity loses its binding', async () => {
   const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)

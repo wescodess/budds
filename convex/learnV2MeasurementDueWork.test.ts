@@ -878,6 +878,17 @@ test('a later successful blocked dispatch cannot erase an earlier cancelled disp
   expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_due_work_late' })
 })
 
+test('rollback close preserves the recorded fault from an interrupted Today opening', async () => {
+  const { f, slot, allowWorker } = await interruptedOpening('cancelled')
+  expect((await f.t.run(ctx => ctx.db.get(slot._id)))?.todayAdmission).toBeDefined()
+  allowWorker()
+  policy.responses = false
+  vi.setSystemTime(slot.closeAt)
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ todayAdmission: 'closed',
+    todayWindowOutcome: { closedAt: slot.closeAt, reasonCode: 'system_due_work_late' } })
+}, 30_000)
+
 test('a dispatch and its durable evidence roll back together', async () => {
   const f = await materialized()
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!

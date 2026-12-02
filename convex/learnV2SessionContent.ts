@@ -1567,7 +1567,7 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
     const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
       : null;
-    await patchLearnSession(ctx, session._id, {
+    await patchLearnSession(ctx, session, {
       status: "in_progress",
       revision: session.revision + 1,
       startedSessionContentId: content._id,

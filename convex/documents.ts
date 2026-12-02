@@ -459,6 +459,23 @@ export const getDocument = internalQuery({
   },
 });
 
+export const commitIngestionFailure = internalMutation({
+  args: { id: v.id("documents"), failureReason: v.string(), r2Key: v.optional(v.string()), taskId: v.optional(v.id("tasks")) },
+  handler: async (ctx, args) => {
+    const document = await ctx.db.get(args.id);
+    if (!document || document.status === "failed") return { status: "already_unavailable" as const };
+    if (document.status === "success") return { status: "already_indexed" as const };
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && document.status === "indexing") {
+      await classifyPersonalWorkDocumentForRecord(teachingPublication(ctx).admission.ctx, { kind: "document", id: document._id });
+    }
+    const taskId = args.taskId ?? document.taskId;
+    if (taskId) await ctx.runMutation(internal.tasks.fail, { taskId, error: args.failureReason });
+    const r2Key = args.r2Key ?? document.r2Key;
+    await ctx.db.patch(args.id, { status: "failed", failureReason: args.failureReason, r2Key });
+    return { status: "failed" as const, userId: document.userId, r2Key };
+  },
+});
+
 export const enqueueFailedDocumentCleanup = internalMutation({
   args: {
     userId: v.string(),

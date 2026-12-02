@@ -136,6 +136,7 @@ export const measurementFamilyFields = {
   validationId: v.optional(v.id('learnMeasurementValidations')), validationArtifactDigest: v.string(),
   status: v.union(v.literal('provisional_equivalent'), v.literal('empirically_supported'), v.literal('quarantined'), v.literal('retired')),
   reasonCode: v.string(),
+  hasTodayAuthorities: v.optional(v.literal(true)),
 }
 export const measurementItemFields = {
   ...base, ...capability, ...evidenceState, familyId: v.id('learnMeasurementFamilies'), familyRevision: v.number(),
@@ -276,6 +277,9 @@ export const todayAuthorityFields = {
   ...base, learningVoidId: v.id('learningVoids'), opportunityId: v.id('learnAssessmentOpportunities'),
   revision: v.number(), dependencyKeys: v.array(v.string()), invalidatedAt: v.optional(v.number()),
   studyPlanId: v.id('studyPlans'), activePlanRevisionId: v.id('studyPlanRevisions'), planDistance: v.number(),
+  originPlanRevisionId: v.optional(v.id('studyPlanRevisions')), originPlanRecordRevision: v.optional(v.number()),
+  activePlanRecordRevision: v.optional(v.number()), headSupersededAt: v.optional(v.number()),
+  deadlineEvidenceDigest: v.optional(v.string()), evidenceWithdrawnAt: v.optional(v.number()), voidArchivedAt: v.optional(v.number()),
   teachingScope: v.optional(v.object({ folders: v.array(v.string()), ancestors: v.array(v.string()), sourceDigests: v.array(v.string()) })),
 }
 export const assessmentExposureFields = {

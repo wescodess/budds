@@ -233,6 +233,10 @@ async function bindingDigest(row: Opportunity) {
     row.replacesOpportunityId ?? null, row.replacementReason ?? null])
 }
 
+function deadlineEvidenceDigest(row: Opportunity, binding: string, dependencies: string[]) {
+  return privacyDigest(['learn-v2.today-deadline-evidence.v1', binding, row.depth, row.assessmentContractVersion, dependencies])
+}
+
 export function todayGrantProvenance(surface: Surface) {
   return `learn-v2.assessment-delivery.${surface}.v1`
 }
@@ -288,21 +292,30 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   const item = learnMeasurementItemPinsSchema.safeParse(row.assessmentPins.itemPins)
   if (!item.success) return 'pins_mismatch'
   const itemPins = item.data
+  const evidenceWithdrawn = deadline !== undefined && (authority.evidenceWithdrawnAt ?? -Infinity) >= deadline
+    && authority.deadlineEvidenceDigest === await deadlineEvidenceDigest(row, entry.bindingDigest, authority.dependencyKeys)
+  const archived = deadline !== undefined && (authority.voidArchivedAt ?? -Infinity) >= deadline
+  const historicalHead = deadline !== undefined && authority.headSupersededAt !== undefined && authority.headSupersededAt >= deadline
+    && authority.activePlanRecordRevision !== undefined && authority.originPlanRevisionId === pins.studyPlanRevisionId
+    && authority.originPlanRecordRevision === pins.planRecordRevision ? {
+      deadline, headId: authority.activePlanRevisionId, distance: authority.planDistance,
+      headRecordRevision: authority.activePlanRecordRevision, supersededAt: authority.headSupersededAt,
+    } : undefined
   await requireLearnAuthorityReadRoom(ctx, 5)
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
   const [assignment, root, session, content, family] = await Promise.all([
     ctx.db.get(entry.assignmentId), ctx.db.get(authority.studyPlanId), getLearnSession(ctx, entry.studySessionId, legacy),
-    ctx.db.get(entry.sessionContentId), ctx.db.get(itemPins.familyId),
+    ctx.db.get(entry.sessionContentId), evidenceWithdrawn ? null : ctx.db.get(itemPins.familyId),
   ])
   if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
   if (!assignment || assignment.userId !== row.userId || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
     || assignment.evidenceStatus !== 'available' || assignment.windowPolicyDigest !== entry.protocolDigest
     || learnAssessmentBoundSurface(assignment, pins) !== entry.surface
-    || !root || root.userId !== row.userId || root.activeRevisionId !== authority.activePlanRevisionId
-    || !family || family.userId !== row.userId || family.revision !== itemPins.familyRevision
-    || family.evidenceStatus !== 'available' || family.invalidatedAt !== undefined
-    || !['provisional_equivalent', 'empirically_supported'].includes(family.status)
+    || !root || root.userId !== row.userId || !historicalHead && root.activeRevisionId !== authority.activePlanRevisionId
+    || !evidenceWithdrawn && (!family || family.userId !== row.userId || family.revision !== itemPins.familyRevision
+      || family.evidenceStatus !== 'available' || family.invalidatedAt !== undefined
+      || !['provisional_equivalent', 'empirically_supported'].includes(family.status))
     || !session || session.userId !== row.userId || session.assessmentOpportunityId !== row._id || session.revision !== pins.sessionRevision
     || session.studyPlanRevisionId !== pins.studyPlanRevisionId || session.primaryObjectiveId !== row.objectiveId
     || !(session.status === 'ready' && session.revision === entry.sessionRevision
@@ -322,28 +335,34 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     if (!canvas || learnTodayCheckRoute(canvas.threadId, row.delayedCheckId).length > 512) return 'canvas_not_admitted'
     await requireLearnAuthorityReadRoom(ctx, 2)
     const [thread, activity] = await Promise.all([ctx.db.get(canvas.threadId), ctx.db.get(canvas.activityId)])
-    if (!thread || thread.userId !== row.userId || thread.currentActivityId !== canvas.activityId || thread.revision !== canvas.threadRevision
+    const redacted = evidenceWithdrawn && activity?.canonicalInputSnapshot === '[purged]'
+    if (!thread || thread.userId !== row.userId || thread.currentActivityId !== canvas.activityId
+      || (!redacted || thread.evidenceState !== 'invalidated') && thread.revision !== canvas.threadRevision
       || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== row.learningVoidId
       || thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)
       || !activity || activity.userId !== row.userId || activity.threadId !== thread._id || activity.planRevision !== canvas.activityRevision
       || activity.sessionContentId !== content._id || activity.blueprintRevisionId !== row.blueprintRevisionId
       || activity.objectiveId !== row.objectiveId || activity.learningVoidId !== row.learningVoidId
-      || activity.activityClass !== 'factual' || ['ended', 'replaced', 'blocked'].includes(activity.status)
+      || activity.activityClass !== 'factual' || ['ended', 'replaced'].includes(activity.status) || !redacted && activity.status === 'blocked'
       || activity.planVersion !== canvas.planVersion || activity.replayVersion !== canvas.replayVersion
       || activity.rendererVersion !== canvas.rendererVersion || activity.contractVersion !== canvasActivityContract
       || activity.evaluationContract.version !== canvas.evaluationVersion) return 'canvas_not_admitted'
-    const reference = await readVerifiedCanvasAssessmentReference(activity, entry.grantId ?? null)
-    if (!reference || reference.assessmentOpportunityId !== row._id
-      || activity.generationInputs.sessionContentRevision !== content.revision
-      || activity.generationInputs.sessionContentInputDigest !== content.inputDigest || activity.generationInputs.generatorVersion !== content.generatorVersion
-      || reference.item.itemId !== itemPins.itemId || reference.item.itemRevision !== itemPins.itemRevision || reference.item.promptDigest !== itemPins.promptDigest)
+    if (activity.generationInputs.sessionContentRevision !== content.revision
+      || activity.generationInputs.sessionContentInputDigest !== content.inputDigest || activity.generationInputs.generatorVersion !== content.generatorVersion)
       return 'disclosure_unknown'
-    canvasReference = reference
+    if (!redacted) {
+      const reference = await readVerifiedCanvasAssessmentReference(activity, entry.grantId ?? null)
+      if (!reference || reference.assessmentOpportunityId !== row._id || reference.item.itemId !== itemPins.itemId
+        || reference.item.itemRevision !== itemPins.itemRevision || reference.item.promptDigest !== itemPins.promptDigest) return 'disclosure_unknown'
+      canvasReference = reference
+    }
   }
   await requireLearnAuthorityReadRoom(ctx, 6)
-  return await measurementScopeReason(ctx, row.userId, row, new Set(), true)
-    ?? await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, {
+  const scopeReason = await measurementScopeReason(ctx, row.userId, row, new Set(), true, { archived, evidenceWithdrawn, lineage: historicalHead })
+  if (scopeReason || evidenceWithdrawn) return scopeReason
+  return await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, {
       checkContents: true, canvasReference, checkDeliverySettings: false, availableSince: entry.admittedAt, deadline,
+      archivedAfterDeadline: archived ? entry.learningVoidId : undefined,
     })
     ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : null)
 }
@@ -438,18 +457,23 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     const { row, assignment, protocol, surface, dependencies, activePlan, teachingScope, availabilityGenerationId } = transition
     const pins = row.contextPins
     if (entries.length >= MAX_TODAY_ADMISSIONS || entries.some(entry => entry.opportunityId === row._id)
-      || row.userId !== userId || pins.kind !== 'session' || !Number.isSafeInteger(revision + 1)) throw new Error('Learn Today admission conflicts')
+      || row.userId !== userId || pins.kind !== 'session' || row.assessmentPins.kind !== 'measurement'
+      || activePlan.recordRevision === undefined || !Number.isSafeInteger(revision + 1)) throw new Error('Learn Today admission conflicts')
     for (const id of [pins.studySessionId, pins.sessionContentId, pins.canvas?.threadId, pins.canvas?.activityId]) {
       if (id) dependencies.add(id)
     }
     dependencies.add('learn-entitlement')
     if (surface === 'canvas') dependencies.add('canvas-entitlement')
     if (dependencies.size > MAX_TODAY_DEPENDENCIES) throw new Error('Learn Today authority inventory exceeds capacity')
+    const verifiedBinding = (await bindingDigest(row))!
+    const dependencyKeys = [...dependencies].sort()
     const authority = {
       userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
       learningVoidId: row.learningVoidId, opportunityId: row._id, revision: 1,
-      dependencyKeys: [...dependencies].sort(), studyPlanId: pins.studyPlanId,
-      activePlanRevisionId: activePlan._id, planDistance: activePlan.revision - pins.planRevision, teachingScope,
+      dependencyKeys, studyPlanId: pins.studyPlanId, originPlanRevisionId: pins.studyPlanRevisionId, originPlanRecordRevision: pins.planRecordRevision,
+      activePlanRevisionId: activePlan._id, activePlanRecordRevision: activePlan.recordRevision,
+      planDistance: activePlan.revision - pins.planRevision, teachingScope,
+      deadlineEvidenceDigest: await deadlineEvidenceDigest(row, verifiedBinding, dependencyKeys),
     }
     if (getDocumentSize(authority, { customIdLength: 64 }) > TODAY_ADMISSION_BYTES.authority
       || getDocumentSize(row) > TODAY_ADMISSION_BYTES.opportunity) throw new Error('Learn Today authority size exceeds capacity')
@@ -457,6 +481,8 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     const learningVoid = await ctx.db.get(row.learningVoidId)
     if (learningVoid?.userId !== userId) throw new Error('Learn Today Void scope is unavailable')
     if (!learningVoid.hasTodayAuthorities) await ctx.db.patch(learningVoid._id, { hasTodayAuthorities: true })
+    const family = await readLearnAuthorityDocument(ctx, row.assessmentPins.itemPins.familyId)
+    if (family?.userId === userId && !family.hasTodayAuthorities) await ctx.db.patch(family._id, { hasTodayAuthorities: true })
     if (!ledger) {
       const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
       if (!owner) throw new Error('Learn Today measurement owner is unavailable')
@@ -475,7 +501,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     next = [...entries, { opportunityId: row._id, assignmentId: assignment._id, authorityId, authorityRevision: 1, availabilityGenerationId,
       revision, learningVoidId: row.learningVoidId, objectiveId: row.objectiveId, surface,
       studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, sessionRevision: pins.sessionRevision,
-      bindingDigest: (await bindingDigest(row))!, openAt: row.openAt, closeAt: row.closeAt, admittedAt: Date.now(),
+      bindingDigest: verifiedBinding, openAt: row.openAt, closeAt: row.closeAt, admittedAt: Date.now(),
       minimumPlayableMs: todayPresentationPolicy(protocol).minimumPlayableMs, protocolDigest: assignment.windowPolicyDigest,
       playableUntil: surface === 'canvas' ? Date.parse(ADAPTIVE_V2_PILOT_MANIFEST.endsAt) : row.closeAt,
       canvasGateDigest: decision.canvasGateDigest, canvasSubject: target.canvasSubject, canvasThreadId: pins.canvas?.threadId }]
@@ -676,8 +702,10 @@ export function isFrozenTodayMiss(row: Pick<Opportunity, 'closeAt' | 'todayWindo
   return now >= row.closeAt && row.todayWindowOutcome?.closedAt === row.closeAt && row.todayWindowOutcome.reasonCode === 'missed_window'
 }
 
+type TodayAuthorityChange = 'evidence_withdrawn' | 'void_archived'
+
 async function queueTodayAuthorityInterruptions(ctx: MutationCtx, ledger: Ledger, changes: ReadonlySet<string>, at: number,
-  except?: Opportunity['_id']) {
+  except?: Opportunity['_id'], change?: TodayAuthorityChange) {
   const { userId } = ledger
   for (const entry of ledger.entries.slice(0, MAX_TODAY_ADMISSIONS)) {
     if (entry.opportunityId === except || at < entry.admittedAt) continue
@@ -687,7 +715,14 @@ async function queueTodayAuthorityInterruptions(ctx: MutationCtx, ledger: Ledger
       if (changes.size === 1 && changes.has('canvas-entitlement')) continue
       const authority = await ctx.db.get(entry.authorityId)
       if (!authority || authority.userId !== userId || authority.opportunityId !== entry.opportunityId
-        || authority.invalidatedAt !== undefined || !authority.dependencyKeys.some(key => changes.has(key))) continue
+        || !authority.dependencyKeys.some(key => changes.has(key))) continue
+      if (at >= entry.closeAt) {
+        if (change === 'evidence_withdrawn' && authority.evidenceWithdrawnAt === undefined)
+          await ctx.db.patch(authority._id, { evidenceWithdrawnAt: at })
+        if (change === 'void_archived' && authority.voidArchivedAt === undefined)
+          await ctx.db.patch(authority._id, { voidArchivedAt: at })
+      }
+      if (authority.invalidatedAt !== undefined) continue
     }
     await enqueueLearnDueWork(ctx, { userId, key: `today-authority-interruption:${entry.authorityId}`, kind: 'today_authority',
       dueAt: at, todayAuthorityId: entry.authorityId, assessmentOpportunityId: entry.opportunityId,
@@ -695,17 +730,18 @@ async function queueTodayAuthorityInterruptions(ctx: MutationCtx, ledger: Ledger
   }
 }
 
-export async function invalidateOpenTodayAdmissions(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(), ledgerId?: Ledger['_id']) {
+export async function invalidateOpenTodayAdmissions(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(), ledgerId?: Ledger['_id'],
+  change?: TodayAuthorityChange) {
   const ledger = ledgerId ? await ctx.db.get(ledgerId) : await readTodayAdmissionLedger(ctx, userId)
-  if (ledger?.userId === userId && ledger.entries.length) await queueTodayAuthorityInterruptions(ctx, ledger, new Set(keys), at)
+  if (ledger?.userId === userId && ledger.entries.length) await queueTodayAuthorityInterruptions(ctx, ledger, new Set(keys), at, undefined, change)
 }
 
 export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(),
-  except?: Opportunity['_id']) {
+  except?: Opportunity['_id'], change?: TodayAuthorityChange) {
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   if (!todayAdmissionEnabled() && !ledger?.entries.length) return false
   const changes = new Set(keys)
-  if (ledger?.entries.length) await queueTodayAuthorityInterruptions(ctx, ledger, changes, at, except)
+  if (ledger?.entries.length) await queueTodayAuthorityInterruptions(ctx, ledger, changes, at, except, change)
   const changed = [...changes]
   for (let offset = 0; offset < changed.length; offset += MAX_TODAY_DEPENDENCIES) {
     await ctx.db.insert('learnMeasurementDueWork', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -739,17 +775,25 @@ export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<
   await ctx.db.delete(work._id)
 }
 
-export async function carryTodayAuthority(ctx: MutationCtx, ledger: Ledger, previous: Doc<'studyPlanRevisions'>, nextId: Id<'studyPlanRevisions'>) {
+export async function carryTodayAuthority(ctx: MutationCtx, ledger: Ledger, previous: Doc<'studyPlanRevisions'>, nextId: Id<'studyPlanRevisions'>,
+  now: number, pins?: ReadonlyMap<Id<'studyPlanRevisions'>, { acceptedRecordRevision: number }>) {
   if (ledger.userId !== previous.userId || ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
   for (const entry of ledger.entries) {
     if (entry.learningVoidId !== previous.learningVoidId) continue
     const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
     if (!authority || authority.userId !== previous.userId || authority.opportunityId !== entry.opportunityId
       || authority.learningVoidId !== previous.learningVoidId || authority.studyPlanId !== previous.studyPlanId
-      || authority.invalidatedAt !== undefined || authority.activePlanRevisionId !== previous._id) continue
+      || authority.activePlanRevisionId !== previous._id || (authority.invalidatedAt ?? Infinity) < entry.closeAt) continue
+    if (now >= entry.closeAt && authority.originPlanRevisionId) {
+      const origin = pins?.get(authority.originPlanRevisionId)
+      if (origin && origin.acceptedRecordRevision === authority.originPlanRecordRevision
+        && previous.recordRevision === authority.activePlanRecordRevision && authority.headSupersededAt === undefined)
+        await ctx.db.patch(authority._id, { headSupersededAt: now })
+      continue
+    }
     if (authority.planDistance < 32)
-      await ctx.db.patch(authority._id, { activePlanRevisionId: nextId, planDistance: authority.planDistance + 1 })
-    else await invalidateAdmission(ctx, authority, entry, Date.now())
+      await ctx.db.patch(authority._id, { activePlanRevisionId: nextId, activePlanRecordRevision: 1, planDistance: authority.planDistance + 1 })
+    else await invalidateAdmission(ctx, authority, entry, now)
   }
 }
 
@@ -775,12 +819,12 @@ async function readTodayMissProof(ctx: ReadCtx, row: Opportunity, entry: Entry) 
     && (authority.invalidatedAt === undefined ? authority.revision === entry.authorityRevision : authority.revision > entry.authorityRevision)
   const playable = uninterrupted && deadlineAuthority && entry.playableUntil >= entry.closeAt
     && await todayAvailabilityCovers(ctx, entry, entry.closeAt, true)
-    && await checkBinding(ctx, row, entry, authority, entry.closeAt - 1, invalidatedAt === undefined ? undefined : entry.closeAt) === null
+    && await checkBinding(ctx, row, entry, authority, entry.closeAt - 1, entry.closeAt) === null
   const presented = entry.presentedAt !== undefined && inTodayWindow(row, entry.presentedAt) && entry.presentedAt >= entry.admittedAt
     && Number.isSafeInteger(entry.presentationAfterRevision) && entry.presentationAfterRevision! >= 0 && entry.presentationAfterRevision! < entry.revision
   const minimumInterval = presented && Number.isFinite(entry.minimumPlayableMs) && entry.minimumPlayableMs > 0
     && entry.closeAt - entry.presentedAt! >= entry.minimumPlayableMs
-  const covered = playable && (presented ? minimumInterval : !learnDueWorkEnabled()) && await coverageIncludesWindow(ctx, entry)
+  const covered = playable && minimumInterval && await coverageIncludesWindow(ctx, entry)
   return { playable, presented, minimumInterval, covered }
 }
 
@@ -794,7 +838,7 @@ export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: 
   try {
     const proof = await readTodayMissProof(ctx, row, entry)
     if (proof.playable && proof.presented && proof.minimumInterval && proof.covered) return 'missed_window'
-    if (proof.playable && !proof.presented && (learnDueWorkEnabled() || proof.covered)) return LEARN_TODAY_SYSTEM_MISSING.neverPresented
+    if (proof.playable && !proof.presented) return LEARN_TODAY_SYSTEM_MISSING.neverPresented
     if (proof.playable && proof.presented && !proof.minimumInterval) return LEARN_TODAY_SYSTEM_MISSING.presentedTooLate
     return LEARN_TODAY_SYSTEM_MISSING.authorityLost
   } catch (error) {

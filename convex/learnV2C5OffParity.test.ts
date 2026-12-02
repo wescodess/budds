@@ -21,6 +21,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
 const pin = '427bd0fa7f0542732a6597f89da89763d7faf57f'
 const modules = import.meta.glob('./**/*.ts')
 const userId = 'https://auth.example|c5-off-parity'
+const captureRound19Dev = import.meta.env.C5_R19_DEV_CAPTURE === '24532072'
 const contract = { version: 'learn-v2.assessment.v1' as const, kind: 'machine_checkable' as const, responseFormat: 'short_text' as const,
   instructions: 'Apply the source rule.', passingScorePercent: 80 as const, criteria: [{ key: 'rule', description: 'Apply the rule correctly.', weightPercent: 100 }] }
 
@@ -496,12 +497,58 @@ test.each([false, true])('off-state Today learning list and content match pinned
 })
 
 test('off-state Today learning start and replay match pinned dev', async () => {
-  const f = await fixture('learning', false)
+  const f = await fixture('learning', false, true)
   const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'off_today_start' }
-  expectPinned('today.start', await f.owner.mutation(api.learnV2SessionContent.startStudySession, request))
-  expectPinned('today.start.replay', await f.owner.mutation(api.learnV2SessionContent.startStudySession, request))
+  const dev = { 'today.start': [3_741, 12, 14, 0], 'today.start.replay': [2_616, 8, 9, 0] }
+  for (const key of ['today.start', 'today.start.replay'] as const) {
+    const { value, metrics } = await f.owner.mutation(async ctx => ({ value: await ctx.runMutation(api.learnV2SessionContent.startStudySession, request),
+      metrics: await ctx.meta.getTransactionMetrics() }))
+    expectPinned(key, value)
+    const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+    if (captureRound19Dev) console.info('C5_R19_DEV', key, JSON.stringify(reads))
+    else expect(reads).toEqual(dev[key])
+  }
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').take(1))).toEqual([])
-})
+}, 30_000)
+
+test('off-state ingestion failure verifies document status once and matches dev reads', async () => {
+  const f = await fixture('learning', false, true)
+  const folderId = (await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId)))!.folderId
+  const id = await f.t.run(ctx => ctx.db.insert('documents', { userId, folderId, filename: 'upload.txt', fileSize: 1, status: 'processing' }))
+  const failureReason = 'Upload failed.'
+  const { value, metrics } = await f.t.mutation(async ctx => ({
+    value: await ctx.runMutation(internal.documents.commitIngestionFailure, { id, failureReason }), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(value).toEqual({ status: 'failed', userId })
+  expect(await f.t.run(ctx => ctx.db.get(id))).toMatchObject({ status: 'failed', failureReason })
+  const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+  expect(reads).toEqual([414, 2, 1, 0])
+}, 30_000)
+
+test.each([false, true])('off-state source purge and continuation match dev reads when reports were already revoked=%s', async reportsRevoked => {
+  const f = await fixture('learning', false, true)
+  const source = await f.t.run(async ctx => {
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.ids.learningVoidId,
+      origin: 'folder_document', externalKey: 'upload-source' })
+    const snapshot = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId: f.ids.learningVoidId, sourceIdentityId,
+      revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: Date.now() })
+    const excerpt = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: snapshot, locator: 'source', excerpt: 'Protected text.', rightsStatus: 'permitted' })
+    return { sourceIdentityId, snapshot, excerpt }
+  })
+  for (const continuation of [false, true]) {
+    const { value, metrics } = await f.t.mutation(async ctx => ({
+      value: await ctx.runMutation(internal.learnV2Retention.purgeSourceEvidence,
+        { userId, sourceIdentityId: source.sourceIdentityId, ...(reportsRevoked || continuation ? { reportRevokedAt: null } : {}) }),
+      metrics: await ctx.meta.getTransactionMetrics(),
+    }))
+    expect(value).toEqual({ pending: !continuation })
+    const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+    if (captureRound19Dev) console.info('C5_R19_DEV', `source purge ${reportsRevoked}/${continuation}`, JSON.stringify(reads))
+    else expect(reads).toEqual(continuation ? [456, 2, 3, 0] : [1_544, 6, reportsRevoked ? 23 : 24, 2])
+  }
+  expect(await f.t.run(ctx => ctx.db.get(source.snapshot))).toMatchObject({ evidencePurgedAt: expect.any(Number), effectiveStatus: 'unavailable' })
+  expect((await f.t.run(ctx => ctx.db.get(source.excerpt)))?.excerpt).toBeUndefined()
+}, 30_000)
 
 test('off-state Today learning generation retry matches pinned dev', async () => {
   const f = await fixture('learning', false)

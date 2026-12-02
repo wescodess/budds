@@ -143,7 +143,8 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   }
   const reason = await measurementScopeReason(ctx, userId, row, dependencies)
     ?? await measurementFlowReason(ctx, userId, assignment.flow, row, protocol)
-    ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding, { dependencies })
+    ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding,
+      { dependencies, checkContents: dependencies !== undefined })
     ?? (await (dependencies ? todayMeasurementCaseExposed : measurementCaseExposed)(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
   if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'

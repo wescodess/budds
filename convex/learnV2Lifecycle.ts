@@ -160,7 +160,7 @@ export const transitionLearningVoid = mutation({
     }
     assertUnguardedTransition('learningVoid', row.status, args.status)
     const revision = row.revision + 1
-    if (args.status === 'archived' && row.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id])
+    if (args.status === 'archived' && row.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id], Date.now(), undefined, 'void_archived')
     await ctx.db.patch(row._id, { status: args.status, revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
     await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'transitionLearningVoid', requestFingerprint, revision, status: args.status, blueprintRevisionId: row.activeBlueprintRevisionId })
     return learningVoidOutcome({ learningVoidId: row._id, status: args.status, revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })

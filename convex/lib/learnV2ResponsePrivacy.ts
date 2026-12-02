@@ -38,9 +38,11 @@ export async function matchesLegacyFingerprint(stored: string | undefined, reque
 }
 
 export async function liveResponseAggregate(ctx: QueryCtx | MutationCtx, userId: string,
-  row: { scopeKind: 'v2', learningVoidId: Id<'learningVoids'> } | { scopeKind: 'standalone', threadId: Id<'learningThreads'> }) {
-  const retainedExport = Reflect.get(ctx, personalExportOwner) === userId
-  return await privacyRead(ctx, userId, ['aggregate', row.scopeKind, row.scopeKind === 'v2' ? row.learningVoidId : row.threadId, retainedExport], false, async ctx => {
+  row: { scopeKind: 'v2', learningVoidId: Id<'learningVoids'> } | { scopeKind: 'standalone', threadId: Id<'learningThreads'> },
+  archivedAfterDeadline?: Id<'learningVoids'>) {
+  const allowArchived = Reflect.get(ctx, personalExportOwner) === userId
+    || row.scopeKind === 'v2' && row.learningVoidId === archivedAfterDeadline
+  return await privacyRead(ctx, userId, ['aggregate', row.scopeKind, row.scopeKind === 'v2' ? row.learningVoidId : row.threadId, allowArchived], false, async ctx => {
     if (row.scopeKind === 'standalone') {
       const thread = await ctx.db.get(row.threadId)
       return !!thread && thread.userId === userId && thread.deletionStartedAt === undefined
@@ -48,7 +50,7 @@ export async function liveResponseAggregate(ctx: QueryCtx | MutationCtx, userId:
     }
     const aggregate = await ctx.db.get(row.learningVoidId)
     const folder = aggregate && await ctx.db.get(aggregate.folderId)
-    return !!aggregate && aggregate.userId === userId && (retainedExport || aggregate.status !== 'archived') && !!folder && folder.userId === userId
+    return !!aggregate && aggregate.userId === userId && (allowArchived || aggregate.status !== 'archived') && !!folder && folder.userId === userId
   })
 }
 
@@ -75,12 +77,14 @@ export async function threadSourceAvailable(ctx: QueryCtx | MutationCtx, userId:
 
 // This is a retention/access predicate, independent of product flags. A
 // tombstone revokes every revision before its bounded byte purge completes.
-export async function sourceBodyAvailable(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>, options: { allowUnaccepted?: boolean } = {}) {
+type SourceBodyOptions = { allowUnaccepted?: boolean, archivedAfterDeadline?: Id<'learningVoids'> }
+
+export async function sourceBodyAvailable(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>, options: SourceBodyOptions = {}) {
   return !!await sourceBodyAuthority(ctx, userId, id, options)
 }
 
-async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>, options: { allowUnaccepted?: boolean }) {
-  return await privacyRead(ctx, userId, ['source', id, options.allowUnaccepted === true], null, async ctx => {
+async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>, options: SourceBodyOptions) {
+  return await privacyRead(ctx, userId, ['source', id, options.allowUnaccepted === true, options.archivedAfterDeadline ?? null], null, async ctx => {
     const source = await ctx.db.get(id)
     const allowed = options.allowUnaccepted ? ['fetched', 'evaluated', 'user_accepted'] : ['user_accepted']
     if (!source || source.userId !== userId || !allowed.includes(source.effectiveStatus ?? source.status)
@@ -89,7 +93,7 @@ async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, 
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== source.learningVoidId
       || identity.tombstonedAt !== undefined) return null
-    if (!await liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: source.learningVoidId })) return null
+    if (!await liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: source.learningVoidId }, options.archivedAfterDeadline)) return null
     if (identity.origin === 'folder_document' && !identity.folderDocumentId) return null
     if (identity.folderDocumentId) {
       const document = await ctx.db.get(identity.folderDocumentId)

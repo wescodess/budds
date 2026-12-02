@@ -103,10 +103,11 @@ export async function retireLearnOwnerFault(ctx: MutationCtx, userId: string) {
 }
 
 export async function learnOpportunityFaultedInWindow(ctx: QueryCtx | MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {
-  if (!learnDueWorkEnabled()) return false
+  if (!row.todayAdmission && !learnDueWorkEnabled()) return false
   const work = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', row.userId).eq('key', `${row._id}:open`)).unique()
-  return work !== null && learnOpeningWorkFaultedInWindow(work, row.closeAt)
+  return work?.kind === 'open' && work.assessmentOpportunityId === row._id && work.assignmentId === row.assignmentId
+    && learnOpeningWorkFaultedInWindow(work, row.closeAt)
 }
 
 export async function hasUnresolvedLearnDueWork(ctx: QueryCtx | MutationCtx, userId: string, cutoff: number) {

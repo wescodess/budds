@@ -461,14 +461,15 @@ const reflow = {
     if (!storedInput) return unavailable
     const ledger = learningVoid.hasTodayAuthorities ? await readTodayAdmissionLedger(learnReadContext(ctx), userId) : null
     const hasStoredAdmissions = ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id) ?? false
-    if (hasStoredAdmissions) ctx = learnReadContext(ctx)
+    const preserveCarries = hasStoredAdmissions || !!planRoot.hasCanvasContinuations || !!planRoot.reflowAuthority
+    if (preserveCarries) ctx = learnReadContext(ctx)
     await requireLearnActiveWorkPlan(ctx, userId, plan)
-    const lineage = LEARN_MEASUREMENT_CAPABILITIES.responses || hasStoredAdmissions ? await readLearnPlanLineage(ctx, planRoot, plan) : null
+    const lineage = LEARN_MEASUREMENT_CAPABILITIES.responses || preserveCarries ? await readLearnPlanLineage(ctx, planRoot, plan) : null
     if (lineage?.legacyParentRevisionId || lineage && planRoot.reflowAuthority?.legacyParentRevisionId) {
       await checkpointLearnPlanLineage(ctx, planRoot, lineage)
       return unavailable
     }
-    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, hasStoredAdmissions)
+    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, preserveCarries)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
     const evictedPin = lineage ? evictedLearnReflowPin(lineage) : undefined
     const legacy = legacyLearnSessionReads(ctx)
@@ -476,7 +477,7 @@ const reflow = {
     let skippedCurrent = false
     try {
       for (const session of currentSessions) {
-        if (session.status === 'in_progress' && isLearnCanvasColdContinuation(session, hasStoredAdmissions)) {
+        if (session.status === 'in_progress' && isLearnCanvasColdContinuation(session, preserveCarries)) {
           const binding = lineage ? await readLearnStartedSessionBinding(ctx, userId, session, lineage, plan, legacy) : null
           if (!binding) {
             skippedCurrent = true
@@ -490,7 +491,7 @@ const reflow = {
       if (!(error instanceof LearnAuthorityReadLimit)) throw error
       return unavailable
     }
-    const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy, hasStoredAdmissions) : null
+    const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy, preserveCarries) : null
     if (evictedPin && carried?.livePlanIds.has(evictedPin)) return unavailable
     const fixed = await readLearnFixedPlanChecks(ctx, userId, lineage ?? plan, legacy, 0, hasStoredAdmissions)
     if (carried?.readLimited || !fixed.complete || legacy.incomplete > 0) {
@@ -528,7 +529,7 @@ const reflow = {
     const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
     for (const sessionId of reflow.preservedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
-      if (session?.status === 'in_progress' && isLearnCanvasColdContinuation(session, hasStoredAdmissions)) {
+      if (session?.status === 'in_progress' && isLearnCanvasColdContinuation(session, preserveCarries)) {
         if (!session.hasCompactState) await promoteLearnSession(ctx, session)
         await patchLearnSession(ctx, session._id, { carriedPlanRevisionId: successorId })
         continue
@@ -550,7 +551,7 @@ const reflow = {
         await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: userId, jobId, expectedRevision: 1 })
       }
     }
-    if (ledger && hasStoredAdmissions) await carryTodayAuthority(ctx, ledger, plan, successorId)
+    if (ledger && hasStoredAdmissions) await carryTodayAuthority(ctx, ledger, plan, successorId, now, lineage?.revisions)
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId, lineage), updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,

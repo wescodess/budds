@@ -440,8 +440,10 @@ async function failDocumentIngestion(
     taskId?: Id<'tasks'>
   },
 ) {
-  const doc = await ctx.runQuery(internal.documents.getDocument, { id: args.documentId })
-  if (!doc || doc.status === 'failed') {
+  const failure = await ctx.runMutation(internal.documents.commitIngestionFailure, {
+    id: args.documentId, failureReason: args.failureReason, r2Key: args.r2Key, taskId: args.taskId,
+  })
+  if (failure.status === 'already_unavailable') {
     if (args.userId && args.r2Key) {
       const { r2Enqueued, aiSearchEnqueued } = await ctx.runMutation(
         internal.documents.enqueueFailedDocumentCleanup,
@@ -461,22 +463,8 @@ async function failDocumentIngestion(
     }
     return
   }
-  if (doc.status === 'success') return
-
-  const taskId = args.taskId ?? doc.taskId
-  if (taskId) {
-    await ctx.runMutation(internal.tasks.fail, { taskId, error: args.failureReason })
-  }
-
-  const userId = doc.userId
-  const r2Key = args.r2Key ?? doc.r2Key
-
-  await ctx.runMutation(internal.documents.updateDocumentStatus, {
-    id: args.documentId,
-    status: 'failed',
-    failureReason: args.failureReason,
-    r2Key,
-  })
+  if (failure.status === 'already_indexed') return
+  const { userId, r2Key } = failure
 
   if (args.fileId) {
     try {

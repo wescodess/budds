@@ -375,3 +375,17 @@ Addressed expiry, bulk expiry and the deadline worker use the same close decisio
 When a native check is ready and the ordinary plan exceeds 128 candidates, `getToday` keeps the ready check and returns `reason: today_plan_capacity` and `planRoute: /app/learn?legacy=v2`. If the plan scan is incomplete, it keeps the check and returns `planIncomplete: true`. The client can render the check and plan fallback together when capacity is verified.
 
 Ordinary commands use the owner, Void, document, session or opportunity authority already resolved on the path to skip rollback lookups. The admission writer sets the owner and backing-document markers for newly opened checks. An indexing status update with responses off records its time on the existing document write. A bound check requires evidence that its backing documents stayed available from admission. If current evidence cannot establish that interval, close records system loss. This timestamp adds no read or scheduled job to the ordinary indexing path.
+
+### Stage A round 19
+
+An admission retains a digest of the verified evidence pins and dependency set. Source withdrawal and Void archival journal their effective time before cleanup. Close can use the digest after a post-deadline withdrawal removes the original evidence. A reflow after the deadline retains the check's earlier lineage head, including when the revocation worker has already applied an entitlement change. Close still verifies the owned origin and cutoff plan pins, presentation, coverage, and the absence of an in-window interruption. Physical purge and access revocation run immediately.
+
+An in-progress Canvas application retains its verified carry through a rollback reflow before any delayed admission opens. Rollback also retains a recorded opening fault for a stored scheduled or queued check, which closes as `system_due_work_late`.
+
+For a response containing a ready native check in `admittedChecks`, `getToday` can also set the following fields.
+
+| Field | When it is present |
+| --- | --- |
+| `reason: today_plan_capacity` and `planRoute: /app/learn?legacy=v2` | The verified count exceeds 128 ordinary plan candidates. Keep the admitted check visible alongside the plan route. |
+| `planIncomplete: true` | The plan scan stopped before the count was known. Keep the admitted check visible. The capacity reason and route are omitted. |
+| `admittedChecksContinuation` | Admission verification itself has more work. Pass this value as `admissionCursor` to continue the admitted checks. |

@@ -52,7 +52,7 @@ export async function revokeMeasurementReports(ctx: MutationCtx, userId: string,
   const revokedAt = Date.now()
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
   if (watermark?.todayLedgerId && changedTodayDependencies?.length)
-    await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId)
+    await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId, 'evidence_withdrawn')
   if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null
   await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
   return revokedAt
@@ -94,7 +94,6 @@ export async function deleteMeasurementReportRunsBatch(ctx: MutationCtx, userId:
 }
 
 export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId: string, source: Source) {
-  if (source.kind === 'snapshot' || source.kind === 'excerpt') await invalidateOpenTodayAdmissions(ctx, userId, [source.id])
   const references = await readMeasurementSourceDescendants(ctx, userId, source)
   for (const reference of references) {
     if (reference.collection === 'learnPostSealSourceLinks') {
@@ -115,8 +114,9 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
         await ctx.db.patch(item._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), prompt: undefined, declaredStimulus: undefined })
         const family = await ctx.db.get(item.familyId)
         if (family?.userId === userId) {
-          await invalidateOpenTodayAdmissions(ctx, userId, [family._id])
-          await ctx.db.patch(family._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
+          if (family.hasTodayAuthorities && family.evidenceStatus === 'available')
+            await invalidateOpenTodayAdmissions(ctx, userId, [family._id], Date.now(), undefined, 'evidence_withdrawn')
+          await ctx.db.patch(family._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: family.invalidatedAt ?? Date.now() })
         }
       }
       if (spec?.userId === userId) await ctx.db.patch(spec._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), payload: undefined, referenceSolution: undefined, derivation: undefined })

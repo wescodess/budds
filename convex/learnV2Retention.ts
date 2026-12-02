@@ -1,5 +1,4 @@
 import { deleteLearnSession, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
-import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, revokeMeasurementReports, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internalMutation, type MutationCtx } from './_generated/server'
@@ -29,8 +28,8 @@ const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
 // Older jobs omit this field. Null means the caller handled revocation and cache scheduling.
 const reportRevokedAtArg = { reportRevokedAt: v.optional(v.union(v.number(), v.null())) }
 
-async function scheduleReportCacheInvalidation(ctx: MutationCtx, userId: string, reportRevokedAt: number | null | undefined) {
-  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId) : reportRevokedAt
+async function scheduleReportCacheInvalidation(ctx: MutationCtx, userId: string, reportRevokedAt: number | null | undefined, dependencies?: readonly string[]) {
+  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId, dependencies) : reportRevokedAt
   if (revokedAt !== null) await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, { userId, revokedAt })
 }
 
@@ -704,14 +703,13 @@ export const purgeSourceEvidence = internalMutation({
       .take(BATCH_SIZE)
     const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
     if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
-      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.sourceIdentityId])
     }
     const args = { ...input, reportRevokedAt: null }
     // Snapshot ownership is the cleanup authority. A denormalized identity can
     // already be absent (or even point at a foreign row after damaged legacy
     // state); neither condition may strand this owner's protected descendants.
     if (identity?.userId === args.userId) {
-      await invalidateTodayAuthority(ctx, args.userId, [identity._id])
       await ctx.db.patch(identity._id, {
         ...(identity.origin === 'user_url'
           ? { externalKey: await tombstonedSourceExternalKey(String(identity._id)) }
@@ -720,7 +718,7 @@ export const purgeSourceEvidence = internalMutation({
         title: undefined,
         publicLocator: undefined,
         privateLocator: undefined,
-        tombstonedAt: Date.now(),
+        tombstonedAt: identity.tombstonedAt ?? Date.now(),
       })
     }
     const reason = args.reason === 'access_lost' || args.reason === 'policy_denied'
@@ -826,7 +824,7 @@ export const purgeSourceEvidence = internalMutation({
 export const purgeFolderDocumentSources = internalMutation({
   args: { userId: v.string(), documentId: v.id('documents'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.documentId])
     const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'document', id: args.documentId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, args)
@@ -912,7 +910,7 @@ export const purgeFolderDocumentManifestHeaders = internalMutation({
 export const purgeFolderManifestFolder = internalMutation({
   args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.folderId])
     const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'folder', id: args.folderId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, args)

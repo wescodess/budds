@@ -1,7 +1,7 @@
 import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
 import type { Id } from './_generated/dataModel'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol, type DeliveryTeachingShape } from '../tests/fixtures/learn-v2-assessment-delivery'
@@ -24,11 +24,11 @@ import { learnAssessmentBoundSurface, LEARN_CHECK_SURFACE_VERSION } from '../sha
 import { learnReportCheckSurface } from '../shared/learn-v2-measurement-report'
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 
-const policy = vi.hoisted(() => ({ protocol: null as unknown, scorer: null as unknown, todayCanvas: false }))
+const policy = vi.hoisted(() => ({ protocol: null as unknown, scorer: null as unknown, todayCanvas: false, responses: true }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    responses: true, enrollment: true, delivery: true, scoring: true, get todayCanvasChecks() { return policy.todayCanvas } } }
+    get responses() { return policy.responses }, enrollment: true, delivery: true, scoring: true, get todayCanvasChecks() { return policy.todayCanvas } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -45,7 +45,7 @@ const enrollProspect = makeFunctionReference<'mutation', { studySessionId: Id<'s
   entryPoint: 'today' | 'session_deep_link' | 'canvas' }>('learnV2Measurement:enrollProspect')
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
-  policy.protocol = syntheticDeliveryProtocol(); policy.scorer = null; policy.todayCanvas = false
+  policy.protocol = syntheticDeliveryProtocol(); policy.scorer = null; policy.todayCanvas = false; policy.responses = true
   vi.spyOn(instructionalReservationSemanticAdapter, 'compare').mockResolvedValue({ decision: 'pass', coverage: 'complete' })
 })
 afterEach(() => {
@@ -1075,7 +1075,7 @@ async function canvasContinuationWrites(f: Awaited<ReturnType<typeof canvasColdT
     receipts: await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(16) }))
 }
 
-test.each([1, 2])('Canvas continuation start survives %s later reflows and reaches Independent', async count => {
+test.each([[1, false], [2, false], [1, true], [2, true]] as const)('Canvas continuation survives %s reflows and reaches Independent with rollback=%s', async (count, rollback) => {
   const f = await canvasColdTeaching('canvas')
   await f.t.run(async ctx => {
     const { futureId } = await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
@@ -1093,10 +1093,16 @@ test.each([1, 2])('Canvas continuation start survives %s later reflows and reach
   const application = (await f.t.run(ctx => ctx.db.get(started.assessmentOpportunityId!)))!
   const grant = await f.t.run(ctx => ctx.db.get(application.deliveryGrantId!))
   const coldCheck = await f.t.run(ctx => ctx.db.get(f.row._id))
+  const ledger = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).first())
+  expect(ledger?.entries ?? []).toEqual([])
   let planId = f.graph.studyPlanRevisionId
   for (let index = 0; index < count; index++) {
+    if (rollback) await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+    policy.responses = !rollback
     const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
       expectedPlanRecordRevision: 1, idempotencyKey: `canvas_started_reflow_${index}_12345` })
+    policy.responses = true
+    if (rollback) expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
     if (!reflow.successorPlanRevisionId) throw new Error('Expected reflow successor')
     planId = reflow.successorPlanRevisionId
     const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))!
@@ -1139,7 +1145,7 @@ test.each([1, 2])('Canvas continuation start survives %s later reflows and reach
   expect(await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assignmentId_and_purpose_and_status_and_serverTime', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assignmentId', f.assignment._id).eq('purpose', 'teaching').eq('status', 'granted')).take(2)))
     .toEqual([expect.objectContaining({ provenanceVersion: 'learn-v2.instructional-flow.v2_canvas.v1' })])
-})
+}, 30_000)
 
 test.each(['placement', 'plan_root', 'objective', 'parent', 'blueprint', 'origin_digest', 'ambiguous_origin'] as const)(
   'Canvas successor continuation rejects unrelated or broken %s lineage', async failure => {
