@@ -4,7 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { isPilotScopedTable, pilotScopeFields, referenceTargets, type PilotTarget } from './learnV2PilotReferences'
+import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, type PilotTarget } from './learnV2PilotReferences'
 
 export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
@@ -62,10 +62,11 @@ const primary = new Set(['pilotSpaceId', 'learningVoidId', 'folderId', 'parentId
   'scoringSpecId', 'alignmentId', 'lineageId', 'sourceExcerptId', 'adaptiveThreadId', 'adaptiveActivityId',
   'projectionId', 'rootFolderId', 'folderDocumentId', 'sourceScope.sourceId', 'artifact.id', 'dependency.folderId',
   'dependency.documentId', 'dependency.sourceSnapshotId', 'dependency.sourceExcerptId', 'aggregate.learningVoidId',
-  'aggregate.threadId', 'contentBlocks.entityId', 'metadata.source.documentId', 'taskId', 'jobTurnId'])
+  'aggregate.threadId', 'contentBlocks.entityId', 'metadata.source.documentId', 'taskId', 'jobTurnId',
+  'helpScope.references.id', 'interjectionContext.overviewId', 'interjectionContext.interjectionId'])
 const parents = new Map([...pilotScopeFields].map(([table, fields]) => [table, fields.filter(({ path }) => primary.has(path))]))
 
-function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT, retiringOnly = false) {
+function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT, retiringOnly = false, hasReadRoom?: () => Promise<boolean>) {
   const documents = new Map<string, Doc<TableNames> | null>()
   const markers = new Map<string, boolean>()
   const owners = new Map<string, boolean>()
@@ -77,6 +78,7 @@ function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT, retiring
       const normalized = ctx.db.normalizeId(table as TableNames, id)
       if (!normalized || seen.has(id)) return false
       if (depth >= 16) return true
+      if (hasReadRoom && !await hasReadRoom()) return true
       seen.add(id)
       if (table === 'folders' || table === 'learningVoids') {
         if (!markers.has(id)) {
@@ -92,6 +94,10 @@ function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT, retiring
         documents.set(id, await ctx.db.get(normalized))
       }
       const row = documents.get(id)
+      if (table === 'learningThreadContributions') {
+        const source = contributionSourceReference(row)
+        if (source && await inside(source, depth + 1)) return true
+      }
       for (const parent of referenceTargets(parents.get(table) ?? [], row))
         if (await inside(parent, depth + 1)) return true
       if (row && 'userId' in row && typeof row.userId === 'string') {
@@ -120,6 +126,44 @@ export async function assertPilotGenerationAllowed(ctx: ReadCtx, targets: Iterab
     throw new Error('Pilot cleanup authority unavailable')
   }
   if (await pilotMatcher(ctx, readLimit)(targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
+}
+
+export async function assertRoutePilotGenerationAllowed(ctx: QueryCtx, inputs: PilotTarget[]) {
+  if (!inputs.length || !await pilotMarkersExist(ctx)) return
+  const hasReadRoom = async () => {
+    const { bytesRead, databaseQueries, documentsRead } = await ctx.meta.getTransactionMetrics()
+    return bytesRead.remaining >= 5 * 1024 * 1024 && databaseQueries.remaining >= 16 && documentsRead.remaining >= 16
+  }
+  let targets = inputs
+  const indexedTables = ['folders', 'tasks', 'documents'] as const
+  if (inputs.filter(({ table }) => indexedTables.some(name => name === table)).length > 8) {
+    const ids = new Map(indexedTables.map(table => [table, new Set<string>(inputs.flatMap(input => {
+      const id = input.table === table ? ctx.db.normalizeId(table, input.id) : null
+      return id ? [id] : []
+    }))]))
+    const deny = () => { throw new ConvexError({ code: PILOT_GENERATION_OFF }) }
+    // Fresh pilots have no tasks, documents or child folders. The reverse reads also cover old directly scoped rows.
+    for await (const marker of ctx.db.query('learnPilotFolderTombstones')) {
+      if (ids.get('folders')!.has(marker.folderId) || !await hasReadRoom()) deny()
+      for (const table of ['tasks', 'documents'] as const) {
+        if (!ids.get(table)!.size) continue
+        if (!await hasReadRoom()) deny()
+        for await (const row of ctx.db.query(table).withIndex('by_folderId', q => q.eq('folderId', marker.folderId))) {
+          if (ids.get(table)!.has(row._id) || !await hasReadRoom()) deny()
+        }
+      }
+    }
+    for (const table of indexedTables) {
+      const wanted = ids.get(table)!
+      if (!wanted.size) continue
+      if (!await hasReadRoom()) deny()
+      for await (const row of ctx.db.query('learnPilotRetirementRows').withIndex('by_table', q => q.eq('table', table))) {
+        if (wanted.has(row.rowId) || !await hasReadRoom()) deny()
+      }
+    }
+    targets = inputs.filter(({ table }) => !indexedTables.some(name => name === table))
+  }
+  if (await pilotMatcher(ctx, 4096, false, hasReadRoom)(targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
 }
 
 export async function outsidePilotSpace<T extends { _id: string }>(ctx: ReadCtx, table: TableNames, rows: T[], retiringOnly = false) {

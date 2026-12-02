@@ -14,6 +14,9 @@ type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
 type OwnedMarker = Marker & { userId: string }
 const batchSize = 16
+const largeRowBatchSize = 4
+const scanBytes = 512 * 1024
+const membershipBatchSize = 1024
 const initial: Retirement = { phase: 'discover', table: 0, cursor: null, found: false }
 
 const ownerIndexes: Partial<Record<TableNames, string>> = {
@@ -53,12 +56,6 @@ export async function startNextAccountPilotRetirement(ctx: MutationCtx, userId: 
   return !!marker
 }
 
-async function isMember(ctx: MutationCtx, marker: OwnedMarker, id: string) {
-  if (id === marker.folderId || id === marker.learningVoidId || id === marker.objectiveId) return true
-  return !!await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
-    q.eq('markerId', marker._id).eq('rowId', id)).first()
-}
-
 async function stage(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, rowId: string) {
   const prior = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
     q.eq('markerId', marker._id).eq('rowId', rowId)).first()
@@ -67,16 +64,22 @@ async function stage(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, r
   return true
 }
 
-async function scopeMatches(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, row: Doc<TableNames>) {
-  if (row._id === marker.folderId || row._id === marker.learningVoidId || row._id === marker.objectiveId) return true
+function scopeMatches(ctx: MutationCtx, members: ReadonlySet<string | undefined>, table: TableNames, row: Doc<TableNames>) {
+  if (members.has(row._id)) return true
   for (const target of retirementReferences(table, row)) {
-    if (isPilotScopedTable(target.table) && ctx.db.normalizeId(target.table as TableNames, target.id) && await isMember(ctx, marker, target.id)) return true
+    if (members.has(target.id) && isPilotScopedTable(target.table) && ctx.db.normalizeId(target.table as TableNames, target.id)) return true
   }
   return false
 }
 
 async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): Promise<Retirement> {
   let { table, cursor, found } = state
+  const membership = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => {
+    const range = q.eq('markerId', marker._id)
+    return state.memberAfter === undefined ? range : range.gt('rowId', state.memberAfter)
+  }).take(membershipBatchSize + 1)
+  const members = new Set([marker.folderId, marker.learningVoidId, marker.objectiveId,
+    ...membership.slice(0, membershipBatchSize).map(row => row.rowId)])
   let paginated = false
   const db = ctx.db as GenericDatabaseReader<GenericDataModel>
   for (let checked = 0; checked < 24 && table < tables.length; checked++) {
@@ -84,7 +87,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     const owned = () => db.query(entry.table).withIndex(entry.index, q => q.eq('userId', marker.userId))
     if (!cursor && !await owned().first()) { table++; continue }
     if (paginated) break
-    const page = await owned().paginate({ cursor, numItems: batchSize, maximumBytesRead: 512 * 1024 })
+    const page = await owned().paginate({ cursor, numItems: entry.table === 'learnMeasurementReportRows' ? largeRowBatchSize : batchSize, maximumBytesRead: scanBytes })
     paginated = true
     for (const candidate of page.page) {
       const row = candidate as Doc<TableNames>
@@ -92,17 +95,16 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
       if (entry.table === 'folders') {
         const folder = row as Doc<'folders'>
         const preference = folder.referenceScope
-        if (preference && !await isMember(ctx, marker, folder._id)) {
-          const folderIds = []
-          const fileIds = []
-          for (const id of preference.folderIds ?? []) if (!await isMember(ctx, marker, id)) folderIds.push(id)
-          for (const id of preference.fileIds ?? []) if (!await isMember(ctx, marker, id)) fileIds.push(id)
+        if (preference && !members.has(folder._id)) {
+          const folderIds = (preference.folderIds ?? []).filter(id => !members.has(id))
+          const fileIds = (preference.fileIds ?? []).filter(id => !members.has(id))
           if (folderIds.length !== (preference.folderIds?.length ?? 0) || fileIds.length !== (preference.fileIds?.length ?? 0))
             await ctx.db.patch(folder._id, { referenceScope: { folderIds, fileIds } })
         }
       }
-      if (!await scopeMatches(ctx, marker, entry.table, row)) continue
+      if (!scopeMatches(ctx, members, entry.table, row)) continue
       if (await stage(ctx, marker, entry.table, row._id)) {
+        members.add(row._id)
         found = true
         if (entry.table === 'learnMeasurementReportRows') {
           const runId = (row as Doc<'learnMeasurementReportRows'>).reportRunId
@@ -115,6 +117,8 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     table++
   }
   if (table < tables.length) return { ...state, table, cursor, found }
+  // Each pass uses a bounded membership slice even when a single row has thousands of references.
+  if (membership.length > membershipBatchSize) return { ...initial, phase: state.phase, found, memberAfter: membership[membershipBatchSize - 1]!.rowId }
   if (found) return initial
   return { ...initial, phase: state.phase === 'verify' ? 'finish' : 'delete' }
 }
@@ -133,7 +137,7 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
   switch (table) {
     case 'quizQuestions': {
       const page = await ctx.db.query('attemptAnswers').withIndex('by_questionId', q =>
-        q.eq('questionId', id as Id<'quizQuestions'>)).paginate({ cursor: entry.cursor ?? null, numItems: batchSize })
+        q.eq('questionId', id as Id<'quizQuestions'>)).paginate({ cursor: entry.cursor ?? null, numItems: largeRowBatchSize, maximumBytesRead: scanBytes })
       for (const answer of page.page) {
         const attempt = await ctx.db.get(answer.attemptId)
         if (!attempt || attempt.userId === marker.userId) await ctx.db.delete(answer._id)
@@ -145,9 +149,9 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
       break
     }
     case 'quizAttempts': {
-      const answers = await ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', id as Id<'quizAttempts'>)).take(batchSize)
+      const answers = await ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', id as Id<'quizAttempts'>)).take(largeRowBatchSize)
       for (const answer of answers) await ctx.db.delete(answer._id)
-      if (answers.length === batchSize) return false
+      if (answers.length === largeRowBatchSize) return false
       break
     }
     case 'documents': {
@@ -201,7 +205,7 @@ export const runBatch = internalMutation({
       for (const entry of entries) {
         const complete = await remove(ctx, owned, entry)
         if (complete) await ctx.db.patch(entry._id, { deleted: true })
-        if (!complete || entry.table === 'quizQuestions') break
+        if (!complete || entry.table === 'quizAttempts' || entry.table === 'quizQuestions') break
       }
       if (!entries.length) state = { ...initial, phase: 'verify' }
     } else {

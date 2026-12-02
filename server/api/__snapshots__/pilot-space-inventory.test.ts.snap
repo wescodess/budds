@@ -369,7 +369,7 @@ learnAdaptive
   listThreadArtifacts [shared guard]: threadId -> learningThreads
   listThreadContributions [shared guard]: threadId -> learningThreads
   listThreadHistory [shared guard]
-  recordContribution [shared guard]: evidenceSnapshotId -> learnSourceSnapshots, idempotencyKey -> identifier or key, threadId -> learningThreads
+  recordContribution [shared guard]: evidenceSnapshotId -> learnSourceSnapshots, idempotencyKey -> identifier or key, threadId -> learningThreads (normalized source.feature and source.id before loadContributionSource)
   requestPromotion [shared guard]: activityId -> learningThreadActivities, artifactId -> learningThreadArtifacts, idempotencyKey -> identifier or key, threadId -> learningThreads
   requestThreadDeletion [specific authority]: threadId -> learningThreads
   resumeThread [shared guard]: idempotencyKey -> identifier or key, threadId -> learningThreads

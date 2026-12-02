@@ -4,6 +4,7 @@ import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
 import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
 import { deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { prepareMeasurementFamilyFixture } from '../tests/fixtures/learn-v2-measurement/family'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
@@ -667,6 +668,85 @@ test('registered account deletion retires the pilot before the ordinary account 
   expect(await f.t.run(ctx => ctx.db.get(ordinary))).not.toBeNull()
 })
 
+test('retirement drains both reachable and maximum-size saved reference lists under native limits', { timeout: 30_000 }, async () => {
+  const f = await pilot()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const ordinary = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const fileIds = await f.t.run(async ctx => {
+    const ids = []
+    for (let i = 0; i < 320; i++) ids.push(await ctx.db.insert('documents', {
+      userId, folderId: ordinary, filename: `ordinary-${i}.txt`, status: 'failed', fileSize: 1,
+    }))
+    return ids
+  })
+  const maximumFiles = Array.from({ length: 8192 }, (_, i) => fileIds[i % fileIds.length]!)
+  const maximumFolders = Array.from({ length: 8192 }, (_, i) => i === 8191 ? space.folderId : ordinary)
+  const folders: Id<'folders'>[] = []
+  for (let i = 0; i < 16; i++) {
+    const folderId = await f.owner.mutation(api.folders.createFolder, { name: `Ordinary scope ${i}` })
+    await f.owner.mutation(api.folders.setReferenceScope, { folderId, scope: { fileIds } })
+    folders.push(folderId)
+  }
+  const largest = await f.t.run(ctx => ctx.db.insert('folders', { userId, name: 'Maximum saved scope', documentCount: 0,
+    referenceScope: { folderIds: maximumFolders, fileIds: maximumFiles } }))
+  const marker = (await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q =>
+    q.eq('learningVoidId', space.learningVoidId)).unique()))!
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: space.learningVoidId })
+  for (let batch = 0; batch < 120; batch++) {
+    if (!await f.t.run(ctx => ctx.db.get(marker._id))) break
+    await f.t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId })
+  }
+  await f.t.run(async ctx => {
+    expect(await ctx.db.get(marker._id)).toBeNull()
+    expect(await ctx.db.get(space.folderId)).toBeNull()
+    for (const id of folders) expect((await ctx.db.get(id))?.referenceScope?.fileIds).toEqual(fileIds)
+    expect((await ctx.db.get(largest))?.referenceScope).toEqual({ folderIds: maximumFolders.slice(0, -1), fileIds: maximumFiles })
+  })
+})
+
+test('large ordinary task inputs preserve route admission when a pilot marker exists', async () => {
+  const f = await pilot()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
+  const targets = []
+  for (let i = 0; i < 18; i++) {
+    const { taskId } = await f.owner.mutation(api.tasks.create, { folderId, type: 'quiz-generation',
+      title: `Ordinary task ${i}`, metadata: { payload: 'x'.repeat(960 * 1024) } })
+    targets.push({ table: 'tasks', id: taskId })
+  }
+  await expect(f.owner.query(api.learnV2PilotSpaces.assertRouteTarget, { references: [], targets })).resolves.toBeNull()
+  await expect(f.owner.query(api.learnV2PilotSpaces.assertRouteTarget, {
+    references: [{ kind: 'folder', id: space.folderId }], targets,
+  })).rejects.toThrow('pilot_space_generation_off')
+  const oldTask = await f.t.run(ctx => ctx.db.insert('tasks', { userId, folderId: space.folderId, type: 'quiz-generation',
+    title: 'Legacy task', status: 'pending', createdAt: now, updatedAt: now }))
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: space.learningVoidId })
+  await expect(f.owner.query(api.learnV2PilotSpaces.assertRouteTarget, { references: [], targets })).resolves.toBeNull()
+  await expect(f.owner.query(api.learnV2PilotSpaces.assertRouteTarget, {
+    references: [], targets: [...targets, { table: 'tasks', id: oldTask }],
+  })).rejects.toThrow('pilot_space_generation_off')
+})
+
+test.each(['retired', 'withdrawn', 'disabled'] as const)('Today keeps 128 ordinary sessions when a pilot is %s', async hidden => {
+  const f = await pilot()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'today-ordinary', adapters: false })
+  await f.t.run(async ctx => {
+    await ctx.db.patch(ordinary.graph.studySessionId, { scheduledStartAt: now - 1 })
+    for (let i = 0; i < 127; i++) await ctx.db.insert('studySessions', { userId,
+      studyPlanRevisionId: ordinary.graph.studyPlanRevisionId, primaryObjectiveId: ordinary.graph.objectiveId,
+      status: 'planned', scheduledStartAt: now + 100 + i, revision: 1 })
+  })
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'blocked', reason: 'today_candidate_limit' })
+  if (hidden === 'retired') await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  if (hidden === 'withdrawn') {
+    await f.reserve()
+    await f.publish()
+    await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId: (await f.proofs())[0]!._id })
+  }
+  if (hidden === 'disabled') policy.enabled = false
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: ordinary.graph.studySessionId })
+})
+
 test('an active pilot rejects generation, notes and uploads in its folder while ordinary generation works', async () => {
   const f = await pilot()
   const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
@@ -684,6 +764,10 @@ test('an active pilot rejects generation, notes and uploads in its folder while 
   await expect(f.owner.mutation(api.quizzes.createWithQuestions, { ...quiz, folderId: space.folderId })).rejects.toThrow('pilot_space_generation_off')
   await expect(f.owner.mutation(api.flashcardRooms.createRoom, { title: 'Blocked cards', folderId: space.folderId })).rejects.toThrow('pilot_space_generation_off')
   await expect(f.owner.mutation(api.conversations.createConversation, { folderId: space.folderId, title: 'Blocked conversation' })).rejects.toThrow('pilot_space_generation_off')
+  const conversationId = await f.owner.mutation(api.conversations.createConversation, { folderId, title: 'Ordinary conversation' })
+  await expect(f.owner.mutation(api.messages.appendMessage, { conversationId, role: 'assistant', content: 'Candidate reply',
+    provenance: { version: 'learn-v2.message-provenance.v3', scope: 'known', references: [{ kind: 'folder', id: space.folderId }], signature: 'fixture' },
+  })).rejects.toThrow('pilot_space_generation_off')
   await expect(f.owner.mutation(api.documents.createDocumentFromText, { folderId: space.folderId, filename: 'note.txt', text: 'Learner note' })).rejects.toThrow('pilot_space_generation_off')
   expect(await f.owner.mutation(api.learnV2Assistance.admitHelp, { ...help, scope: { references: [{ kind: 'folder', id: space.folderId }] } }))
     .toMatchObject({ status: 'denied', reasonCode: 'pilot_space_generation_off' })
@@ -692,6 +776,10 @@ test('an active pilot rejects generation, notes and uploads in its folder while 
   const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { ...quiz, folderId })
   expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toMatchObject({ quiz: { title: quiz.title } })
   policy.enabled = false
+  await expect(f.owner.mutation(api.messages.appendMessage, { conversationId, role: 'assistant', content: 'Candidate reply',
+    provenance: { version: 'learn-v2.message-provenance.v3', scope: 'known', references: [{ kind: 'folder', id: space.folderId }], signature: 'fixture' },
+  })).rejects.toThrow('pilot_space_generation_off')
+  expect(await f.owner.query(api.messages.listByConversation, { conversationId })).toEqual([])
   expect(await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: space.learningVoidId })).toBeNull()
   expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.studySessionId })).toBeNull()
   expect(await f.t.run(ctx => ctx.db.get(contentId))).toMatchObject({ status: 'published' })

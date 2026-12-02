@@ -5,7 +5,7 @@ import { internalMutation, internalQuery, query } from './_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
-import { assertPilotGenerationAllowed, PILOT_SPACE_TITLE, pilotMarker, pilotTargets, readPilotSpace, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertRoutePilotGenerationAllowed, PILOT_SPACE_TITLE, pilotMarker, pilotTargets, readPilotSpace, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { requireAuth } from './lib/auth'
@@ -25,10 +25,10 @@ export const assertRouteTarget = query({
   args: { references: v.array(helpReference), targets: v.optional(v.array(routeTarget)) },
   handler: async (ctx, args) => {
     await requireAuth(ctx)
-    await assertPilotGenerationAllowed(ctx, [
+    await assertRoutePilotGenerationAllowed(ctx, [
       ...args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]),
       ...args.targets ?? [],
-    ], Infinity)
+    ])
     return null
   },
 })

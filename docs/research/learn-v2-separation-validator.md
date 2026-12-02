@@ -12,7 +12,11 @@ The deterministic comparison checks normalized collisions, swapped factors and r
 
 ## Space boundary
 
+The 2026-12-01 scope decision is provisional and auto-accepted under the owner's standing instruction. Pilot separation protects measurement validity in states reachable through registered functions. Provisioning always creates a fresh space. Generation, learner notes, uploads, imports, and subfolders are refused there. Schema-valid records outside those registered paths are checked before activation using the [measurement readiness inventory](../operations/learn-v2-measurement-readiness.md). Existing bounded retirement and export checks also resolve stored chat, contribution, and cleanup references where available.
+
 The shared guard resolves resource IDs through their stored parent links to a Void or folder. Typed Convex query, mutation and action registrations use the guard by default. Actions resolve their scope before running a handler. Route-scoped help, stored-share lookups and owner-level lists use the same boundary decision when their targets come from request context or query results. A generation request aimed at the pilot returns `pilot_space_generation_off`. Checked references include output targets and source inputs. Routes with a declared space check it before using a provider. Mutations also check current authority before writing.
+
+Bulk route checks compare requested folder, task, and document IDs with indexed pilot folders and staged retirement members. Other scope traversal shares the same transaction budget. Contribution recording checks the normalized feature-specific source ID before loading its content.
 
 Pilot exceptions are limited to provisioning, canonical check operations, deterministic pack publication, proof-bound delivery and retention. The registration audit compares runtime Convex validators and the Nitro request fields with their scope policies. The inventory covers nested IDs, legacy string IDs, destination rooms, source inputs and stored references. Generators check every declared scope before retrieval or provider dispatch, including when responses are disabled. The pilot never copies its lesson or check content into a generic generator's input, a search index, or an asset store.
 
@@ -24,7 +28,7 @@ Ordinary and legacy untagged sections replay from the local cache. The server re
 
 Deleting the root folder, deleting the pilot Void through its server command, or deleting the account starts the same owner-scoped worker. The worker records its progress on the marker. Discovery follows exact scope references before deletion begins, including transitive references through threads, courses, sections and sessions. Indexed batches remove scoped content and server caches, drain managed storage cleanup, and verify the scope again before removing the marker. The schema test enumerates scoped tables and checks the ownership index or parent policy for each one.
 
-The marker withholds scoped reads throughout retirement under either responses capability state. A stale worker resumes from its saved progress. Account deletion waits for pilot retirement before its ordinary sweep. Linked report runs become stale. Retired report facts retain a sequence-only entry so unrelated facts in the same owner's ledger still reconcile. Ordinary folder preferences lose any references to the retired scope.
+The marker withholds scoped reads throughout retirement under either responses capability state. A stale worker resumes from its saved owner-table cursor and membership slice. Each scan uses an indexed page of compact membership IDs and a byte-bounded owner page, so long lists of saved references use in-memory membership checks. Account deletion waits for pilot retirement before its ordinary sweep. Linked report runs become stale. Retired report facts retain a sequence-only entry so unrelated facts in the same owner's ledger still reconcile. Ordinary folder preferences lose any references to the retired scope. Cleanup rows with encoded audio interjection IDs stay associated with the marker until drained.
 
 ## Publication and delivery
 
@@ -43,7 +47,7 @@ Direct lesson delivery and post-seal feedback, practice, hints and citation read
 
 An internal command records withdrawal on the exact proof and schedules bounded, resumable closure. Each check in the pilot relies on the complete pair inventory, including the optional reserve. The worker closes pending, open and sealed checks that depend on that inventory as `evidence_unavailable`. Expiry checks separation before classifying a missed window. A sealed check keeps the learner's saved receipt and withholds its prompt and score projection when separation is unavailable.
 
-Report normalization carries the cold closure reason and excludes the affected outcome. Reports pinned before evidence withdrawal or retirement become stale. Today skips a pilot whose proof was withdrawn and selects the next authorized session or uses its existing empty state. The unproven pack lesson stays withheld.
+Report normalization carries the cold closure reason and excludes the affected outcome. Reports pinned before evidence withdrawal or retirement become stale. Today excludes the fixed objective of a hidden pilot through the session index before counting candidates. It selects the next authorized session or uses its existing empty state. The unproven pack lesson stays withheld.
 
 ## Activation
 

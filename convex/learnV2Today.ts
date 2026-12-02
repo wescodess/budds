@@ -439,20 +439,58 @@ export const getCheckPointers = query({
   },
 })
 
+async function hiddenPilotObjectives(ctx: QueryCtx, userId: string) {
+  const markers = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q =>
+    q.eq('userId', userId)).take(MAX_SESSIONS + 1)
+  if (markers.length > MAX_SESSIONS) return null
+  const hidden = new Set<Id<'learnObjectives'>>()
+  for (const marker of markers) {
+    if (marker.objectiveId && marker.learningVoidId && (marker.retirement || !LEARN_MEASUREMENT_CAPABILITIES.responses
+      || await hasWithdrawnPilotProof(ctx, userId, marker.learningVoidId))) hidden.add(marker.objectiveId)
+  }
+  return [...hidden].sort()
+}
+
+async function todaySessionsOutsideHiddenPilots(ctx: QueryCtx, userId: string, status: Doc<'studySessions'>['status'],
+  hidden: Id<'learnObjectives'>[], limit: number, dedicated = false) {
+  const sessions: Doc<'studySessions'>[] = []
+  let after: Id<'learnObjectives'> | undefined
+  for (const before of [...hidden, undefined]) {
+    const bounded = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q => {
+      const range = q.eq('userId', userId).eq('status', status)
+      if (after !== undefined && before !== undefined) return range.gt('primaryObjectiveId', after).lt('primaryObjectiveId', before)
+      if (after !== undefined) return range.gt('primaryObjectiveId', after)
+      return range.lt('primaryObjectiveId', before!)
+    })
+    const sessionsOfKind = LEARN_MEASUREMENT_CAPABILITIES.responses ? bounded.filter(q => dedicated
+      ? q.eq(q.field('schedulerVersion'), LEARN_DELAYED_DELIVERY_VERSION)
+      : q.neq(q.field('schedulerVersion'), LEARN_DELAYED_DELIVERY_VERSION)) : bounded
+    sessions.push(...await sessionsOfKind.take(limit - sessions.length + 1))
+    if (sessions.length > limit) break
+    after = before
+  }
+  return sessions
+}
+
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
 async function projectToday(ctx: QueryCtx, userId: string) {
+    const hidden = await hiddenPilotObjectives(ctx, userId)
+    if (!hidden) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     let dedicatedOverflow = false
     for (const status of ACTIVE_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
-      const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
+      const rows = hidden.length ? await todaySessionsOutsideHiddenPilots(ctx, userId, status, hidden, remaining)
+        : await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
       if (rows.length > remaining) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
       sessions.push(...rows)
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
-        const checks = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-          q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1)
+        const remainingChecks = MAX_LEARN_DEDICATED_CHECKS - dedicated.length
+        const checks = hidden.length ? await todaySessionsOutsideHiddenPilots(ctx, userId, status, hidden, remainingChecks, true)
+          : await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
+            q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remainingChecks + 1)
         if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
         else dedicated.push(...checks)
       }

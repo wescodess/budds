@@ -129,6 +129,16 @@ pnpm typecheck:convex
 
 Independent review and its final-head ledger remain required under [review-gate](../../.agents/skills/review-gate/SKILL.md); no gate pass is claimed here.
 
+## Pilot inventory before activation
+
+Before enabling each pilot, run an owner-scoped inventory using indexed pages with row and byte limits. Confirm the folder, Void, and fixed objective were provisioned together as fresh records. Follow their stored scope IDs, including secondary links from ordinary rows. Complete every page and record zero matches for these invariants before activation.
+
+- No legacy assistant message in an ordinary conversation has a stored folder or document source under the pilot, including `helpScope.references` and stored audio interjection context. The registered append command checks the conversation and submitted provenance or interjection IDs before writing.
+- No classic generation rows, including tasks, conversations, courses, flashcards, quizzes, or audio overviews, are rooted in the pilot or point into it through secondary sources or destinations. The pilot has no learner notes, uploads, imported documents, or subfolders. No pending cleanup row points to such a resource, including `pendingCleanup.documentId` values encoded as `audio-interjection:<id>` for V2 audio interjections.
+- No contribution in an ordinary thread has a `sourceIdentity` under the pilot. Resolve each identity using `sourceFeature` and check chat messages, quizzes, flashcard room versions, audio overviews, and documents. Check the optional evidence snapshot separately.
+
+The inventory must finish within bounded pages before enrollment proceeds. A match or incomplete inventory holds activation until the scope is resolved and checked again.
+
 ## Pending owner work before collection
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.

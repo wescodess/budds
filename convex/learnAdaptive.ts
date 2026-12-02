@@ -1,4 +1,5 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -71,13 +72,13 @@ async function canReadActivitySummary(ctx: QueryCtx | MutationCtx, thread: Doc<'
   return !LEARN_MEASUREMENT_CAPABILITIES.responses || (await replayAdaptiveActivityPlan(storedPlan(activity))).ok
 }
 
-function normalizeContributionSource(ctx: QueryCtx | MutationCtx, feature: Doc<'learningThreadContributions'>['sourceFeature'], sourceId: string): ContributionSource | null {
+function normalizeContributionSource(ctx: QueryCtx | MutationCtx, feature: string, sourceId: string): ContributionSource | null {
   if (feature === 'chat') { const id = ctx.db.normalizeId('messages', sourceId); return id ? { feature, id } : null }
   if (feature === 'quiz') { const id = ctx.db.normalizeId('quizzes', sourceId); return id ? { feature, id } : null }
   if (feature === 'flashcards') { const id = ctx.db.normalizeId('flashcardRoomVersions', sourceId); return id ? { feature, id } : null }
   if (feature === 'podcast') { const id = ctx.db.normalizeId('audioOverviews', sourceId); return id ? { feature, id } : null }
-  const id = ctx.db.normalizeId('documents', sourceId)
-  return id ? { feature: 'documents', id } : null
+  if (feature === 'documents') { const id = ctx.db.normalizeId('documents', sourceId); return id ? { feature, id } : null }
+  return null
 }
 
 async function contributionDigest(value: string) {
@@ -210,13 +211,9 @@ export const recordContribution = mutation({
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.idempotencyKey)) return await reject('invalid_key')
     if (!['accepted_evidence', 'synthesis', 'inference', 'unknown', 'non_factual'].includes(args.classification)
       || (args.metadata.role !== undefined && !['background', 'practice', 'review'].includes(args.metadata.role))) return await reject('invalid_provenance')
-    const source = args.source.feature === 'chat' ? (() => { const id = ctx.db.normalizeId('messages', args.source.id); return id ? { feature: 'chat' as const, id } : null })()
-      : args.source.feature === 'quiz' ? (() => { const id = ctx.db.normalizeId('quizzes', args.source.id); return id ? { feature: 'quiz' as const, id } : null })()
-        : args.source.feature === 'flashcards' ? (() => { const id = ctx.db.normalizeId('flashcardRoomVersions', args.source.id); return id ? { feature: 'flashcards' as const, id } : null })()
-          : args.source.feature === 'podcast' ? (() => { const id = ctx.db.normalizeId('audioOverviews', args.source.id); return id ? { feature: 'podcast' as const, id } : null })()
-            : args.source.feature === 'documents' ? (() => { const id = ctx.db.normalizeId('documents', args.source.id); return id ? { feature: 'documents' as const, id } : null })()
-              : null
+    const source = normalizeContributionSource(ctx, args.source.feature, args.source.id)
     if (!source) return await reject('unsupported_source')
+    await assertPilotGenerationAllowed(ctx, [{ table: contributionSourceTables[source.feature], id: source.id }])
     if (!/^sha256:[a-f0-9]{64}$/.test(args.source.revision)) return await reject('source_revision_changed')
     if (args.classification === 'accepted_evidence' !== Boolean(args.evidenceSnapshotId)) return await reject('invalid_provenance')
     const allowedKinds = source.feature === 'chat' || source.feature === 'quiz' || source.feature === 'flashcards'

@@ -8,7 +8,7 @@ import ts from 'typescript'
 import { expect, test, vi } from 'vitest'
 import { api, internal } from '../../convex/_generated/api'
 import type { TableNames } from '../../convex/_generated/dataModel'
-import { isPilotScopedTable, pilotScopeFields, pilotStringTargets, scopeFields } from '../../convex/lib/learnV2PilotReferences'
+import { isPilotScopedTable, pilotStringTargets, retirementReferences, scopeFields } from '../../convex/lib/learnV2PilotReferences'
 import { retirementTablePolicy } from '../../convex/learnV2PilotRetirement'
 import schema from '../../convex/schema'
 
@@ -65,6 +65,7 @@ const indirectAuthority: Record<string, Record<string, string>> = {
     request: 'stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
     adoptLegacyRequest: 'stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
   },
+  learnAdaptive: { recordContribution: 'normalized source.feature and source.id before loadContributionSource' },
 }
 
 function visit(node: ts.Node, inspect: (node: ts.Node) => void) {
@@ -74,50 +75,53 @@ function visit(node: ts.Node, inspect: (node: ts.Node) => void) {
 
 type ArgValidator = { type: string, tableName?: string, value?: unknown, keys?: ArgValidator, values?: ArgValidator }
 
-function* validatorPaths(shape: ArgValidator, path: string): Generator<{ path: string, target: string }> {
+function* validatorPaths(shape: ArgValidator, path: string, fixture?: Input): Generator<Input> {
   const add = (target: string) => ({ path, target })
-  if (shape.type === 'id' && shape.tableName && isPilotScopedTable(shape.tableName)) yield add(shape.tableName)
-  if (shape.type === 'string') {
+  if (shape.type === 'id' && shape.tableName && (fixture || isPilotScopedTable(shape.tableName))) yield add(shape.tableName)
+  if (shape.type === 'string' && fixture) {
+    if (path === fixture.path) yield add(fixture.target)
+  } else if (shape.type === 'string') {
     const tables = pilotStringTargets(path)
     if (tables.length) for (const table of tables) yield add(table)
     else if (/(?:Ids?(?:Json)?|Keys?|Token|Reference|Locator)$/u.test(path)) yield add('identifier or key')
   }
   if (shape.type === 'any') yield add('opaque input')
-  if (shape.type === 'array') yield* validatorPaths(shape.value as ArgValidator, path)
-  if (shape.type === 'union') for (const field of shape.value as ArgValidator[]) yield* validatorPaths(field, path)
+  if (shape.type === 'array') yield* validatorPaths(shape.value as ArgValidator, path, fixture)
+  if (shape.type === 'union') for (const field of shape.value as ArgValidator[]) yield* validatorPaths(field, path, fixture)
   if (shape.type === 'object') {
     const fields = shape.value as Record<string, { fieldType: ArgValidator }>
     for (const [key, field] of Object.entries(fields)) {
       const name = path ? `${path}.${key}` : key
-      if (key === 'id' && field.fieldType.type === 'string' && fields.table?.fieldType.type === 'string')
+      if (!fixture && key === 'id' && field.fieldType.type === 'string' && fields.table?.fieldType.type === 'string')
         yield { path: name, target: 'table-discriminated scope' }
-      else yield* validatorPaths(field.fieldType, name)
+      else yield* validatorPaths(field.fieldType, name, fixture)
     }
   }
   if (shape.type === 'record' && shape.keys && shape.values) {
-    yield* validatorPaths(shape.keys, `${path}.$key`)
-    yield* validatorPaths(shape.values, `${path}.$value`)
+    yield* validatorPaths(shape.keys, `${path}.$key`, fixture)
+    yield* validatorPaths(shape.values, `${path}.$value`, fixture)
   }
 }
 
 type Input = { path: string, target: string }
 const fixtureId = (table: string, pilot = false) => `${pilot ? '2' : '1'}${table}`
 
-function testArguments(validator: ArgValidator, selected: Input & { id?: string }, paths: Set<string>, path = ''): Value {
+function testArguments(validator: ArgValidator, selected: Input & { id?: string }, paths: Set<string>, path = '', retirement = false): Value {
+  const fixture = retirement ? selected : undefined
   switch (validator.type) {
     case 'object':
       return Object.fromEntries(Object.entries(validator.value as Record<string, { fieldType: ArgValidator }>).map(([name, field]) =>
-        [name, testArguments(field.fieldType, selected, paths, path ? `${path}.${name}` : name)]))
+        [name, testArguments(field.fieldType, selected, paths, path ? `${path}.${name}` : name, retirement)]))
     case 'union': {
       const values = validator.value as ArgValidator[]
-      const branch = values.find(value => [...validatorPaths(value, path)].some(field =>
+      const branch = values.find(value => [...validatorPaths(value, path, fixture)].some(field =>
         field.path === selected.path && field.target === selected.target)) ?? values[0]!
-      return testArguments(branch, selected, paths, path)
+      return testArguments(branch, selected, paths, path, retirement)
     }
-    case 'array': return [testArguments(validator.value as ArgValidator, selected, paths, path)]
+    case 'array': return [testArguments(validator.value as ArgValidator, selected, paths, path, retirement)]
     case 'record': {
-      const key = testArguments(validator.keys!, selected, paths, `${path}.$key`)
-      return { [String(key)]: testArguments(validator.values!, selected, paths, `${path}.$value`) }
+      const key = testArguments(validator.keys!, selected, paths, `${path}.$key`, retirement)
+      return { [String(key)]: testArguments(validator.values!, selected, paths, `${path}.$value`, retirement) }
     }
     case 'literal': return jsonToConvex(validator.value as JSONValue)
     case 'boolean': return false
@@ -126,7 +130,8 @@ function testArguments(validator: ArgValidator, selected: Input & { id?: string 
     case 'bytes': return new ArrayBuffer(0)
     case 'id':
     case 'string': {
-      const scoped = [...validatorPaths(validator, path)].filter(field => isPilotScopedTable(field.target) && field.target !== 'pendingCleanup')
+      const fields = [...validatorPaths(validator, path, fixture)]
+      const scoped = retirement ? fields : fields.filter(field => isPilotScopedTable(field.target) && field.target !== 'pendingCleanup')
       if (scoped.length) paths.add(path)
       const target = path === selected.path && scoped.some(field => field.target === selected.target) ? selected.target : null
       if (target) {
@@ -159,56 +164,253 @@ test('schema scope references have a pilot retirement policy', () => {
 const modules = import.meta.glob('../../convex/**/*.{ts,js,mjs}')
 const registrations = Object.fromEntries(Object.entries(modules).map(([path, loader]) => [path.replace('../../convex/', './'), loader]))
 
-test('registered retirement handles one owned row of every scoped kind', { timeout: 45_000 }, async () => {
+// These fixtures describe stored references independently of the retirement classifier.
+const retirementFixtures = {
+  attemptAnswers: ['attemptId', 'quizAttempts'],
+  audioOverviewAlignmentSegments: ['jobId', 'audioOverviewJobs'],
+  audioOverviewAlignments: ['jobId', 'audioOverviewJobs'],
+  audioOverviewAudioArtifacts: ['jobId', 'audioOverviewJobs'],
+  audioOverviewClaimLedgers: ['jobId', 'audioOverviewJobs'],
+  audioOverviewClaimSources: ['jobId', 'audioOverviewJobs'],
+  audioOverviewClaims: ['jobId', 'audioOverviewJobs'],
+  audioOverviewEpisodes: ['folderId', 'folders'],
+  audioOverviewInterjectionSources: ['episodeId', 'audioOverviewEpisodes'],
+  audioOverviewInterjectionUtterances: ['evidenceQuotes.sourceId', 'folders'],
+  audioOverviewInterjections: ['taskId', 'tasks'],
+  audioOverviewInterjectionsV2: ['jobId', 'audioOverviewJobs'],
+  audioOverviewJobTurns: ['jobId', 'audioOverviewJobs'],
+  audioOverviewJobs: ['folderId', 'folders'],
+  audioOverviewLearningObjectives: ['jobId', 'audioOverviewJobs'],
+  audioOverviewOutlineSources: ['jobId', 'audioOverviewJobs'],
+  audioOverviewOutlines: ['jobId', 'audioOverviewJobs'],
+  audioOverviewRooms: ['folderId', 'folders'],
+  audioOverviewSceneQualityGates: ['jobId', 'audioOverviewJobs'],
+  audioOverviewScenes: ['jobId', 'audioOverviewJobs'],
+  audioOverviewSourceManifestEntries: ['sourceId', 'folders'],
+  audioOverviewSourceManifests: ['folderId', 'folders'],
+  audioOverviewUploadClaims: ['taskId', 'tasks'],
+  audioOverviewUtteranceClaims: ['jobId', 'audioOverviewJobs'],
+  audioOverviewUtteranceSources: ['jobId', 'audioOverviewJobs'],
+  audioOverviewUtterances: ['jobId', 'audioOverviewJobs'],
+  audioOverviews: ['folderId', 'folders'],
+  calendarEventCleanupJobs: ['courseId', 'courses'],
+  calendarEvents: ['courseId', 'courses'],
+  calendarProjections: ['studyPlanRevisionId', 'studyPlanRevisions'],
+  calendarReconciliationProposals: ['projectionId', 'calendarProjections'],
+  calendarWatchChannels: ['resourceId', 'documents'],
+  conversations: ['folderId', 'folders'],
+  courseDeletionJobs: ['courseId', 'courses'],
+  courseSections: ['courseId', 'courses'],
+  courseSourceDocs: ['folderId', 'folders'],
+  courses: ['folderId', 'folders'],
+  documents: ['folderId', 'folders'],
+  flashcardRoomCards: ['roomId', 'flashcardRooms'],
+  flashcardRoomVersions: ['roomId', 'flashcardRooms'],
+  flashcardRooms: ['folderId', 'folders'],
+  flashcardSets: ['folderId', 'folders'],
+  flashcardVersionCards: ['roomId', 'flashcardRooms'],
+  flashcards: ['setId', 'flashcardSets'],
+  learnActivityCommandReceipts: ['threadId', 'learningThreads'],
+  learnActivityDecisions: ['threadId', 'learningThreads'],
+  learnActivityEvents: ['learningVoidId', 'learningVoids'],
+  learnActivityEvidenceLinks: ['threadId', 'learningThreads'],
+  learnActivityOverrides: ['threadId', 'learningThreads'],
+  learnAdaptiveThreadDeletionJobs: ['threadId', 'learningThreads'],
+  learnArtifactCaseBindings: ['caseId', 'learnAssessmentCases'],
+  learnArtifactLineageOrigins: ['lineageId', 'learnArtifactLineages'],
+  learnArtifactLineages: ['pilotSpaceId', 'learningVoids'],
+  learnArtifactSourceLinks: ['dependency.folderId', 'folders'],
+  learnArtifactValidations: ['lineageId', 'learnArtifactLineages'],
+  learnAssessmentCases: ['pilotSpaceId', 'learningVoids'],
+  learnAssessmentExposures: ['learningVoidId', 'learningVoids'],
+  learnAssessmentOpportunities: ['learningVoidId', 'learningVoids'],
+  learnBlueprintRevisions: ['learningVoidId', 'learningVoids'],
+  learnBlueprints: ['learningVoidId', 'learningVoids'],
+  learnClaimSupports: ['sourceSnapshotId', 'learnSourceSnapshots'],
+  learnFolderSourceManifestEntries: ['folderId', 'folders'],
+  learnFolderSourceManifestFolders: ['folderId', 'folders'],
+  learnFolderSourceManifests: ['rootFolderId', 'folders'],
+  learnJobs: ['learningVoidId', 'learningVoids'],
+  learnLifecycleReceipts: ['learningVoidId', 'learningVoids'],
+  learnMasteryScoringRateEvents: ['jobId', 'learnJobs'],
+  learnMeasurementAssignments: ['pilotSpaceId', 'learningVoids'],
+  learnMeasurementClaims: ['learningVoidId', 'learningVoids'],
+  learnMeasurementDueWork: ['learningVoidId', 'learningVoids'],
+  learnMeasurementFamilies: ['learningVoidId', 'learningVoids'],
+  learnMeasurementItems: ['learningVoidId', 'learningVoids'],
+  learnMeasurementReportFacts: ['learningVoidId', 'learningVoids'],
+  learnMeasurementReportRows: ['learningVoidId', 'learningVoids'],
+  learnMeasurementScoringSpecs: ['learningVoidId', 'learningVoids'],
+  learnMeasurementSupports: ['learningVoidId', 'learningVoids'],
+  learnMeasurementValidations: ['learningVoidId', 'learningVoids'],
+  learnMilestones: ['blueprintRevisionId', 'learnBlueprintRevisions'],
+  learnObjectivePrerequisites: ['blueprintRevisionId', 'learnBlueprintRevisions'],
+  learnObjectiveSources: ['sourceSnapshotId', 'learnSourceSnapshots'],
+  learnObjectives: ['blueprintRevisionId', 'learnBlueprintRevisions'],
+  learnPlanAuditEvents: ['learningVoidId', 'learningVoids'],
+  learnPlanCommandReceipts: ['learningVoidId', 'learningVoids'],
+  learnPostSealHelpReceipts: ['learningVoidId', 'learningVoids'],
+  learnPostSealPracticeBindings: ['learningVoidId', 'learningVoids'],
+  learnPostSealSourceLinks: ['dependency.folderId', 'folders'],
+  learnPostSealTeachingSources: ['learningVoidId', 'learningVoids'],
+  learnResponseBodies: ['learningVoidId', 'learningVoids'],
+  learnResponseCommandReceipts: ['learningVoidId', 'learningVoids'],
+  learnResponseEvidenceLinks: ['dependency.folderId', 'folders'],
+  learnResponseIntegrityEvents: ['learningVoidId', 'learningVoids'],
+  learnResponseSlots: ['learningVoidId', 'learningVoids'],
+  learnResponses: ['learningVoidId', 'learningVoids'],
+  learnScoringExecutions: ['learningVoidId', 'learningVoids'],
+  learnSeparationProofs: ['pilotSpaceId', 'learningVoids'],
+  learnSourceCommandReceipts: ['learningVoidId', 'learningVoids'],
+  learnSourceExcerpts: ['sourceSnapshotId', 'learnSourceSnapshots'],
+  learnSourceFetchLeases: ['learningVoidId', 'learningVoids'],
+  learnSourceFetchRateEvents: ['learningVoidId', 'learningVoids'],
+  learnSourceIdentities: ['learningVoidId', 'learningVoids'],
+  learnSourceSnapshots: ['folderId', 'folders'],
+  learningThreadActivities: ['learningVoidId', 'learningVoids'],
+  learningThreadArtifacts: ['threadId', 'learningThreads'],
+  learningThreadContributions: ['threadId', 'learningThreads'],
+  learningThreadPreferences: ['threadId', 'learningThreads'],
+  learningThreadPromotionProposals: ['learningVoidId', 'learningVoids'],
+  learningThreads: ['sourceScope.sourceId', 'folders'],
+  masteryAttempts: ['measurementStorage.scope.learningVoidId', 'learningVoids'],
+  masteryRecords: ['lastAttemptId', 'masteryAttempts'],
+  messages: ['conversationId', 'conversations'],
+  pendingCleanup: ['documentId', 'documents'],
+  quizAnswerAssessments: ['questionSnapshot.sourceDocumentId', 'documents'],
+  quizAttempts: ['quizId', 'quizzes'],
+  quizQuestions: ['quizId', 'quizzes'],
+  quizzes: ['folderId', 'folders'],
+  reminderPolicies: ['learningVoidId', 'learningVoids'],
+  reviewItems: ['courseId', 'courses'],
+  searchQuotaBuckets: ['learningVoidId', 'learningVoids'],
+  searchReservations: ['learningVoidId', 'learningVoids'],
+  sessionContent: ['pilotSpaceId', 'learningVoids'],
+  sessionContentBlocks: ['sessionContentId', 'sessionContent'],
+  sessionContentClaims: ['sessionContentId', 'sessionContent'],
+  studyPlanRevisions: ['learningVoidId', 'learningVoids'],
+  studyPlans: ['learningVoidId', 'learningVoids'],
+  studySessionRetrievalObjectives: ['objectiveId', 'learnObjectives'],
+  studySessions: ['studyPlanRevisionId', 'studyPlanRevisions'],
+  tasks: ['folderId', 'folders'],
+} satisfies Partial<Record<TableNames, [string, TableNames]>>
+
+const secondaryRetirementFixtures = {
+  courseSections: [
+    { path: 'contentBlocks.entityId', target: 'quizzes' },
+  ],
+  flashcardRoomCards: [
+    { path: 'metadata.source.documentId', target: 'documents' },
+  ],
+  learningThreadContributions: [
+    { path: 'sourceIdentity', target: 'messages', fields: { sourceFeature: 'chat' } },
+    { path: 'sourceIdentity', target: 'quizzes', fields: { sourceFeature: 'quiz' } },
+    { path: 'sourceIdentity', target: 'flashcardRoomVersions', fields: { sourceFeature: 'flashcards' } },
+    { path: 'sourceIdentity', target: 'audioOverviews', fields: { sourceFeature: 'podcast' } },
+    { path: 'sourceIdentity', target: 'documents', fields: { sourceFeature: 'documents' } },
+  ],
+  messages: [
+    { path: 'helpScope.references.id', target: 'folders' },
+    { path: 'helpScope.references.id', target: 'documents' },
+    { path: 'interjectionContext.overviewId', target: 'audioOverviews' },
+  ],
+  pendingCleanup: [
+    { path: 'documentId', target: 'audioOverviewAudioArtifacts', prefix: 'audio-artifact:' },
+    { path: 'documentId', target: 'audioOverviewInterjections', prefix: 'audio-interjection-turn:' },
+    { path: 'documentId', target: 'audioOverviewInterjectionsV2', prefix: 'audio-interjection:' },
+    { path: 'documentId', target: 'audioOverviewJobTurns', prefix: 'audio-job-turn:' },
+    { path: 'documentId', target: 'audioOverviewUploadClaims', prefix: 'audio-upload:' },
+  ],
+  quizQuestions: [
+    { path: 'sourceDocumentId', target: 'documents' },
+  ],
+} satisfies Partial<Record<TableNames, (Input & { fields?: Record<string, Value>, prefix?: string })[]>>
+
+test('the retirement classifier follows schema-declared IDs outside the primary fixture links', () => {
+  const expectedTables = new Set([...Object.keys(retirementFixtures), 'folders', 'learningVoids', 'learnPilotFolderTombstones', 'learnPilotRetirementRows'])
+  for (const [table, definition] of Object.entries(schema.tables)) {
+    const validator = definition.validator.json as ArgValidator
+    for (const field of validatorPaths(validator, '', { path: '', target: '' })) {
+      if (!expectedTables.has(field.target) || table === 'folders' && field.path.startsWith('referenceScope.')
+        || table === 'searchQuotaBuckets' && field.path !== 'learningVoidId') continue
+      const id = fixtureId(field.target, true)
+      const row = testArguments(validator, { ...field, id }, new Set(), '', true)
+      expect([...retirementReferences(table, row)], `${table}.${field.path}`).toContainEqual({ table: field.target, id })
+      expect(retirementTablePolicy[table], table).toBeDefined()
+    }
+  }
+})
+
+test('registered retirement handles every scoped table and independent secondary references', { timeout: 45_000 }, async () => {
   vi.useFakeTimers()
   try {
-    const t = convexTest(schema, registrations)
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
     const userId = 'https://inventory.example|retirement-owner'
-    const { learningVoidId, markerId, rows, externalCleanup } = await t.run(async ctx => {
+    const { learningVoidId, markerId, rows, cleanup, fileId } = await t.run(async ctx => {
       const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot folder', documentCount: 0 })
       const learningVoidId = await ctx.db.insert('learningVoids', {
         userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: Date.now(), updatedAt: Date.now(),
       })
       const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
       const rows = new Map<string, string>([['folders', folderId], ['learningVoids', learningVoidId]])
-      const outstanding = new Set(Object.entries(retirementTablePolicy).filter(([table, policy]) =>
-        policy.kind !== 'authority' && !rows.has(table)).map(([table]) => table as TableNames))
+      expect(Object.keys(retirementFixtures).sort()).toEqual(Object.entries(retirementTablePolicy)
+        .filter(([table, policy]) => policy.kind !== 'authority' && !rows.has(table)).map(([table]) => table).sort())
+      const outstanding = new Map(Object.entries(retirementFixtures) as [TableNames, [string, TableNames]][])
+      const insert = async (table: TableNames, selected: Input & { id: string }, fields?: Record<string, Value>) => {
+        const paths = new Set<string>()
+        const row = testArguments(schema.tables[table].validator.json as ArgValidator, selected, paths, '', true) as Record<string, Value>
+        expect(paths.has(selected.path), `${table}.${selected.path}`).toBe(true)
+        if (table === 'attemptAnswers') row.questionId = rows.get('quizQuestions') ?? row.questionId!
+        else row.userId = userId
+        if (table === 'documents') {
+          row.status = 'failed'
+          delete row.r2Key
+        }
+        if (table === 'audioOverviewAudioArtifacts') row.status = 'deleted'
+        if (table === 'pendingCleanup') {
+          row.kind = 'r2'
+          delete row.r2Key
+          delete row.learningThreadArtifactId
+          delete row.pilotRetirementId
+          row.attempts = 0
+        }
+        return await ctx.db.insert(table, { ...row, ...fields } as never)
+      }
       while (outstanding.size) {
         const count = outstanding.size
-        for (const table of outstanding) {
-          const inputs = (pilotScopeFields.get(table) ?? []).flatMap(({ path, tables }) =>
-            tables.flatMap(target => rows.has(target) && target !== 'pendingCleanup' ? [{ path, target, id: rows.get(target)! }] : []))
-          const selected = inputs.find(input => input.target === (table === 'attemptAnswers' ? 'quizAttempts' : 'folders')) ?? inputs[0]
-          if (!selected) continue
-          const row = testArguments(schema.tables[table].validator.json as ArgValidator, selected, new Set()) as Record<string, Value>
-          if (table === 'attemptAnswers') row.questionId = rows.get('quizQuestions') ?? row.questionId!
-          else row.userId = userId
-          if (table === 'documents') {
-            row.status = 'failed'
-            delete row.r2Key
-          }
-          if (table === 'audioOverviewAudioArtifacts') row.status = 'deleted'
-          if (table === 'pendingCleanup') {
-            row.kind = 'convex-storage'
-            row.fileId = await ctx.storage.store(new Blob(['retirement fixture']))
-            row.attempts = 0
-          }
-          rows.set(table, await ctx.db.insert(table, row as never))
+        for (const [table, [path, target]] of outstanding) {
+          const id = rows.get(target)
+          if (!id) continue
+          rows.set(table, await insert(table, { path, target, id }))
           outstanding.delete(table)
         }
-        if (count === outstanding.size) throw new Error(`Retirement fixture cannot reach ${[...outstanding].join(', ')}`)
+        if (count === outstanding.size) throw new Error(`Retirement fixture cannot reach ${[...outstanding.keys()].join(', ')}`)
       }
-      const externalCleanup = await ctx.db.insert('pendingCleanup', {
-        userId, documentId: rows.get('documents')!, kind: 'r2', attempts: 0,
-      })
-      return { learningVoidId, markerId, rows: [...rows], externalCleanup }
+      const seeded = [...rows]
+      for (const [name, shapes] of Object.entries(secondaryRetirementFixtures)) {
+        const table = name as TableNames
+        for (const { prefix = '', fields, ...shape } of shapes as (Input & { prefix?: string, fields?: Record<string, Value> })[]) {
+          const id = await insert(table, { ...shape, id: `${prefix}${rows.get(shape.target)!}` }, fields)
+          seeded.push([table, id])
+        }
+      }
+      const cleanup = seeded.filter(([table]) => table === 'pendingCleanup').map(([, id]) => ctx.db.normalizeId('pendingCleanup', id)!)
+      const fileId = await ctx.storage.store(new Blob(['retirement fixture']))
+      await ctx.db.patch(cleanup[0]!, { kind: 'convex-storage', fileId })
+      return { learningVoidId, markerId, rows: seeded, cleanup, fileId }
     })
     await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    let checkedPendingCleanup = false
     for (let batch = 0; batch < 512; batch++) {
       const marker = await t.run(ctx => ctx.db.get(markerId))
       if (!marker) break
       await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
-      if (marker.retirement?.phase === 'finish') await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
+      if (!checkedPendingCleanup && marker.retirement?.phase === 'finish') {
+        expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
+        for (const id of cleanup) expect(await t.run(ctx => ctx.db.get(id)), id).toMatchObject({ pilotRetirementId: markerId })
+        await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
+        checkedPendingCleanup = true
+      }
     }
     await t.run(async ctx => {
       for (const [table, id] of rows) {
@@ -220,9 +422,42 @@ test('registered retirement handles one owned row of every scoped kind', { timeo
         else expect(row, table).toBeNull()
       }
       expect(await ctx.db.get(markerId)).toBeNull()
-      expect(await ctx.db.get(externalCleanup)).toBeNull()
       expect(await ctx.db.query('learnPilotRetirementRows').first()).toBeNull()
+      expect(await ctx.db.system.get(fileId)).toBeNull()
     })
+    expect(checkedPendingCleanup).toBe(true)
+  }
+  finally { vi.useRealTimers() }
+})
+
+test('verification resumes through later membership slices after the parent is gone', async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  vi.useFakeTimers()
+  try {
+    const userId = 'https://inventory.example|continuation-owner'
+    const { markerId, taskId } = await t.run(async ctx => {
+      const folderId = ctx.db.normalizeId('folders', fixtureId('folders', true))!
+      const oldChildFolder = ctx.db.normalizeId('folders', '3folders')!
+      const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId,
+        retirement: { phase: 'verify', table: 0, cursor: null, found: false } })
+      for (let i = 0; i < 1024; i++) await ctx.db.insert('learnPilotRetirementRows', {
+        markerId, table: 'documents', rowId: i.toString().padStart(32, '0'), deleted: true,
+      })
+      await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'folders', rowId: oldChildFolder, deleted: true })
+      const taskId = await ctx.db.insert('tasks', { userId, folderId: oldChildFolder, type: 'quiz-generation',
+        title: 'Late legacy task', status: 'pending', createdAt: Date.now(), updatedAt: Date.now() })
+      return { markerId, taskId }
+    })
+    let advanced = false
+    for (let batch = 0; batch < 80; batch++) {
+      const marker = await t.run(ctx => ctx.db.get(markerId))
+      if (!marker) break
+      if (marker.retirement?.memberAfter) advanced = true
+      await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
+    }
+    expect(advanced).toBe(true)
+    expect(await t.run(ctx => ctx.db.get(taskId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(markerId))).toBeNull()
   }
   finally { vi.useRealTimers() }
 })

@@ -12,6 +12,33 @@ const paginationOpts = { numItems: 50, cursor: null }
 beforeEach(() => { process.env.LEARN_V2_ENABLED = 'true' })
 afterAll(() => { if (originalFlag === undefined) delete process.env.LEARN_V2_ENABLED; else process.env.LEARN_V2_ENABLED = originalFlag })
 
+test('string-valued contribution input refuses a legacy pilot chat source', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  const userId = identity.tokenIdentifier
+  await owner.mutation(api.users.upsertUser, {})
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  const draft = await owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+    need: 'Understand photosynthesis', outcome: 'Explain it', intent: 'understand', availableTime: '25', sourceScope: { kind: 'none' }, idempotencyKey: 'pilot-source-draft',
+  })
+  if (draft.kind !== 'created') throw new Error('Expected ordinary draft')
+  const sourceId = await t.run(async ctx => {
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId })
+    const conversationId = await ctx.db.insert('conversations', { userId, folderId, title: 'Legacy pilot chat' })
+    return await ctx.db.insert('messages', { userId, conversationId, role: 'user', content: 'Pilot reply' })
+  })
+  const sourceRow = await t.run(ctx => ctx.db.get(sourceId))
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(sourceRow)))
+  const revision = `sha256:${[...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+  await expect(owner.mutation(api.learnAdaptive.recordContribution, { threadId: draft.thread.id,
+    source: { feature: 'chat', id: String(sourceId), revision },
+    contributionKind: 'context', classification: 'non_factual', metadata: {}, expectedRevision: 1, idempotencyKey: 'pilot-source-submit',
+  })).rejects.toThrow('pilot_space_generation_off')
+  expect(await t.run(ctx => ctx.db.query('learningThreadContributions').first())).toBeNull()
+})
+
 test('a source-attributed contribution can be retried and exported without private content', async () => {
   const t = convexTest(schema, modules)
   const owner = t.withIdentity(identity)

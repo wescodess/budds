@@ -4,6 +4,14 @@ import schema from '../schema'
 
 export type PilotTarget = { table: string, id: string }
 
+export const contributionSourceTables = {
+  chat: 'messages',
+  quiz: 'quizzes',
+  flashcards: 'flashcardRoomVersions',
+  podcast: 'audioOverviews',
+  documents: 'documents',
+} as const satisfies Record<string, TableNames>
+
 const stringTargets: Readonly<Record<string, readonly TableNames[]>> = {
   activityId: ['learningThreadActivities'],
   artifactId: ['learningThreadArtifacts', 'audioOverviewAudioArtifacts', 'sessionContentBlocks'],
@@ -138,15 +146,26 @@ export function* pilotTargets(validator: GenericValidator, value: unknown) {
 
 const pendingTargets: Record<string, TableNames> = {
   'audio-artifact': 'audioOverviewAudioArtifacts',
+  'audio-interjection': 'audioOverviewInterjectionsV2',
   'audio-interjection-turn': 'audioOverviewInterjections',
   'audio-job-turn': 'audioOverviewJobTurns',
   'audio-upload': 'audioOverviewUploadClaims',
 }
 
+export function contributionSourceReference(row: unknown): PilotTarget | null {
+  if (!row || typeof row !== 'object' || !('sourceIdentity' in row) || typeof row.sourceIdentity !== 'string'
+    || !('sourceFeature' in row) || typeof row.sourceFeature !== 'string' || !Object.hasOwn(contributionSourceTables, row.sourceFeature)) return null
+  return { table: contributionSourceTables[row.sourceFeature as keyof typeof contributionSourceTables], id: row.sourceIdentity }
+}
+
 export function* retirementReferences(table: string, row: unknown) {
   yield* referenceTargets(pilotScopeFields.get(table) ?? [], row)
+  if (table === 'learningThreadContributions') {
+    const source = contributionSourceReference(row)
+    if (source) yield source
+  }
   if (table === 'pendingCleanup' && row && typeof row === 'object' && 'documentId' in row && typeof row.documentId === 'string') {
     const [prefix, id] = row.documentId.split(':', 2)
-    if (prefix && id && pendingTargets[prefix]) yield { table: pendingTargets[prefix], id }
+    if (prefix && id && Object.hasOwn(pendingTargets, prefix)) yield { table: pendingTargets[prefix]!, id }
   }
 }
