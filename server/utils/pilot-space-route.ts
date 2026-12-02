@@ -18,7 +18,8 @@ export function createPilotInputGuard(client: ConvexHttpClient, inputs: Partial<
   const targets = Object.entries(inputs).flatMap(([table, value]) =>
     (Array.isArray(value) ? value : [value]).filter((id): id is string => typeof id === 'string').map(id => ({ table, id })))
   let checked: Promise<null> | undefined
-  return async () => {
+  return async (): Promise<undefined> => {
     if (targets.length) await (checked ??= client.query(api.learnV2PilotSpaces.assertRouteTarget, { references: [], targets }))
+    return undefined
   }
 }

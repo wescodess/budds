@@ -10,21 +10,22 @@ import type { MutationCtx } from '../../convex/_generated/server'
 import schema from '../../convex/schema'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { canvasFamilyFixture, canvasIdentity } from '../../tests/fixtures/learn-v2-canvas'
-import { publishDeliveryTeaching, syntheticDeliveryProtocol } from '../../tests/fixtures/learn-v2-assessment-delivery'
+import { assessmentDeliveryFixture, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../../tests/fixtures/learn-v2-assessment-delivery'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from '../../convex/lib/learnV2ScorerConfig'
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { LEARN_TODAY_CHECK_POINTER_VERSION } from '../../shared/learn-v2-today-check'
+import { LEARN_V2_PUBLIC_API_VERSION } from '../../convex/lib/learnV2PublicContract'
 import devGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { openOwnerCursor } from '../../convex/lib/ownerCursor'
 
-const policy = vi.hoisted(() => ({ responses: false, pointers: false, protocol: null as unknown, scorer: null as unknown }))
+const policy = vi.hoisted(() => ({ responses: false, pointers: false, enrollment: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async original => {
   const actual = await original<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
   return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return policy.responses }, get enrollment() { return policy.pointers },
+    get responses() { return policy.responses }, get enrollment() { return policy.enrollment || policy.pointers },
     get delivery() { return policy.pointers }, get scoring() { return policy.pointers }, get todayCanvasChecks() { return policy.pointers } } }
 })
 vi.mock('../../convex/lib/learnV2MeasurementAssignment', async original => ({
@@ -234,6 +235,7 @@ type Case = {
   pilotFirst?: boolean
   responses?: boolean
   pointers?: boolean
+  enrollment?: boolean
   branchOnly?: boolean
   ownPilotReads?: ReadCounts
   pilotSessions?: number
@@ -579,6 +581,30 @@ const cases: Case[] = [
     },
   },
   {
+    endpoint: 'first ordinary check grant',
+    responses: true,
+    enrollment: true,
+    ownPilotReads: { ranges: 1, rows: 1 },
+    setup: async (t, owner) => {
+      policy.protocol = syntheticDeliveryProtocol(now)
+      vi.spyOn(Math, 'random').mockReturnValue(0)
+      const { graph, begun } = await assessmentDeliveryFixture({ identity, test: t })
+      const enrolled = await owner.mutation(api.learnV2Measurement.enrollProspect, { studySessionId: graph.studySessionId, familyId: begun.familyId, entryPoint: 'today' })
+      expect(enrolled.status).toBe('admitted')
+      const opportunity = (await t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId)
+          .eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique()))!
+      return async () => {
+        const result = await owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
+          assessmentOpportunityId: opportunity._id, expectedRevision: opportunity.revision, idempotencyKey: 'ordinary_first_grant' })
+        if (result.status !== 'granted') throw new Error(JSON.stringify(result))
+        expect(result.assessmentOpportunityId).toBe(opportunity._id)
+        expect((await t.run(ctx => ctx.db.get(result.deliveryGrantId)))?.assessmentOpportunityId).toBe(opportunity._id)
+        return { ...result, deliveryGrantId: 'ordinary grant' }
+      }
+    },
+  },
+  {
     endpoint: 'Today at 128 sessions',
     responses: true,
     setup: async (t, owner) => {
@@ -593,9 +619,10 @@ const cases: Case[] = [
   { endpoint: 'Today check pointers across two pages', responses: true, pointers: true, setup: pointerWorkload },
 ]
 
-test.each(cases)('$endpoint preserves ordinary results and read budgets across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, branchOnly, ownPilotReads, pilotSessions, setup }) => {
+test.each(cases)('$endpoint preserves ordinary results and read budgets across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, enrollment, branchOnly, ownPilotReads, pilotSessions, setup }) => {
   policy.responses = responses ?? false
   policy.pointers = pointers ?? false
+  policy.enrollment = enrollment ?? false
   policy.protocol = null
   policy.scorer = null
   vi.useFakeTimers()
@@ -656,7 +683,7 @@ test('scoped chat leaves the full resolver budget available when the context fol
   const reads: ReadCounts = { ranges: 0, rows: 0 }
   const owner = measuredOwner(t.withIdentity(identity), reads)
   expect(await loadScopedChat(owner, sourceIds, context)).toMatchObject({ answer: 'Ordinary answer' })
-  expect(reads).toEqual({ ranges: 4098, rows: 1365 })
+  expect(reads).toEqual({ ranges: 4097, rows: 1365 })
 
   await t.run(async ctx => {
     const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId: context!, pilotScoped: true,

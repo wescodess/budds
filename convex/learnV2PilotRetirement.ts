@@ -448,7 +448,8 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
       if (!scopeMatches(ctx, members, entry.table, row)) continue
       if (entry.table === 'learnAssessmentExposures') {
         const exposure = row as Doc<'learnAssessmentExposures'>
-        if (exposure.caseId && exposure.status !== 'requested_denied') await retainPilotStimulusExposure(ctx, marker.userId, exposure.caseId, false)
+        if (exposure.caseId && exposure.status !== 'requested_denied')
+          await retainPilotStimulusExposure(ctx, marker.userId, exposure.caseId, { allowMissingCase: true })
       }
       if (await stage(ctx, marker, entry.table, row._id)) {
         const taggedTable = taggableLegacyPilotTables.find(table => table === entry.table)

@@ -155,8 +155,8 @@ async function cacheForOffline() {
     const payload = await $fetch<Omit<CachedSection, 'cachedAt'> | null>('/api/learn/section-cache-payload', {
       query: { sectionId: requestedSectionId, courseId: requestedCourseId, folderId: requestedFolderId },
     })
-    if (!payload || superseded() || payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId
-      || payload.scope?.folderId !== requestedFolderId || payload.scope.kind !== 'ordinary') return
+    if (!payload || superseded() || payload.sectionId !== requestedSectionId || payload.courseId !== requestedCourseId) return
+    if (payload.scope ? payload.scope.folderId !== requestedFolderId || payload.scope.kind !== 'ordinary' : enforceTeachingAuthority) return
 
     const audioUrls: string[] = []
     for (const block of payload.contentBlocks) {

@@ -134,12 +134,12 @@ async function openTodayCold(f: Pick<Pilot, 't' | 'owner' | 'begun' | 'graph'>, 
     q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique())
   if (!cold) throw new Error('Expected enrolled cold check')
   const opened = await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId,
-    expectedSessionRevision: 2, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: 'equal_groups_cold_start_123456' })
+    expectedSessionRevision: 2, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: `equal_groups_cold_start_${studySessionId}` })
   if (opened.status !== 'assessment' || opened.deliveryGrant?.status !== 'granted') throw new Error(JSON.stringify(opened))
   if (!seal) return { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: cold._id }
   const receipt = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
     submission: {
-      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'equal_groups_cold_answer_123456',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: `equal_groups_cold_answer_${studySessionId}`,
       response: { target: { assessmentOpportunityId: cold._id }, expectedRevision: opened.deliveryGrant.revision,
         payload: { kind: 'numeric', value: 26, unit: 'items' } },
     },
@@ -209,7 +209,9 @@ test.each(['ordinary first', 'pilot first'] as const)('matching instructional ca
 
 test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot validation and publication',
   'pilot publication between ordinary validation and publication', 'ordinary exposure before pilot admission',
-  'legacy ordinary exposure before pilot admission'] as const)('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
+  'legacy ordinary exposure before pilot admission', 'ordinary exposure before delayed readiness',
+  'ordinary exposure after delayed readiness with a grant attempt', 'ordinary exposure after delayed readiness without a grant attempt',
+] as const)('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
   const ordinaryFixture = (test?: Pilot['t']) => prepareMeasurementFamilyFixture(numericBinding, {
     identity, test, fixtureKey: 'ordinary-shared-form', adapters: false,
   })
@@ -291,6 +293,73 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
     expect(await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
       familyId: f.begun.familyId, entryPoint: 'today' })).toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['novel_item_unavailable']) })
     expect(await f.t.run(ctx => ctx.db.get(caseId))).not.toBeNull()
+  }
+  if (order === 'ordinary exposure before delayed readiness' || order === 'ordinary exposure after delayed readiness with a grant attempt'
+    || order === 'ordinary exposure after delayed readiness without a grant attempt') {
+    const beforeReadiness = order === 'ordinary exposure before delayed readiness'
+    await publishOrdinary()
+    await publishDeliveryTeaching(ordinary)
+    await f.publish()
+    const allocation = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const pilotCold = await openTodayCold(f)
+    allocation.mockReturnValue((beforeReadiness ? 2 : 5) / 0x1_0000_0000)
+    const ordinaryCold = await openTodayCold({ ...ordinary, begun }, ordinary.graph.studySessionId)
+    allocation.mockRestore()
+    const delayed = (coldId: Id<'learnAssessmentOpportunities'>) => f.t.run(async ctx => {
+      const cold = (await ctx.db.get(coldId))!
+      return (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+        q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique())!
+    })
+    const materialize = async () => {
+      const reference = makeFunctionReference<'mutation', { userId: string, cursor?: string }, { status: string, cursor: string | null }>(
+        'learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
+      const first = await f.t.mutation(reference, { userId })
+      expect(first).toMatchObject({ status: 'processed', cursor: expect.any(String) })
+      expect(await f.t.mutation(reference, { userId, cursor: first.cursor! })).toMatchObject({ status: 'processed', cursor: null })
+    }
+    const latestFact = (id: Id<'learnAssessmentOpportunities'>) => f.t.run(async ctx =>
+      (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+        q.eq('userId', userId).eq('fact.assessmentOpportunityId', id)).order('desc').first())?.fact)
+    const grant = (row: { _id: Id<'learnAssessmentOpportunities'>, revision: number }, idempotencyKey: string) =>
+      f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
+        assessmentOpportunityId: row._id, expectedRevision: row.revision, idempotencyKey })
+    await materialize()
+    const pilotDelay = await delayed(pilotCold.assessmentOpportunityId)
+    expect(pilotDelay.assessmentPins).toMatchObject({ kind: 'measurement', itemPins: { formLabel: 'B' } })
+    vi.setSystemTime(pilotDelay.openAt + 1)
+    await materialize()
+    const whenOpened = await delayed(pilotCold.assessmentOpportunityId)
+    if (beforeReadiness) {
+      expect(await f.t.run(ctx => ctx.db.get(ordinaryCold.assessmentOpportunityId))).toMatchObject({
+        assessmentPins: { itemPins: { formLabel: 'B' } }, phase: 'submitted_sealed',
+      })
+      expect(whenOpened).toMatchObject({ phase: 'preparing', operationalEligibility: 'blocked', reasonCode: 'novel_item_unavailable' })
+      expect(await latestFact(pilotDelay._id)).toMatchObject({ status: 'blocked', reasonCode: 'novel_item_unavailable' })
+    } else {
+      expect(whenOpened).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible' })
+      const ordinaryDelay = await delayed(ordinaryCold.assessmentOpportunityId)
+      expect(ordinaryDelay).toMatchObject({
+        assessmentPins: { kind: 'measurement', itemPins: { formLabel: 'B' } }, phase: 'ready', operationalEligibility: 'eligible',
+      })
+      const exposed = await grant(ordinaryDelay, 'ordinary_delayed_shared_stimulus')
+      if (exposed.status !== 'granted') throw new Error(JSON.stringify(exposed))
+      if (order === 'ordinary exposure after delayed readiness with a grant attempt') {
+        await expect(grant(whenOpened, 'pilot_delayed_shared_stimulus')).resolves.toMatchObject({
+          status: 'unavailable', reasonCodes: ['novel_item_unavailable'],
+        })
+        expect(await latestFact(pilotDelay._id)).toMatchObject({ status: 'blocked', reasonCode: 'novel_item_unavailable' })
+      }
+    }
+    vi.setSystemTime(pilotDelay.closeAt)
+    await materialize()
+    expect(await delayed(pilotCold.assessmentOpportunityId)).toMatchObject({
+      phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'novel_item_unavailable',
+    })
+    expect(await latestFact(pilotDelay._id)).toMatchObject({ status: 'cancelled', reasonCode: 'novel_item_unavailable' })
+    if (!beforeReadiness && whenOpened.contextPins.kind === 'session') {
+      const sessionId = whenOpened.contextPins.studySessionId
+      expect(await f.t.run(ctx => ctx.db.get(sessionId))).toMatchObject({ status: 'cancelled', auditReasonCode: 'novel_item_unavailable' })
+    }
   }
   const readItems = (familyId: Id<'learnMeasurementFamilies'>) => f.t.run(ctx => ctx.db.query('learnMeasurementItems')
     .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', familyId).eq('familyRevision', family.revision)).take(4))
@@ -1606,9 +1675,16 @@ test.each([false, true])('section finalization and offline download enforce indi
   })
   policy.enabled = enabled
   const download = { sectionId, courseId, folderId }
-  const payload = await f.owner.query(api.courseSections.getOfflineCachePayload, download)
-  expect(payload).toMatchObject({ sectionId, courseId, scope: { folderId, kind: 'ordinary' } })
-  expect(await f.owner.query(api.courseSections.getOfflineCachePayload, { ...download, folderId: await f.owner.mutation(api.folders.createFolder, { name: 'Other folder' }) })).toBeNull()
+  const downloadFrom = (folderId: Id<'folders'>) => f.owner.query(api.courseSections.getOfflineCachePayload, { ...download, folderId })
+  const payload = await downloadFrom(folderId)
+  expect(payload).toMatchObject({ sectionId, courseId })
+  if (enabled) {
+    expect(payload?.scope).toEqual({ folderId, kind: 'ordinary' })
+    expect(await downloadFrom(await f.owner.mutation(api.folders.createFolder, { name: 'Other folder' }))).toBeNull()
+  } else {
+    expect(payload).not.toHaveProperty('scope')
+    await expect(downloadFrom(space.folderId)).rejects.toThrow('pilot_space_generation_off')
+  }
   await expect(f.owner.mutation(api.courseSections.finalizeSectionGeneration, { sectionId, audioEntityId: String(audioId) }))
     .rejects.toThrow('pilot_space_generation_off')
   await f.t.run(ctx => ctx.db.patch(sectionId, { contentBlocks: [{ type: 'audio', order: 0, entityId: String(audioId) }] }))

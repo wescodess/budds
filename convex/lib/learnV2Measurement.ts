@@ -261,11 +261,12 @@ function sameOpportunityFact(previous: Record<string, unknown>, next: Record<str
 export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignment: Pick<AdmittedAssignment, 'userId' | 'epoch' | 'learningVoidId'>, row: Doc<'learnAssessmentOpportunities'>) {
   ctx = pilotMarkerReadContext(ctx)
   if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
+  const pilotInventoryDenial = row.reasonCode === 'novel_item_unavailable' && hasStoredPilotScope(row)
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
   if (faulted && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
     && (row.phase !== 'abandoned' || row.reasonCode !== LEARN_SYSTEM_DUE_WORK_LATE) && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
-    && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))) {
+    && !pilotInventoryDenial && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))) {
     row = { ...row, phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
     await ctx.db.patch(row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, row)
@@ -286,7 +287,7 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const fact = { kind: 'opportunity' as const, assessmentOpportunityId: row._id, recordRevision: row.revision,
     status: ['cancelled', 'abandoned', 'invalid'].includes(row.phase) ? row.phase as 'cancelled' | 'abandoned' | 'invalid' : row.operationalEligibility,
     dueAt: row.dueAt ?? null, closeAt: row.closeAt, clock: 'clock' in row.purpose ? row.purpose.clock : null, originalSlot: row.originalSlot,
-    ...(row.reasonCode && (LEARN_MEASUREMENT_CAPABILITIES.responses || row.reasonCode === 'evidence_unavailable'
+    ...(row.reasonCode && (LEARN_MEASUREMENT_CAPABILITIES.responses || pilotInventoryDenial || row.reasonCode === 'evidence_unavailable'
       && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId })) ? { reasonCode: row.reasonCode } : {}),
     ...(stateAtEligibility !== undefined ? { stateAtEligibility } : {}) }
   if (previous?.fact.kind === 'opportunity' && learnDueWorkEnabled() && sameOpportunityFact(previous.fact, fact)) {
@@ -308,6 +309,7 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
     if (row?.userId === work.userId && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, work.userId)) return
     if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
+      && !(row.reasonCode === 'novel_item_unavailable' && hasStoredPilotScope(row))
       && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {

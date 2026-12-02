@@ -26,6 +26,8 @@ import { compareLearnSeparation, isPackTeaching, SEPARATION_VERIFICATION_INCOMPL
 import { hasRevokedPilotEvidence, readSeparationChecks, readSeparationSource, readStagedSeparationChecks, writeSeparationProofs } from './learnV2SeparationEvidence'
 import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
+import { memoizedPrivacyRead } from './learnV2PrivacyReadContext'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
@@ -97,6 +99,12 @@ function base(userId: string, scope: Capability) {
   return { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, ...capability(scope), evidenceStatus: 'available' as const, createdAt: Date.now() }
 }
 export async function requireMeasurementCapability(ctx: ReadCtx, userId: string) {
+  if (hasMeasurementReadContext(ctx, userId)) return await memoizedPrivacyRead(ctx, userId, ['measurement-capability'],
+    () => readMeasurementCapability(ctx, userId))
+  return await readMeasurementCapability(ctx, userId)
+}
+
+async function readMeasurementCapability(ctx: ReadCtx, userId: string) {
   const rows = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
   if (rows.length !== 1 || rows[0]!.measurementCapability?.enabled !== true) fail('measurement_disabled')
   const catalog = rows[0]!

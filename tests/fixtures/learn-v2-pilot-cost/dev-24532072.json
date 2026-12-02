@@ -25,6 +25,7 @@
     "due review items at 200": "a1352d46824cf7a4ff227e2b81875668e7d72fb9bb4557635039dd5289763952",
     "Hub at 32 Voids": "8cefa0bbda59a0e20da3af55c8678e03e32e28e6be4e4401946a9536066d3d13",
     "Current Mission at 32 Voids": "db634932a2c0adaf9e5638a22b08e6ba9358e491962ce0a69c1e2fe933976f19",
+    "first ordinary check grant": "d27405e55d72d9018e2fda5141ae4af04ad71bf9b9b6e6045d5c8550ef197dbb",
     "Today at 128 sessions": "4aeb652d8364a9f6c602c89fd2ca02899e1c89b71b26149f6f8278a3cf140d6b",
     "Today check pointers across two pages": "ba29152a0488e9fdc06d33dca7dab015f6f266afcca933cd3289987b2de74386"
   },
@@ -124,6 +125,10 @@
     "Current Mission at 32 Voids": {
       "ranges": 7,
       "rows": 35
+    },
+    "first ordinary check grant": {
+      "ranges": 53,
+      "rows": 61
     },
     "Today at 128 sessions": {
       "ranges": 1044,

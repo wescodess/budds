@@ -1,7 +1,7 @@
-import { isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
-import { pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
+import { pilotGrantStimulusReason, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -74,6 +74,12 @@ export async function closePilotCheckForSeparation(ctx: MutationCtx, assignment:
   })
 }
 
+export async function blockDelayedPilotInventory(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
+  if (row.purpose.kind !== 'measurement_delayed' || !hasStoredPilotScope(row)) return
+  const writer = await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId)
+  await updateOpportunity(writer, assignment, row, { operationalEligibility: 'blocked', reasonCode: 'novel_item_unavailable' })
+}
+
 async function emitEligibility(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   const semanticKey = `opportunity:${row._id}:eligible`
   const dedupeKeyHash = await privacyDigest([LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION, assignment.userId, semanticKey])
@@ -129,7 +135,13 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
+  const stimulusReason = await pilotGrantStimulusReason(ctx, row)
+  if (stimulusReason === SEPARATION_VERIFICATION_INCOMPLETE) return stimulusReason
   if (observedAt >= row.closeAt) {
+    if (stimulusReason) {
+      await updateOpportunity(ctx, assignment, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: stimulusReason })
+      return
+    }
     const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
       && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
     const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
@@ -139,7 +151,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
     return
   }
-  const reason = await openingBlockReason(ctx, assignment, protocol, row)
+  const reason = stimulusReason ?? await openingBlockReason(ctx, assignment, protocol, row)
   if (reason) {
     await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: reason })
     await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: assignment._id,

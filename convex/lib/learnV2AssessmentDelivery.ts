@@ -1,12 +1,13 @@
-import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
+import { normalizedInstructionalCaseFingerprint, pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
-import { pilotStimulusExposureStatus, retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
-import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
+import { pilotGrantStimulusReason, retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
+import { blockDelayedPilotInventory, closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
+import { getLearnV2EntitledUser } from './learnV2Access'
 import { ZodError } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -83,6 +84,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     const promptDigest = pins.data.kind === 'measurement' ? pins.data.itemPins.promptDigest : pins.data.promptDigest
     if (!context.grant || grant?.provenanceVersion !== provenance(flow) || grant.projectionDigest !== promptDigest) return deny('disclosure_unknown')
   }
+  let studyCase: Doc<'learnAssessmentCases'> | null = null
   if (isLearnAssessmentTestOnly(purpose.data)) {
     try { await requireMeasurementCapability(ctx, userId) }
     catch (error) {
@@ -90,8 +92,8 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       return deny('unknown_history')
     }
     const caseId = pins.data.kind === 'measurement' ? pins.data.itemPins.caseId : pins.data.caseId
-    const caseRow = await ctx.db.get(caseId)
-    if (!caseRow || caseRow.userId !== userId || !caseRow.identityValidationId
+    studyCase = await ctx.db.get(caseId)
+    if (!studyCase || studyCase.userId !== userId || !studyCase.identityValidationId
       || await measurementCaseExposed(ctx, userId, caseId, row._id)) return deny('novel_item_unavailable')
   }
   if (pins.data.kind === 'measurement') {
@@ -105,7 +107,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (!row.submissionId) try {
       const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)
       const itemPins = pins.data.itemPins
-      const caseRow = await ctx.db.get(itemPins.caseId)
+      const caseRow = studyCase ?? await ctx.db.get(itemPins.caseId)
       if (!manifest.members.some(member => (itemPins.noveltyPolicyVersion === member.pins.noveltyPolicyVersion
         || itemPins.noveltyPolicyVersion === caseRow?.identityPolicyVersion)
         && measurementCanonical({ ...member.pins, noveltyPolicyVersion: itemPins.noveltyPolicyVersion }) === measurementCanonical(itemPins))) return deny('pins_mismatch')
@@ -121,7 +123,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       || !isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })) return deny('retained_promotion_ineligible')
   }
-  return { row, context, reasonCode: null }
+  return { row, context, assignment, studyCase, reasonCode: null }
 }
 
 async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>) {
@@ -162,15 +164,8 @@ async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'lea
   if (row.phase !== 'ready' || row.submissionId) return 'assessment_unavailable'
   if (row.revision !== expectedRevision) return 'revision_conflict'
   if (row.assessmentPins.kind === 'measurement') {
-    const reason = await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
-    if (reason) return reason
-    if (hasStoredPilotScope(row)) {
-      const studyCase = await ctx.db.get(row.assessmentPins.itemPins.caseId)
-      if (!studyCase || studyCase.userId !== userId) return 'evidence_unavailable'
-      const exposure = await pilotStimulusExposureStatus(ctx, userId, studyCase.scenarioFingerprint)
-      if (exposure === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
-      if (exposure === 'exposed') return 'novel_item_unavailable'
-    }
+    return await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
+      ?? await pilotGrantStimulusReason(ctx, row)
   }
   return null
 }
@@ -195,13 +190,14 @@ export async function grantLearnAssessmentDeliveryForOwner(
   if ('separationLost' in authority && authority.separationLost?.status === 'admitted') {
     await closePilotCheckForSeparation(ctx, authority.separationLost, authority.row)
   }
-  if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
+  if (authority.reasonCode !== null) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const { row } = authority
   const key = `assessment-delivery:${await privacyDigest(request.idempotencyKey)}`
   const fingerprint = await privacyDigest({ command, ...input, flow })
   const prior = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', key)).unique()
   if (prior && (prior.command !== command || prior.requestFingerprint !== fingerprint)) return unavailable('idempotency_conflict')
-  if (!await assessmentProjection(ctx, userId, row)) return unavailable('evidence_unavailable')
+  const projection = await assessmentProjection(ctx, userId, row)
+  if (!projection) return unavailable('evidence_unavailable')
   if (prior) {
     const saved: unknown = JSON.parse(prior.response)
     if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
@@ -211,12 +207,17 @@ export async function grantLearnAssessmentDeliveryForOwner(
   if (row.deliveryGrantId && row.phase === 'test_open') return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted',
     assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
   const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
-  if (reason) return unavailable(reason)
+  if (reason) {
+    if (reason === 'novel_item_unavailable' && authority.assignment?.status === 'admitted') await blockDelayedPilotInventory(ctx, authority.assignment, row)
+    return unavailable(reason)
+  }
   const pins = row.assessmentPins
   const now = Date.now()
+  const owner = await getLearnV2EntitledUser(ctx, userId)
+  const scenarioFingerprint = authority.studyCase?.scenarioFingerprint
+    ?? (pins.kind === 'session_application' ? await normalizedInstructionalCaseFingerprint(projection.prompt) : undefined)
   ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
-  await retainPilotStimulusExposure(ctx, userId, caseId, hasStoredPilotScope(row))
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
@@ -233,14 +234,13 @@ export async function grantLearnAssessmentDeliveryForOwner(
   })
   await ctx.db.patch(row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
     deliveryPins: row.deliveryPins ?? { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
-  if (row.assignmentId) {
-    const assignment = await ctx.db.get(row.assignmentId)
-    if (assignment?.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
-  }
+  if (authority.assignment?.status === 'admitted')
+    await writeMeasurementOpportunityFact(ctx, authority.assignment, (await ctx.db.get(row._id))!)
   const result = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted' as const, assessmentOpportunityId: row._id,
     deliveryGrantId, revision: row.revision + 1, phase: 'test_open' as const }
   await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
+  await retainPilotStimulusExposure(ctx, userId, caseId, { allowMissingCase: !hasStoredPilotScope(row), scenarioFingerprint, owner: owner ?? undefined })
   return result
 }
 

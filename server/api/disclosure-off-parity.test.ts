@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
+import type { FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
@@ -79,6 +81,18 @@ beforeEach(async () => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
+function measureQueryReads() {
+  const reads = { ranges: 0, rows: 0 }
+  query.mockImplementation((reference: FunctionReference<'query'>, args: never) => s.owner.query(async ctx => {
+    const result = await ctx.runQuery(reference, args)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    reads.ranges += metrics.databaseQueries.used
+    reads.rows += metrics.documentsRead.used
+    return result
+  }))
+  return reads
+}
+
 test.each([
   ['owner', ownerMedia, () => r.artifactId], ['shared', sharedMedia, () => r.token], ['interjection', interjectionMedia, () => r.interjectionV2Id],
 ] as const)('off-state %s media uses the registered dev query without delivery mutations', async (_path, handler, parameter) => {
@@ -100,6 +114,17 @@ test('off-state section cache uses the registered dev query and retains deleted-
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
   expect(await s.exposures()).toEqual(before)
+})
+
+test('off-state section cache keeps the dev payload and read budget for the page request', async () => {
+  await s.t.run(ctx => ctx.db.delete(s.f.documentId))
+  vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId, courseId: r.courseId, folderId: s.f.folderId })
+  const reads = measureQueryReads()
+  const payload = await sectionCache(event)
+  expect(reads).toEqual({ ranges: 3, rows: 1 })
+  expectDev('nitro.sectionCache', payload)
+  expect(query).toHaveBeenCalledOnce()
+  expect(mutation).not.toHaveBeenCalled()
 })
 
 test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
@@ -217,6 +242,19 @@ test.each(handlers)('real %s handler retains dev generation and return shape wit
   expectDev(`nitro.${name}.success`, result)
   expect(generateCompletion).toHaveBeenCalledTimes(name === 'search' ? 0 : name === 'section' ? 3 : 1)
   expect((await s.exposures()).filter(row => row.purpose === 'teaching')).toEqual([])
+})
+
+test('off-state quiz wizard generation checks its folder and task in one compact range', async () => {
+  const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'quiz-generation', title: 'Generating quiz' })
+  vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, taskId, questionCount: 8, questionTypes: ['multiple-choice'],
+    difficulty: 'medium', language: 'en' })
+  const reads = measureQueryReads()
+  expect(await quiz(event)).toMatchObject({ taskId, quizId: expect.any(String), title: 'Generated teaching', questionCount: 1 })
+  expect(generateCompletion).toHaveBeenCalledOnce()
+  expect(reads).toEqual({ ranges: 1, rows: 0 })
+  expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
+    references: [], targets: [{ table: 'folders', id: s.f.folderId }, { table: 'tasks', id: taskId }],
+  })
 })
 
 test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', async name => {

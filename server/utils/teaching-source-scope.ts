@@ -21,7 +21,10 @@ export async function loadTeachingScope(client: ConvexHttpClient | null, scope: 
 }
 export function createTeachingHelpGuard(event: H3Event, client: ConvexHttpClient,
   scope: FunctionArgs<typeof api.documents.getTeachingScope>, kind: 'chat' | 'audio' = 'chat',
-  extra: Parameters<typeof createPilotInputGuard>[1] = {}) {
+  extra: Omit<Parameters<typeof createPilotInputGuard>[1], 'courses' | 'folders' | 'documents'> = {}) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return createPilotInputGuard(client, {
+    courses: scope.courseId, folders: scope.folderId, documents: scope.documentIds, ...extra,
+  })
   const references: LearnHelpReference[] = scope.courseId ? [{ kind: 'course', id: scope.courseId }]
     : scope.folderId ? [{ kind: 'folder', id: scope.folderId }]
       : (scope.documentIds ?? []).map(id => ({ kind: 'document', id }))
@@ -34,7 +37,6 @@ export function createTeachingHelpGuard(event: H3Event, client: ConvexHttpClient
   return async () => {
     await authorize()
     await checkPilotInputs()
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return undefined
     const current = await loadTeachingScope(client, scope)
     if (frozen) for (const source of frozen) assertTeachingSourcePins(current, source)
     frozen ??= current

@@ -1643,10 +1643,13 @@ export const instructionalReservationSemanticAdapter: InstructionalReservationSe
   async compare({ separation }) { return compareLearnSeparation(separation) },
 }
 
-export async function normalizedInstructionalCaseFingerprints(scenario: string, solution: string): Promise<CaseFingerprints> {
-  const fingerprint = (text: string) => canonicalDigest({ version: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+export function normalizedInstructionalCaseFingerprint(text: string) {
+  return canonicalDigest({ version: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
     text: normalizeLearnCasePrompt(text) }, ARTIFACT_CONTENT_BYTES)
-  return { scenarioFingerprint: await fingerprint(scenario), solutionFingerprint: await fingerprint(solution) }
+}
+
+export async function normalizedInstructionalCaseFingerprints(scenario: string, solution: string): Promise<CaseFingerprints> {
+  return { scenarioFingerprint: await normalizedInstructionalCaseFingerprint(scenario), solutionFingerprint: await normalizedInstructionalCaseFingerprint(solution) }
 }
 
 function caseTexts(projection: ContentProjection) {

@@ -8,7 +8,7 @@ import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
 import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarkerForOwner, pilotTargets, readPilotSpace, registerPilotMember, revokePilotEvidence } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
-import { requireAuth } from './lib/auth'
+import { LearnAccessError } from '../shared/learn-v2-errors'
 import { helpReference } from './lib/learnV2HelpContract'
 
 const routeTarget = v.object({ table: v.string(), id: v.string() })
@@ -25,12 +25,13 @@ export const assertActionTarget = internalQuery({
 export const assertRouteTarget = query({
   args: { references: v.array(helpReference), targets: v.optional(v.array(routeTarget)) },
   handler: async (ctx, args) => {
-    const userId = await requireAuth(ctx)
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) throw new LearnAccessError('Unauthenticated')
     function* targets() {
       for (const reference of args.references) yield* pilotTargets(helpReference, reference)
       yield* args.targets ?? []
     }
-    await assertPilotGenerationAllowed(ctx, targets(), userId)
+    await assertPilotGenerationAllowed(ctx, targets(), identity.tokenIdentifier)
     return null
   },
 })
@@ -95,10 +96,11 @@ export const withdrawProof = internalMutation({
 })
 
 export const closeWithdrawnChecks = internalMutation({
-  args: v.union(v.object({ proofId: v.id('learnSeparationProofs') }), v.object({ markerId: v.id('learnPilotFolderTombstones') })),
+  args: { proofId: v.optional(v.id('learnSeparationProofs')), markerId: v.optional(v.id('learnPilotFolderTombstones')) },
   handler: async (ctx, args) => {
-    const proof = 'proofId' in args ? await ctx.db.get(args.proofId) : null
-    const marker = 'markerId' in args ? await ctx.db.get(args.markerId)
+    if (Boolean(args.proofId) === Boolean(args.markerId)) throw new Error('Pilot withdrawal needs one scope')
+    const proof = args.proofId ? await ctx.db.get(args.proofId) : null
+    const marker = args.markerId ? await ctx.db.get(args.markerId)
       : proof?.withdrawnAt !== undefined && proof?.withdrawal ? await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId }) : null
     const work = proof ? proof.withdrawal : marker?.evidenceWithdrawal
     const userId = marker?.userId

@@ -1321,10 +1321,14 @@ test('C7 awaiting-start: delivered bytes remain stable and saved checks carry re
   expect(canvas.assessment).not.toHaveProperty('observations')
   expect(JSON.stringify(canvas)).toMatchSnapshot('dev delivered projection')
   const activity = (await s.t.run(ctx => ctx.db.get(s.activityId)))!
-  expect(await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: s.threadId, activityId: activity.activityId,
+  const submission = await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: s.threadId, activityId: activity.activityId,
     studySessionId: s.f.studySessionId, expectedRevision: canvas.activity.planRevision!, expectedSessionRevision: canvas.session.revision,
-    response: answer, confidence: 3, idempotencyKey: 'awaiting_start_saved_1234567890' })).toMatchObject({ kind: 'accepted' })
-  expect(JSON.stringify(await readAwaitingCanvas(s))).toMatchSnapshot('Canvas-native saved receipt projection')
+    response: answer, confidence: 3, idempotencyKey: 'awaiting_start_saved_1234567890' })
+  if (submission.kind !== 'accepted') throw new Error('Expected a saved check')
+  const saved = await readAwaitingCanvas(s)
+  expect(saved.assessment?.submissionId).toBe(submission.submissionId)
+  expect(saved.checkReceipt?.submissionId).toBe(submission.submissionId)
+  expect(JSON.stringify(saved).replaceAll(submission.submissionId, '<submission-id>')).toMatchSnapshot('Canvas-native saved receipt projection')
 })
 
 test.each(['cohort', 'replay', 'replay_invalid', 'stored_action', 'cancelled', 'abandoned', 'invalid', 'preparing', 'before_open', 'at_close', 'after_close',

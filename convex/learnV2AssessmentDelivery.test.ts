@@ -4,6 +4,7 @@ import { anyApi, type ApiFromModules } from 'convex/server'
 import { api } from './_generated/api'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { assessmentDeliveryFixture, deliveryIdentity, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
 const policy = vi.hoisted(() => ({ responses: true, protocol: null as unknown }))
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
@@ -52,6 +53,11 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
   const grants = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id)).take(8))
   expect(grants).toHaveLength(1)
   expect(grants[0]).toMatchObject({ provenanceVersion: 'learn-v2.assessment-delivery.today.v1', status: 'granted' })
+  expect(await f.owner.query(api.dataExport.getExportMetadata, {})).toMatchObject({ pilotCollections: ['learnPilotStimulusExposures'] })
+  const authorizationId = await authorizeExport(f.owner)
+  const history = await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learnPilotStimulusExposures', authorizationId,
+    paginationOpts: { cursor: null, numItems: 8 } })
+  expect(history.page).toEqual([{ _id: expect.any(String), _creationTime: expect.any(Number), stimulusHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) }])
 })
 
 test('source revocation invalidates grant replay and redisclosure without restoring consumption', async () => {

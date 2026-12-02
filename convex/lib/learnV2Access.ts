@@ -44,21 +44,25 @@ export async function hasLearnV2Access(
   ctx: QueryCtx | MutationCtx,
   tokenIdentifier: string,
 ): Promise<boolean> {
-  if (hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-v2-access'], false,
+  return (await getLearnV2EntitledUser(ctx, tokenIdentifier)) !== null
+}
+
+export async function getLearnV2EntitledUser(ctx: AuthenticatedContext, tokenIdentifier: string) {
+  if (hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-v2-access'], null,
     async scoped => await currentLearnV2Access(scoped, tokenIdentifier))
   return await currentLearnV2Access(ctx, tokenIdentifier)
 }
 
 async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier: string) {
-  if (process.env.LEARN_V2_ENABLED !== 'true') return false
-  if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) return false
+  if (process.env.LEARN_V2_ENABLED !== 'true') return null
+  if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) return null
 
   const user = await ctx.db
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
   if (user) observePilotAuthority(ctx, user)
-  return user?.learnV2Entitlement?.enabled === true
+  return user?.learnV2Entitlement?.enabled === true ? user : null
 }
 
 export async function getLearnV2PublicStatus(
