@@ -385,12 +385,14 @@ export const reportFactFields = {
 export const reportWatermarkFields = {
   ...base, sequence: v.number(), sourceVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION),
   dueWorkThrough: v.union(v.number(), v.null()), historyCoverage: v.union(v.literal('complete'), v.literal('unknown')), updatedAt: v.number(),
+  reportRevokedAt: v.optional(v.number()),
 }
 export const reportRunFields = {
   ...base, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), baselineSha: v.string(),
   reportVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), queryVersion: v.literal('learn-v2.measurement-report-query.v1'),
   adapterVersion: v.string(), codeVersion: v.string(), rosterDigest: v.string(), cutoff: v.number(),
   enrollmentStartAt: v.number(), enrollmentEndAt: v.number(), status: v.union(v.literal('building'), v.literal('sealed'), v.literal('failed'), v.literal('stale')),
+  approvalDigest: v.optional(v.string()),
   inputDigest: v.optional(v.string()), extractionStartedAt: v.number(), extractionEndedAt: v.optional(v.number()),
   continuationId: v.optional(v.id('_scheduled_functions')), progressDeadlineAt: v.optional(v.number()),
   sourceCoverage: v.union(v.literal('complete'), v.literal('unknown')), rowCount: v.number(), inputBytes: v.number(),
@@ -402,7 +404,6 @@ export const reportRowFields = {
   assignmentId: v.optional(v.id('learnMeasurementAssignments')), horizonDays: v.optional(horizon),
   rowKind: v.union(v.literal('owner_watermark'), v.literal('episode'), v.literal('first_check_claim'), v.literal('first_check_claim_v2')),
   snapshot: reportInputSnapshot,
-  synthetic: v.optional(v.boolean()),
   // Normalized scalar inputs only; never a response, prompt or scorer payload.
   facts: v.object({ disposition: v.string(), coldScorePercent: v.union(v.number(), v.null()), delayedScorePercent: v.union(v.number(), v.null()), claimKey: v.union(v.string(), v.null()), claimSequence: v.union(v.number(), v.null()), checkSequence: v.union(v.number(), v.null()), admitted: v.boolean(), matured: v.boolean(), valid: v.boolean() }),
   invalidatedAt: v.optional(v.number()),

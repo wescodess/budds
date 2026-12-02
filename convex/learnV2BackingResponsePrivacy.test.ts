@@ -39,7 +39,7 @@ test.each(BACKING_SOURCE_KINDS.flatMap((kind, index) => BACKING_SOURCE_CASES.map
         expect(activity).not.toHaveProperty('diagnosticResponse')
       }
       if (f.submissionId && f.target) {
-        const body = rows.bodies.find(row => row.submissionId === f.submissionId)
+        const body = rows.bodies.find(row => 'submissionId' in row && row.submissionId === f.submissionId)
         if (disclosed) expect(body).toMatchObject({ bodyAvailability: 'available', payload: { kind: 'text', text: f.answer } })
         else if (body) { expect(body).toMatchObject({ bodyAvailability: 'unavailable' }); expect(body).not.toHaveProperty('payload') }
         const state = await f.owner.query(api.learnV2Responses.getResponseState, { version: LEARN_V2_PUBLIC_API_VERSION, target: f.target })

@@ -5,17 +5,20 @@ import {
   learnReportFirstClaimV2SnapshotSchema, resolveLearnReportFirstSlotV2,
   learnReportFactSchema, type LearnReportInputSnapshot, type LearnReportSourceFact,
 } from '../../shared/learn-v2-measurement-report'
-import { deriveLearnScorerConfiguration, learnAssessmentBoundSurface, type LearnMeasurementItemPins } from '../../shared/learn-v2-measurement'
+import { deriveLearnScorerConfiguration, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { learnFirstCheckClaimSchema, isLearnSystemMissingReason } from '../../shared/learn-v2-delayed-check'
 import { learnSerializedBytes } from '../../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS as limits } from '../../shared/learn-v2-measurement-storage-manifest'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
+import { responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { documentHasCurrentRevision } from './learnV2BackingSource'
 import type { LearnReportApproval } from './learnV2MeasurementReportAccess'
 
 type Fact = Doc<'learnMeasurementReportFacts'>
 type Episode = Extract<LearnReportInputSnapshot, { kind: 'episode' }>
+// One link and up to eight authority reads, including the uniqueness probe for excerpts.
+const MAX_EVIDENCE_LINK_READ_BYTES = 9 * (1024 * 1024 + 64)
 function incomplete(reason: string): never { throw new Error(reason) }
 function factValue(row: Fact): LearnReportSourceFact {
   return learnReportFactSchema.parse({ factVersion: row.factVersion, sequence: row.sequence, epoch: row.epoch, occurredAt: row.occurredAt, fact: row.fact })
@@ -36,30 +39,56 @@ async function opportunityFacts(ctx: QueryCtx, userId: string, id: Id<'learnAsse
   if (rows.length === 8) incomplete('opportunity_history_overflow')
   return rows.filter(row => row.sequence <= through).sort((a, b) => a.sequence - b.sequence)
 }
-async function responseEvidenceAvailable(ctx: QueryCtx, userId: string, response: Doc<'learnResponses'>) {
-  if (response.evidenceStatus !== 'available' || response.currentEligibility !== 'eligible' || response.invalidatedAt !== undefined) return false
-  const links = await ctx.db.query('learnResponseEvidenceLinks')
-    .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id)).take(65)
-  if (!links.length || links.length > 64) return false
-  for (const link of links) {
-    if (link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) return false
-    const dependency = link.dependency
-    if (dependency.kind === 'snapshot') {
-      if (!await sourceBodyAvailable(ctx, userId, dependency.sourceSnapshotId)) return false
-      const source = await ctx.db.get(dependency.sourceSnapshotId)
-      if (!source || source.revision !== dependency.sourceSnapshotRevision || (source.recordRevision ?? 1) !== dependency.sourceRecordRevision) return false
-    } else if (dependency.kind === 'document') {
-      const document = await ctx.db.get(dependency.documentId)
-      if (!document || document.userId !== userId || document.status !== 'success' || !documentHasCurrentRevision(document, dependency.sourceRevision)) return false
-      const folder = await ctx.db.get(document.folderId)
-      if (!folder || folder.userId !== userId) return false
-    } else {
-      const folder = await ctx.db.get(dependency.folderId)
-      if (!folder || folder.userId !== userId) return false
-    }
-  }
-  return true
+function currentResponseEvidence(response: Doc<'learnResponses'>) {
+  return response.evidenceStatus === 'available' && response.currentEligibility === 'eligible' && response.invalidatedAt === undefined
 }
+async function dependencyAvailable(ctx: QueryCtx, userId: string, dependency: Doc<'learnResponseEvidenceLinks'>['dependency']) {
+  if (dependency.kind === 'snapshot') {
+    if (!await sourceBodyAvailable(ctx, userId, dependency.sourceSnapshotId)) return false
+    const source = await ctx.db.get(dependency.sourceSnapshotId)
+    return !!source && source.revision === dependency.sourceSnapshotRevision && (source.recordRevision ?? 1) === dependency.sourceRecordRevision
+  }
+  if (dependency.kind === 'document') {
+    const document = await ctx.db.get(dependency.documentId)
+    if (!document || document.userId !== userId || document.status !== 'success' || !documentHasCurrentRevision(document, dependency.sourceRevision)) return false
+    return (await ctx.db.get(document.folderId))?.userId === userId
+  }
+  return (await ctx.db.get(dependency.folderId))?.userId === userId
+}
+export async function validateLearnReportEvidenceBatch(ctx: QueryCtx, userId: string, submissionId: Id<'learnResponses'>,
+  linkIds: Id<'learnResponseEvidenceLinks'>[]) {
+  if (!linkIds.length || linkIds.length > limits.maxSourceDependencies) incomplete('invalid_response_evidence_batch')
+  const response = await ctx.db.get(submissionId)
+  if (!response || response.userId !== userId || !currentResponseEvidence(response)) return null
+  const readCtx = responsePrivacyReadContext(ctx, userId)
+  let checked = 0
+  for (const id of linkIds) {
+    if ((await ctx.meta.getTransactionMetrics()).bytesRead.remaining < MAX_EVIDENCE_LINK_READ_BYTES) break
+    const link = await readCtx.db.get(id)
+    if (!link || link.userId !== userId || link.submissionId !== submissionId
+      || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined
+      || !await dependencyAvailable(readCtx, userId, link.dependency)) return null
+    checked++
+  }
+  if (!checked) incomplete('source_validation_incomplete')
+  return checked
+}
+
+export async function normalizeLearnReportSnapshotEvidence(snapshot: LearnReportInputSnapshot,
+  evidenceAvailable: (submissionId: Id<'learnResponses'>) => Promise<boolean>): Promise<LearnReportInputSnapshot> {
+  const check = async (result: Episode['cold']) => result?.evidenceAvailable && !await evidenceAvailable(result.submissionId)
+    ? { ...result, evidenceAvailable: false } : result
+  switch (snapshot.kind) {
+    case 'episode': return { ...snapshot, cold: await check(snapshot.cold), delayed: await check(snapshot.delayed),
+      replacement: await check(snapshot.replacement), coldReplacement: snapshot.coldReplacement
+        ? { ...snapshot.coldReplacement, result: await check(snapshot.coldReplacement.result) } : null }
+    case 'first_check_claim': return { ...snapshot, result: await check(snapshot.result) }
+    case 'first_check_claim_v2': return snapshot.firstSlot.kind === 'linked'
+      ? { ...snapshot, firstSlot: { ...snapshot.firstSlot, result: await check(snapshot.firstSlot.result) } } : snapshot
+    case 'owner_watermark': return snapshot
+  }
+}
+
 async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'> | null, through: number, cutoff: number, epoch: string) {
   const empty = { acceptance: null, result: null, validitySnapshot: null, stateAtAcceptance: null, assistanceState: null, flow: null, epoch: null } as const
   if (!opportunity) return empty
@@ -101,9 +130,8 @@ async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAss
     if (execution.observedIdentity.status !== result.identityStatus
       || (execution.observedIdentity.status !== 'deterministic' && (execution.observedIdentity.returnedScorerModel !== result.observedModel
         || execution.observedIdentity.servingProvider !== result.observedUpstream))) incomplete('invalid_scorer_identity')
-    const evidenceAvailable = await responseEvidenceAvailable(ctx, userId, response)
     const integrity = pinned.some(row => row.fact.kind === 'integrity' && (row.fact.currentEligibility !== 'eligible' || !row.fact.evidenceAvailable))
-    result = { ...result, evidenceAvailable: result.evidenceAvailable && evidenceAvailable && execution.evidenceStatus === 'available' && !integrity }
+    result = { ...result, evidenceAvailable: result.evidenceAvailable && currentResponseEvidence(response) && execution.evidenceStatus === 'available' && !integrity }
   }
   let flow = 'flow' in response ? (['today', 'v2_today'].includes(response.flow) ? 'v2_today' as const : 'v2_canvas' as const) : null
   const binding = 'contextPins' in response && response.contextPins.kind !== 'calibration' ? response.contextPins.checkSurface : undefined
@@ -143,22 +171,12 @@ async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoid
   const [voidRow, blueprint, objective] = await Promise.all([ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId)])
   if (!voidRow || !blueprint || !objective || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || blueprint.learningVoidId !== voidRow._id || objective.blueprintRevisionId !== blueprint._id) incomplete('source_invalidated')
+  const folder = await ctx.db.get(voidRow.folderId)
+  if (folder?.userId !== userId) incomplete('source_invalidated')
 }
 
-async function usesSyntheticPublication(ctx: QueryCtx, userId: string, frozen: Pick<Episode['assignment'], 'familyId' | 'familyRevision'>,
-  pins: Pick<LearnMeasurementItemPins, 'familyId' | 'familyRevision' | 'itemId' | 'publicationValidationId'> | null) {
-  if (!pins || pins.familyId !== frozen.familyId || pins.familyRevision !== frozen.familyRevision) return false
-  const validation = await ctx.db.get(pins.publicationValidationId)
-  return validation?.userId === userId && validation.subject.kind === 'item' && validation.subject.itemId === pins.itemId
-    && validation.subjectRevision === pins.familyRevision && validation.check === 'publication' && validation.decision === 'pass'
-    && ['fixture_only', 'offline_contract_only'].includes(validation.reasonCode)
-}
-
-export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval,
-  userId: string, through: number, coverage: 'complete' | 'unknown', factId: Id<'learnMeasurementReportFacts'>): Promise<{
-    snapshots: LearnReportInputSnapshot[], synthetic: boolean | null,
-  }> {
-  const empty = { snapshots: [], synthetic: null }
+export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval,
+  userId: string, through: number, coverage: 'complete' | 'unknown', factId: Id<'learnMeasurementReportFacts'>): Promise<LearnReportInputSnapshot[]> {
   const stored = await ctx.db.get(factId)
   if (!stored || stored.userId !== userId || stored.epoch !== run.epoch || stored.sequence > through) incomplete('invalid_inventory_fact')
   const fact = factValue(stored).fact
@@ -167,11 +185,11 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
       .withIndex('by_userId_and_fact_assignmentId', q => q.eq('userId', userId).eq('fact.assignmentId', fact.assignmentId)).order('desc').take(8)
     if (latest.length === 8) incomplete('assignment_history_overflow')
     const pinned = latest.filter(row => row.sequence <= through).sort((a, b) => b.sequence - a.sequence)[0]
-    if (pinned?._id !== stored._id) return empty
+    if (pinned?._id !== stored._id) return []
     const assignment = await ctx.db.get(fact.assignmentId)
     if (!assignment || assignment.userId !== userId || assignment.epoch !== run.epoch || assignment.cohortVersion !== run.cohortVersion) incomplete('source_invalidated')
     const enrollmentAt = fact.snapshot.enrollmentAt ?? assignment.createdAt
-    if (enrollmentAt < run.enrollmentStartAt || enrollmentAt >= run.enrollmentEndAt) return empty
+    if (enrollmentAt < run.enrollmentStartAt || enrollmentAt >= run.enrollmentEndAt) return []
     await scopeAvailable(ctx, userId, assignment)
     const keys = await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...assignment })
     const common = { kind: 'episode' as const, ...keys, assignmentId: assignment._id, learningVoidId: assignment.learningVoidId,
@@ -180,7 +198,7 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
       cold: null, delayed: null, coldReplacement: null, replacementClock: null, replacementAcceptance: null, replacement: null,
       replacementPolicy: null, operationalEligibility: 'pending' as const, disposition: 'missing_cold' as const,
       reasonCodes: [], mixedFlow: false, treatmentEpochChanged: false }
-    if (fact.status !== 'admitted') return { snapshots: [learnReportEpisodeSnapshotSchema.parse({ ...common, horizonDays: 7, clock: null })], synthetic: null }
+    if (fact.status !== 'admitted') return [learnReportEpisodeSnapshotSchema.parse({ ...common, horizonDays: 7, clock: null })]
     if (assignment.status !== 'admitted' || approval.frozenAt > enrollmentAt || assignment.protocolVersion !== run.protocolVersion) incomplete('conflicting_protocol_pins')
     const opportunities = await ctx.db.query('learnAssessmentOpportunities')
       .withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id)).take(8)
@@ -227,10 +245,10 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
           acceptance: replacementOutcome.acceptance, validitySnapshot: replacementOutcome.validitySnapshot, result: replacementOutcome.result } : null,
       }))
     }
-    return { snapshots: rows, synthetic: await usesSyntheticPublication(ctx, userId, fact.snapshot, assignment.allocation.cold) }
+    return rows
   }
-  if (fact.kind !== 'independent_claim' && fact.kind !== 'independent_claim_v2') return empty
-  if (fact.firstIndependentAt < run.enrollmentStartAt || fact.firstIndependentAt >= run.enrollmentEndAt || stored.occurredAt > run.cutoff) return empty
+  if (fact.kind !== 'independent_claim' && fact.kind !== 'independent_claim_v2') return []
+  if (fact.firstIndependentAt < run.enrollmentStartAt || fact.firstIndependentAt >= run.enrollmentEndAt || stored.occurredAt > run.cutoff) return []
   const basis = await ctx.db.get(fact.basisAttemptId)
   if (!basis || basis.userId !== userId || basis.kind !== 'independent_application'
     || basis.masteryStateAfter !== 'independent' || (!basis.masteryStateBefore || ['independent', 'retained'].includes(basis.masteryStateBefore))
@@ -258,11 +276,11 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
     if (resolved.firstSlot.kind === 'linked' && resolved.firstSlot.linkedAt > run.cutoff) {
       resolved = { ...resolved, firstSlot: { kind: 'unresolved', reason: 'first_slot_not_linked_at_cutoff' } }
     }
-    if (resolved.firstSlot.kind === 'unresolved') return { synthetic: false, snapshots: [learnReportFirstClaimV2SnapshotSchema.parse({
+    if (resolved.firstSlot.kind === 'unresolved') return [learnReportFirstClaimV2SnapshotSchema.parse({
       kind: 'first_check_claim_v2', version: resolved.version,
       ...await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...resolved }),
       claim: learnFirstCheckClaimSchema.strip().parse(resolved), stratum: resolved.stratum, policyPins: resolved.policyPins, firstSlot: resolved.firstSlot,
-    })] }
+    })]
   }
   const slot = resolved?.firstSlot.kind === 'linked' ? resolved.firstSlot : fact.kind === 'independent_claim' ? fact : null
   if (!slot) incomplete('conflicting_first_slot')
@@ -272,12 +290,12 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
     || opportunity.firstCheckClaim && opportunity.checkSequence !== slot.checkSequence) incomplete('conflicting_first_slot')
   await scopeAvailable(ctx, userId, opportunity)
   const claim = learnFirstCheckClaimSchema.strip().parse(fact)
-  if (!opportunity.firstCheckClaim && resolved) return { synthetic: false, snapshots: [learnReportFirstClaimV2SnapshotSchema.parse({
+  if (!opportunity.firstCheckClaim && resolved) return [learnReportFirstClaimV2SnapshotSchema.parse({
     kind: 'first_check_claim_v2', version: resolved.version,
     ...await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...resolved }),
     claim, stratum: resolved.stratum, policyPins: resolved.policyPins,
     firstSlot: { kind: 'unresolved', reason: 'first_slot_claim_missing' },
-  })] }
+  })]
   if (JSON.stringify(learnFirstCheckClaimSchema.parse(opportunity.firstCheckClaim)) !== JSON.stringify(learnFirstCheckClaimSchema.parse(claim))) incomplete('conflicting_first_slot')
   const facts = await opportunityFacts(ctx, userId, opportunity._id, through)
   const clock = savedClock(facts)
@@ -293,12 +311,10 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
     unresolvedReason: latest?.kind === 'opportunity' && isLearnSystemMissingReason(latest.reasonCode) ? latest.reasonCode!
       : ['valid_scored', 'missing_delayed'].includes(disposition) ? null : disposition }
   const keys = await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...opportunity })
-  const synthetic = await usesSyntheticPublication(ctx, userId, slot.stratum,
-    opportunity.assessmentPins.kind === 'measurement' ? opportunity.assessmentPins.itemPins : null)
   if (resolved?.firstSlot.kind === 'linked') {
     if (await privacyDigest(clock) !== await privacyDigest(resolved.firstSlot.clock)) incomplete('conflicting_first_slot')
-    return { synthetic, snapshots: [learnReportFirstClaimV2SnapshotSchema.parse({ kind: 'first_check_claim_v2', version: resolved.version, ...keys,
-      claim, stratum: resolved.stratum, policyPins: resolved.policyPins, firstSlot: { ...resolved.firstSlot, ...snapshot } })] }
+    return [learnReportFirstClaimV2SnapshotSchema.parse({ kind: 'first_check_claim_v2', version: resolved.version, ...keys,
+      claim, stratum: resolved.stratum, policyPins: resolved.policyPins, firstSlot: { ...resolved.firstSlot, ...snapshot } })]
   }
-  return { synthetic, snapshots: [learnReportFirstClaimSnapshotSchema.parse({ kind: 'first_check_claim', ...keys, stratum: fact.stratum, claim, ...snapshot })] }
+  return [learnReportFirstClaimSnapshotSchema.parse({ kind: 'first_check_claim', ...keys, stratum: fact.stratum, claim, ...snapshot })]
 }

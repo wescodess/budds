@@ -38,7 +38,7 @@ The C6 implementation preserves the owner decision "No change while off". It cha
 | --- | --- | --- |
 | Public report request, manifest, pages and aggregate export | Fixed aggregate/status projection and original owner/grant/deletion checks; disabled receipts when reports are off | `convex/learnV2MeasurementReports.test.ts`, `convex/learnV2PublicApi.test.ts` |
 | Source inventory, snapshot writes, finalize/refresh and CLI | Internal or offline; no existing learner-visible output | v2 claim normalization, exactly-once denominator, late-link, watermark and export-canary regressions |
-| Existing learner teaching and personal exports | Unchanged C4 capability branches and always-on private-assessment omissions | `convex/learnV2DisclosureOffParity.test.ts`, `server/api/disclosure-off-parity.test.ts` |
+| Existing learner teaching and personal exports | C4 capability branches, always-on private-assessment omissions and the C1.4 export exception below | `convex/learnV2DisclosureOffParity.test.ts`, `server/api/disclosure-off-parity.test.ts` |
 | C5 clocked-original eligibility facts | Responses-only capture of mastery at first eligibility, with later facts preserving the original state. Off retains the original fact shape and performs no added eligibility-history/mastery lookup. Existing missing historical state stays unknown. | `convex/learnV2C5ReportsIntegration.test.ts`; C5 and dev parity suites |
 
 The original #514 inventory and pinned-dev expectations below remain unchanged. C6 check results are recorded at its PR head.
@@ -46,6 +46,19 @@ The original #514 inventory and pinned-dev expectations below remain unchanged. 
 The C5/C6 merge retains both storage/index inventories: C5's optional replacement binding and session-purpose index, and C6's report-audit storage, owner/kind/sequence revocation index and optional captured states. There is no required field, migration, backfill, new approval scope or flag-default change. Initial and later C5 links keep their original back-reference; reserves remain secondary and do not emit response-integrity facts. Registered C5 journeys feed sealed C6 reports without relaxing aggregate publication rules, and a later integrity fact still makes those reports stale. Both audit inventories and all existing C4 golden files are preserved.
 
 The scorer configuration digest is also a C6 configuration stratum. Parser v2, receipt guard v3, transport v2 and the current guard implementation pin produce a distinct digest from earlier branch configurations. This is accepted before production scorer inventory exists; completed responses retain their saved identity.
+
+### C1.4 personal export
+
+Direct export and ZIP now omit report runs, cached source rows, cells and
+watermark timestamps across all capability states. The previous off-state
+projection could expose report-wide row sequence and watermark updates that
+depended on another learner. Owner facts and the owner watermark's non-time
+metadata retain their existing projections. The registered rollback tests compare
+export bytes with reports enabled and disabled before and after another learner's
+activity changes. The C4 golden fixtures contain none of the removed report
+metadata, so their expectations stay intact.
+
+[C1.4 public contract](../plans/learn-v2-c1-public-api-contract.md#c14-dashboard-discovery-and-sealed-metadata)
 
 `node scripts/c4-record-dev.mjs` runs the real registered Convex functions through `convex-test` and imports the actual Nitro handlers. Its Vite loader replaces production module sources and their production dependencies with `git show <pin>:<path>` from the baseline. It retains only the current additive storage schema so legacy and newer optional provenance rows can be seeded together. The lockfile/runtime, deterministic seed, frozen clock, identity and provider/R2 stubs are the same for both runs. No provider or remote deployment is called.
 

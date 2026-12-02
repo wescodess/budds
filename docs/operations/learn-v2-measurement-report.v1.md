@@ -125,7 +125,7 @@ wrong-answer failures, non-returners, partial coverage, null precision and
 provisional validity remain visible. Exit 0 means replay succeeded; it is never
 a numerical pass, baseline capture, sample-adequacy or release decision.
 
-Online requests support at most **600 roster owners** (five revocation ranges per owner within the 3,000-range budget). Larger rosters return `unavailable` / `roster_capacity_exceeded` before any run, owner pinning or extraction is scheduled. The 10,000-assignment/claim ceiling is separate. Revocation checks remain transactional and are not paged; the byte budget can still fail closed with `source_validation_incomplete`.
+Online requests support at most **600 roster owners** (five revocation ranges per owner within the 3,000-range budget). Larger rosters return `unavailable` / `roster_capacity_exceeded` before any run, owner pinning or extraction is scheduled. The 10,000-assignment/claim ceiling is separate. Revocation checks run within a transaction. The byte budget can still fail closed with the internal `source_validation_incomplete` reason and the public `report_unavailable` receipt.
 
 Publication policy `learn-v2.report-publication.minimum-five-learners.v3` releases only these:
 
@@ -134,7 +134,7 @@ Publication policy `learn-v2.report-publication.minimum-five-learners.v3` releas
 - **Inventory context.** `considered`, `notAdmitted` and VLG source accounting count non-admitted episodes plus admitted assignments with at least one row in a released group. Learners whose groups were all omitted are not counted.
 - **Band cells.** Each released group emits the fixed bands `all`, `0_40`, `40_80`, `80_100` and `unknown` for each weighting, including empty bands. Band cells partition the group's `all` cell. If any nonempty band fails, every band cell in the group is suppressed, along with the `all` cell's band attrition. A nested breakdown that fails in one band cell is suppressed in all of them. Sensitivity, replacement and allocation breakdowns are checked against their complements inside each released cell. Empty bands do not by themselves force suppression.
 - **Suppressed cells.** These keep only their metric, horizon, weighting and released stratum labels. All value-bearing fields are null. Status is `insufficient_data`; population state, source coverage, outcome coverage, validity and precision are `unknown`; and reason codes are exactly `[insufficient_learners]`. No learner-derived status, precision or reasons survive.
-- **No released group.** Online, every completed run with no released group returns `failed` with `no_eligible_population`. Offline replay returns `unavailable` and retains its diagnostic reason codes, including `not_admitted` when only non-admitted inventory remains.
+- **No released group.** Online, every completed run with no released group returns `failed` with `report_unavailable`. Offline replay returns `unavailable` and retains its diagnostic reason codes, including `not_admitted` when only non-admitted inventory remains.
 
 The source-coverage watermark check and the legacy-independent audit remain roster-wide. A watermark marked incomplete could be hiding rows in any group. The audit covers legacy rows, which belong to no stratum. Differencing published values across overlapping cells or successive snapshots remains the accepted owner-only residual.
 
@@ -192,8 +192,8 @@ index to find one integrity fact after each owner's pinned watermark across all
 epochs. The existing required `fact.kind` covers historical rows without a
 migration or backfill. Unrelated score history is never scanned. Validation has
 shared 3,000-range and 8-MiB document-read budgets, reserving five maximum-size
-documents before each owner; exhaustion withholds output with
-`source_validation_incomplete`. See [snapshot operations](learn-v2-measurement-snapshots.v1.md)
+documents before each owner. Exhaustion withholds output with the internal
+reason `source_validation_incomplete`. See [snapshot operations](learn-v2-measurement-snapshots.v1.md)
 for the remaining deletion, watermark and invalidation guards.
 
 The separate audit table stores only actor, run reference, action/status and

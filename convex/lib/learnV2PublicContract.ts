@@ -267,10 +267,12 @@ export const reportDiscoveryValidator = v.object({
   ...reportDiscoveryArgs, status: literals(['available', 'disabled']), isComplete: v.boolean(),
   grants: v.array(v.object({
     viewerGrantId: requestReportArgs.viewerGrantId, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), expiresAt: v.number(),
-    latestRun: v.union(reportRunReference, v.null()),
+    enrollableFrom: v.number(), latestRun: v.union(reportRunReference, v.null()),
   })),
 })
 export const reportReferenceSchema = z.strictObject({ version: z.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), reportRunId: learnIdSchema<'learnMeasurementReportRuns'>() })
+export const reportManifestArgs = { ...reportReferenceArgs, exactRun: v.optional(v.boolean()) }
+export const reportManifestSchema = reportReferenceSchema.extend({ exactRun: z.boolean().optional() })
 export const reportPageArgs = { ...reportReferenceArgs, cursor: v.union(v.string(), v.null()) }
 export const reportPageSchema = reportReferenceSchema.extend({ cursor: z.string().min(1).max(2000).nullable() })
 const reportPopulationFields = { population: literals(LEARN_REPORT_POPULATIONS), considered: v.null() }
@@ -279,10 +281,14 @@ export const reportPopulationAdmissionValidator = v.array(v.union(
   v.object({ ...reportPopulationFields, status: literals(['withheld', 'published']), admitted: v.null() }),
 ))
 const reportAdmissionFields = { populationAdmission: v.optional(reportPopulationAdmissionValidator) }
-export const reportUnavailableValidator = v.object({
-  version: v.literal(LEARN_V2_MEASUREMENT_REPORT_VERSION), status: literals(['disabled', 'unavailable', 'building', 'failed', 'stale']), reasonCodes: v.array(v.string()),
-  ...reportAdmissionFields,
-})
+export const REPORT_FAILURE_REASON = 'report_unavailable'
+const reportOperationalReasons = ['disabled', 'protocol_not_frozen', 'roster_capacity_exceeded', 'refresh_inventory_overflow',
+  'idempotency_conflict', 'report_building', 'audited_access_required'] as const
+export type LearnV2ReportOperationalReason = typeof reportOperationalReasons[number]
+const reportUnavailableValidator = v.union(
+  v.object({ version: reportReferenceArgs.version, status: v.literal('failed'), reasonCodes: v.array(v.literal(REPORT_FAILURE_REASON)) }),
+  v.object({ version: reportReferenceArgs.version, status: literals(['disabled', 'unavailable', 'building']), reasonCodes: v.array(literals(reportOperationalReasons)) }),
+)
 const reportQuery = v.object({
   version: v.literal(LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION), cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(),
   enrollmentStartAt: v.number(), enrollmentEndAt: v.number(), cutoff: v.number(),
