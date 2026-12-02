@@ -169,7 +169,11 @@ const pilotInputs = [
 async function seedPilotRouteRows() {
   return await s.t.run(async ctx => {
     const userId = HELP_OWNER.tokenIdentifier
+    const now = Date.now()
     const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot', pilotScoped: true,
+      status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
     const { _id: _id, _creationTime: _time, ...course } = (await ctx.db.query('courses').first())!
     const courseId = await ctx.db.insert('courses', { ...course, folderId })
     const sectionId = await ctx.db.insert('courseSections', { userId, courseId, order: 0, title: 'Pilot', knowledgeType: 'factual', status: 'completed', masteryLevel: 'new', contentBlocks: [] })
@@ -178,7 +182,7 @@ async function seedPilotRouteRows() {
     const ordinaryAudioRoomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId: s.f.folderId, title: 'Ordinary audio', createdAt: Date.now(), updatedAt: Date.now() })
     const documentId = await ctx.db.insert('documents', { userId, folderId, filename: 'pilot.txt', status: 'success', fileSize: 1 })
     const taskId = await ctx.db.insert('tasks', { userId, folderId, type: 'quiz-generation', title: 'Pilot task', status: 'pending', createdAt: Date.now(), updatedAt: Date.now() })
-    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
     return { folderId, courseId, sectionId, roomId, audioRoomId, ordinaryAudioRoomId, documentId, taskId }
   })
 }

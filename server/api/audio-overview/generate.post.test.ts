@@ -27,7 +27,11 @@ vi.stubGlobal(
 );
 
 vi.mock("../../utils/convex-client", () => ({
-  makeConvexClient: vi.fn(() => ({ mutation: mockMutation, query: (reference: FunctionReference<'query'>, args: unknown) => getFunctionName(reference) === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args) })),
+  makeConvexClient: vi.fn(() => ({ mutation: mockMutation, query: (reference: FunctionReference<'query'>, args: unknown) => {
+    const name = getFunctionName(reference)
+    if (name === 'learnV2PilotSpaces:assertRouteTarget') return Promise.resolve(null)
+    return name === 'documents:getTeachingScope' ? mockTeachingScope() : mockQuery(reference, args)
+  } })),
 }));
 vi.mock("../../utils/convex-identity", () => ({
   getConvexTokenIdentifier: vi.fn(() => "user-id"),

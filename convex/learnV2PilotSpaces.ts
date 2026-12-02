@@ -5,7 +5,7 @@ import { pilotInternalMutation as internalMutation, pilotInternalQuery as intern
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarkerForOwner, pilotTargets, readPilotSpace, recordPilotEvidenceChange, registerPilotMember } from './lib/learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarkerForOwner, pilotTargets, readPilotSpace, registerPilotMember, revokePilotEvidence } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { requireAuth } from './lib/auth'
@@ -62,7 +62,7 @@ export const create = internalMutation({
     const now = Date.now()
     const folderId = await ctx.db.insert('folders', { userId, name: PILOT_SPACE_TITLE, documentCount: 0, updatedAt: now })
     const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: PILOT_SPACE_TITLE,
-      pilotScoped: true, status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      pilotScoped: true, pilotCatalogRevision: 0, status: 'draft', revision: 1, createdAt: now, updatedAt: now })
     await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
     const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
     const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
@@ -90,31 +90,31 @@ export const withdrawProof = internalMutation({
     if (!proof) return
     const marker = await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId })
     if (!marker || marker.retirement || proof.withdrawnAt !== undefined) return
-    const now = Date.now()
-    await recordPilotEvidenceChange(ctx, proof.userId)
-    await ctx.db.patch(proof._id, { withdrawnAt: now, withdrawal: { cursor: null, updatedAt: now } })
-    await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks, args)
+    await revokePilotEvidence(ctx, marker, proof)
   },
 })
 
 export const closeWithdrawnChecks = internalMutation({
-  args: { proofId: v.id('learnSeparationProofs') },
+  args: v.union(v.object({ proofId: v.id('learnSeparationProofs') }), v.object({ markerId: v.id('learnPilotFolderTombstones') })),
   handler: async (ctx, args) => {
-    const proof = await ctx.db.get(args.proofId)
-    if (!proof?.withdrawal || proof.withdrawnAt === undefined) return
-    const marker = await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId })
-    if (!marker || marker.retirement) return
+    const proof = 'proofId' in args ? await ctx.db.get(args.proofId) : null
+    const marker = 'markerId' in args ? await ctx.db.get(args.markerId)
+      : proof?.withdrawnAt !== undefined && proof?.withdrawal ? await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId }) : null
+    const work = proof ? proof.withdrawal : marker?.evidenceWithdrawal
+    const userId = marker?.userId
+    const learningVoidId = marker?.learningVoidId ?? proof?.pilotSpaceId
+    if (!marker || !userId || !learningVoidId || marker.retirement || !work) return
     const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
-      q.eq('userId', proof.userId).eq('learningVoidId', proof.pilotSpaceId)).paginate({ cursor: proof.withdrawal.cursor, numItems: 4 })
+      q.eq('userId', userId).eq('learningVoidId', learningVoidId)).paginate({ cursor: work.cursor, numItems: 4 })
     for (const row of page.page) {
       if (row.assessmentPins.kind !== 'measurement' || !row.assignmentId) continue
       const assignment = await ctx.db.get(row.assignmentId)
-      if (assignment?.status === 'admitted' && assignment.userId === proof.userId
-        && assignment.learningVoidId === proof.pilotSpaceId) await closePilotCheckForSeparation(ctx, assignment, row)
+      if (assignment?.status === 'admitted' && assignment.userId === userId
+        && assignment.learningVoidId === learningVoidId) await closePilotCheckForSeparation(ctx, assignment, row)
     }
-    await ctx.db.patch(proof._id, {
-      withdrawal: page.isDone ? undefined : { cursor: page.continueCursor, updatedAt: Date.now() },
-    })
+    const next = page.isDone ? undefined : { cursor: page.continueCursor, updatedAt: Date.now() }
+    if (proof) await ctx.db.patch(proof._id, { withdrawal: next })
+    else await ctx.db.patch(marker._id, { evidenceWithdrawal: next })
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks, args)
   },
 })
@@ -126,5 +126,9 @@ export const resumeStaleWithdrawals = internalMutation({
       q.gt('withdrawal.updatedAt', undefined).lt('withdrawal.updatedAt', Date.now() - 5 * 60_000)).take(16)
     for (const row of stale) if (!await isRetiringPilot(ctx, { learningVoidId: row.pilotSpaceId }, row.userId))
       await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks, { proofId: row._id })
+    const scopes = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_evidenceWithdrawal_updatedAt', q =>
+      q.gt('evidenceWithdrawal.updatedAt', undefined).lt('evidenceWithdrawal.updatedAt', Date.now() - 5 * 60_000)).take(16)
+    for (const marker of scopes) if (!marker.retirement)
+      await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks, { markerId: marker._id })
   },
 })

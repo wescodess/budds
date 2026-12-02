@@ -11,6 +11,7 @@ import { MeasurementValidationError,
 import { v } from 'convex/values'
 import { pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc } from './_generated/dataModel'
+import { pilotMarkerForOwner, revokePilotEvidence } from './lib/learnV2PilotBoundary'
 
 const leaseArgs = { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), expectedRevision: v.number() }
 const reasons = new Set(['measurement_disabled', 'unknown_history', 'access_revoked', 'pins_mismatch', 'unmeasurable_no_t0',
@@ -74,6 +75,12 @@ export const invalidateFamily = internalMutation({
     ctx = measurementReadContext(ctx, args.tokenIdentifier)
     const family = await ctx.db.get(args.familyId)
     if (!family || family.userId !== args.tokenIdentifier || family.recordRevision !== args.expectedRecordRevision) throw new Error('family_revision_conflict')
+    const pilotSpaceId = family.pilotSpaceId ?? (family.pilotReserve !== undefined ? family.learningVoidId : undefined)
+    if (pilotSpaceId) {
+      const marker = await pilotMarkerForOwner(ctx, args.tokenIdentifier, { learningVoidId: pilotSpaceId })
+      if (!marker || marker.retirement || pilotSpaceId !== family.learningVoidId) throw new Error('family_scope_unavailable')
+      if (family.status === 'provisional_equivalent' || family.status === 'empirically_supported') await revokePilotEvidence(ctx, marker)
+    }
     await quarantineMeasurementFamily(ctx, family, args.reasonCode, args.reasonCode === 'retired')
     return { status: args.reasonCode === 'retired' ? 'retired' as const : 'quarantined' as const, recordRevision: family.recordRevision + 1 }
   },

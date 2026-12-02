@@ -141,7 +141,12 @@ test.each([
     scope: { mode: 'folder' }, preferences: { lengthMinutes: 5, complexity: 'beginner' }, idempotencyKey: 'pilot_audio_123456' })],
   ['audio interjection', audioInterject, () => ({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'Explain' })],
 ] as const)('Nitro %s refuses pilot scope before dispatch', async (_name, handler, args) => {
-  await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
+  await s.t.run(async ctx => {
+    await ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId })
+    await ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId })
+    await ctx.db.patch(r.courseId, { pilotScoped: true })
+    await ctx.db.patch(r.overviewId, { pilotScoped: true })
+  })
   vi.mocked(getRequestHeader).mockReturnValue('a'.repeat(43))
   vi.mocked(readBody).mockResolvedValue(args())
   await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })

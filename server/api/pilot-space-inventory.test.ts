@@ -475,7 +475,8 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
   vi.useFakeTimers()
   try {
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
-    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|pilot-with-stale-ordinary-scope', Date.now()))
+    const pilotOwner = 'https://inventory.example|pilot-with-stale-ordinary-scope'
+    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, pilotOwner, Date.now()))
     const owner = t.withIdentity({ tokenIdentifier: 'https://inventory.example|ordinary-stale-scope' })
     const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary folder' })
     const id = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Ordinary reference.md', text: 'Ordinary reference' })
@@ -488,7 +489,14 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
     expect(await t.run(ctx => ctx.db.get(id))).toBeNull()
     expect(await read('folders')).toMatchObject({ rowsChecked: 2, unresolvedRows: 0, matches: { savedScopes: 0 } })
 
-    const retained = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Ordinary note.md', text: 'Ordinary note' })
+    const learner = t.withIdentity({ tokenIdentifier: pilotOwner })
+    const ordinaryFolderId = await learner.mutation(api.folders.createFolder, { name: 'Pilot owner’s ordinary folder' })
+    const saved = await learner.mutation(api.documents.createDocumentFromText, { folderId: ordinaryFolderId, filename: 'Saved reference.md', text: 'Saved reference' })
+    await learner.mutation(api.folders.setReferenceScope, { folderId: ordinaryFolderId, scope: { fileIds: [saved] } })
+    await learner.mutation(api.documents.deleteDocument, { id: saved })
+    expect(await t.run(ctx => ctx.db.get(ordinaryFolderId))).toMatchObject({ referenceScope: { fileIds: [saved] } })
+    expect(await read('folders')).toMatchObject({ rowsChecked: 3, unresolvedRows: 0, matches: { savedScopes: 0 } })
+    const retained = await learner.mutation(api.documents.createDocumentFromText, { folderId: ordinaryFolderId, filename: 'Ordinary note.md', text: 'Ordinary note' })
     const taskId = (await t.run(ctx => ctx.db.get(retained)))!.taskId!
     await t.mutation(internal.tasks.complete, { taskId })
     vi.setSystemTime(Date.now() + 2 * 86_400_000)

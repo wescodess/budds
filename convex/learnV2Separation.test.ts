@@ -127,7 +127,7 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false,
 }
 
 type Pilot = Awaited<ReturnType<typeof pilot>>
-async function openTodayCold(f: Pilot, studySessionId = f.graph.studySessionId, seal = true) {
+async function openTodayCold(f: Pick<Pilot, 't' | 'owner' | 'begun' | 'graph'>, studySessionId = f.graph.studySessionId, seal = true) {
   const enrolled = await f.owner.mutation(measurement.enrollProspect, { studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
   expect(enrolled).toMatchObject({ status: 'admitted' })
   const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
@@ -207,7 +207,9 @@ test.each(['ordinary first', 'pilot first'] as const)('matching instructional ca
   expect(await f.t.run(ctx => ctx.db.get(pilotCaseId))).toBeNull()
 })
 
-test.each(['ordinary first', 'pilot first'] as const)('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
+test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot validation and publication',
+  'pilot publication between ordinary validation and publication', 'ordinary exposure before pilot admission',
+  'legacy ordinary exposure before pilot admission'] as const)('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
   const ordinaryFixture = (test?: Pilot['t']) => prepareMeasurementFamilyFixture(numericBinding, {
     identity, test, fixtureKey: 'ordinary-shared-form', adapters: false,
   })
@@ -231,17 +233,65 @@ test.each(['ordinary first', 'pilot first'] as const)('matching form stimuli, so
     generatorVersion: ordinary.generated.generatorVersion,
     members: f.members.map(member => ({ ...member, claims: member.claims.map(claim => ({ ...claim, supports: [ordinary.graph.support] })) })),
   })
-  const publishOrdinary = async () => {
+  const validateOrdinary = async () => {
     const args = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken!, expectedRevision: begun.revision }
     const staged = await f.t.mutation(commands.generateFamilyCandidates, args)
     if (!('revision' in staged)) throw new Error(JSON.stringify(staged))
     const validated = await f.t.mutation(commands.validateFamily, { ...args, expectedRevision: staged.revision })
     if (!('revision' in validated)) throw new Error(JSON.stringify(validated))
-    expect(await f.t.mutation(commands.publishFamily, { ...args, expectedRevision: validated.revision })).toMatchObject({ status: 'published' })
+    return { ...args, expectedRevision: validated.revision }
   }
+  const publishOrdinary = async (lease?: Awaited<ReturnType<typeof validateOrdinary>>) => {
+    await expect(f.t.mutation(commands.publishFamily, lease ?? await validateOrdinary())).resolves.toMatchObject({ status: 'published' })
+  }
+  const revisions = () => f.t.run(async ctx => {
+    const catalog = (await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+    return { ordinary: catalog.catalogRevision, pilot: (await ctx.db.get(f.graph.learningVoidId))!.pilotCatalogRevision! }
+  })
   if (order === 'ordinary first') await publishOrdinary()
-  await f.reserve()
+  if (order === 'ordinary publication between pilot validation and publication') {
+    const validated = await f.validate()
+    if (validated.status !== 'validated') throw new Error(JSON.stringify(validated))
+    const before = await revisions()
+    await publishOrdinary()
+    expect(await revisions()).toEqual({ ordinary: before.ordinary + 1, pilot: before.pilot })
+    await expect(f.t.mutation(commands.publishFamily, { ...f.args, expectedRevision: validated.revision })).resolves.toMatchObject({ status: 'published' })
+    expect(await revisions()).toEqual({ ordinary: before.ordinary + 1, pilot: before.pilot + 1 })
+  } else if (order === 'pilot publication between ordinary validation and publication') {
+    const validated = await validateOrdinary()
+    const before = await revisions()
+    await f.reserve()
+    await f.publish()
+    const afterPilot = await revisions()
+    expect(afterPilot.ordinary).toBe(before.ordinary)
+    expect(afterPilot.pilot).toBeGreaterThan(before.pilot)
+    await publishOrdinary(validated)
+    expect(await revisions()).toEqual({ ordinary: before.ordinary + 1, pilot: afterPilot.pilot })
+  } else await f.reserve()
   if (order === 'pilot first') await publishOrdinary()
+  if (order === 'ordinary exposure before pilot admission' || order === 'legacy ordinary exposure before pilot admission') {
+    await publishOrdinary()
+    await publishDeliveryTeaching(ordinary)
+    const { assessmentOpportunityId } = await openTodayCold({ ...ordinary, begun }, ordinary.graph.studySessionId, false)
+    const { history, caseId, fingerprint } = await f.t.run(async ctx => {
+      const check = (await ctx.db.get(assessmentOpportunityId))!
+      if (check.assessmentPins.kind !== 'measurement') throw new Error('Expected ordinary measurement check')
+      const caseId = check.assessmentPins.itemPins.caseId
+      const studyCase = (await ctx.db.get(caseId))!
+      const history = (await ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+      return { history, caseId, fingerprint: studyCase.scenarioFingerprint }
+    })
+    expect(history).toEqual({ _id: expect.any(String), _creationTime: expect.any(Number), userId,
+      stimulusHash: await measurementDigest(['learn-v2.pilot-stimulus.v1', userId, fingerprint]) })
+    const authorizationId = await authorizeExport(f.owner)
+    expect((await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learnPilotStimulusExposures', authorizationId,
+      paginationOpts: { cursor: null, numItems: 1 } })).page).toEqual([{ _id: history._id, _creationTime: history._creationTime, stimulusHash: history.stimulusHash }])
+    if (order === 'legacy ordinary exposure before pilot admission') await f.t.run(ctx => ctx.db.delete(history._id))
+    await f.publish()
+    expect(await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
+      familyId: f.begun.familyId, entryPoint: 'today' })).toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['novel_item_unavailable']) })
+    expect(await f.t.run(ctx => ctx.db.get(caseId))).not.toBeNull()
+  }
   const readItems = (familyId: Id<'learnMeasurementFamilies'>) => f.t.run(ctx => ctx.db.query('learnMeasurementItems')
     .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', familyId).eq('familyRevision', family.revision)).take(4))
   const [ordinaryItems, pilotItems] = await Promise.all([readItems(begun.familyId), readItems(f.begun.familyId)])
@@ -1349,7 +1399,13 @@ test('an active pilot rejects generation, notes and uploads in its folder while 
     .toMatchObject({ status: 'ordinary' })
   const { quizId } = await f.owner.mutation(api.quizzes.createWithQuestions, { ...quiz, folderId })
   expect(await f.owner.query(api.quizzes.getWithQuestions, { id: quizId })).toMatchObject({ quiz: { title: quiz.title } })
+  const legacyQuizId = await f.t.run(async ctx => {
+    const { _id, _creationTime, ...quiz } = (await ctx.db.get(quizId))!
+    return await ctx.db.insert('quizzes', { ...quiz, folderId: space.folderId, pilotScoped: true })
+  })
   policy.enabled = false
+  await expect(f.owner.query(api.quizzes.getWithQuestions, { id: legacyQuizId })).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.owner.mutation(api.quizzes.getWithQuestionsDelivery, { id: legacyQuizId, idempotencyKey: 'pilot_tagged_quiz_delivery' })).rejects.toThrow('pilot_space_generation_off')
   await expect(f.owner.mutation(api.messages.appendMessage, { conversationId, role: 'assistant', content: 'Candidate reply',
     provenance: { version: 'learn-v2.message-provenance.v3', scope: 'known', references: [{ kind: 'folder', id: space.folderId }], signature: 'fixture' },
   })).rejects.toThrow('pilot_space_generation_off')
@@ -1381,6 +1437,28 @@ test.each(['missing', 'superseded', 'purged', 'disabled'] as const)('first pract
   expect(result.status === 'unavailable' || result.practice === null).toBe(true)
   expect(await f.practiceBindings()).toEqual([])
   expect(fetch).not.toHaveBeenCalled()
+})
+
+test.each(['source purge', 'lesson redaction'] as const)('%s revokes pilot evidence before closing the scored check', async change => {
+  const f = await pilot()
+  await f.reserve()
+  const sessionContentId = await f.publish()
+  const { assessmentOpportunityId } = await openTodayCold(f)
+  const opportunity = () => f.t.run(ctx => ctx.db.get(assessmentOpportunityId))
+  await expect(f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: (await opportunity())!.submissionId!, idempotencyKey: 'pilot_score_before_revocation' })).resolves.toMatchObject({ status: 'scored' })
+  const scoredPhase = (await opportunity())?.phase
+  expect(scoredPhase).toMatch(/^scored_/u)
+
+  if (change === 'source purge') await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId, sourceIdentityId: f.graph.sourceIdentityId })
+  else await f.t.mutation(internal.learnV2Retention.purgeContentCopies, { userId, sessionContentId })
+  expect(await f.t.run(async ctx => ({
+    marker: await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', f.graph.learningVoidId)).unique(),
+    watermark: await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique(),
+  }))).toMatchObject({ marker: { evidenceWithdrawnAt: Date.now() }, watermark: { pilotEvidenceRevision: 1 } })
+  expect((await opportunity())?.phase).toBe(scoredPhase)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await opportunity()).toMatchObject({ phase: 'invalid', reasonCode: 'evidence_unavailable' })
 })
 
 test('a persisted pair cannot replay practice after the sealed cold grant is deleted', async () => {

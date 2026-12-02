@@ -824,7 +824,7 @@ describe('viewer grants and current revocation', () => {
     expect(await f.t.run(ctx => ctx.db.get(owner.learningVoidId))).not.toBeNull()
   })
 
-  test.each(['legacy', 'v2'] as const)('rebuild excludes withdrawn pilot scores from %s first checks and gain before check closure', async kind => {
+  test.each(['legacy', 'v2', 'family'] as const)('rebuild excludes revoked pilot scores from %s first checks and gain before check closure', async kind => {
     const f = await fixture(6, 'scored', {}, true)
     const pilot = f.sources[0]!
     const { proofId, markerId } = await f.t.run(async ctx => {
@@ -832,7 +832,7 @@ describe('viewer grants and current revocation', () => {
       const claimFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_claimKey_and_fact_claimSequence', q =>
         q.eq('userId', OWNER).eq('fact.claimKey', claim.claimKey).eq('fact.claimSequence', 1)).unique()
       if (claimFact?.fact.kind !== 'independent_claim_v2') throw new Error('Expected first-check claim')
-      await ctx.db.patch(claimFact._id, { fact: kind === 'v2' ? { ...claimFact.fact, firstSlot: { ...slot,
+      await ctx.db.patch(claimFact._id, { fact: kind !== 'legacy' ? { ...claimFact.fact, firstSlot: { ...slot,
         clock: pilot.clock, firstCheckOpportunityId: pilot.delayedId } } : { kind: 'independent_claim', ...claim,
         firstCheckOpportunityId: pilot.delayedId, stratum: slot.stratum, checkSequence: 1 } })
       const score = (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_submissionId', q =>
@@ -842,6 +842,9 @@ describe('viewer grants and current revocation', () => {
       await ctx.db.patch(pilot.delayedId, { phase: 'scored_fail', firstCheckClaim: claim, checkSequence: 1 })
       const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: pilot.folderId,
         learningVoidId: pilot.learningVoidId, objectiveId: pilot.scope.objectiveId, creationKey: 'report-withdrawal' })
+      if (kind === 'family') await ctx.db.patch(pilot.rows.learnMeasurementFamilies, {
+        pilotSpaceId: pilot.learningVoidId, status: 'provisional_equivalent',
+      })
       return { markerId, proofId: await seedSeparationProof(ctx, pilot) }
     })
     const metrics = async (reportRunId: Id<'learnMeasurementReportRuns'>) => {
@@ -860,10 +863,21 @@ describe('viewer grants and current revocation', () => {
 
     capabilities.responses = true
     vi.setSystemTime(REPORT_NOW + 1)
-    await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
-    expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawnAt: REPORT_NOW + 1, withdrawal: { cursor: null } })
+    if (kind === 'family') {
+      const familyId = pilot.rows.learnMeasurementFamilies
+      const family = (await f.t.run(ctx => ctx.db.get(familyId)))!
+      const invalidateFamily = makeFunctionReference<'mutation'>('learnV2MeasurementItems:invalidateFamily')
+      await expect(f.t.mutation(invalidateFamily, { tokenIdentifier: OWNER, familyId,
+        expectedRecordRevision: family.recordRevision, reasonCode: 'wrong_key' })).resolves.toMatchObject({ status: 'quarantined' })
+      expect(await f.t.run(ctx => ctx.db.get(markerId))).toMatchObject({ evidenceWithdrawnAt: REPORT_NOW + 1, evidenceWithdrawal: { cursor: null } })
+    } else {
+      await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
+      expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawnAt: REPORT_NOW + 1, withdrawal: { cursor: null } })
+    }
+    expect(await f.t.run(ctx => ctx.db.get(pilot.watermarkId))).toMatchObject({ pilotEvidenceRevision: 1 })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: original })).toEqual(failedReceipt)
-    const rebuilt = await f.begin({ idempotencyKey: 'report-after-proof-withdrawal', cutoff: REPORT_NOW + 1 })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: original, cursor: null })).toEqual(failedReceipt)
+    const rebuilt = await f.begin({ idempotencyKey: 'report-after-evidence-revocation', cutoff: REPORT_NOW + 1 })
     expect(await f.complete(rebuilt)).toMatchObject({ status: 'sealed' })
     expect(await metrics(rebuilt)).toMatchObject({
       firstSlot: { unresolvedReason: 'evidence_unavailable', result: { evidenceAvailable: false } },
@@ -871,7 +885,7 @@ describe('viewer grants and current revocation', () => {
       falseMastery: { counts: { checkedClaims: 0, failedClaims: 0 } }, gain: { counts: { comparablePairs: 5 } },
     })
     expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
-    expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
+    if (kind !== 'family') expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
     await f.t.run(async ctx => {
       const rows = await ctx.db.query('learnMeasurementReportRows').withIndex('by_userId_and_reportRunId_and_sequence', q =>
         q.eq('userId', OWNER).eq('reportRunId', rebuilt)).take(8)
@@ -880,6 +894,11 @@ describe('viewer grants and current revocation', () => {
       for (const row of scoped) expect(await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
         q.eq('markerId', markerId).eq('rowId', row._id)).unique()).toMatchObject({ table: 'learnMeasurementReportRows', deleted: false })
     })
+    if (kind === 'family') {
+      await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+      expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'invalid', reasonCode: 'evidence_unavailable' })
+      expect(await f.t.run(ctx => ctx.db.get(markerId))).not.toHaveProperty('evidenceWithdrawal')
+    }
   })
 
   test.each([false, true])('deletes a 332-subfolder tree at the scheduler limit with reports enabled=%s', async reports => {

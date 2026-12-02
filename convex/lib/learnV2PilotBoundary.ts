@@ -2,10 +2,10 @@ import { memoizedPrivacyRead } from './learnV2PrivacyReadContext'
 import { ConvexError, getDocumentSize, type Value } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
+import { internal } from '../_generated/api'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, retirementReferences, type PilotTarget } from './learnV2PilotReferences'
-import { retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
 
 export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
@@ -154,12 +154,12 @@ export async function registerPilotMember(ctx: MutationCtx, markerId: Id<'learnP
 }
 
 const membershipWriter = Symbol('pilotMembershipWriter')
-export const taggableLegacyPilotTables = ['courses', 'reviewItems', 'conversations', 'tasks', 'documents'] as const
-const pilotPartitionTables = new Set<TableNames>(['studySessions', 'learnAssessmentOpportunities', 'learningThreads', 'learningThreadActivities', 'masteryRecords', ...taggableLegacyPilotTables])
+export const taggableLegacyPilotTables = ['courses', 'reviewItems', 'conversations', 'tasks', 'documents', 'quizzes', 'audioOverviews', 'flashcardRooms'] as const
+const pilotPartitionTables = new Set<TableNames>(['studySessions', 'learnAssessmentOpportunities', 'learningThreads', 'learningThreadActivities', 'masteryAttempts', 'masteryRecords', ...taggableLegacyPilotTables])
 
 export function storesPilotScope(table: string): table is TableNames {
   return table === 'folders' || table === 'learningVoids' || table === 'sessionContent' || table === 'learnResponses'
-    || table !== 'courses' && pilotPartitionTables.has(table as TableNames)
+    || pilotPartitionTables.has(table as TableNames)
 }
 
 export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>): MutationCtx {
@@ -167,10 +167,6 @@ export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFold
   const db = new Proxy(ctx.db, {
     get(target, key) {
       if (key === 'insert') return async (table: TableNames, row: never) => {
-        if (table === 'learnAssessmentExposures') {
-          const exposure: Omit<Doc<'learnAssessmentExposures'>, '_id' | '_creationTime'> = row
-          if (exposure.caseId && exposure.status !== 'requested_denied') await retainPilotStimulusExposure(ctx, exposure.userId, exposure.caseId)
-        }
         const partition = pilotPartitionTables.has(table) || table === 'learnResponses' && 'assessmentOpportunityId' in row
         const id = await target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
         if (table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
@@ -373,6 +369,20 @@ export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table:
 export async function recordPilotEvidenceChange(ctx: Pick<MutationCtx, 'db'>, userId: string) {
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
   if (watermark) await ctx.db.patch(watermark._id, { pilotEvidenceRevision: (watermark.pilotEvidenceRevision ?? 0) + 1 })
+}
+
+export async function revokePilotEvidence(ctx: MutationCtx, marker: PilotMarker, proof?: Doc<'learnSeparationProofs'>) {
+  if (!marker.userId || marker.retirement || (!marker.learningVoidId && !proof)) return
+  const now = Date.now()
+  const first = marker.evidenceWithdrawnAt === undefined
+  const work = { cursor: null, updatedAt: now }
+  if (proof) await ctx.db.patch(proof._id, { withdrawnAt: now, ...(first ? { withdrawal: work } : {}) })
+  if (!first) return
+  await ctx.db.patch(marker._id, { evidenceWithdrawnAt: now, ...(proof ? {} : { evidenceWithdrawal: work }) })
+  markerReads(ctx)?.delete(marker.userId)
+  await recordPilotEvidenceChange(ctx, marker.userId)
+  await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks,
+    proof ? { proofId: proof._id } : { markerId: marker._id })
 }
 
 export async function readPilotSpace(ctx: ReadCtx, userId: string, voidId: Id<'learningVoids'>) {

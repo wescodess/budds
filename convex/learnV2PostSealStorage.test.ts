@@ -176,7 +176,7 @@ describe('inactive post-seal storage contract', () => {
   test('keeps the v1 storage label closed across every collection using the shared measurement base', async () => {
     const { t, f } = await fixture()
     const collections = LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => !entry.table.startsWith('learnPostSeal')
-      && !entry.table.startsWith('learnArtifact') && entry.table !== 'learnMeasurementDueWork')
+      && !entry.table.startsWith('learnArtifact') && entry.table !== 'learnMeasurementDueWork' && entry.table !== 'learnPilotStimulusExposures')
     expect(collections).toHaveLength(25)
     for (const entry of collections) {
       await t.run(ctx => ctx.db.patch(f.rows[entry.table], { storageVersion: 'learn-v2.measurement-storage.v1' }))

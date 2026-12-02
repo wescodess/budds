@@ -1,4 +1,4 @@
-import { isRetiringPilot, isRetiringPilotTarget, pilotMarker, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, isRetiringPilotTarget, pilotMarker, pilotMarkerForOwner, revokePilotEvidence, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -257,6 +257,10 @@ export const purgeContentCopies = internalMutation({
     if (await isRetiringPilotTarget(ctx, args.userId, { table: 'sessionContent', id: args.sessionContentId })) return
     const content = await ctx.db.get(args.sessionContentId)
     if (!content || content.userId !== args.userId) return
+    if (content.pilotSpaceId && content.status === 'published' && content.assessmentRubricSnapshot !== undefined) {
+      const marker = await pilotMarkerForOwner(ctx, args.userId, { learningVoidId: content.pilotSpaceId })
+      if (marker) await revokePilotEvidence(ctx, marker)
+    }
     await ctx.db.patch(content._id, { assessmentRubricSnapshot: undefined })
     if (args.phase === 'activities') {
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
@@ -697,8 +701,9 @@ export const purgeSourceEvidence = internalMutation({
   },
   handler: async (ctx, input) => {
     const identity = await ctx.db.get(input.sourceIdentityId)
-    const retiring = identity?.userId === input.userId
-      ? await isRetiringPilot(ctx, { learningVoidId: identity.learningVoidId }, input.userId)
+    const ownedIdentity = identity?.userId === input.userId
+    const marker = ownedIdentity ? await pilotMarkerForOwner(ctx, input.userId, { learningVoidId: identity.learningVoidId }) : null
+    const retiring = ownedIdentity ? !!marker?.retirement
       : await isRetiringPilotTarget(ctx, input.userId, { table: 'learnSourceIdentities', id: input.sourceIdentityId })
     if (retiring) return { pending: false }
     const entries = await ctx.db.query('learnFolderSourceManifestEntries')
@@ -710,6 +715,7 @@ export const purgeSourceEvidence = internalMutation({
         .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
       .take(BATCH_SIZE)
     const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
+    if (marker && hasOwnedEvidence) await revokePilotEvidence(ctx, marker)
     if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
       await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
     }

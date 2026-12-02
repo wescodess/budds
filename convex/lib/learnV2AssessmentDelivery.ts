@@ -1,6 +1,7 @@
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
+import { pilotStimulusExposureStatus, retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
 import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
@@ -163,6 +164,13 @@ async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'lea
   if (row.assessmentPins.kind === 'measurement') {
     const reason = await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
     if (reason) return reason
+    if (hasStoredPilotScope(row)) {
+      const studyCase = await ctx.db.get(row.assessmentPins.itemPins.caseId)
+      if (!studyCase || studyCase.userId !== userId) return 'evidence_unavailable'
+      const exposure = await pilotStimulusExposureStatus(ctx, userId, studyCase.scenarioFingerprint)
+      if (exposure === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
+      if (exposure === 'exposed') return 'novel_item_unavailable'
+    }
   }
   return null
 }
@@ -207,6 +215,8 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const pins = row.assessmentPins
   const now = Date.now()
   ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+  const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
+  await retainPilotStimulusExposure(ctx, userId, caseId, hasStoredPilotScope(row))
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,

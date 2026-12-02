@@ -52,7 +52,7 @@ import { assessmentCasesForPair, createArtifactLineageReadContext, normalizedIns
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
 import { assertPilotGenerationAllowed, hasStoredPilotScope, isPilotTarget, isRetiringPilot, isRetiringPilotTarget, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
-import { hasWithdrawnPilotProof, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
+import { hasRevokedPilotEvidence, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
 import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment';
@@ -1077,7 +1077,8 @@ export const publishPilotLesson = pilotInternalMutation({
     requireSeparation(session.userId === userId);
     const { scope, plan } = await sessionMeasurementScope(ctx, userId, session);
     const pilot = requireSeparation(await readPilotSpace(ctx, userId, scope.learningVoidId));
-    if (pilot.objectiveId !== scope.objectiveId || isTestOnlyMeasurementSession(session)) requireSeparation(false);
+    if (pilot.objectiveId !== scope.objectiveId || isTestOnlyMeasurementSession(session)
+      || await hasRevokedPilotEvidence(ctx, userId, pilot.space._id)) requireSeparation(false);
     const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
       q.eq('userId', userId).eq('objectiveId', scope.objectiveId)).take(2);
     if (links.length !== 1 || links[0]!.coverage === 'gap') requireSeparation(false);
@@ -1552,7 +1553,7 @@ export const startStudySession = pilotMutation({
     const inPilot = hasStoredPilotScope(learningVoid);
     if (inPilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) await assertPilotGenerationAllowed(ctx, pilotTargets, userId);
     if (inPilot && (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)
-      || await hasWithdrawnPilotProof(ctx, userId, learningVoid._id)))
+      || await hasRevokedPilotEvidence(ctx, userId, learningVoid._id)))
       throw new LearnSessionContentInputError("Study session is not ready");
     if (inPilot) ctx = await withPilotMembership(ctx, userId, learningVoid._id);
     const lesson = LEARN_MEASUREMENT_CAPABILITIES.responses ? await resolveTodayLesson(ctx, userId, session) : null;

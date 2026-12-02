@@ -15,7 +15,8 @@ import { createLearnScorerRegistry, sealLearnScorerConfiguration } from '../../c
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { LEARN_TODAY_CHECK_POINTER_VERSION } from '../../shared/learn-v2-today-check'
-import devGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-fd9e49f9.json'
+import initialDevGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-fd9e49f9.json'
+import currentDevGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { openOwnerCursor } from '../../convex/lib/ownerCursor'
 
@@ -45,6 +46,8 @@ type Test = TestConvex<typeof schema>
 type Owner = ReturnType<Test['withIdentity']>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
 type ReadCounts = { ranges: number, rows: number }
+const devGolden = { sha256: { ...initialDevGolden.sha256, ...currentDevGolden.sha256 } as Record<string, string>,
+  reads: { ...initialDevGolden.reads, ...currentDevGolden.reads } as Record<string, ReadCounts> }
 
 function measuredOwner(owner: Owner, reads: ReadCounts): Owner {
   return {
@@ -323,6 +326,128 @@ const cases: Case[] = [
       }
     },
   },
+  ...[true, false].map((detail): Case => ({
+    endpoint: detail ? 'quiz detail at 200 questions' : 'quiz folder at 100 quizzes',
+    setup: async (t, owner) => {
+      const { folderId, id } = await t.run(async ctx => {
+        const folderId = await ordinaryFolder(ctx, 'Quiz folder')
+        for (let index = 0; index < 99; index++) {
+          await ctx.db.insert('quizzes', { userId, folderId, title: `Ordinary quiz ${index}`, status: 'ready' })
+        }
+        const id = await ctx.db.insert('quizzes', { userId, folderId, title: 'Ordinary quiz detail', status: 'ready' })
+        for (let order = 0; order < 200; order++) {
+          await ctx.db.insert('quizQuestions', { userId, quizId: id, order, type: 'free-response',
+            question: `Ordinary question ${order}`, correctAnswer: 'Answer' })
+        }
+        return { folderId, id }
+      })
+      return async () => {
+        if (detail) {
+          const result = await owner.query(api.quizzes.getWithQuestions, { id })
+          expect(result?.questions).toHaveLength(200)
+          return result
+        }
+        const result = await owner.query(api.quizzes.listByFolder, { folderId })
+        expect(result).toHaveLength(100)
+        return result
+      }
+    },
+  })),
+  {
+    endpoint: 'conversation detail, list and replay at 500 messages',
+    setup: async (t, owner) => {
+      const id = await t.run(async ctx => {
+        const folderId = await ordinaryFolder(ctx, 'Conversation folder')
+        const conversationId = await ctx.db.insert('conversations', { userId, folderId, title: 'Ordinary conversation' })
+        for (let index = 0; index < 500; index++) {
+          await ctx.db.insert('messages', { userId, conversationId, role: 'user', content: `Ordinary message ${index}` })
+        }
+        return conversationId
+      })
+      return async () => {
+        const conversation = await owner.query(api.conversations.getConversation, { id })
+        const list = await owner.query(api.messages.listByConversation, { conversationId: id })
+        const replay = await owner.mutation(api.messages.replayByConversation, { conversationId: id, idempotencyKey: 'ordinary_replay_parity' })
+        expect(list).toHaveLength(500)
+        expect(replay.messages).toEqual(list)
+        return { conversation, list, replay }
+      }
+    },
+  },
+  {
+    endpoint: 'large task detail at 1,023 KiB',
+    setup: async (t, owner) => {
+      const [taskId] = await largeTasks(t, owner, 1, 1023)
+      return async () => {
+        const result = await owner.query(api.tasks.get, { taskId: taskId! })
+        expect(result?._id).toBe(taskId)
+        return result
+      }
+    },
+  },
+  {
+    endpoint: 'course detail',
+    setup: async (t, owner) => {
+      const id = await t.run(async ctx => await createCourse(ctx, await ordinaryFolder(ctx, 'Course detail folder'), 0))
+      return async () => {
+        const result = await owner.query(api.courses.get, { id })
+        expect(result?._id).toBe(id)
+        return result
+      }
+    },
+  },
+  {
+    endpoint: 'flashcard room at 200 cards',
+    setup: async (t, owner) => {
+      const roomId = await t.run(async ctx => {
+        const folderId = await ordinaryFolder(ctx, 'Flashcard folder')
+        const roomId = await ctx.db.insert('flashcardRooms', { userId, folderId, title: 'Ordinary cards', updatedAt: now, cardCount: 200 })
+        for (let displayOrder = 0; displayOrder < 200; displayOrder++) {
+          await ctx.db.insert('flashcardRoomCards', { userId, roomId, displayOrder, term: `Term ${displayOrder}`, definition: 'Definition' })
+        }
+        return roomId
+      })
+      return async () => {
+        const result = await owner.query(api.flashcardRooms.getRoom, { roomId })
+        expect(result?.cards).toHaveLength(200)
+        return result
+      }
+    },
+  },
+  {
+    endpoint: 'audio detail and interjection metadata',
+    setup: async (t, owner) => {
+      const id = await t.run(async ctx => {
+        const folderId = await ordinaryFolder(ctx, 'Audio folder')
+        return await ctx.db.insert('audioOverviews', { userId, folderId, title: 'Ordinary audio', status: 'ready', turns: [],
+          totalDurationMs: 0, voiceProfile: { hostA: 'asteria', hostB: 'orion' } })
+      })
+      return async () => {
+        const overview = await owner.query(api.audioOverviews.getWithTurns, { id })
+        const metadata = await owner.query(api.audioOverviews.getInterjectionMetadata, { id })
+        expect(overview?._id).toBe(id)
+        expect(metadata?._id).toBe(id)
+        return { overview, metadata }
+      }
+    },
+  },
+  ...[false, true].map((responses): Case => ({
+    endpoint: `scoped help admission and delivery at 64 references, responses ${responses ? 'on' : 'off'}`,
+    responses,
+    ownPilotReads: { ranges: 2, rows: 2 },
+    setup: async (t, owner) => {
+      const ids = await folders(t, 64)
+      return async () => {
+        const args = { version: 'learn-v2.help-admission.v1' as const, kind: 'chat' as const, idempotencyKey: 'ordinary_help_parity',
+          scope: { references: ids.map(id => ({ kind: 'folder' as const, id })) } }
+        const admission = await owner.mutation(api.learnV2Assistance.admitHelp, args)
+        const delivery = await owner.mutation(api.learnV2Assistance.deliverHelp, args)
+        expect(admission).toEqual({ version: args.version, status: 'ordinary' })
+        expect(delivery).toEqual(admission)
+        return { admission, delivery }
+      }
+    },
+  })),
   ...[false, true].map((responses): Case => ({
     endpoint: `personal export with 8 × 1023 KiB tasks, responses ${responses ? 'on' : 'off'}`,
     responses,
@@ -490,8 +615,8 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
     if (branchOnly) baseReads = { ranges: 4, rows: 1 }
     else {
       expect(createHash('sha256').update(JSON.stringify(result)).digest('hex'), `${condition} and pinned dev`)
-        .toBe((devGolden.sha256 as Record<string, string>)[endpoint])
-      baseReads = (devGolden.reads as Record<string, ReadCounts>)[endpoint]!
+        .toBe(devGolden.sha256[endpoint])
+      baseReads = devGolden.reads[endpoint]!
     }
     const pilotReads = condition === 'same owner' ? ownPilotReads : undefined
     const additionalReads = { ranges: Math.max(0, reads.ranges - baseReads.ranges), rows: Math.max(0, reads.rows - baseReads.rows) }

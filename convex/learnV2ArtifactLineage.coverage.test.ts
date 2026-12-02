@@ -117,6 +117,7 @@ const coverage = {
       model: 'Generation diagnostics are not teaching content.',
       shareToken: 'Sharing state does not change teaching content.',
       publishedAt: 'Publication time is operational, not content.',
+      pilotScoped: 'Pilot scope controls admission outside the teaching projection.',
     },
   },
   audioOverviewInterjections: {

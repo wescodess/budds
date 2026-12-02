@@ -28,6 +28,8 @@ test('string-valued contribution input refuses a legacy pilot chat source', asyn
   const sourceId = await t.run(async ctx => {
     const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
     await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId })
+    const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(user._id, { hasPilotAuthority: true })
     const conversationId = await ctx.db.insert('conversations', { userId, folderId, title: 'Legacy pilot chat' })
     return await ctx.db.insert('messages', { userId, conversationId, role: 'user', content: 'Pilot reply' })
   })
@@ -74,7 +76,7 @@ test('a source-attributed contribution can be retried and exported without priva
     const { ctx: traced, stats } = tracePrivacyReads(ctx)
     const handler = Reflect.get(recordContribution, '_handler')
     expect(await handler(traced, args)).toMatchObject({ kind: 'recorded', contributionId: recorded.contributionId, replayed: true })
-    expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
+    expect(stats.byTable['query:learnPilotFolderTombstones']).toBeUndefined()
   })
   const listed = await owner.query(api.learnAdaptive.listThreadContributions, { threadId, paginationOpts })
   expect(listed.page).toHaveLength(1)

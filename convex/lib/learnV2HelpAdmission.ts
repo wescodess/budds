@@ -1,5 +1,6 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
-import { isPilotTarget, ownerPilotMarker, pilotTargets, readWithoutLegacyPilotRows, withPilotMembership } from './learnV2PilotBoundary'
+import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
+import { isPilotTarget, ownerPilotMarkerForObservedScope, pilotTargets, readWithoutLegacyPilotRows, withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -11,7 +12,7 @@ import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-respon
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
-  type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference } from './learnV2HelpContract'
+  type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference, type ScopedHelpAdmission } from './learnV2HelpContract'
 
 type Scope = { voids: Set<string>, threads: Set<string>, folders: Set<string>, ancestors: Set<string>, sources: Set<string> }
 type ReadCtx = MutationCtx | QueryCtx
@@ -210,6 +211,15 @@ export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, i
   return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent)
 }
 
+export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] }, delivery = false): Promise<ScopedHelpAdmission> {
+  const userId = await requireAuth(ctx)
+  const { pilotTarget, pilotReferences, ...request } = args
+  const references = [...(request.scope?.references ?? []), ...pilotReferences ?? [], ...(pilotTarget ? [pilotTarget] : [])]
+  if (await isPilotTarget(ctx, references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId))
+    return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
+  return await admitLearnHelp(ctx, userId, request, delivery, false, null, true)
+}
+
 export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
   for (const phase of LEARN_HELP_OPEN_PHASES) {
@@ -222,7 +232,7 @@ export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string) {
 export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
   const resolver = scopeResolver(ctx, userId)
   const scope = emptyScope()
-  const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+  const pilotVoid = (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId
   const collected = await collectOpenChecks(ctx, userId, Date.now(), null, opportunity.learningVoidId === pilotVoid ? undefined : pilotVoid)
   if (collected.kind === 'limit') return 'unknown'
   try {
@@ -299,7 +309,7 @@ export type TeachingDisclosureChecks =
 export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string, baselineSessionContent: Id<'sessionContent'> | null,
   readScope: () => Promise<LearnHelpRequest['scope']>, studySessionId: Id<'studySessions'>): Promise<TeachingDisclosureChecks> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { status: 'known', checks: [] }
-  const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+  const pilotVoid = (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId
   const includePilot = pilotVoid && await isPilotTarget(ctx, [{ table: 'studySessions', id: studySessionId }], userId)
   const collected = await collectOpenChecks(ctx, userId, Date.now(), baselineSessionContent, includePilot ? undefined : pilotVoid)
   if (collected.kind === 'limit') return { status: 'unknown', reasonCode: 'disclosure_unknown', open: collected.open }
@@ -326,7 +336,8 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
   return { status: 'known', checks }
 }
 
-async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
+async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false,
+  baselineSessionContent: Id<'sessionContent'> | null = null, ordinaryScope = false): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return ordinary
   const now = Date.now()
@@ -335,9 +346,9 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
-  const pilot = await ownerPilotMarker(ctx, userId)
+  const pilot = await ownerPilotMarkerForObservedScope(ctx, userId)
   const pilotVoid = pilot?.learningVoidId
-  const includePilot = pilotVoid && request.scope && await isPilotTarget(ctx,
+  const includePilot = !ordinaryScope && pilotVoid && request.scope && await isPilotTarget(ctx,
     request.scope.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId)
   if (includePilot && pilot?.retirement) return deny('unavailable')
   const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent, includePilot ? undefined : pilotVoid)

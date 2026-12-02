@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { ConvexError } from 'convex/values'
 import { withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
+import { retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireOwnedResponseTarget } from './learnV2PublicAccess'
 import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './learnV2AssessmentDisclosure'
@@ -571,6 +572,7 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     const row = authority.row
     writing = true
     ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+    await retainPilotStimulusExposure(ctx, userId, proof.caseId)
     const exposureId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       caseId: proof.caseId, purpose: 'practice', status: 'granted', projectionDigest: promptDigest,

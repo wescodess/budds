@@ -641,7 +641,7 @@ learnV2PilotRetirement
 learnV2PilotSpaces
   assertActionTarget [specific authority]: ownerId -> identifier or key, targets.id -> table-discriminated scope
   assertRouteTarget [specific authority]: references.id -> audioOverviewJobs, references.id -> audioOverviews, references.id -> conversations, references.id -> courses, references.id -> documents, references.id -> folders, references.id -> learnSourceSnapshots, references.id -> learningThreads, references.id -> learningVoids, targets.id -> table-discriminated scope
-  closeWithdrawnChecks [specific authority]: proofId -> learnSeparationProofs
+  closeWithdrawnChecks [specific authority]: markerId -> learnPilotFolderTombstones, proofId -> learnSeparationProofs
   create [specific authority]: idempotencyKey -> identifier or key
   get [specific authority]: learningVoidId -> learningVoids
   resumeStaleWithdrawals [specific authority]

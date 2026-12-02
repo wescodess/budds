@@ -1,4 +1,4 @@
-import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
+import { hasRevokedPilotEvidence } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { hasStoredPilotScope, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
@@ -618,7 +618,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
         if (pilotSessions.length > MAX_SESSIONS) break
       }
       if (pilotSessions.length && pilotSessions.length <= MAX_SESSIONS) {
-        pilotHidden = !!marker?.learningVoidId && await hasWithdrawnPilotProof(ctx, userId, marker.learningVoidId)
+        pilotHidden = !!marker?.learningVoidId && await hasRevokedPilotEvidence(ctx, userId, marker.learningVoidId, marker)
         if (!pilotHidden) sessions.push(...pilotSessions.filter(session =>
           session.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION || isDedicatedLearnCheck(session)))
       }

@@ -10,7 +10,7 @@ import {
 } from '../../shared/learn-v2-session-content'
 import { EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
-import { readPilotSpace } from './learnV2PilotBoundary'
+import { pilotMarkerForOwner, readPilotSpace } from './learnV2PilotBoundary'
 import { isPackCheck, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationCheck, type SeparationSource, type SeparationTeaching } from './learnV2SeparationPolicy'
 import { setPilotExportFlag } from './learnV2PersonalExportCollections'
 
@@ -273,7 +273,10 @@ export function separationProofMatches(row: Proof, catalog: Catalogue, pilotSpac
     && new Set(row.inventory.lineages).size === row.inventory.lineages.length && new Set(row.inventory.items).size === row.inventory.items.length
 }
 
-export async function hasWithdrawnPilotProof(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>) {
+export async function hasRevokedPilotEvidence(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>,
+  marker?: Pick<Doc<'learnPilotFolderTombstones'>, 'evidenceWithdrawnAt'>) {
+  const scope = marker ?? await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
+  if (scope?.evidenceWithdrawnAt !== undefined) return true
   return !!await ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_pilotSpaceId_and_withdrawnAt', q =>
     q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).gt('withdrawnAt', undefined)).first()
 }

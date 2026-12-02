@@ -1,6 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import {
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, learnReportAssignmentSnapshotSchema,
   learnReportFactSchema, learnReportSourceWatermarkSchema, learnReportWatermarkSnapshotSchema,
@@ -58,7 +58,9 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     await validateFirstIndependentFact(ctx, userId, value, input.learningVoidId)
   }
   const now = Date.now()
-  const writer = input.learningVoidId ? await withPilotMembership(ctx, userId, input.learningVoidId) : ctx
+  const scopeAlreadyRead = fact.kind === 'independent_claim_v2' || fact.kind === 'first_slot_link'
+  const writer = input.learningVoidId && (!scopeAlreadyRead || hasStoredPilotScope(source))
+    ? await withPilotMembership(ctx, userId, input.learningVoidId) : ctx
   await writer.db.insert('learnMeasurementReportFacts', {
     ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...(input.learningVoidId ? { learningVoidId: input.learningVoidId } : {}),

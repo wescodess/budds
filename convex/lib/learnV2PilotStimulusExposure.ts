@@ -10,8 +10,22 @@ async function stimulusExposure(ctx: Pick<QueryCtx, 'db'>, userId: string, finge
   return { stimulusHash, existing }
 }
 
-export async function pilotStimulusWasExposed(ctx: Pick<QueryCtx, 'db'>, userId: string, fingerprint: string) {
-  return !!(await stimulusExposure(ctx, userId, fingerprint)).existing
+export async function pilotStimulusExposureStatus(ctx: Pick<QueryCtx, 'db' | 'meta'>, userId: string, fingerprint: string) {
+  if ((await stimulusExposure(ctx, userId, fingerprint)).existing) return 'exposed' as const
+  const limit = 8
+  if ((await ctx.meta.getTransactionMetrics()).bytesRead.remaining < 10 * 1024 * 1024) return 'incomplete' as const
+  const ordinaryCases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', undefined).eq('scenarioFingerprint', fingerprint)).take(limit + 1)
+  for (const studyCase of ordinaryCases.slice(0, limit)) {
+    if ((await ctx.meta.getTransactionMetrics()).bytesRead.remaining < 3 * 1024 * 1024) return 'incomplete' as const
+    const exposures = ctx.db.query('learnAssessmentExposures')
+    const [observed, unknown] = await Promise.all([
+      exposures.withIndex('by_userId_and_caseId_and_status', q => q.eq('userId', userId).eq('caseId', studyCase._id).lt('status', 'requested_denied')).first(),
+      exposures.withIndex('by_userId_and_caseId_and_status', q => q.eq('userId', userId).eq('caseId', studyCase._id).gt('status', 'requested_denied')).first(),
+    ])
+    if (observed || unknown) return 'exposed' as const
+  }
+  return ordinaryCases.length > limit ? 'incomplete' as const : 'unseen' as const
 }
 
 export async function retainPilotStimulusExposure(ctx: Pick<MutationCtx, 'db'>, userId: string, caseId: Id<'learnAssessmentCases'>, requireCase = true) {

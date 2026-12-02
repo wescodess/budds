@@ -62,14 +62,18 @@ type InventoryClock = { anchorKind: string, anchorEventId: string } | null
 function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
   const references: InventoryTarget[] = [...retirementReferences(table, row)]
   if (includeSavedScope && table === 'folders') {
-    const { referenceScope, userId } = row as Doc<'folders'>
-    references.push(...(referenceScope?.folderIds ?? []).map(id => ({ table: 'folders', id, owner: userId })),
-      ...(referenceScope?.fileIds ?? []).map(id => ({ table: 'documents', id, owner: userId })))
+    const { referenceScope, userId, pilotSpaceId } = row as Doc<'folders'>
+    const provenance = pilotSpaceId ? { owner: userId } : { owner: userId, ordinary: true as const }
+    references.push(...(referenceScope?.folderIds ?? []).map(id => ({ table: 'folders', id, ...provenance })),
+      ...(referenceScope?.fileIds ?? []).map(id => ({ table: 'documents', id, ...provenance })))
   }
   if (table === 'documents') {
-    const { taskId, userId } = row as Doc<'documents'>
+    const { taskId, userId, pilotScoped } = row as Doc<'documents'>
     const ingestionTask = references.find(target => target.table === 'tasks' && target.id === taskId)
-    if (ingestionTask) ingestionTask.owner = userId
+    if (ingestionTask) {
+      ingestionTask.owner = userId
+      if (!pilotScoped) ingestionTask.ordinary = true
+    }
   }
   if (table === 'pendingCleanup') {
     const { documentId, userId, ordinaryDocument, pilotRetirementId } = row as Doc<'pendingCleanup'>

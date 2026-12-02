@@ -1,0 +1,52 @@
+{
+  "base": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
+  "sha256": {
+    "quiz detail at 200 questions": "419c205525c923ee6a411d0a7586f3008e826553150767af674d25d45c882d23",
+    "quiz folder at 100 quizzes": "2acacbc4800222d94ce2be102d929d86f78b6b262224532ff4066793d530bd03",
+    "conversation detail, list and replay at 500 messages": "0a704518d134ac7d1c47f8c9ebbebb55645dda4afaece8c9023b3eb3079ffd28",
+    "large task detail at 1,023 KiB": "56e47d404dd2af8b1b1576ff56cfa062fa4be0c5bfad460c9a9ab45ad0f8e48a",
+    "course detail": "e90509d33839c31b67790287862d7d2dbf785a984f894bbf5c44b8c5d15e6df6",
+    "flashcard room at 200 cards": "c69e89e11a9af413b40fceeb2e66d4b5199098f468db4627a267cab001ad4af0",
+    "audio detail and interjection metadata": "2926d4fc14b55e2f90a72243eb849daaf88f057516cfac59b9c42be6813900f0",
+    "scoped help admission and delivery at 64 references, responses off": "a0f07145aad3343a530cb4d658cff884fea84ad4df605f8e6b7f814f0f63eab4",
+    "scoped help admission and delivery at 64 references, responses on": "a0f07145aad3343a530cb4d658cff884fea84ad4df605f8e6b7f814f0f63eab4"
+  },
+  "reads": {
+    "quiz detail at 200 questions": {
+      "ranges": 3,
+      "rows": 201
+    },
+    "quiz folder at 100 quizzes": {
+      "ranges": 104,
+      "rows": 301
+    },
+    "conversation detail, list and replay at 500 messages": {
+      "ranges": 8,
+      "rows": 1003
+    },
+    "large task detail at 1,023 KiB": {
+      "ranges": 2,
+      "rows": 1
+    },
+    "course detail": {
+      "ranges": 2,
+      "rows": 1
+    },
+    "flashcard room at 200 cards": {
+      "ranges": 3,
+      "rows": 201
+    },
+    "audio detail and interjection metadata": {
+      "ranges": 4,
+      "rows": 2
+    },
+    "scoped help admission and delivery at 64 references, responses off": {
+      "ranges": 4,
+      "rows": 0
+    },
+    "scoped help admission and delivery at 64 references, responses on": {
+      "ranges": 10,
+      "rows": 0
+    }
+  }
+}

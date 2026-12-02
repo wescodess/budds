@@ -1,4 +1,4 @@
-import { hasWithdrawnPilotProof } from './learnV2SeparationEvidence'
+import { hasRevokedPilotEvidence } from './learnV2SeparationEvidence'
 import { pilotMarkerForOwner } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
@@ -177,7 +177,7 @@ async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoid
   if (folder?.userId !== userId) incomplete('source_invalidated')
   const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: row.learningVoidId })
   if (marker?.retirement) incomplete('source_invalidated')
-  return { pilot: !!marker, withdrawn: !!marker && await hasWithdrawnPilotProof(ctx, userId, row.learningVoidId) }
+  return { pilot: !!marker, withdrawn: !!marker && await hasRevokedPilotEvidence(ctx, userId, row.learningVoidId, marker) }
 }
 
 function separationReason(scope: { pilot: boolean, withdrawn: boolean }, facts?: Fact[]) {

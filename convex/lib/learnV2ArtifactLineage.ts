@@ -27,7 +27,7 @@ import {
 import { learnSequenceSchema, learnVersionSchema, learnSerializedBytes, parseLearnContract } from '../../shared/learn-v2-responses'
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import {
-  hasWithdrawnPilotProof, readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
+  hasRevokedPilotEvidence, readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
 } from './learnV2SeparationEvidence'
 import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, SEPARATION_VERIFICATION_INCOMPLETE, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, hasStoredPilotScope, pilotMarkerForOwner } from './learnV2PilotBoundary'
@@ -753,13 +753,31 @@ async function requireLiveArtifact(scope: Invocation, userId: string, row: Artif
   })
 }
 
-async function readCatalog(scope: Invocation, userId: string) {
+export function publicationCatalog(catalog: Doc<'learnAssessmentCatalogs'>, pilot?: Doc<'learningVoids'>) {
+  return pilot?.pilotCatalogRevision === undefined ? catalog : { ...catalog, catalogRevision: pilot.pilotCatalogRevision }
+}
+
+export async function advancePublicationCatalog(db: MutationCtx['db'], catalog: Doc<'learnAssessmentCatalogs'>, pilotSpaceId?: Id<'learningVoids'>) {
+  const revision = catalog.catalogRevision + 1
+  if (!Number.isSafeInteger(revision)) unavailable()
+  if (pilotSpaceId) await db.patch(pilotSpaceId, { pilotCatalogRevision: revision })
+  else await db.patch(catalog._id, { catalogRevision: revision })
+  return revision
+}
+
+async function readCatalog(scope: Invocation, userId: string, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
-  return validated(scope, ['catalogue', userId], async () => {
+  const catalog = await validated(scope, ['catalogue', userId], async () => {
     const rows = await scope.read(() => ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).take(2))
     if (rows.length !== 1 || !learnSequenceSchema.safeParse(rows[0]!.catalogRevision).success) unavailable()
     return rows[0]!
   })
+  if (!pilotSpaceId) return catalog
+  const pilot = await scope.get(pilotSpaceId)
+  if (!pilot || pilot.userId !== userId || pilot.status === 'archived') unavailable()
+  const partition = publicationCatalog(catalog, pilot)
+  if (!learnSequenceSchema.safeParse(partition.catalogRevision).success) unavailable()
+  return partition
 }
 
 async function activeArtifactLineages(scope: Invocation, artifact: LearnArtifactReference['artifact'], staged = 0) {
@@ -1026,8 +1044,9 @@ async function requireRecordOwner(scope: Invocation, input: LearnArtifactOwnerRe
 
 async function resolveForOwner(scope: Invocation, userId: string, input: unknown, capture?: (graph: Awaited<ReturnType<typeof inspectGraph>>) => void, stalePins = false): Promise<LearnArtifactLookupResult> {
   const { reference } = validateLearnArtifactLookup(input)
-  const catalog = await readCatalog(scope, userId)
+  const ownerCatalog = await readCatalog(scope, userId)
   const root = await findLineage(scope, userId, reference)
+  const catalog = root.pilotSpaceId ? await readCatalog(scope, userId, root.pilotSpaceId) : ownerCatalog
   const graph = await inspectGraph(scope, userId, root, catalog.catalogRevision, true, stalePins)
   capture?.(graph)
   return validateLearnArtifactLookupResult({ status: 'bound', version: LEARN_ARTIFACT_LINEAGE_VERSION,
@@ -1063,12 +1082,10 @@ export async function resolveArtifactLineageForRecord(ctx: ReadCtx, record: Lear
   })
 }
 
-async function advanceCatalog(scope: Invocation<MutationCtx>, userId: string, expectedRevision: number) {
-  const catalog = await readCatalog(scope, userId)
-  if (!learnSequenceSchema.safeParse(expectedRevision).success || catalog.catalogRevision !== expectedRevision
-    || !Number.isSafeInteger(expectedRevision + 1)) unavailable()
-  await scope.write(async db => db.patch(catalog._id, { catalogRevision: expectedRevision + 1 }))
-  return expectedRevision + 1
+async function advanceCatalog(scope: Invocation<MutationCtx>, userId: string, expectedRevision: number, pilotSpaceId?: Id<'learningVoids'>) {
+  const catalog = await readCatalog(scope, userId, pilotSpaceId)
+  if (!learnSequenceSchema.safeParse(expectedRevision).success || catalog.catalogRevision !== expectedRevision) unavailable()
+  return await scope.write(db => advancePublicationCatalog(db, catalog, pilotSpaceId))
 }
 
 export async function advanceAssessmentCatalogForOwner(ctx: MutationCtx, userId: string, expectedRevision: number) {
@@ -1079,18 +1096,18 @@ export async function advanceAssessmentCatalogForOwner(ctx: MutationCtx, userId:
   })
 }
 
-async function registerBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown) {
+async function registerBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
   const budget = createArtifactLineageReadContext(ctx)
   const args = parseLearnContract(learnArtifactBatchRegistrationArgsSchema, input)
-  const catalog = await readCatalog(scope, userId)
+  const catalog = await readCatalog(scope, userId, pilotSpaceId)
   if (catalog.catalogRevision !== args.expectedCatalogRevision || catalog.historyCompleteness !== 'prospective_complete') unavailable()
   const pending = []
   const ids = new Set<Id<'learnArtifactLineages'>>()
   for (const artifact of args.artifacts) {
     const root = await findLineage(scope, userId, artifact.reference, artifact.validationId)
     if (ids.has(root._id) || (root.classification !== 'teaching' && root.classification !== 'genuine_personal_work')
-      || root.publication || root.validationId !== artifact.validationId) unavailable()
+      || root.publication || root.validationId !== artifact.validationId || root.pilotSpaceId !== pilotSpaceId) unavailable()
     ids.add(root._id)
     const active = (await activeArtifactLineages(scope, root.artifact, args.artifacts.length)).filter(row => row.key === root.key && row._id !== root._id)
     if (active.length > 1) unavailable()
@@ -1104,7 +1121,7 @@ async function registerBatch(scope: Invocation<MutationCtx>, userId: string, inp
   }
   // Nothing is written until every member passes against the same catalogue.
   // No reads follow this guard advance: even a budget denial leaves no receipts.
-  const catalogRevision = await advanceCatalog(scope, userId, args.expectedCatalogRevision)
+  const catalogRevision = await advanceCatalog(scope, userId, args.expectedCatalogRevision, pilotSpaceId)
   const publishedAt = Date.now()
   // A recorded proof is never rewritten. Otherwise the member that binds the
   // case itself, then the first member in batch order, supplies its decision.
@@ -1814,7 +1831,8 @@ export async function readPilotSessionProofs(ctx: ReadCtx, userId: string, conte
   if (!pilotSpaceId) return null
   try {
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
-      const catalog = await readCatalog(scope, userId)
+      if (await hasRevokedPilotEvidence(scope.ctx, userId, pilotSpaceId)) return null
+      const catalog = await readCatalog(scope, userId, pilotSpaceId)
       const session = await separationSession(scope, userId, content)
       if (!session || !isPackTeaching(session.projection)) return null
       const checks = await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
@@ -1933,10 +1951,10 @@ export async function pilotCheckSeparationStatus(ctx: ReadCtx, userId: string,
   const { itemId } = row.assessmentPins.itemPins
   try {
     const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
-    if (!marker || marker.userId !== userId || marker.retirement || await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId)) return 'unavailable'
+    if (!marker || marker.userId !== userId || marker.retirement || await hasRevokedPilotEvidence(ctx, userId, pilotSpaceId, marker)) return 'unavailable'
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'available'
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
-      const catalog = await readCatalog(scope, userId)
+      const catalog = await readCatalog(scope, userId, pilotSpaceId)
       const cases = await readPilotInstructionalCases(scope, userId, pilotSpaceId)
       if (cases.length > SEPARATION_LIMITS.instructionalCases) return 'incomplete'
       const teaching = await readPublishedSeparationTeaching(scope.ctx, catalog, cases, pilotSpaceId)
@@ -2039,7 +2057,7 @@ async function prepareAndRegister(scope: Invocation<MutationCtx>, userId: string
 async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: string, input: unknown, pilotSpaceId?: Id<'learningVoids'>) {
   const ctx = scope.ctx
   const args = parseLearnContract(learnArtifactPreparationArgsSchema, input, ARTIFACT_LINEAGE_READ_BYTES)
-  const catalog = await readCatalog(scope, userId)
+  const catalog = await readCatalog(scope, userId, pilotSpaceId)
   if (catalog.measurementCapability?.enabled !== true || catalog.historyCompleteness !== 'prospective_complete'
     || ![catalog.instrumentationEpoch, catalog.historyBasisVersion, catalog.historyCoverageWatermark].every(value => learnVersionSchema.safeParse(value).success)) unavailable()
   const personalKind = (artifact: PreparationMember['artifact']) => artifact.kind === 'document' || artifact.kind === 'document_chunk'
@@ -2210,7 +2228,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
     await scope.write(async db => db.patch(lineageId, { manifestDigest, validationId }))
     artifacts.push({ reference: member.reference, validationId })
   }
-  const result = await registerBatch(scope, userId, { artifacts, expectedCatalogRevision: catalog.catalogRevision })
+  const result = await registerBatch(scope, userId, { artifacts, expectedCatalogRevision: catalog.catalogRevision }, pilotSpaceId)
   const proofTeaching: SeparationTeachingEvidence[] = []
   for (const { member, row, manifestDigest } of sealed) {
     if (member.separation) proofTeaching.push({ pins: await separationTeachingPins({ ...row, manifestDigest }, member.separation), projection: member.separation })
@@ -2358,7 +2376,7 @@ async function supersede(scope: Invocation<MutationCtx>, userId: string, input: 
   const replacement = await scope.get(args.replacementLineageId)
   if (!previous || !replacement) unavailable()
   await requireSuccession(scope, userId, previous, replacement)
-  const catalog = await readCatalog(scope, userId)
+  const catalog = await readCatalog(scope, userId, replacement.pilotSpaceId)
   const graph = await inspectGraph(scope, userId, replacement, catalog.catalogRevision, false)
   if (graph.validation.comparedCatalogRevision !== catalog.catalogRevision || graph.validation.coverageWatermark !== catalog.historyCoverageWatermark) unavailable()
   // Existing reservations and publication history live on their original rows.
