@@ -1,6 +1,141 @@
 {
   "baseline": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
-  "quizWizard": { "ranges": 11, "rows": 10 },
-  "quizAssessment": { "ranges": 15, "rows": 10 },
-  "audioInterjection": { "ranges": 33, "rows": 32 }
+  "personalZipSha256": "b758844bcb856c6da6bd094c0741fe4dcea8a90d670f92267e058175a07b0c7d",
+  "requests": {
+    "audio.generate.legacy": {
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "audio.interject.ready": {
+      "ranges": 15,
+      "rows": 14,
+      "writes": 0
+    },
+    "audio.step.existing": {
+      "ranges": 18,
+      "rows": 11,
+      "writes": 0
+    },
+    "audioInterjection": {
+      "ranges": 33,
+      "rows": 32,
+      "writes": 11
+    },
+    "flashcards.room.taskfalse": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "flashcards.room.tasktrue": {
+      "ranges": 14,
+      "rows": 16,
+      "writes": 12
+    },
+    "flashcards.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "general.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "interjectionDelete": {
+      "ranges": 6,
+      "rows": 5,
+      "writes": 3
+    },
+    "media.interjection": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "media.owner": {
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "media.shared": {
+      "ranges": 4,
+      "rows": 3,
+      "writes": 0
+    },
+    "outline.65sources": {
+      "ranges": 7,
+      "rows": 69,
+      "writes": 2
+    },
+    "outline.success": {
+      "ranges": 7,
+      "rows": 5,
+      "writes": 2
+    },
+    "personalZip": {
+      "ranges": 5949,
+      "rows": 3829,
+      "writes": 3
+    },
+    "quiz.success": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 2
+    },
+    "quizAssessment": {
+      "ranges": 15,
+      "rows": 10,
+      "writes": 2
+    },
+    "quizWizard": {
+      "ranges": 11,
+      "rows": 10,
+      "writes": 6
+    },
+    "rag.scoped.files": {
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "rag.scoped.folders": {
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "search.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "section.65sources": {
+      "ranges": 12,
+      "rows": 74,
+      "writes": 8
+    },
+    "section.success": {
+      "ranges": 12,
+      "rows": 10,
+      "writes": 8
+    },
+    "section.task": {
+      "ranges": 20,
+      "rows": 18,
+      "writes": 12
+    },
+    "sectionCache": {
+      "ranges": 2,
+      "rows": 1,
+      "writes": 0
+    },
+    "topics.success": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    }
+  }
 }

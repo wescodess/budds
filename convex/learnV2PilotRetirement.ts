@@ -13,6 +13,7 @@ import { interjectionAudioObjectKey } from './lib/audioOverviewPolicy'
 import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from './lib/learnV2MeasurementRetention'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
+import { inspectStoredMessageProof } from './lib/learnV2MessageProvenance'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
@@ -59,8 +60,18 @@ type InventoryTarget = PilotTarget & { requiredId?: true, owner?: string, ordina
 type InventoryScope = { userId: string, learningVoidId?: Id<'learningVoids'> }
 type InventoryClock = { anchorKind: string, anchorEventId: string } | null
 
-function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
+async function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): Promise<InventoryTarget[]> {
   const references: InventoryTarget[] = [...retirementReferences(table, row)]
+  if (table === 'messages') {
+    const message = row as Doc<'messages'>
+    if (message.role === 'assistant' && message.helpScope?.signature) {
+      const proof = await inspectStoredMessageProof(message.userId, message)
+      if (proof.state === 'known') {
+        const signed = new Set(proof.references.map(({ kind, id }) => `${kind === 'folder' ? 'folders' : 'documents'}:${id}`))
+        for (const target of references) if (signed.has(`${target.table}:${target.id}`)) target.ordinary = true
+      }
+    }
+  }
   if (includeSavedScope && table === 'folders') {
     const { referenceScope, userId, pilotSpaceId } = row as Doc<'folders'>
     const provenance = pilotSpaceId ? { owner: userId } : { owner: userId, ordinary: true as const }
@@ -118,7 +129,7 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
       q.eq('markerId', markerId).eq('table', table).eq('rowId', id)).first()
     if (member) { scope.set(id, true); return true as const }
     const row = await readStoredTarget(id, table)
-    let result = row ? inventoryReferences(table, row) : null
+    let result = row ? await inventoryReferences(table, row) : null
     if (result === null) {
       await charge()
       const otherMember = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
@@ -296,7 +307,7 @@ export const readActivationInventoryPage = internalQuery({
     let slicesRead = 0
     for (const row of membershipPage ? [] : page.page.slice(first)) {
       const root = roots.has(row._id)
-      const references = inventoryReferences(table, row, true)
+      const references = await inventoryReferences(table, row, true)
       const saved = resume?.rowId === row._id ? resume : null
       if (saved && (saved.fingerprint !== await privacyDigest(references) || saved.offset > references.length))
         throw new Error('Pilot inventory continuation references changed')
@@ -484,6 +495,7 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
   const row = await ctx.db.get(id)
   if (!row) return 'orphan'
   if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
+  if (table === 'folders' && id === marker.folderId) return 'removed'
   switch (table) {
     case 'quizQuestions': {
       const page = await ctx.db.query('attemptAnswers').withIndex('by_questionId', q =>
@@ -561,7 +573,8 @@ async function finishMembership(ctx: MutationCtx, marker: OwnedMarker) {
     const row = id ? await ctx.db.get(table, id) : null
     if (row && (!('userId' in row) || row.userId !== marker.userId)) throw new Error('Pilot cleanup ownership mismatch')
     const retiredFact = table === 'learnMeasurementReportFacts' && row as Doc<'learnMeasurementReportFacts'> | null
-    if (!row || retiredFact && retiredFact.learningVoidId === undefined && retiredFact.fact.kind === 'scope_retired') {
+    if (!row || table === 'folders' && id === marker.folderId
+      || retiredFact && retiredFact.learningVoidId === undefined && retiredFact.fact.kind === 'scope_retired') {
       await ctx.db.delete(entry._id)
       continue
     }
@@ -601,6 +614,8 @@ export const runBatch = internalMutation({
         const result = await finishMembership(ctx, owned)
         if (result === 'delete') state = { ...initial, phase: 'delete' }
         if (result === 'done') {
+          const folder = await ctx.db.get(marker.folderId)
+          if (folder?.userId === args.userId) await ctx.db.delete(folder._id)
           await ctx.db.delete(marker._id)
           const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', args.userId)).unique()
           if (user) await ctx.db.patch(user._id, { hasPilotAuthority: undefined, hasRetiringPilot: undefined, hasPilotProofs: undefined })

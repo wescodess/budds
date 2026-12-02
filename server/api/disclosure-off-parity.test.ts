@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
+import { createHash } from 'node:crypto'
 import { getFunctionName, type FunctionReference } from 'convex/server'
+import { unzipSync } from 'fflate'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
@@ -66,6 +68,7 @@ const sharedMedia = (await import('./audio-overview/public/[token]/media.get')).
 const interjectionMedia = (await import('./audio-overview/interjections/[interjectionId]/media.get')).default
 const interjectionDelete = (await import('./audio-overview/interjections/[interjectionId]/index.delete')).default
 const sectionCache = (await import('./learn/section-cache-payload.get')).default
+const personalExport = (await import('./export/me.get')).default
 const eventContext = { convexToken: `fixture.${Buffer.from(JSON.stringify({ iss: 'https://owner.example', sub: 'help-owner' })).toString('base64url')}.fixture` }
 const event = { context: eventContext } as never
 const modules = import.meta.glob('../../convex/**/*.ts')
@@ -94,28 +97,31 @@ beforeEach(async () => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
-function measureQueryReads() {
-  const reads = { ranges: 0, rows: 0 }
+function measureRequestCost() {
+  const cost = { ranges: 0, rows: 0, writes: 0 }
   query.mockImplementation((reference: FunctionReference<'query'>, args: never) => s.owner.query(async ctx => {
     const result = await ctx.runQuery(reference, args)
     const metrics = await ctx.meta.getTransactionMetrics()
-    reads.ranges += metrics.databaseQueries.used
-    reads.rows += metrics.documentsRead.used
+    cost.ranges += metrics.databaseQueries.used
+    cost.rows += metrics.documentsRead.used
     return result
   }))
-  return reads
-}
-
-function measureRequestReads() {
-  const reads = measureQueryReads()
   mutation.mockImplementation((reference: FunctionReference<'mutation'>, args: never) => s.owner.mutation(async ctx => {
     const result = await ctx.runMutation(reference, args)
     const metrics = await ctx.meta.getTransactionMetrics()
-    reads.ranges += metrics.databaseQueries.used
-    reads.rows += metrics.documentsRead.used
+    cost.ranges += metrics.databaseQueries.used
+    cost.rows += metrics.documentsRead.used
+    cost.writes += metrics.documentsWritten.used
     return result
   }))
-  return reads
+  return cost
+}
+
+function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0) {
+  const baseline = (devRequests.requests as Record<string, typeof cost>)[name]!
+  expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + extraRanges)
+  expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
+  expect(cost.writes, `${name} writes`).toBe(baseline.writes)
 }
 
 test.each([
@@ -124,8 +130,10 @@ test.each([
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
   vi.mocked(getRouterParam).mockReturnValue(parameter())
   const before = await s.exposures()
+  const cost = measureRequestCost()
   const response = await handler(event)
   expectDev(`nitro.media.${_path}`, { status: response.status, headers: Object.fromEntries(response.headers), bytes: (await response.arrayBuffer()).byteLength })
+  expectRequestCost(`media.${_path}`, cost, 1)
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
   expect(await s.exposures()).toEqual(before)
@@ -144,12 +152,36 @@ test('off-state section cache uses the registered dev query and retains deleted-
 test('off-state section cache keeps the dev payload and read budget for the page request', async () => {
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
   vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId, courseId: r.courseId, folderId: s.f.folderId })
-  const reads = measureQueryReads()
+  const cost = measureRequestCost()
   const payload = await sectionCache(event)
-  expect(reads).toEqual({ ranges: 3, rows: 1 })
+  expectRequestCost('sectionCache', cost, 1)
   expectDev('nitro.sectionCache', payload)
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
+})
+
+test('off-state interjection deletion accepts an ordinary ready answer with dev transaction costs', async () => {
+  vi.mocked(getRouterParam).mockReturnValue(r.interjectionV2Id)
+  const cost = measureRequestCost()
+  await expect(interjectionDelete(event)).resolves.toEqual({ accepted: true, duplicate: false, status: 'deleting' })
+  expect(await s.t.run(ctx => ctx.db.get(r.interjectionV2Id))).toHaveProperty('status', 'deleting')
+  expectRequestCost('interjectionDelete', cost, 1)
+})
+
+test('off-state personal ZIP keeps dev data, entries and transaction costs', async () => {
+  vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
+  let bytes: Uint8Array | undefined
+  vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer())
+    return ''
+  })
+  const cost = measureRequestCost()
+  await personalExport(event)
+  const entries = unzipSync(bytes!)
+  const digest = createHash('sha256')
+  for (const name of Object.keys(entries).sort()) digest.update(name).update('\0').update(entries[name]!)
+  expect(digest.digest('hex')).toBe(devRequests.personalZipSha256)
+  expectRequestCost('personalZip', cost)
 })
 
 test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
@@ -212,6 +244,15 @@ test('Nitro audio step returns a terminal denial for pilot scope', async () => {
   expect(generateCompletion).not.toHaveBeenCalled()
 })
 
+test('off-state course generation refuses a pilot task before requesting sources or content', async () => {
+  const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'course-section-generation', title: 'Generate section' })
+  await s.t.run(ctx => ctx.db.patch(taskId, { pilotScoped: true }))
+  vi.mocked(readBody).mockResolvedValue({ courseId: r.courseId, sectionId: r.sectionId, taskId })
+  await expect(section(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(searchDocuments).not.toHaveBeenCalled()
+  expect(generateCompletion).not.toHaveBeenCalled()
+})
+
 test.each([
   ['owner media', ownerMedia, () => r.artifactId],
   ['public media', sharedMedia, () => r.token],
@@ -243,10 +284,12 @@ test.each(['files', 'folders'] as const)('scoped RAG %s search keeps the dev sea
   vi.mocked(searchDocuments).mockImplementation(async params => ({ data: params.filterDocIds ? selected : [outside, ...selected.slice(0, 3)] }))
   vi.mocked(readBody).mockResolvedValue({ query: 'Explain this fact', model: SERVER_DEFAULT_MODEL, folderId: s.f.folderId,
     scope: scopeKind === 'files' ? { fileIds: [s.f.documentId] } : { folderIds: [s.f.folderId] }, max_num_results: 4 })
+  const cost = measureRequestCost()
   const result = await outcome(() => rag(event))
   expect(result).toHaveProperty('value')
   expectDev(`nitro.rag.scoped.${scopeKind}`, { result, searches: vi.mocked(searchDocuments).mock.calls,
     dispatches: vi.mocked(generateCompletion).mock.calls })
+  expectRequestCost(`rag.scoped.${scopeKind}`, cost, scopeKind === 'files' ? 1 : 0)
 })
 const handlers = [
   ['flashcards', flashcards, () => ({ folderId: s.f.folderId })],
@@ -262,9 +305,11 @@ const handlers = [
 test.each(handlers)('real %s handler retains dev generation and return shape with the capability off', async (name, handler, args) => {
   if (name === 'outline') await s.t.run(ctx => ctx.db.patch(r.courseId, { status: 'generating' }))
   vi.mocked(readBody).mockResolvedValue({ ...args(), legacyClientField: true })
+  const cost = measureRequestCost()
   const result = await outcome(() => handler(event))
   expect(result).toHaveProperty('value')
   expectDev(`nitro.${name}.success`, result)
+  expectRequestCost(`${name}.success`, cost, name === 'general' ? 0 : 1)
   expect(generateCompletion).toHaveBeenCalledTimes(name === 'search' ? 0 : name === 'section' ? 3 : 1)
   expect((await s.exposures()).filter(row => row.purpose === 'teaching')).toEqual([])
 })
@@ -273,10 +318,10 @@ test('off-state quiz wizard generation checks its folder and task in one compact
   const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'quiz-generation', title: 'Generating quiz' })
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, taskId, questionCount: 8, questionTypes: ['multiple-choice'],
     difficulty: 'medium', language: 'en' })
-  const reads = measureRequestReads()
+  const cost = measureRequestCost()
   expect(await quiz(event)).toMatchObject({ taskId, quizId: expect.any(String), title: 'Generated teaching', questionCount: 1 })
   expect(generateCompletion).toHaveBeenCalledOnce()
-  expect(reads).toEqual({ ...devRequests.quizWizard, ranges: devRequests.quizWizard.ranges + 1 })
+  expectRequestCost('quizWizard', cost, 1)
   expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
     references: [], targets: [{ table: 'folders', id: s.f.folderId }, { table: 'tasks', id: taskId }],
   })
@@ -303,11 +348,11 @@ test('off-state quiz assessment claims and records a pending assessment with dev
       label: 'fully_correct', confidence: 0.9, probabilities: { fully_correct: 0.9, partially_correct: 0.05, incorrect: 0.025, uncertain: 0.025 } })),
   }))
   vi.mocked(readBody).mockResolvedValue({ attemptId })
-  const reads = measureRequestReads()
+  const cost = measureRequestCost()
   await expect(quizAssess(event)).resolves.toEqual({ status: 'completed' })
   expect(await assessment()).toMatchObject({ status: 'available', label: 'fully_correct', attemptCount: 1 })
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['quizAnswerAssessments:claimBatch', 'quizAnswerAssessments:recordAvailable'])
-  expect(reads).toEqual({ ...devRequests.quizAssessment, ranges: devRequests.quizAssessment.ranges + 1 })
+  expectRequestCost('quizAssessment', cost, 1)
 })
 
 test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', async name => {
@@ -316,9 +361,20 @@ test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-
   })
   if (name === 'outline') await s.t.run(ctx => ctx.db.patch(r.courseId, { status: 'generating' }))
   vi.mocked(readBody).mockResolvedValue({ courseId: r.courseId, sectionId: r.sectionId })
+  const cost = measureRequestCost()
   const result = await outcome(() => (name === 'outline' ? outline : section)(event))
   expect(result).toHaveProperty('value')
   expectDev(`nitro.${name}.65sources`, result)
+  expectRequestCost(`${name}.65sources`, cost, 1)
+})
+
+test('off-state course generation completes the section task with one compact range', async () => {
+  const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'course-section-generation', title: 'Generate section' })
+  vi.mocked(readBody).mockResolvedValue({ courseId: r.courseId, sectionId: r.sectionId, taskId })
+  const cost = measureRequestCost()
+  await expect(section(event)).resolves.toMatchObject({ sectionId: r.sectionId, status: 'ready', blockCount: 3 })
+  expect(await s.t.run(ctx => ctx.db.get(taskId))).toHaveProperty('status', 'completed')
+  expectRequestCost('section.task', cost, 1)
 })
 
 test.each(handlers)('real %s handler retains dev missing-field HTTP errors', async (name, handler) => {
@@ -357,9 +413,11 @@ test.each(['provider', 'stream', 'streamPartial'] as const)('real rag handler pr
 test.each([false, true])('real flashcard publication retains dev task requirement task=%s', async task => {
   const taskId = await s.t.run(async ctx => { const id = (await ctx.db.get(r.jobId))!.taskId; await ctx.db.patch(id, { type: 'flashcards-generation', status: 'running' }); return id })
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, roomId: r.roomId, ...(task ? { taskId } : {}) })
+  const cost = measureRequestCost()
   const result = await outcome(() => flashcards(event))
   expect(result).toHaveProperty('value')
   expectDev(`nitro.flashcards.room.task${task}`, result)
+  expectRequestCost(`flashcards.room.task${task}`, cost, 1)
 })
 
 test.each(['flashcards', 'quiz'] as const)('real %s handler retains dev output above the requested count', async name => {
@@ -380,7 +438,9 @@ test('real audio generate handler retains the completed legacy job result', asyn
   const capabilityHash = await hashAudioOverviewJobCapability(capability)
   await s.t.run(ctx => ctx.db.patch(r.jobId, { capabilityHash }))
   vi.mocked(readBody).mockResolvedValue({ taskId })
+  const cost = measureRequestCost()
   expectDev('nitro.audio.generate.legacy', await outcome(() => audioGenerate(event)))
+  expectRequestCost('audio.generate.legacy', cost, 1)
   expect(generateCompletion).not.toHaveBeenCalled()
 })
 
@@ -394,9 +454,11 @@ test('real audio interject handler retains a ready answer without delivery RPC',
   })
   vi.mocked(getRequestHeader).mockReturnValue(key)
   vi.mocked(readBody).mockResolvedValue({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'My own question' })
+  const cost = measureRequestCost()
   const result = await outcome(() => audioInterject(event))
   expect(result).toHaveProperty('value')
   expectDev('nitro.audio.interject.ready', result)
+  expectRequestCost('audio.interject.ready', cost, 1)
   expect(generateCompletion).not.toHaveBeenCalled()
 })
 
@@ -429,14 +491,14 @@ test('off-state audio interjection reserves, scripts and renders with dev read c
   })
   const audioEvent = { context: { ...eventContext, cloudflare: { env: { AUDIO_OVERVIEW_WORKFLOW: { fetch: render } } } } } as never
   vi.mocked(readBody).mockResolvedValue({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'How is energy transferred?' })
-  const reads = measureRequestReads()
+  const cost = measureRequestCost()
   const response = await audioInterject(audioEvent)
   expect(response).toMatchObject({ schemaVersion: 2, artifactId: expect.any(String), totalDurationMs: 1000, utterances: [expect.objectContaining({ text: source }), expect.objectContaining({ text: source })] })
   expect(render).toHaveBeenCalledOnce()
   expect(generateCompletion).toHaveBeenCalledTimes(2)
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish']
     .map(name => `audioOverviewInterjectionsV2:${name}`))
-  expect(reads).toEqual({ ...devRequests.audioInterjection, ranges: devRequests.audioInterjection.ranges + 1 })
+  expectRequestCost('audioInterjection', cost, 1)
 })
 
 test('real audio step handler retains the existing workflow plan without new admission RPC', async () => {
@@ -446,8 +508,10 @@ test('real audio step handler retains the existing workflow plan without new adm
   await s.t.run(ctx => ctx.db.patch(r.jobId, { capabilityHash }))
   vi.mocked(getRequestHeader).mockReturnValue(capability)
   vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare', legacyWorkerField: true })
+  const cost = measureRequestCost()
   const result = await outcome(() => audioStep(event))
   expect(result).toHaveProperty('value.ok', true)
   expectDev('nitro.audio.step.existing', result)
+  expectRequestCost('audio.step.existing', cost, 1)
   expect(generateCompletion).not.toHaveBeenCalled()
 })

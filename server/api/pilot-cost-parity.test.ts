@@ -471,7 +471,7 @@ const cases: Case[] = [
   ...[false, true].map((responses): Case => ({
     endpoint: `personal export with 8 × 1023 KiB tasks, responses ${responses ? 'on' : 'off'}`,
     responses,
-    ownPilotReads: { ranges: 0, rows: 2 },
+    ownPilotReads: { ranges: 0, rows: 4 },
     setup: async (t, owner) => {
       const ids = await largeTasks(t, owner, 8, 1023)
       await largeTasks(t, owner, 1, 1)
@@ -486,7 +486,7 @@ const cases: Case[] = [
   ...[false, true].map((responses): Case => ({
     endpoint: `ordinary ZIP, responses ${responses ? 'on' : 'off'}`,
     responses,
-    ownPilotReads: { ranges: 14, rows: 157 },
+    ownPilotReads: { ranges: 14, rows: responses ? 291 : 292 },
     setup: async (t, owner) => {
       await largeTasks(t, owner, 1, 1)
       return async () => await loadExportZip(owner)

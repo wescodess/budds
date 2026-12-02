@@ -13,6 +13,8 @@ import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measuremen
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canvas'
+import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
+import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
 import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 import registrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-registrations.json'
 import golden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-registrations.json'
@@ -25,12 +27,12 @@ const endpoints = Object.entries(registrations).flatMap(([module, names]) => nam
 type Owner = ReturnType<TestConvex<typeof schema>['withIdentity']>
 type Test = TestConvex<typeof schema>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
-type Reads = { ranges: number, rows: number }
+type Cost = { ranges: number, rows: number, writes: number }
 type Context = MutationCtx | QueryCtx
 type Validator = { type: string, tableName?: string, value?: unknown, keys?: Validator, values?: Validator }
 type Fields = Record<string, { fieldType: Validator, optional: boolean }>
 type Registration = { isPublic: boolean, isQuery?: boolean, isMutation?: boolean, isAction?: boolean, exportArgs: () => string }
-type ExpectedResult = { sha256: string, status: 'ok' | 'error' } & Reads
+type ExpectedResult = { sha256: string, status: 'ok' | 'error' } & Cost
 const setups: Setup[] = ['no pilot', 'another owner', 'same owner']
 const pinned = golden.endpoints as Record<string, ExpectedResult>
 const completedPaths = new Set(golden.completedPaths)
@@ -48,8 +50,18 @@ const adaptiveWorkflow = new Set(['learnAdaptive:inspectContributionSource', 'le
   'learnAdaptive:listThreadContributions', 'learnAdaptive:listThreadHistory', 'learnAdaptive:recordContribution'])
 const canvasWorkflow = new Set(['learnAdaptiveCanvas:attachReadySession', 'learnAdaptiveCanvas:getCanvas',
   'learnAdaptiveCanvas:getCanvasDelivery', 'learnAdaptiveCanvas:submitCanvasResponse',
-  'learnV2SessionContent:startStudySession'])
-const successfulWorkflows = new Set([...audioWorkflow, ...adaptiveWorkflow, ...canvasWorkflow, 'audioOverviewInterjectionsV2:publish'])
+  'learnV2SessionContent:startStudySession', 'learnV2SessionContent:getSessionContent', 'learnV2SessionContent:getSessionContentDelivery'])
+const lessonReads = new Set(['learnV2SessionContent:getSessionContent', 'learnV2SessionContent:getSessionContentDelivery'])
+const interjectionWorkflow = new Set(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish', 'fail']
+  .map(name => `audioOverviewInterjectionsV2:${name}`))
+const assessmentWorkflow = new Set((registrations.quizAnswerAssessments ?? []).map(name => `quizAnswerAssessments:${name}`))
+const successfulWorkflows = new Set([...audioWorkflow, ...adaptiveWorkflow, ...canvasWorkflow, ...interjectionWorkflow, ...assessmentWorkflow])
+const capabilities = vi.hoisted(() => ({ responses: false }))
+vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return capabilities.responses } } }
+})
 
 async function fixture(ctx: MutationCtx, audioFileId: Id<'_storage'>) {
   const f = await seedMeasurementStorage(ctx, userId)
@@ -170,18 +182,58 @@ async function audioWorkflowArguments(t: Test, ids: Record<string, string>, name
   }) satisfies Record<string, Value | undefined>
 }
 
-async function audioInterjectionPublishArguments(t: Test, ids: Record<string, string>) {
+async function interjectionArguments(t: Test, ids: Record<string, string>, name: string) {
   const interjectionId = ids.audioOverviewInterjectionsV2 as Id<'audioOverviewInterjectionsV2'>
   const orchestrationToken = 'ordinary-parity-audio-worker-fixture'
   vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN', orchestrationToken)
   return await t.run(async ctx => {
     const interjection = (await ctx.db.get(interjectionId))!
+    if (name === 'reserve') {
+      const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
+      await ctx.db.patch(interjection.episodeId, { audioProfileId: profile.id, audioProfileVersion: String(profile.version), renderer: profile.renderer,
+        hostAVoice: profile.hostA.voiceName, hostBVoice: profile.hostB.voiceName })
+      return { audioOverviewId: interjection.audioOverviewId, idempotencyKey: 'ordinary-parity-interjection', insertedAfterTurnIndex: 0, question: 'What is the source?' }
+    }
+    const common = { interjectionId, orchestrationToken }
+    if (name !== 'publish') {
+      const status = name === 'claimScripting' ? 'reserved' : name === 'claimRenderingAttempt' ? 'rendering' : 'scripting'
+      await ctx.db.patch(interjectionId, { status, artifactId: undefined, utteranceCount: 0 })
+      if (name === 'startRendering') {
+        for (const utterance of await ctx.db.query('audioOverviewInterjectionUtterances').withIndex('by_interjectionId_and_order', q =>
+          q.eq('interjectionId', interjectionId)).take(4)) await ctx.db.delete(utterance._id)
+        const text = 'The source explains gravity.'
+        return { ...common, utterances: ['host_a', 'host_b'].map((speaker, index) => ({ speaker, text, claimId: `claim-${index}`,
+          claimText: text, sourceIds: ['source'], evidenceQuotes: [{ sourceId: 'source', quote: text }],
+          verification: { version: 'claim-entailment.v1', utteranceId: interjectionUtteranceVerificationId(interjectionId, index),
+            model: 'fixture', decision: 'entailed', reason: 'Supported by the source.' } })) }
+      }
+      return name === 'fail' ? { ...common, error: 'Scripting failed' } : common
+    }
     await ctx.db.patch(interjectionId, { status: 'rendering', renderAttemptedAt: now, artifactId: undefined })
     await ctx.db.delete(interjection.artifactId!)
-    return { interjectionId, orchestrationToken,
+    return { ...common,
       artifact: { objectKey: `audio-overviews/jobs/${interjection.jobId}/interjections/${interjectionId}.wav`,
         checksumSha256: 'a'.repeat(64), byteLength: 48_044, contentType: 'audio/wav', durationMs: 1000 } }
   })
+}
+
+async function assessmentArguments(t: Test, owner: Owner, ids: Record<string, string>, name: string) {
+  vi.stubEnv('QUIZ_GRADING_MODE', '')
+  const evaluatorSecret = 'ordinary-parity-quiz-assessment-fixture'
+  vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', evaluatorSecret)
+  const { attemptId } = await owner.mutation(api.quizzes.submitAttempt, { quizId: ids.quizzes as Id<'quizzes'>,
+    answers: [{ questionId: ids.quizQuestions as Id<'quizQuestions'>, response: 'A different answer' }] })
+  if (name.startsWith('listPending')) return { attemptId }
+  const assessment = (await t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique()))!
+  expect(assessment.status).toBe('pending')
+  const claim = { attemptId, assessmentIds: [assessment._id], inputDigest: 'b'.repeat(64), claimId: 'ordinary-claim' }
+  if (name.startsWith('claim')) return claim
+  const claimAction = name.startsWith('recordShadow') ? api.quizAnswerAssessments.claimShadowBatch : api.quizAnswerAssessments.claimBatch
+  expect(await owner.mutation(claimAction, claim)).toEqual([assessment._id])
+  if (name.endsWith('Unavailable')) return { ...claim, evaluatorSecret, reason: 'unavailable', retryable: true }
+  return { attemptId, evaluatorSecret, provider: 'fixture', modelRevision: 'fixture', results: [{ assessmentId: assessment._id,
+    inputDigest: claim.inputDigest, claimId: claim.claimId, label: 'fully_correct', confidence: 1,
+    ...(name === 'recordShadowAvailable' ? { reviewRequired: false } : {}) }] }
 }
 
 async function adaptiveWorkflowArguments(t: Test, owner: Owner, ids: Record<string, string>, name: string) {
@@ -201,6 +253,7 @@ async function adaptiveWorkflowArguments(t: Test, owner: Owner, ids: Record<stri
 async function canvasWorkflowArguments(t: Test, owner: Owner, name: string) {
   await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
   const { studySessionId } = await t.run(ctx => seedOrdinaryCanvas(ctx, userId))
+  if (name === 'getSessionContent' || name === 'getSessionContentDelivery') return { studySessionId, idempotencyKey: 'ordinary-lesson-read' }
   const attach = { studySessionId, expectedSessionRevision: 2, idempotencyKey: 'ordinary-canvas-attach' }
   if (name === 'attachReadySession') return attach
   const start = { studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'ordinary-canvas-start' }
@@ -234,15 +287,16 @@ function argumentsFor(validator: Validator, ids: Record<string, string>, common:
   }
 }
 
-async function addReads(ctx: Context, reads: Reads) {
+async function addCost(ctx: Context, cost: Cost) {
   const metrics = await ctx.meta.getTransactionMetrics()
-  reads.ranges += metrics.databaseQueries.used
-  reads.rows += metrics.documentsRead.used
+  cost.ranges += metrics.databaseQueries.used
+  cost.rows += metrics.documentsRead.used
+  cost.writes += metrics.documentsWritten.used
 }
 
 const actionTransaction = new AsyncLocalStorage<boolean>()
 
-function actionModules(reads: Reads) {
+function actionModules(cost: Cost) {
   return Object.fromEntries(Object.entries(modules).map(([path, load]) => [path, async () => {
     const loaded = await load() as Record<string, unknown>
     return Object.fromEntries(Object.entries(loaded).map(([name, registration]) => {
@@ -255,7 +309,7 @@ function actionModules(reads: Reads) {
           if (actionTransaction.getStore()) return await Reflect.apply(fn, target, [ctx, args])
           return await actionTransaction.run(true, async () => {
             try { return await Reflect.apply(fn, target, [ctx, args]) }
-            finally { await addReads(ctx, reads) }
+            finally { await addCost(ctx, cost) }
           })
         }
       } })]
@@ -276,21 +330,21 @@ async function resultOf(run: () => Promise<Value>) {
   }
 }
 
-async function invoke(owner: Owner, endpoint: string, registered: Registration, args: Value, reads: Reads) {
+async function invoke(owner: Owner, endpoint: string, registered: Registration, args: Value, cost: Cost) {
   if (registered.isAction) return await resultOf(() => owner.action(makeFunctionReference<'action'>(endpoint), args as never))
   if (registered.isMutation) return await owner.mutation(async ctx => {
     const result = await resultOf(() => ctx.runMutation(makeFunctionReference<'mutation'>(endpoint), args as never))
-    await addReads(ctx, reads)
+    await addCost(ctx, cost)
     return result
   })
   return await owner.query(async ctx => {
     const result = await resultOf(() => ctx.runQuery(makeFunctionReference<'query'>(endpoint), args as never))
-    await addReads(ctx, reads)
+    await addCost(ctx, cost)
     return result
   })
 }
 
-afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => { capabilities.responses = false; vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 test('the pinned results cover the ordinary registration inventory', () => {
   expect(endpoints.map(({ endpoint }) => endpoint).sort()).toEqual(Object.keys(pinned).sort())
@@ -303,6 +357,7 @@ test('the pinned results cover the ordinary registration inventory', () => {
 test.each(endpoints.map(registration => [registration.endpoint, registration] as const))('%s matches the pinned ordinary result', async (_, { module, name, endpoint }) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
+  capabilities.responses = lessonReads.has(endpoint)
   vi.spyOn(Math, 'random').mockReturnValue(0.25)
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'ordinary-registration-fixture')
@@ -315,10 +370,10 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
   if (!registered?.isPublic) throw new Error(`Missing public registration ${endpoint}`)
   const expected = pinned[endpoint]!
   const fallbackRanges = needsScope.has(endpoint) || earlyRefusals.has(endpoint) ? 1 : 0
-  let ordinaryReads: Reads | undefined
+  let ordinaryCost: Cost | undefined
   for (const setup of setups) {
-    const reads: Reads = { ranges: 0, rows: 0 }
-    const t = convexTest({ schema, modules: registered.isAction ? actionModules(reads) : modules, transactionLimits: true })
+    const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
+    const t = convexTest({ schema, modules: registered.isAction ? actionModules(cost) : modules, transactionLimits: true })
     const owner = t.withIdentity({ tokenIdentifier: userId })
     await owner.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
@@ -329,25 +384,28 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
       overrides.scope = { references: [{ kind: 'folder', id: ids.folders! }] }
     if (module === 'dataExport' && name !== 'authorizePersonalExport') overrides.authorizationId = await authorizeExport(owner)
     if (audioWorkflow.has(endpoint)) Object.assign(overrides, await audioWorkflowArguments(t, ids, name))
-    if (endpoint === 'audioOverviewInterjectionsV2:publish') Object.assign(overrides, await audioInterjectionPublishArguments(t, ids))
+    if (interjectionWorkflow.has(endpoint)) Object.assign(overrides, await interjectionArguments(t, ids, name))
+    if (assessmentWorkflow.has(endpoint)) Object.assign(overrides, await assessmentArguments(t, owner, ids, name))
     if (adaptiveWorkflow.has(endpoint)) Object.assign(overrides, await adaptiveWorkflowArguments(t, owner, ids, name))
     if (canvasWorkflow.has(endpoint)) Object.assign(overrides, await canvasWorkflowArguments(t, owner, name))
     const args = argumentsFor(JSON.parse(registered.exportArgs()) as Validator, ids, common, overrides)
-    reads.ranges = 0
-    reads.rows = 0
-    const result = await invoke(owner, endpoint, registered, args, reads)
+    Object.assign(cost, { ranges: 0, rows: 0, writes: 0 })
+    const result = await invoke(owner, endpoint, registered, args, cost)
+    if (endpoint === 'learnV2SessionContent:getSessionContent') expect(result.value, setup).toHaveProperty('blocks.0.content', 'Gravity attracts masses.')
+    if (endpoint === 'learnV2SessionContent:getSessionContentDelivery') expect(result.value, setup).toHaveProperty('value.blocks.0.content', 'Gravity attracts masses.')
     if (completedPaths.has(endpoint)) {
       expect(result.status, setup).toBe('ok')
       if (endpoint === 'documents:deleteDocument')
         expect(await t.run(ctx => ctx.db.get(ids.documents as Id<'documents'>)), setup).toBeNull()
-      else expect(result.value, setup).not.toBeNull()
+      else expect(result.value !== null || cost.writes > 0, setup).toBe(true)
     }
     const digest = createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')
     expect(result.status, setup).toBe(expected.status)
     expect(digest, setup).toBe(expected.sha256)
-    if (setup === 'no pilot') ordinaryReads = reads
-    if (setup === 'another owner') expect(reads, setup).toEqual(ordinaryReads)
-    expect(reads.ranges, `${setup} ranges`).toBeLessThanOrEqual(expected.ranges + (setup === 'same owner' ? 18 : fallbackRanges))
-    expect(reads.rows, `${setup} documents`).toBeLessThanOrEqual(expected.rows + (setup === 'same owner' ? 10 : 0))
+    if (setup === 'no pilot') ordinaryCost = cost
+    if (setup === 'another owner') expect(cost, setup).toEqual(ordinaryCost)
+    expect(cost.ranges, `${setup} ranges`).toBeLessThanOrEqual(expected.ranges + (setup === 'same owner' ? 18 : fallbackRanges))
+    expect(cost.rows, `${setup} documents`).toBeLessThanOrEqual(expected.rows + (setup === 'same owner' ? 10 : 0))
+    if (expected.status === 'ok') expect(cost.writes, `${setup} writes`).toBe(expected.writes)
   }
 })

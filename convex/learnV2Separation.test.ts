@@ -29,7 +29,8 @@ import { localDateAt } from '../shared/learn-v2-mastery'
 import { freezeFirstIndependentClaimForOwner } from './lib/learnV2Measurement'
 import { transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
-import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../shared/learn-v2-measurement-report'
+import { buildLearningMeasurementReport, fingerprintLearnReportInput, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
+  LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, type LearnReportInputSnapshot } from '../shared/learn-v2-measurement-report'
 
 const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -201,17 +202,32 @@ async function checkReportDispositions(f: Pilot, assignmentId: Id<'learnMeasurem
       sourceCoverage: 'complete', rowCount: 0, inputBytes: 0, bootstrapSeed: 'synthetic', bootstrapReplicates: 10000 })
     return (await ctx.db.get(id))!
   })
-  return await f.t.run(async ctx => {
+  const { episodes, first, sequence, dueWorkThrough } = await f.t.run(async ctx => {
     const watermark = (await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
     const enrollment = (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
       q.eq('userId', userId).eq('fact.assignmentId', assignmentId)).order('desc').first())!
     const facts = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q => q.eq('userId', userId)).take(128)
     const claim = facts.find(row => row.fact.kind === 'independent_claim_v2' && row.learningVoidId === f.graph.learningVoidId)
-    const episode = (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', enrollment._id))
-      .filter(row => row.kind === 'episode').find(row => row.horizonDays === 7)
+    const episodes = (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', enrollment._id))
+      .filter(row => row.kind === 'episode')
     const first = claim ? (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', claim._id))[0] : null
-    return { episode, first }
+    return { episodes, first, sequence: watermark.sequence, dueWorkThrough: watermark.dueWorkThrough }
   })
+  const episode = episodes.find(row => row.horizonDays === 7)!
+  const roster = [episode.learnerKey]
+  const rows: LearnReportInputSnapshot[] = [{ kind: 'owner_watermark', learnerKey: episode.learnerKey, sequence, dueWorkThrough,
+    historyCoverage: 'complete', legacyIndependentAudit: { unknownCount: 0, sourceCoverage: 'complete' } }, ...episodes, ...(first ? [first] : [])]
+  const { cohortVersion, epoch, protocolVersion, enrollmentStartAt, enrollmentEndAt, cutoff } = run
+  const built = await buildLearningMeasurementReport({ reportRunId: run._id, roster, rows,
+    query: { version: run.queryVersion, cohortVersion, epoch, protocolVersion, enrollmentStartAt, enrollmentEndAt, cutoff },
+    provenance: { kind: 'aggregate_snapshot', sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, queryVersion: run.queryVersion,
+      adapterVersion: run.adapterVersion, codeVersion: run.codeVersion, cutoff, extractionStartedAt: cutoff, extractionEndedAt: cutoff,
+      sourceCoverage: 'complete', bootstrapReplicates: 10000, ...await fingerprintLearnReportInput(roster, rows) } })
+  expect(built.report).toMatchObject({ status: 'sealed' })
+  const cells = built.pages.flatMap(page => page.cells).filter(cell => cell.horizonDays === 7
+    && cell.weighting === 'capability_episode' && cell.stratum.startingBand === 'all')
+  return { episode, first, gain: cells.find(cell => cell.metric === 'verified_learning_gain.v1'),
+    falseMastery: cells.find(cell => cell.metric === 'false_mastery_next_delayed.v1') }
 }
 
 test('reserve first publishes exact proofs for the whole pack lesson and opens its first practice', async () => {
@@ -482,9 +498,19 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
     const report = await checkReportDispositions(f, row.assignmentId!)
     expect(report.episode).toMatchObject({ disposition })
     if (reasonCode === 'novel_item_unavailable') expect(report.episode?.reasonCodes).toContain(reasonCode)
-    if (firstDisposition) expect(report.first).toMatchObject({ kind: 'first_check_claim_v2', firstSlot: { kind: 'linked', unresolvedReason: firstDisposition,
-      ...(reasonCode === 'novel_item_unavailable' ? { inventoryLossReason: reasonCode } : {}) } })
-    else expect(report.first).toBeNull()
+    expect(report.gain).toMatchObject({ counts: { maturedEpisodes: 1, comparablePairs: 0,
+      dispositions: { missing_cold: Number(disposition === 'missing_cold'), [disposition]: 1 } },
+    sourceAccounting: { exhaustedInventory: { affected: Number(disposition === 'invalid_item_novelty') } } })
+    if (firstDisposition) {
+      expect(report.first).toMatchObject({ kind: 'first_check_claim_v2', firstSlot: { kind: 'linked', unresolvedReason: firstDisposition,
+        ...(reasonCode === 'novel_item_unavailable' ? { inventoryLossReason: reasonCode } : {}) } })
+      expect(report.falseMastery).toMatchObject({ counts: { maturedClaims: 1, checkedClaims: 0,
+        dispositions: { missing_cold: 0, [firstDisposition]: 1 } },
+      sourceAccounting: { exhaustedInventory: { affected: Number(firstDisposition === 'invalid_item_novelty') } } })
+    } else {
+      expect(report.first).toBeNull()
+      expect(report.falseMastery).toBeUndefined()
+    }
   }
   if (scenario?.check === 'cold') {
     await publishOrdinary()
@@ -511,6 +537,10 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       expect(await latestFact(cold._id)).toMatchObject({ status: 'blocked', reasonCode: 'novel_item_unavailable' })
     }
     vi.setSystemTime(Math.max(Date.now(), cold.closeAt))
+    await materialize()
+    const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+      q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+    vi.setSystemTime(day7.closeAt)
     await materialize()
     await assertDisposition(cold)
   }
@@ -1482,7 +1512,7 @@ test('pilot Void retirement resumes after interruption and removes owned content
   await f.t.run(async ctx => {
     const jobs = await ctx.db.system.query('_scheduled_functions').collect()
     for (const job of jobs) if (job.name === 'learnV2PilotRetirement:runBatch' && job.state.kind === 'pending') await ctx.scheduler.cancel(job._id)
-    expect(await ctx.db.get(space.folderId)).toBeNull()
+    expect(await ctx.db.get(space.folderId)).toMatchObject({ pilotSpaceId: space.learningVoidId })
     expect(await ctx.db.get(legacy.sectionId)).not.toBeNull()
     expect(await ctx.db.get(legacy.overviewId)).toMatchObject({ status: 'ready' })
   })
@@ -1492,7 +1522,11 @@ test('pilot Void retirement resumes after interruption and removes owned content
     await expect(f.owner.query(api.courseSections.getOfflineCachePayload, { sectionId: legacy.sectionId })).rejects.toThrow('pilot_space_generation_off')
     await expect(f.owner.query(api.audioOverviews.getWithTurns, { id: legacy.overviewId })).rejects.toThrow('pilot_space_generation_off')
     expect(await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: space.learningVoidId })).toBeNull()
+    expect((await f.owner.query(api.folders.listAllFolders, {})).map(folder => folder._id)).toEqual([ordinary])
     expect(await f.owner.query(api.courses.get, { id: ordinaryCourse })).toMatchObject({ title: 'Ordinary course' })
+    const authorizationId = await authorizeExport(f.owner)
+    expect(await f.owner.query(api.dataExport.getUserDataPage, { collection: 'courseSections', authorizationId,
+      paginationOpts: { cursor: null, numItems: 8 } })).toMatchObject({ page: [] })
   }
   vi.setSystemTime(Date.now() + 6 * 60_000)
   await f.t.mutation(internal.learnV2PilotRetirement.resumeStale, {})

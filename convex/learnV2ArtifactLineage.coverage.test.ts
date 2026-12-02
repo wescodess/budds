@@ -133,6 +133,7 @@ const coverage = {
     projected: ['_id', 'userId', 'audioOverviewId', 'episodeId', 'sourceManifestId', 'jobId', 'insertedAfterTurnIndex', 'utteranceCount', 'artifactId', 'audioProfileId', 'audioProfileVersion', 'renderer', 'hostAVoice', 'hostBVoice'],
     excluded: {
       _creationTime: 'Readiness, quota, retry or provider diagnostics are independent of the generated answer pin.',
+      pilotScoped: 'The access boundary checks pilot scope before projecting the answer.',
       question: 'Learner question remains owner work, outside teaching identity and cases.',
       idempotencyKey: 'Readiness, quota, retry or provider diagnostics are independent of the generated answer pin.',
       model: 'Readiness, quota, retry or provider diagnostics are independent of the generated answer pin.',

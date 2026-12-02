@@ -6,12 +6,28 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectAttemptHistory } from '.
 import { learnAssistanceSnapshotSchema, learnValiditySnapshotSchema } from '../../shared/learn-v2-responses'
 import { activityResponseAvailable, legacyResponseAvailable, privacyDigest, privateFields, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import { PERSONAL_EXPORT_COLLECTION_POLICY, PERSONAL_EXPORT_CONTENT_COLLECTIONS, type PersonalExportContentCollection } from './learnV2PersonalExportCollections'
-import { assertStoredOrdinaryScope } from './learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, observePilotAuthority } from './learnV2PilotBoundary'
 
 export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
 
 async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, table: PersonalExportContentCollection | 'learnAssessmentOpportunities') {
+  if (table === 'folders') {
+    // The tagged root sorts first and remains until retirement commits.
+    let root: Doc<'folders'> | null = null
+    for await (const folder of ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId)).order('desc')) {
+      if (folder.pilotSpaceId && !root) {
+        root = folder
+        continue
+      }
+      if (folder.pilotSpaceId || root?._creationTime === folder._creationTime)
+        return await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').first()
+      if (!root) observePilotAuthority(ctx, { tokenIdentifier: userId })
+      return root && root._creationTime > folder._creationTime ? root : folder
+    }
+    if (!root) observePilotAuthority(ctx, { tokenIdentifier: userId })
+    return root
+  }
   if (table === 'quizAnswerAssessments') return await ctx.db.query(table).withIndex('by_userId_and_attemptId', q => q.eq('userId', userId)).order('desc').first()
   if (table === 'audioOverviewEpisodes' || table === 'audioOverviewAlignments') return await ctx.db.query(table).withIndex('by_userId_and_status', q => q.eq('userId', userId)).order('desc').first()
   return await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).order('desc').first()

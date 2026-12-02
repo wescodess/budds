@@ -14,6 +14,7 @@ import { isPilotScopedTable, pilotStringTargets, retirementReferences, scopeFiel
 import { retirementTablePolicy } from '../../convex/learnV2PilotRetirement'
 import schema from '../../convex/schema'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
+import { signMessageProvenance } from '../../shared/learn-v2-message-provenance'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
@@ -782,6 +783,55 @@ test('activation inventory covers every table and detects stored links across ow
   await expect(checkRoots()).rejects.toThrow('Pilot inventory root membership incomplete')
 })
 
+test.each(['note', 'document', 'folder', 'other account'] as const)('activation accepts signed chat sources removed by %s deletion', async kind => {
+  vi.useFakeTimers()
+  const secret = 'inventory-chat-provenance-fixture'
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', secret)
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const pilotOwner = 'https://inventory.example|pilot-chat'
+    const userId = kind === 'other account' ? 'https://inventory.example|other-chat' : pilotOwner
+    const owner = t.withIdentity({ tokenIdentifier: userId })
+    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, pilotOwner, Date.now()))
+    if (kind === 'other account') await owner.mutation(api.users.upsertUser, {})
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Chat sources' })
+    const chatFolder = await owner.mutation(api.folders.createFolder, { name: 'Saved chat' })
+    const conversationId = await owner.mutation(api.conversations.createConversation, { folderId: chatFolder, title: 'Source answer' })
+    const documentId = kind === 'note'
+      ? await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Note.md', text: 'Ordinary note' })
+      : await owner.mutation(api.documents.createDocument, { folderId, filename: 'Source.txt', fileSize: 15,
+        fileId: await t.run(ctx => ctx.storage.store(new Blob(['Ordinary source'], { type: 'text/plain' }))) })
+    await t.mutation(internal.documents.updateDocumentStatus, { id: documentId, status: 'success' })
+    const content = 'An answer based on an ordinary source'
+    const sources = [{ filename: 'Source', content: 'Ordinary source', score: 1 }]
+    const provenance = await signMessageProvenance(secret, userId, content, sources, [{ kind: 'document', id: documentId }, { kind: 'folder', id: folderId }])
+    const messageId = await owner.mutation(api.messages.appendMessage, { conversationId, content, sources, provenance, role: 'assistant' })
+    const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([table]) => table === 'messages')
+    const scan = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+    await expect(scan()).resolves.toMatchObject({ table: 'messages', rowsChecked: 1, unresolvedRows: 0, matches: { chatSources: 0 } })
+    if (kind === 'folder') await owner.mutation(api.folders.deleteFolder, { id: folderId })
+    else if (kind === 'other account') {
+      await t.mutation(internal.accountDeletion.deleteAccountCascade, { userId })
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+    } else await owner.mutation(api.documents.deleteDocument, { id: documentId })
+    expect(await t.run(ctx => ctx.db.get(documentId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(messageId))).toMatchObject({ helpScope: provenance })
+    await expect(scan()).resolves.toMatchObject({ table: 'messages', rowsChecked: 1, unresolvedRows: 0, matches: { chatSources: 0 } })
+    if (kind === 'note') {
+      const membership = await t.run(ctx => ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'documents', rowId: documentId, deleted: true }))
+      await expect(scan()).resolves.toMatchObject({ unresolvedRows: 0, matches: { chatSources: 1 } })
+      await t.run(async ctx => {
+        await ctx.db.delete(membership)
+        await ctx.db.patch(messageId, { helpScope: { ...provenance!, signature: '0'.repeat(64) } })
+      })
+      await expect(scan()).resolves.toMatchObject({ unresolvedRows: 1, matches: { chatSources: 0 } })
+    }
+  } finally {
+    vi.unstubAllEnvs()
+    vi.useRealTimers()
+  }
+})
+
 test('registered retirement handles every scoped table and independent secondary references', { timeout: 45_000 }, async () => {
   vi.useFakeTimers()
   vi.stubEnv('R2_BUCKET_NAME', 'inventory-fixture')
@@ -801,11 +851,12 @@ test('registered retirement handles every scoped table and independent secondary
   try {
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
     const userId = 'https://inventory.example|retirement-owner'
-    const { learningVoidId, markerId, rows, cleanup, fileId, interjectionCleanup, rendering } = await t.run(async ctx => {
+    const { folderId, learningVoidId, markerId, rows, cleanup, fileId, interjectionCleanup, rendering } = await t.run(async ctx => {
       const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot folder', documentCount: 0 })
       const learningVoidId = await ctx.db.insert('learningVoids', {
         userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: Date.now(), updatedAt: Date.now(),
       })
+      await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
       const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
       const rows = new Map<string, string>([['folders', folderId], ['learningVoids', learningVoidId]])
       expect(Object.keys(retirementFixtures).sort()).toEqual(Object.entries(retirementTablePolicy)
@@ -861,7 +912,7 @@ test('registered retirement handles every scoped table and independent secondary
       const rendering = { interjectionId, claimedAt, r2Key: `audio-overviews/jobs/${interjection.jobId}/interjections/${interjectionId}.wav` }
       const fileId = await ctx.storage.store(new Blob(['retirement fixture']))
       await ctx.db.patch(cleanup[0]!, { kind: 'convex-storage', fileId })
-      return { learningVoidId, markerId, rows: seeded, cleanup, fileId, interjectionCleanup, rendering }
+      return { folderId, learningVoidId, markerId, rows: seeded, cleanup, fileId, interjectionCleanup, rendering }
     })
     await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
     expect(await t.mutation(internal.audioOverviewInterjectionsV2.expireStaleAttempt, {
@@ -885,6 +936,7 @@ test('registered retirement handles every scoped table and independent secondary
         expect(await renderCleanup()).toBeNull()
         await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
         expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
+        expect(await t.run(ctx => ctx.db.get(folderId))).toMatchObject({ pilotSpaceId: learningVoidId })
         vi.setSystemTime(retry!.nextAttemptAt!)
         await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
         expect(send).toHaveBeenCalledTimes(3)

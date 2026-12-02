@@ -291,8 +291,10 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
   const userId = await requireLearnV2QueryAccess(ctx);
   const session = await ctx.db.get(studySessionId);
   if (!session || session.userId !== userId) return { kind: 'ordinary', lesson: null };
-  const plan = await ctx.db.get(session.studyPlanRevisionId);
-  if (session.pilotScoped && plan && await isRetiringPilot(ctx, { learningVoidId: plan.learningVoidId }, userId)) return { kind: 'withheld', value: null };
+  if (session.pilotScoped) {
+    const plan = await ctx.db.get(session.studyPlanRevisionId);
+    if (plan && await isRetiringPilot(ctx, { learningVoidId: plan.learningVoidId }, userId)) return { kind: 'withheld', value: null };
+  }
   const lesson = await resolveTodayLesson(ctx, userId, session);
   const assessment = lesson.assessment;
   if (assessment.kind === 'ordinary') return { kind: 'ordinary', lesson };

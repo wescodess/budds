@@ -8,6 +8,7 @@ import { mutation, query, internalMutation } from './lib/pilotSpaceFunctions'
 import type { Id, Doc } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope } from './lib/learnV2PilotBoundary'
 
 const sourceInput = v.optional(
   v.object({
@@ -52,13 +53,18 @@ async function resolveDocumentId(
   ctx: MutationCtx,
   userId: string,
   raw: string | undefined,
+  folderId?: Id<'folders'>,
 ): Promise<Id<'documents'> | undefined> {
   if (!raw) return undefined
   const normalized = ctx.db.normalizeId('documents', raw)
   if (!normalized) { if (LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('Teaching input is unavailable'); return undefined }
   const doc = await ctx.db.get(normalized)
   if (!doc || doc.userId !== userId) { if (LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('Teaching input is unavailable'); return undefined }
-  await teachingDocuments(ctx, userId, [normalized])
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) await teachingDocuments(ctx, userId, [normalized])
+  else {
+    assertStoredOrdinaryScope(doc)
+    if (doc.folderId !== folderId) await assertPilotGenerationAllowed(ctx, [{ table: 'folders', id: doc.folderId }], userId)
+  }
   return normalized
 }
 
@@ -71,9 +77,10 @@ async function normalizeMetadata(
   ctx: MutationCtx,
   userId: string,
   metadata: { source?: { documentId?: string; filename: string; chunkContent: string } } | undefined,
+  folderId?: Id<'folders'>,
 ): Promise<RoomCardDoc['metadata']> {
   if (!metadata?.source) return undefined
-  const docId = await resolveDocumentId(ctx, userId, metadata.source.documentId)
+  const docId = await resolveDocumentId(ctx, userId, metadata.source.documentId, folderId)
   return {
     source: {
       documentId: docId,
@@ -372,7 +379,7 @@ export const createCard = mutation({
     if (definition.length === 0) throw new Error('Definition required')
 
     const max = await getMaxDisplayOrder(ctx, room._id)
-    const metadata = await normalizeMetadata(ctx, userId, args.metadata)
+    const metadata = await normalizeMetadata(ctx, userId, args.metadata, room.folderId)
 
     const cardId = await ctx.db.insert('flashcardRoomCards', {
       roomId: room._id,
@@ -409,7 +416,8 @@ export const updateCard = mutation({
     }
 
     await assertRoomTeaching(ctx, userId, existing.roomId)
-    const previousVersionId = (await ctx.db.get(existing.roomId))?.activeVersionId
+    const room = await ctx.db.get(existing.roomId)
+    const previousVersionId = room?.activeVersionId
     const term = args.term.trim()
     if (term.length === 0) throw new Error('Term required')
     const definition = args.definition.trim()
@@ -417,7 +425,7 @@ export const updateCard = mutation({
 
     const patch: Partial<RoomCardDoc> = { term, definition }
     if (args.metadata !== undefined) {
-      patch.metadata = await normalizeMetadata(ctx, userId, args.metadata)
+      patch.metadata = await normalizeMetadata(ctx, userId, args.metadata, room?.folderId)
     }
 
     await ctx.db.patch(args.cardId, patch)
@@ -546,6 +554,14 @@ export const generateRoomCards = mutation({
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && (args.requestedCardCount !== undefined && (!Number.isInteger(args.requestedCardCount) || args.requestedCardCount < 1 || args.requestedCardCount > 200)
       || args.cards.length > (args.requestedCardCount ?? 200))) throw new Error('Flashcards exceed the requested publication size')
     const sources = await admitTeachingSourcePins(ctx, userId, args.sourcePins ?? [])
+    const cards = []
+    for (const [displayOrder, card] of args.cards.entries()) {
+      const term = card.term.trim()
+      const definition = card.definition.trim()
+      if (!term || !definition) continue
+      const metadata = await normalizeMetadata(ctx, userId, card.metadata, room.folderId)
+      cards.push({ term, definition, displayOrder, metadata })
+    }
     const archiveOpts = await resolveArchiveOpts(ctx, room)
     await archiveCurrentCards(ctx, room, archiveOpts)
 
@@ -565,34 +581,21 @@ export const generateRoomCards = mutation({
       model: args.model,
     })
 
-    let inserted = 0
-    for (let i = 0; i < args.cards.length; i++) {
-      const c = args.cards[i]!
-      const term = c.term.trim()
-      const definition = c.definition.trim()
-      if (!term || !definition) continue
-      const metadata = await normalizeMetadata(ctx, userId, c.metadata)
-
+    for (const card of cards) {
       await ctx.db.insert('flashcardRoomCards', {
         roomId: room._id,
         userId,
-        displayOrder: i,
-        term,
-        definition,
-        metadata,
+        ...card,
       })
       await ctx.db.insert('flashcardVersionCards', {
         versionId,
         roomId: room._id,
         userId,
-        displayOrder: i,
-        term,
-        definition,
-        metadata,
+        ...card,
       })
-      inserted += 1
     }
 
+    const inserted = cards.length
     if (inserted === 0) {
       await ctx.db.delete(versionId)
       throw new Error('Generation produced no valid cards')

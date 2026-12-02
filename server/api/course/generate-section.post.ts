@@ -1,5 +1,6 @@
 import { definePilotRoute } from '../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
+import { isPilotGenerationError } from '../../../shared/learn-v2-pilot-space'
 import { assertTeachingCommand, createTeachingHelpGuard } from '../../utils/teaching-source-scope'
 import { getErrorMessage, getErrorStatusCode } from '../../../shared/errors'
 import { ConvexHttpClient } from 'convex/browser'
@@ -70,14 +71,18 @@ export default definePilotRoute(async (event) => {
   const taskId = body.taskId as Id<'tasks'> | undefined
   const convexClient = makeConvexClient(event)
 
-  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { courseId }, 'chat', { courseSections: sectionId, tasks: taskId })
+  const authorizeTeaching = LEARN_MEASUREMENT_CAPABILITIES.responses
+    ? createTeachingHelpGuard(event, convexClient, { courseId }, 'chat', { courseSections: sectionId, tasks: taskId })
+    : async () => undefined
   const teachingScope = await authorizeTeaching()
 
   async function setTaskProgress(progress: string) {
     if (!taskId || !convexClient) return
     try {
       await convexClient.mutation(api.tasks.setProgress, { taskId, progress })
-    } catch { /* best-effort */ }
+    } catch (error) {
+      if (isPilotGenerationError(error)) throw error
+    }
   }
 
   async function failTask(error: string) {
@@ -336,6 +341,7 @@ export default definePilotRoute(async (event) => {
       audioPrimer,
     }
   } catch (err) {
+    if (isPilotGenerationError(err)) throw err
     const statusCode = getErrorStatusCode(err)
     if (statusCode !== 400 && statusCode !== 404) {
       await failTask(getErrorMessage(err, 'Section generation failed'))

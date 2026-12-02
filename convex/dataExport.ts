@@ -405,8 +405,8 @@ export const getAttemptAnswersPage = pilotQuery({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get('quizAttempts', args.attemptId)
     if (!attempt || attempt.userId !== userId) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'quizzes', id: attempt.quizId }], userId)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
+    await assertPilotGenerationAllowed(ctx, [{ table: 'quizzes', id: attempt.quizId }], userId)
 
     return await ctx.db
       .query('attemptAnswers')
