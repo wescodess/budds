@@ -352,6 +352,7 @@ export default defineSchema({
 
   quizAttempts: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     quizId: v.id('quizzes'),
     answers: v.optional(v.array(
       v.object({
@@ -399,6 +400,7 @@ export default defineSchema({
 
   quizAnswerAssessments: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     attemptId: v.id('quizAttempts'),
     attemptAnswerId: v.id('attemptAnswers'),
     questionId: v.id('quizQuestions'),
@@ -1086,6 +1088,7 @@ export default defineSchema({
     .index('by_userId', ['userId']),
 
   audioOverviewInterjectionsV2: defineTable({
+    pilotScoped: v.optional(v.literal(true)),
     audioOverviewId: v.id('audioOverviews'),
     episodeId: v.id('audioOverviewEpisodes'),
     sourceManifestId: v.id('audioOverviewSourceManifests'),
@@ -2070,6 +2073,7 @@ export default defineSchema({
   learnAssessmentExposures: defineTable(measurementStorage.assessmentExposureValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_stimulusHash_and_caseId', ['userId', 'stimulusHash', 'caseId'])
+    .index('by_userId_and_stimulusHash_and_serverTime', ['userId', 'stimulusHash', 'serverTime'])
     .index('by_userId_and_assignmentId_and_purpose_and_status_and_serverTime', ['userId', 'assignmentId', 'purpose', 'status', 'serverTime'])
     .index('by_userId_and_practiceHelp_responseSlotId', ['userId', 'practiceHelp.responseSlotId'])
     .index('by_userId_and_practiceHelp_practiceBindingId', ['userId', 'practiceHelp.practiceBindingId'])

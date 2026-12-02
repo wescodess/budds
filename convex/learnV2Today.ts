@@ -19,6 +19,7 @@ import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
 import { learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock } from './lib/learnV2DelayedDelivery'
+import { readPilotCheckDisposition } from './lib/learnV2PilotStimulusExposure'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
@@ -112,7 +113,8 @@ function canvasTodayAssignment(assignment: Doc<'learnMeasurementAssignments'> | 
 
 async function unplayableReason(ctx: QueryCtx | MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   const legacyCold = row.purpose.kind === 'measurement_cold' && !assignment.checkSurface
-  return (legacyCold ? null : await learnDelayedCheckBindingBlock(ctx, assignment, row)) ?? row.reasonCode ?? 'assessment_unavailable'
+  return (legacyCold ? (await readPilotCheckDisposition(ctx, row))?.reasonCode : await learnDelayedCheckBindingBlock(ctx, assignment, row))
+    ?? row.reasonCode ?? 'assessment_unavailable'
 }
 
 type LessonGate =
@@ -142,7 +144,9 @@ async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, sess
     const assignment = row.assignmentId && !row.submissionId && isLearnAssessmentTestOnly(row.purpose) ? await ctx.db.get(row.assignmentId) : null
     if (assignment?.userId === userId && canvasTodayAssignment(assignment)) {
       if (await pilotCheckSeparationStatus(ctx, userId, row) === 'incomplete') return { kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE }
-      unplayable.push({ row, assignment, reasonCode: await unplayableReason(ctx, assignment, row) })
+      const reasonCode = await unplayableReason(ctx, assignment, row)
+      if (reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return { kind: 'blocked', reasonCode }
+      unplayable.push({ row, assignment, reasonCode })
     } else if (!resolved || row.submissionId || row.phase !== 'test_open' || isLearnAssessmentTestOnly(row.purpose))
       return { kind: 'blocked', reasonCode: 'open_check_unavailable' }
   }

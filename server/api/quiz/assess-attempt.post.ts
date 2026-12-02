@@ -1,4 +1,4 @@
-import { definePilotRoute } from '../../utils/pilot-space-route'
+import { createPilotInputGuard, definePilotRoute } from '../../utils/pilot-space-route'
 import type { H3Event } from 'h3'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -62,6 +62,7 @@ export default definePilotRoute(async (event) => {
   const attemptId = body.attemptId as Id<'quizAttempts'>
   const evaluatorSecret = runtimeConfig.quizAssessmentWriteSecret
   if (typeof evaluatorSecret !== 'string' || evaluatorSecret.length < 32) throw createError({ statusCode: 503, message: 'Semantic assessment is not configured' })
+  await createPilotInputGuard(client, { quizAttempts: attemptId })()
   if (mode === 'shadow') {
     await processShadowAssessments(event, client, attemptId, evaluatorSecret)
     return { status: 'completed' as const }

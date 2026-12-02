@@ -5,6 +5,7 @@ import {
   LEARN_V2_REPORT_STATUSES, LEARN_V2_REPORT_DISPOSITIONS, type learnReportMetricSchema, type learnPublishedReportMetricSchema,
   LEARN_REPORT_PUBLICATION_POLICY_VERSION,
   LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION,
+  LEARN_REPORT_COLD_CLOSURE_REASONS,
   type learnReportAssignmentSnapshotSchema, type learnReportResultSnapshotSchema, type learnReportInputSnapshotSchema,
 } from '../../shared/learn-v2-measurement-report'
 
@@ -137,7 +138,7 @@ export const learnReportInputSnapshotValidator = v.union(
     learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), objectiveId: v.id('learnObjectives'),
     horizonDays: v.union(v.literal(7), v.literal(30)), assignment: learnReportAssignmentSnapshotValidator, clock: v.union(reportClock, v.null()),
     coldOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
-    coldClosureReason: v.optional(v.literal('evidence_unavailable')),
+    coldClosureReason: v.optional(literals(LEARN_REPORT_COLD_CLOSURE_REASONS)),
     originalOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()), replacementOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
     coldAcceptance: nullableAcceptance, delayedAcceptance: nullableAcceptance, cold: nullableResult, delayed: nullableResult, coldReplacement: v.union(coldReplacement, v.null()),
     replacementClock: v.union(reportClock, v.null()), replacementAcceptance: nullableAcceptance, replacement: nullableResult, replacementPolicy: v.union(replacementPolicy, v.null()),
@@ -148,7 +149,7 @@ export const learnReportInputSnapshotValidator = v.union(
     stratum: learnReportFirstSlotStratumValidator, claim: firstCheckClaim,
     firstCheckOpportunityId: v.id('learnAssessmentOpportunities'), checkSequence: v.number(), clock: reportClock,
     stateAtEligibility: learnReportCapturedMasteryStateValidator, stateAtAcceptance: v.union(learnReportCapturedMasteryStateValidator, v.null()), acceptance: nullableAcceptance,
-    result: nullableResult, unresolvedReason: nullableString,
+    result: nullableResult, unresolvedReason: nullableString, inventoryLossReason: v.optional(v.literal('novel_item_unavailable')),
   }),
   v.object({ kind: v.literal('first_check_claim_v2'), version: v.literal(LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION), ...computationKeys,
     claim: v.object({ ...firstCheckClaim.fields, claimSequence: v.literal(1) }),
@@ -159,6 +160,6 @@ export const learnReportInputSnapshotValidator = v.union(
       v.object({ kind: v.literal('linked'), firstCheckOpportunityId: v.id('learnAssessmentOpportunities'), checkSequence: v.literal(1),
         linkedAt: v.number(), clock: reportClock, stratum: learnReportFirstSlotStratumValidator,
         stateAtEligibility: v.union(masteryState, v.literal('unknown')), stateAtAcceptance: v.union(masteryState, v.literal('unknown'), v.null()),
-        acceptance: nullableAcceptance, result: nullableResult, unresolvedReason: nullableString })),
+        acceptance: nullableAcceptance, result: nullableResult, unresolvedReason: nullableString, inventoryLossReason: v.optional(v.literal('novel_item_unavailable')) })),
   }),
 ) satisfies Validator<z.infer<typeof learnReportInputSnapshotSchema>, 'required', string>

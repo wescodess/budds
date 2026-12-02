@@ -35,20 +35,20 @@ audioOverviewInterjections
 
 audioOverviewInterjectionsV2
   cancelOrDelete [shared guard]: interjectionId -> audioOverviewInterjectionsV2
-  claimRenderingAttempt [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
-  claimScripting [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  claimRenderingAttempt [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  claimScripting [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
   deleteInterjectionBatch [shared guard]: interjectionId -> audioOverviewInterjectionsV2, userId -> identifier or key
   expireStaleAttempt [specific authority]: interjectionId -> audioOverviewInterjectionsV2
-  fail [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
-  getForOwner [shared guard]: interjectionId -> audioOverviewInterjectionsV2
-  getForOwnerDelivery [shared guard]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
-  getStatusForOwner [shared guard]: interjectionId -> audioOverviewInterjectionsV2
-  publish [shared guard]: artifact.objectKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  fail [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  getForOwner [specific authority]: interjectionId -> audioOverviewInterjectionsV2
+  getForOwnerDelivery [specific authority]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
+  getStatusForOwner [specific authority]: interjectionId -> audioOverviewInterjectionsV2
+  publish [specific authority]: artifact.objectKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
   reserve [shared guard]: audioOverviewId -> audioOverviews, idempotencyKey -> identifier or key
   resolveMediaForOwner [shared guard]: interjectionId -> audioOverviewInterjectionsV2
   resolveMediaForOwnerDelivery [shared guard]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
   resolveMediaForOwnerPreparation [shared guard]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2
-  startRendering [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key, utterances.claimId -> identifier or key, utterances.evidenceQuotes.sourceId -> documents, utterances.evidenceQuotes.sourceId -> folders, utterances.evidenceQuotes.sourceId -> learnSourceSnapshots, utterances.sourceIds -> identifier or key, utterances.verification.utteranceId -> identifier or key
+  startRendering [specific authority]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key, utterances.claimId -> identifier or key, utterances.evidenceQuotes.sourceId -> documents, utterances.evidenceQuotes.sourceId -> folders, utterances.evidenceQuotes.sourceId -> learnSourceSnapshots, utterances.sourceIds -> identifier or key, utterances.verification.utteranceId -> identifier or key
 
 audioOverviewJobUploadActions
   abortVerified [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
@@ -758,14 +758,14 @@ migrations
   migrateLegacyFlashcards [shared guard]
 
 quizAnswerAssessments
-  claimBatch [shared guard]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
-  claimShadowBatch [shared guard]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
-  listPendingForAttempt [shared guard]: attemptId -> quizAttempts
-  listPendingForShadowAttempt [shared guard]: attemptId -> quizAttempts
-  recordAvailable [shared guard]: attemptId -> quizAttempts, results.assessmentId -> quizAnswerAssessments, results.claimId -> identifier or key
-  recordShadowAvailable [shared guard]: attemptId -> quizAttempts, results.assessmentId -> quizAnswerAssessments, results.claimId -> identifier or key
-  recordShadowUnavailable [shared guard]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
-  recordUnavailable [shared guard]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  claimBatch [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  claimShadowBatch [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  listPendingForAttempt [specific authority]: attemptId -> quizAttempts
+  listPendingForShadowAttempt [specific authority]: attemptId -> quizAttempts
+  recordAvailable [specific authority]: attemptId -> quizAttempts, results.assessmentId -> quizAnswerAssessments, results.claimId -> identifier or key
+  recordShadowAvailable [specific authority]: attemptId -> quizAttempts, results.assessmentId -> quizAnswerAssessments, results.claimId -> identifier or key
+  recordShadowUnavailable [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
+  recordUnavailable [specific authority]: assessmentIds -> quizAnswerAssessments, attemptId -> quizAttempts, claimId -> identifier or key
 
 quizGrading
   claimBatch [shared guard]: attemptId -> quizAttempts
@@ -783,7 +783,7 @@ quizzes
   addQuestion [shared guard]: quizId -> quizzes
   completeAttempt [shared guard]: attemptId -> quizAttempts
   createCourseScopedQuiz [shared guard]: courseId -> courses, folderId -> folders, questions.sourceDocumentId -> documents, userId -> identifier or key (questions[].sourceDocumentId via teachingDocuments)
-  createWithQuestions [shared guard]: folderId -> folders, questions.sourceDocumentId -> documents, sourcePins.documentId -> documents (questions[].sourceDocumentId via teachingDocuments)
+  createWithQuestions [shared guard]: folderId -> folders, questions.sourceDocumentId -> documents, sourcePins.documentId -> documents (questions[].sourceDocumentId via owned source documents and folder scope)
   deleteQuestion [shared guard]: questionId -> quizQuestions
   deleteQuiz [shared guard]: quizId -> quizzes
   drainQuizDeletion [shared guard]: quizId -> quizzes

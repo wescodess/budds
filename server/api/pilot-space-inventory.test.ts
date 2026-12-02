@@ -21,7 +21,8 @@ const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuer
 const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnActivityEvents', 'learnAdaptiveContributionRetention.purgeUnavailableContributions'])
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
-  audioOverviewInterjectionsV2: ['expireStaleAttempt'],
+  audioOverviewInterjectionsV2: ['expireStaleAttempt', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish',
+    'fail', 'getForOwner', 'getForOwnerDelivery', 'getStatusForOwner'],
   audioOverviewV2: ['appendAlignmentSegments'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
@@ -49,6 +50,8 @@ const alternateAuthority = {
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery'],
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
+  quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',
+    'claimShadowBatch', 'recordShadowAvailable', 'recordShadowUnavailable'],
 }
 
 const storedBlocks = 'stored section.contentBlocks[].entityId via assertSectionTeaching'
@@ -74,7 +77,7 @@ const indirectAuthority: Record<string, Record<string, string>> = {
     finalizeSectionGeneration: `${storedBlocks}; audioEntityId via assertBlockInputs; quizData.questions[].sourceDocumentId via teachingDocuments`,
   },
   quizzes: {
-    createWithQuestions: 'questions[].sourceDocumentId via teachingDocuments',
+    createWithQuestions: 'questions[].sourceDocumentId via owned source documents and folder scope',
     createCourseScopedQuiz: 'questions[].sourceDocumentId via teachingDocuments',
   },
   audioOverviewJobs: {
@@ -1125,7 +1128,7 @@ const routes = {
   'api/learn-v2/calendar/connect.get.ts': 'defineLearnV2Handler',
   'api/learn-v2/calendar/disconnect.post.ts': 'api.calendarEvents.disconnectCalendar',
   'api/learn/section-cache-payload.get.ts': 'api.courseSections.getOfflineCachePayloadDelivery',
-  'api/quiz/assess-attempt.post.ts': 'api.quizAnswerAssessments.listPendingForAttempt',
+  'api/quiz/assess-attempt.post.ts': 'createPilotInputGuard',
   'api/quiz/generate.post.ts': 'createTeachingHelpGuard',
   'api/quiz/topics.post.ts': 'createTeachingHelpGuard',
   'api/rag/chat.post.ts': 'createHelpAdmissionGuard',

@@ -1,4 +1,4 @@
-import { isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
 import { ConvexError } from 'convex/values'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -12,7 +12,9 @@ import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
-import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
+import { applyPilotCheckDisposition, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
+import { pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { readPilotCheckDisposition } from './learnV2PilotStimulusExposure'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -67,6 +69,7 @@ async function recordCheckCapacityMissing(ctx: MutationCtx, assignment: Admitted
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id) throw new Error('Learn check capacity scope conflicts')
   if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)
     || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
+  if (hasStoredPilotScope(row)) return await applyPilotCheckDisposition(ctx, assignment, row, pilotCheckDisposition(LEARN_SYSTEM_CHECK_CAPACITY, row.purpose.kind), true)
   await ctx.db.patch(row._id, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
     eligibleAt: undefined, revision: row.revision + 1 })
   const closed = (await ctx.db.get(row._id))!
@@ -79,7 +82,7 @@ export function learnCheckUsesCanvasSurface(assignment: Pick<AdmittedAssignment,
 }
 
 export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx, assignment: AdmittedAssignment,
-  row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation): Promise<string | null> {
+  row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation, noveltyVerified = false): Promise<string | null> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery || !LEARN_MEASUREMENT_CAPABILITIES.enrollment) return 'disabled'
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!protocol) return 'protocol_not_frozen'
@@ -103,7 +106,8 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   const reason = await measurementScopeReason(ctx, userId, row)
     ?? await measurementFlowReason(ctx, userId, assignment.flow, row, protocol)
     ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
-    ?? (await measurementCaseExposed(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
+    ?? (hasStoredPilotScope(row) ? (noveltyVerified ? null : (await readPilotCheckDisposition(ctx, row))?.reasonCode ?? null)
+      : await measurementCaseExposed(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
   if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
   const existing = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.studySessionId) : null
@@ -129,10 +133,14 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
 }
 
 export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
-  target?: Doc<'studySessions'>, canvasPreparation?: CanvasPreparation): Promise<Binding> {
+  target?: Doc<'studySessions'>, canvasPreparation?: CanvasPreparation, noveltyVerified = false): Promise<Binding> {
   const blocked = (reasonCode: string): Binding => ({ kind: 'blocked', reasonCode })
-  const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation)
-  if (reason) return blocked(reason)
+  const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, noveltyVerified)
+  if (reason) {
+    if (reason === 'novel_item_unavailable' && hasStoredPilotScope(row))
+      await applyPilotCheckDisposition(ctx, assignment, row, pilotCheckDisposition(reason, row.purpose.kind), false)
+    return blocked(reason)
+  }
   if (row.userId !== assignment.userId || row.contextPins.kind === 'calibration') return blocked('pins_mismatch')
   const existing = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.studySessionId) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
@@ -233,7 +241,10 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
             firstIndependentLocalDate: basis.attemptLocalDate!, firstIndependentTimezone: basis.attemptTimezone! }))
           .sort((a, b) => a.openAt - b.openAt || a.delayedCheckId.localeCompare(b.delayedCheckId))[0]
         if (first) {
-          if (Date.now() >= first.closeAt) reasonCode = 'missed_window'
+          if (Date.now() >= first.closeAt) {
+            const disposition = hasStoredPilotScope(first) ? pilotCheckDisposition(first.reasonCode, first.purpose.kind) : null
+            reasonCode = disposition?.reasonCode ?? 'missed_window'
+          }
           else {
             const bound = await bindLearnDelayedCheck(ctx, assignment, first, session ?? undefined)
             if (bound.kind === 'ready') {
@@ -241,6 +252,7 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
               return { sessionId: bound.sessionId, scheduledStartAt: bound.scheduledStartAt }
             }
             reasonCode = bound.reasonCode
+            if (reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) throw new ConvexError(reasonCode)
             if (reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) {
               if (sessionId) await ctx.db.delete(sessionId)
               return null

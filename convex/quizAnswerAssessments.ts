@@ -3,7 +3,8 @@ import { assertOrdinaryTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { assertQuizTeaching, assertTeachingInputs, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
-import { mutation, query, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { pilotMutation as mutation, pilotQuery as query, type QueryCtx } from './lib/pilotSpaceFunctions'
+import { assertStoredOrdinaryScope } from './lib/learnV2PilotBoundary'
 import { requireAuth } from './lib/auth'
 import type { Doc } from './_generated/dataModel'
 import manifest from '../workers/laya-evaluator/learningDecisionManifest.json'
@@ -62,6 +63,7 @@ function requireProbabilityDistribution(
 }
 
 async function guardPending(ctx: QueryCtx, userId: string, rows: Doc<'quizAnswerAssessments'>[]) {
+  for (const row of rows) assertStoredOrdinaryScope(row)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
   rows = rows.filter(row => !isRubricAssessment(row))
   await assertTeachingInputs(ctx, userId, rows.map(row => ({ kind: 'quiz_question', id: row.questionId })))
@@ -85,6 +87,7 @@ export const listPendingForAttempt = query({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get(args.attemptId)
     if (!attempt || attempt.userId !== userId) throw new Error('Attempt not found')
+    assertStoredOrdinaryScope(attempt)
     await assertQuizTeaching(ctx, userId, attempt.quizId)
     if (attempt.status !== 'completed') return []
     const now = Date.now()
@@ -126,6 +129,7 @@ export const listPendingForShadowAttempt = query({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get(args.attemptId)
     if (!attempt || attempt.userId !== userId) throw new Error('Attempt not found')
+    assertStoredOrdinaryScope(attempt)
     await assertQuizTeaching(ctx, userId, attempt.quizId)
     if (attempt.status !== 'completed') return []
     const now = Date.now()
@@ -169,6 +173,7 @@ export const claimShadowBatch = mutation({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get(args.attemptId)
     if (!attempt || attempt.userId !== userId || attempt.status !== 'completed') throw new Error('Attempt not found')
+    assertStoredOrdinaryScope(attempt)
     if (!/^[a-f0-9]{64}$/.test(args.inputDigest) || args.claimId.length < 1 || args.claimId.length > 128
       || args.assessmentIds.length < 1 || args.assessmentIds.length > MAX_BATCH
       || new Set(args.assessmentIds.map(String)).size !== args.assessmentIds.length) throw new Error('Invalid shadow assessment claim')
@@ -179,6 +184,7 @@ export const claimShadowBatch = mutation({
       const activeClaim = row?.shadowInputDigest !== undefined && (row.shadowLeaseExpiresAt ?? 0) > now
       if (!row || isRubricAssessment(row) || row.userId !== userId || row.attemptId !== args.attemptId || row.status !== 'pending'
         || row.shadowStatus !== undefined || activeClaim) return []
+      assertStoredOrdinaryScope(row)
       rows.push(row)
     }
     for (const row of rows) {
@@ -219,6 +225,7 @@ export const recordShadowAvailable = mutation({
       const row = await ctx.db.get(result.assessmentId)
       if (!row || isRubricAssessment(row) || row.userId !== userId || row.attemptId !== args.attemptId || row.status !== 'pending'
         || row.shadowStatus !== undefined || row.shadowInputDigest !== result.inputDigest || row.shadowClaimId !== result.claimId) throw new Error('Shadow assessment not found')
+      assertStoredOrdinaryScope(row)
       await ctx.db.patch(result.assessmentId, {
         shadowStatus: 'available',
         shadowProvider: args.provider,
@@ -255,6 +262,7 @@ export const recordShadowUnavailable = mutation({
       const row = await ctx.db.get(assessmentId)
       if (!row || isRubricAssessment(row) || row.userId !== userId || row.attemptId !== args.attemptId || row.status !== 'pending'
         || row.shadowStatus !== undefined || row.shadowInputDigest !== args.inputDigest || row.shadowClaimId !== args.claimId) throw new Error('Shadow assessment not found')
+      assertStoredOrdinaryScope(row)
       await ctx.db.patch(assessmentId, {
         shadowStatus: 'unavailable',
         shadowClaimId: undefined,
@@ -279,6 +287,7 @@ export const claimBatch = mutation({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get(args.attemptId)
     if (!attempt || attempt.userId !== userId || attempt.status !== 'completed') throw new Error('Attempt not found')
+    assertStoredOrdinaryScope(attempt)
     if (!/^[a-f0-9]{64}$/.test(args.inputDigest) || args.claimId.length < 1 || args.claimId.length > 128
       || args.assessmentIds.length < 1 || args.assessmentIds.length > MAX_BATCH
       || new Set(args.assessmentIds.map(String)).size !== args.assessmentIds.length) throw new Error('Invalid assessment claim')
@@ -289,6 +298,7 @@ export const claimBatch = mutation({
       const hasActiveClaim = row?.inputDigest !== undefined && (row.leaseExpiresAt ?? ((row.claimedAt ?? 0) + CLAIM_LEASE_MS)) > now
       if (!row || isRubricAssessment(row) || row.userId !== userId || row.attemptId !== args.attemptId || row.status !== 'pending'
         || hasActiveClaim || (row.nextAttemptAt ?? row.requestedAt) > now) return []
+      assertStoredOrdinaryScope(row)
       rows.push(row)
     }
     const claimable = []
@@ -345,6 +355,7 @@ export const recordAvailable = mutation({
       const row = await ctx.db.get(result.assessmentId)
       if (!row || isRubricAssessment(row) || row.userId !== userId || row.attemptId !== args.attemptId || row.status !== 'pending'
         || row.inputDigest !== result.inputDigest || row.claimId !== result.claimId) throw new Error('Assessment not found')
+      assertStoredOrdinaryScope(row)
       await ctx.db.patch(result.assessmentId, {
         status: 'available',
         label: result.label,
@@ -386,6 +397,7 @@ export const recordUnavailable = mutation({
       const row = await ctx.db.get(assessmentId)
       if (!row || isRubricAssessment(row) || row.userId !== userId || row.attemptId !== args.attemptId || row.status !== 'pending'
         || row.inputDigest !== args.inputDigest || row.claimId !== args.claimId) throw new Error('Assessment not found')
+      assertStoredOrdinaryScope(row)
       const attemptCount = row.attemptCount ?? 1
       const shouldRetry = args.retryable && attemptCount < MAX_ATTEMPTS
       if (shouldRetry) {

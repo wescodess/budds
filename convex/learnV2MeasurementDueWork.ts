@@ -175,7 +175,7 @@ export const applyDelayedCheckWork = internalMutation({
           : await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
         if (result === SEPARATION_VERIFICATION_INCOMPLETE) {
           if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: work.lastProcessedGeneration, lastProcessedAt: work.lastProcessedAt })
-          const deadline = opportunity?.purpose.kind === 'measurement_delayed' && !opportunity.deliveryGrantId
+          const deadline = (opportunity?.purpose.kind === 'measurement_delayed' || opportunity?.purpose.kind === 'measurement_cold') && !opportunity.deliveryGrantId
             ? opportunity.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS : Infinity
           await waitForDomain(ctx, work, Date.now() < deadline ? deadline : Infinity)
           return null

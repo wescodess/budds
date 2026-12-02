@@ -174,7 +174,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const binding = await bindLearnDelayedCheck(ctx, assignment, opportunity, undefined, { providerModel,
       pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' })
     if (binding.kind !== 'ready') {
-      if (binding.reasonCode === 'system_check_capacity' || binding.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return canvasUnavailable(binding.reasonCode)
+      if (['system_check_capacity', 'novel_item_unavailable', SEPARATION_VERIFICATION_INCOMPLETE].includes(binding.reasonCode)) return canvasUnavailable(binding.reasonCode)
       throw new LearnScoringInputError(`Learn Canvas preparation unavailable: ${binding.reasonCode}`)
     }
     const bound = (await ctx.db.get(opportunity._id))!

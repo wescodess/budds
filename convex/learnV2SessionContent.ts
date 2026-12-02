@@ -246,7 +246,7 @@ async function recordTodayInstruction(ctx: MutationCtx, userId: string, content:
 async function settleMissedCold(ctx: MutationCtx, assessment: TeachAssessment) {
   const frozen = getFrozenLearnMeasurementProtocol();
   if (!frozen || assessment.opportunity.submissionId || Date.now() < assessment.opportunity.closeAt) return;
-  await materializeLearnMeasurementAssignment(ctx, assessment.assignment,
+  return await materializeLearnMeasurementAssignment(ctx, assessment.assignment,
     parseLearnContract(learnMeasurementProtocolSchema, frozen), Date.now());
 }
 
@@ -1607,7 +1607,11 @@ export const startStudySession = pilotMutation({
       if (assessment.kind === 'teach') {
         const evidence = await separateTeachingReady(ctx, userId, content, assessment);
         if (evidence !== true) return receipt(assessment, evidence === 'incomplete' ? SEPARATION_VERIFICATION_INCOMPLETE : 'instructional_holdout_unknown');
-        await settleMissedCold(ctx, assessment);
+        if (await settleMissedCold(ctx, assessment) === SEPARATION_VERIFICATION_INCOMPLETE) {
+          const current = await ctx.db.get(assessment.opportunity._id);
+          if (!current || ['preparing', 'ready', 'test_open'].includes(current.phase))
+            return receipt({ kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null });
+        }
         await recordTodayInstruction(ctx, userId, content, assessment);
       }
     }

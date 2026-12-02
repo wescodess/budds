@@ -4,7 +4,7 @@ import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
 import { anyApi, makeFunctionReference, type ApiFromModules, type GenericDatabaseReader, type GenericDataModel } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import { deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { prepareMeasurementFamilyFixture } from '../tests/fixtures/learn-v2-measurement/family'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
@@ -24,6 +24,12 @@ import { learnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { retirementTablePolicy } from './learnV2PilotRetirement'
 import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2FixedChecks'
 import { openOwnerCursor } from './lib/ownerCursor'
+import { withPilotMembership } from './lib/learnV2PilotBoundary'
+import { localDateAt } from '../shared/learn-v2-mastery'
+import { freezeFirstIndependentClaimForOwner } from './lib/learnV2Measurement'
+import { transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
+import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
+import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../shared/learn-v2-measurement-report'
 
 const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -148,6 +154,66 @@ async function openTodayCold(f: Pick<Pilot, 't' | 'owner' | 'begun' | 'graph'>, 
   return { assessmentOpportunityId: cold._id, version: LEARN_V2_POST_SEAL_TEACHING_VERSION }
 }
 
+async function seedIndependentBasis(f: Pilot, coldId: Id<'learnAssessmentOpportunities'>) {
+  const cold = (await f.t.run(ctx => ctx.db.get(coldId)))!
+  const scored = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: cold.submissionId!, idempotencyKey: 'novelty_cold_score' })
+  if (scored.status !== 'scored') throw new Error('Expected scored cold check')
+  await f.t.run(async ctx => {
+    const writer = await withPilotMembership(ctx, userId, cold.learningVoidId)
+    const attempt = (await writer.db.get(scored.result.attemptId))!
+    const response = (await writer.db.get(cold.submissionId!))!
+    if (!('assessmentOpportunityId' in response)) throw new Error('Expected assessment response')
+    const { _id: _response, _creationTime: _responseTime, ...responseFields } = response
+    const { _id: _execution, _creationTime: _executionTime, ...execution } = (await writer.db.get(attempt.scoringExecutionId!))!
+    const { _id: _cold, _creationTime: _time, ...check } = cold
+    const basisCheck = await writer.db.insert('learnAssessmentOpportunities', { ...check, assignmentId: undefined, firstSlotEpoch: undefined,
+      delayedCheckId: 'novelty-claim-basis', purpose: { kind: 'independent_application' }, originalSlot: false, phase: 'scored_pass' })
+    const validitySnapshot = { ...response.validitySnapshot, measurementEligible: false, masteryEligible: true }
+    const submissionId = await writer.db.insert('learnResponses', { ...responseFields, assessmentOpportunityId: basisCheck, validitySnapshot })
+    const scoringExecutionId = await writer.db.insert('learnScoringExecutions', { ...execution, assessmentOpportunityId: basisCheck, submissionId,
+      dispatchOrdinal: execution.dispatchOrdinal + 1 })
+    const { blueprintRevisionId, objectiveId } = cold
+    const acceptedAt = Date.now(), attemptTimezone = 'UTC', attemptLocalDate = localDateAt(acceptedAt, attemptTimezone)
+    const basisAttemptId = await writer.db.insert('masteryAttempts', { userId, blueprintRevisionId, objectiveId, attemptedAt: acceptedAt, acceptedAt,
+      attemptTimezone, attemptLocalDate, idempotencyKey: 'novelty-claim-basis', kind: 'independent_application', serverScorePercent: 100,
+      masteryStateBefore: 'unseen', masteryStateAfter: 'independent', masteryRecordRevision: 1,
+      masteryTransitionVersion: 'learn-v2.mastery-transition.v1', masteryTransitionReason: 'unassisted_pass_independent',
+      usedHint: false, usedReveal: false, assistanceSnapshot: response.assistanceSnapshot, validitySnapshot,
+      scoringBinding: numericBinding, scoringExecutionId, submissionId })
+    await writer.db.patch(scoringExecutionId, { authoritativeAttemptId: basisAttemptId })
+    await writer.db.patch(basisCheck, { authoritativeAttemptId: basisAttemptId, submissionId })
+    await transitionScopedMasteryRecord(writer, { userId, blueprintRevisionId, objectiveId, historyAttemptId: basisAttemptId, transition: { state: 'independent' } })
+    await freezeFirstIndependentClaimForOwner(writer, userId, { assignmentId: cold.assignmentId, basisAttemptId })
+  })
+}
+
+async function checkReportDispositions(f: Pilot, assignmentId: Id<'learnMeasurementAssignments'>) {
+  const protocol = learnMeasurementProtocolSchema.parse(policy.protocol)
+  const approval = { epoch: protocol.epoch, cohortVersion: protocol.cohortVersion, baselineSha: protocol.baselineSha, protocolVersion: protocol.version,
+    tokenIdentifier: 'reviewer', principalBindingVersion: 'synthetic.v1', grantVersion: 'synthetic.v1', owners: [userId], frozenAt: protocol.enrollmentStartAt - 1, replacementPolicy: { kind: 'secondary_only' as const } }
+  const run = await f.t.run(async ctx => {
+    const id = await ctx.db.insert('learnMeasurementReportRuns', { userId: approval.tokenIdentifier, storageVersion: 'learn-v2.measurement-storage.v1',
+      cohortVersion: protocol.cohortVersion, epoch: protocol.epoch, protocolVersion: protocol.version, baselineSha: protocol.baselineSha,
+      reportVersion: LEARN_V2_MEASUREMENT_REPORT_VERSION, queryVersion: LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, adapterVersion: 'synthetic.v1',
+      codeVersion: 'synthetic.v1', rosterDigest: 'synthetic', cutoff: Date.now(), enrollmentStartAt: protocol.enrollmentStartAt,
+      enrollmentEndAt: protocol.enrollmentEndAt, status: 'building', createdAt: Date.now(), extractionStartedAt: Date.now(),
+      sourceCoverage: 'complete', rowCount: 0, inputBytes: 0, bootstrapSeed: 'synthetic', bootstrapReplicates: 10000 })
+    return (await ctx.db.get(id))!
+  })
+  return await f.t.run(async ctx => {
+    const watermark = (await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+    const enrollment = (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+      q.eq('userId', userId).eq('fact.assignmentId', assignmentId)).order('desc').first())!
+    const facts = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q => q.eq('userId', userId)).take(128)
+    const claim = facts.find(row => row.fact.kind === 'independent_claim_v2' && row.learningVoidId === f.graph.learningVoidId)
+    const episode = (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', enrollment._id))
+      .filter(row => row.kind === 'episode').find(row => row.horizonDays === 7)
+    const first = claim ? (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', claim._id))[0] : null
+    return { episode, first }
+  })
+}
+
 test('reserve first publishes exact proofs for the whole pack lesson and opens its first practice', async () => {
   const f = await pilot(false, 'ABCD')
   expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
@@ -224,14 +290,22 @@ test('ungranted ordinary cases with the same stimulus do not prevent pilot enrol
     .resolves.toMatchObject({ status: 'admitted' })
 })
 
-test.each(['enrollment', 'delayed closure'] as const)('incomplete legacy novelty verification settles as a system loss during %s', async stage => {
+test.each(['enrollment', 'cold closure', 'delayed closure'] as const)('incomplete legacy novelty verification settles as a system loss during %s', async stage => {
   const f = await pilot()
   await f.reserve()
   await f.publish()
   const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
     'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  let delayedId: Id<'learnAssessmentOpportunities'> | undefined
-  if (stage === 'delayed closure') {
+  let checkId: Id<'learnAssessmentOpportunities'> | undefined
+  if (stage === 'cold closure') {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const enrolled = await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
+    if (enrolled.status !== 'admitted' || !enrolled.assignmentId) throw new Error('Expected cold admission')
+    const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+      q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique()))!
+    checkId = cold._id
+    vi.setSystemTime(cold.closeAt)
+  } else if (stage === 'delayed closure') {
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const { assessmentOpportunityId } = await openTodayCold(f)
     await materialize()
@@ -240,10 +314,10 @@ test.each(['enrollment', 'delayed closure'] as const)('incomplete legacy novelty
       return (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
         q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique())!
     })
-    delayedId = delayed._id
+    checkId = delayed._id
     vi.setSystemTime(delayed.closeAt)
   }
-  const label = stage === 'enrollment' ? 'A' : 'B'
+  const label = stage === 'delayed closure' ? 'B' : 'A'
   const form = f.members.find(member => member.formLabel === label)!
   const { scenarioFingerprint } = await normalizedInstructionalCaseFingerprints(form.prompt, form.referenceSolution)
   await f.t.run(async ctx => {
@@ -265,20 +339,52 @@ test.each(['enrollment', 'delayed closure'] as const)('incomplete legacy novelty
     expect(excluded).toMatchObject({ status: 'not_admitted', assignmentId: expect.any(String), reasonCodes: ['evidence_unavailable'] })
     expect(await enroll()).toEqual(excluded)
   } else {
-    const before = await f.t.run(ctx => ctx.db.get(delayedId!))
+    const before = await f.t.run(ctx => ctx.db.get(checkId!))
     await expect(materialize()).resolves.toMatchObject({ status: 'verification_incomplete', complete: false })
-    expect(await f.t.run(ctx => ctx.db.get(delayedId!))).toEqual(before)
+    expect(await f.t.run(ctx => ctx.db.get(checkId!))).toEqual(before)
     vi.setSystemTime(Date.now() + fifteenMinutes)
     await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
-    expect(await f.t.run(ctx => ctx.db.get(delayedId!))).toMatchObject({ phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'system_due_work_late' })
+    expect(await f.t.run(ctx => ctx.db.get(checkId!))).toMatchObject({ phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'system_due_work_late' })
   }
 })
 
+type NoveltyCase = {
+  check: 'cold' | 'delayed' | 'first_check'
+  timing: 'before_readiness' | 'before_grant' | 'after_grant' | 'after_close'
+  action: 'never_opened' | 'denied' | 'granted'
+  reasonCode: 'novel_item_unavailable' | 'missing_cold' | 'missed_window'
+  episode: 'invalid_item_novelty' | 'missing_cold' | 'abandoned'
+  firstCheck: 'invalid_item_novelty' | 'abandoned' | null
+}
+const noveltyCases: Record<string, NoveltyCase> = {
+  'ordinary exposure after cold admission with a grant attempt': { check: 'cold', timing: 'before_grant', action: 'denied',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure after cold admission without a grant attempt': { check: 'cold', timing: 'before_grant', action: 'never_opened',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure after cold grant': { check: 'cold', timing: 'after_grant', action: 'granted',
+    reasonCode: 'missing_cold', episode: 'missing_cold', firstCheck: null },
+  'ordinary exposure after cold expiry': { check: 'cold', timing: 'after_close', action: 'never_opened',
+    reasonCode: 'missing_cold', episode: 'missing_cold', firstCheck: null },
+  'ordinary exposure before delayed readiness': { check: 'delayed', timing: 'before_readiness', action: 'never_opened',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure after delayed readiness with a grant attempt': { check: 'delayed', timing: 'before_grant', action: 'denied',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure after delayed readiness without a grant attempt': { check: 'delayed', timing: 'before_grant', action: 'never_opened',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure after delayed grant': { check: 'delayed', timing: 'after_grant', action: 'granted',
+    reasonCode: 'missed_window', episode: 'abandoned', firstCheck: null },
+  'ordinary exposure before first-check readiness': { check: 'first_check', timing: 'before_readiness', action: 'never_opened',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: 'invalid_item_novelty' },
+  'ordinary exposure after first-check readiness with a grant attempt': { check: 'first_check', timing: 'before_grant', action: 'denied',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: 'invalid_item_novelty' },
+  'ordinary exposure after first-check grant': { check: 'first_check', timing: 'after_grant', action: 'granted',
+    reasonCode: 'missed_window', episode: 'abandoned', firstCheck: 'abandoned' },
+}
+
 test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot validation and publication',
   'pilot publication between ordinary validation and publication', 'ordinary exposure before pilot admission',
-  'legacy ordinary exposure before pilot admission', 'ordinary exposure before delayed readiness',
-  'ordinary exposure after delayed readiness with a grant attempt', 'ordinary exposure after delayed readiness without a grant attempt',
-] as const)('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
+  'legacy ordinary exposure before pilot admission', ...Object.keys(noveltyCases),
+])('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
   const ordinaryFixture = (test?: Pilot['t']) => prepareMeasurementFamilyFixture(numericBinding, {
     identity, test, fixtureKey: 'ordinary-shared-form', adapters: false,
   })
@@ -356,14 +462,66 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       familyId: f.begun.familyId, entryPoint: 'today' })).toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['novel_item_unavailable']) })
     expect(await f.t.run(ctx => ctx.db.get(caseId))).not.toBeNull()
   }
-  if (order === 'ordinary exposure before delayed readiness' || order === 'ordinary exposure after delayed readiness with a grant attempt'
-    || order === 'ordinary exposure after delayed readiness without a grant attempt') {
-    const beforeReadiness = order === 'ordinary exposure before delayed readiness'
+  const scenario = noveltyCases[order]
+  const materialize = async () => {
+    const due = makeFunctionReference<'mutation', { userId: string, cursor?: string }, { status: string, cursor: string | null }>(
+      'learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
+    const first = await f.t.mutation(due, { userId })
+    expect(first).toMatchObject({ status: 'processed', cursor: expect.any(String) })
+    expect(await f.t.mutation(due, { userId, cursor: first.cursor! }))
+      .toMatchObject({ status: 'processed', cursor: null })
+  }
+  const latestFact = (id: Id<'learnAssessmentOpportunities'>) => f.t.run(async ctx =>
+    (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('fact.assessmentOpportunityId', id)).order('desc').first())?.fact)
+  const assertDisposition = async (row: Doc<'learnAssessmentOpportunities'>) => {
+    const { reasonCode, episode: disposition, firstCheck: firstDisposition } = scenario!
+    const phase = reasonCode === 'novel_item_unavailable' ? 'cancelled' : 'abandoned'
+    expect(await f.t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase, operationalEligibility: 'blocked', reasonCode })
+    expect(await latestFact(row._id)).toMatchObject({ status: phase, reasonCode })
+    const report = await checkReportDispositions(f, row.assignmentId!)
+    expect(report.episode).toMatchObject({ disposition })
+    if (reasonCode === 'novel_item_unavailable') expect(report.episode?.reasonCodes).toContain(reasonCode)
+    if (firstDisposition) expect(report.first).toMatchObject({ kind: 'first_check_claim_v2', firstSlot: { kind: 'linked', unresolvedReason: firstDisposition,
+      ...(reasonCode === 'novel_item_unavailable' ? { inventoryLossReason: reasonCode } : {}) } })
+    else expect(report.first).toBeNull()
+  }
+  if (scenario?.check === 'cold') {
+    await publishOrdinary()
+    await publishDeliveryTeaching(ordinary)
+    await f.publish()
+    const allocation = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const enrolled = await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
+      familyId: f.begun.familyId, entryPoint: 'today' })
+    expect(enrolled.status).toBe('admitted')
+    const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+      q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique())
+    if (!cold) throw new Error('Expected admitted cold check')
+    const start = () => f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: 'cold_shared_stimulus_start' })
+    if (scenario.action === 'granted') await expect(start()).resolves.toMatchObject({ status: 'assessment', deliveryGrant: { status: 'granted' } })
+    if (scenario.timing === 'after_close') vi.setSystemTime(cold.closeAt + 1)
+    await openTodayCold({ ...ordinary, begun }, ordinary.graph.studySessionId, false)
+    allocation.mockRestore()
+    if (scenario.action === 'denied') {
+      await expect(start()).resolves.toMatchObject({ status: 'assessment', assessment: { kind: 'blocked', reasonCode: 'novel_item_unavailable' }, deliveryGrant: null })
+      await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
+        assessmentOpportunityId: cold._id, expectedRevision: cold.revision, idempotencyKey: 'cold_shared_stimulus_grant' }))
+        .resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['novel_item_unavailable'] })
+      expect(await latestFact(cold._id)).toMatchObject({ status: 'blocked', reasonCode: 'novel_item_unavailable' })
+    }
+    vi.setSystemTime(Math.max(Date.now(), cold.closeAt))
+    await materialize()
+    await assertDisposition(cold)
+  }
+  if (scenario && scenario.check !== 'cold') {
+    const beforeReadiness = scenario.timing === 'before_readiness'
     await publishOrdinary()
     await publishDeliveryTeaching(ordinary)
     await f.publish()
     const allocation = vi.spyOn(Math, 'random').mockReturnValue(0)
     const pilotCold = await openTodayCold(f)
+    if (scenario.check === 'first_check') await seedIndependentBasis(f, pilotCold.assessmentOpportunityId)
     allocation.mockReturnValue((beforeReadiness ? 2 : 5) / 0x1_0000_0000)
     const ordinaryCold = await openTodayCold({ ...ordinary, begun }, ordinary.graph.studySessionId)
     allocation.mockRestore()
@@ -372,22 +530,13 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       return (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
         q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique())!
     })
-    const materialize = async () => {
-      const reference = makeFunctionReference<'mutation', { userId: string, cursor?: string }, { status: string, cursor: string | null }>(
-        'learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
-      const first = await f.t.mutation(reference, { userId })
-      expect(first).toMatchObject({ status: 'processed', cursor: expect.any(String) })
-      expect(await f.t.mutation(reference, { userId, cursor: first.cursor! })).toMatchObject({ status: 'processed', cursor: null })
-    }
-    const latestFact = (id: Id<'learnAssessmentOpportunities'>) => f.t.run(async ctx =>
-      (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
-        q.eq('userId', userId).eq('fact.assessmentOpportunityId', id)).order('desc').first())?.fact)
     const grant = (row: { _id: Id<'learnAssessmentOpportunities'>, revision: number }, idempotencyKey: string) =>
       f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
         assessmentOpportunityId: row._id, expectedRevision: row.revision, idempotencyKey })
     await materialize()
     const pilotDelay = await delayed(pilotCold.assessmentOpportunityId)
     expect(pilotDelay.assessmentPins).toMatchObject({ kind: 'measurement', itemPins: { formLabel: 'B' } })
+    if (scenario.check === 'first_check') expect(pilotDelay.firstCheckClaim).toBeDefined()
     vi.setSystemTime(pilotDelay.openAt + 1)
     await materialize()
     const whenOpened = await delayed(pilotCold.assessmentOpportunityId)
@@ -403,9 +552,10 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       expect(ordinaryDelay).toMatchObject({
         assessmentPins: { kind: 'measurement', itemPins: { formLabel: 'B' } }, phase: 'ready', operationalEligibility: 'eligible',
       })
+      if (scenario.action === 'granted') await expect(grant(whenOpened, 'pilot_delayed_shared_stimulus')).resolves.toMatchObject({ status: 'granted' })
       const exposed = await grant(ordinaryDelay, 'ordinary_delayed_shared_stimulus')
       if (exposed.status !== 'granted') throw new Error(JSON.stringify(exposed))
-      if (order === 'ordinary exposure after delayed readiness with a grant attempt') {
+      if (scenario.action === 'denied') {
         await expect(grant(whenOpened, 'pilot_delayed_shared_stimulus')).resolves.toMatchObject({
           status: 'unavailable', reasonCodes: ['novel_item_unavailable'],
         })
@@ -414,11 +564,8 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
     }
     vi.setSystemTime(pilotDelay.closeAt)
     await materialize()
-    expect(await delayed(pilotCold.assessmentOpportunityId)).toMatchObject({
-      phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'novel_item_unavailable',
-    })
-    expect(await latestFact(pilotDelay._id)).toMatchObject({ status: 'cancelled', reasonCode: 'novel_item_unavailable' })
-    if (!beforeReadiness && whenOpened.contextPins.kind === 'session') {
+    await assertDisposition(pilotDelay)
+    if (!beforeReadiness && scenario.action !== 'granted' && whenOpened.contextPins.kind === 'session') {
       const sessionId = whenOpened.contextPins.studySessionId
       expect(await f.t.run(ctx => ctx.db.get(sessionId))).toMatchObject({ status: 'cancelled', auditReasonCode: 'novel_item_unavailable' })
     }

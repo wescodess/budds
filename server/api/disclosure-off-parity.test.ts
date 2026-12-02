@@ -1,17 +1,28 @@
 /// <reference types="vite/client" />
-import type { FunctionReference } from 'convex/server'
+import { getFunctionName, type FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
+import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { buildQuizPrompt, parseQuizResponse } from '../utils/quiz-prompt'
 import { buildFlashcardPrompt, parseFlashcardResponse } from '../utils/flashcard-prompt'
+import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
+import { CLAIM_ENTAILMENT_VERSION, type SpokenUtteranceEntailmentInput } from '../utils/audio-overview-grounding'
 
-const { mutation, query, fetchMedia } = vi.hoisted(() => ({ mutation: vi.fn(), query: vi.fn(), fetchMedia: vi.fn() }))
+const { mutation, query, fetchMedia, evaluateTypedDecision } = vi.hoisted(() => ({ mutation: vi.fn(), query: vi.fn(), fetchMedia: vi.fn(), evaluateTypedDecision: vi.fn() }))
 vi.mock('convex/browser', () => ({ ConvexHttpClient: class { setAuth() {}; mutation = mutation; query = query } }))
 vi.mock('../utils/r2-folder', () => ({ fetchPrivateR2Object: fetchMedia }))
+vi.mock('../utils/rate-limit', () => ({ requireRateLimit: async () => undefined }))
+vi.mock('../utils/learning-decisions/activation', async original => ({
+  ...await original<typeof import('../utils/learning-decisions/activation')>(),
+  bundledQuizSemanticActivationDecision: () => ({ enabled: true, code: 'enabled' }),
+}))
+vi.mock('../utils/learning-decisions', async original => ({
+  ...await original<typeof import('../utils/learning-decisions')>(), evaluateTypedDecision,
+}))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, responses: false } }
@@ -43,6 +54,7 @@ const rag = (await import('./rag/chat.post')).default
 const search = (await import('./rag/search.post')).default
 const topics = (await import('./quiz/topics.post')).default
 const quiz = (await import('./quiz/generate.post')).default
+const quizAssess = (await import('./quiz/assess-attempt.post')).default
 const flashcards = (await import('./flashcards/generate.post')).default
 const outline = (await import('./course/generate-outline.post')).default
 const section = (await import('./course/generate-section.post')).default
@@ -54,13 +66,14 @@ const sharedMedia = (await import('./audio-overview/public/[token]/media.get')).
 const interjectionMedia = (await import('./audio-overview/interjections/[interjectionId]/media.get')).default
 const interjectionDelete = (await import('./audio-overview/interjections/[interjectionId]/index.delete')).default
 const sectionCache = (await import('./learn/section-cache-payload.get')).default
-const event = { context: { convexToken: `fixture.${Buffer.from(JSON.stringify({ iss: 'https://owner.example', sub: 'help-owner' })).toString('base64url')}.fixture` } } as never
+const eventContext = { convexToken: `fixture.${Buffer.from(JSON.stringify({ iss: 'https://owner.example', sub: 'help-owner' })).toString('base64url')}.fixture` }
+const event = { context: eventContext } as never
 const modules = import.meta.glob('../../convex/**/*.ts')
 let s: Awaited<ReturnType<typeof helpConsumerFixture>>, r: Awaited<ReturnType<typeof seedTeachingReads>>
 beforeEach(async () => {
   vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', 'fixture-job-secret'); vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN', 'fixture-worker-token-00000000000000000'); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', ''); vi.stubEnv('BETTER_AUTH_SECRET', ''); vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001)
   vi.mocked(useRuntimeConfig).mockReturnValue({ public: { convex: { url: 'https://test.convex.cloud' } } } as never)
-  s = await helpConsumerFixture(modules)
+  s = await helpConsumerFixture(modules, true, true)
   r = await s.t.run(async ctx => {
     await ctx.db.patch(s.f.documentId, { contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' })
     return await seedTeachingReads(ctx, HELP_OWNER.tokenIdentifier, s.f.folderId, s.f.documentId, await ctx.storage.store(new Blob(['audio'])))
@@ -85,6 +98,18 @@ function measureQueryReads() {
   const reads = { ranges: 0, rows: 0 }
   query.mockImplementation((reference: FunctionReference<'query'>, args: never) => s.owner.query(async ctx => {
     const result = await ctx.runQuery(reference, args)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    reads.ranges += metrics.databaseQueries.used
+    reads.rows += metrics.documentsRead.used
+    return result
+  }))
+  return reads
+}
+
+function measureRequestReads() {
+  const reads = measureQueryReads()
+  mutation.mockImplementation((reference: FunctionReference<'mutation'>, args: never) => s.owner.mutation(async ctx => {
+    const result = await ctx.runMutation(reference, args)
     const metrics = await ctx.meta.getTransactionMetrics()
     reads.ranges += metrics.databaseQueries.used
     reads.rows += metrics.documentsRead.used
@@ -248,13 +273,41 @@ test('off-state quiz wizard generation checks its folder and task in one compact
   const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'quiz-generation', title: 'Generating quiz' })
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, taskId, questionCount: 8, questionTypes: ['multiple-choice'],
     difficulty: 'medium', language: 'en' })
-  const reads = measureQueryReads()
+  const reads = measureRequestReads()
   expect(await quiz(event)).toMatchObject({ taskId, quizId: expect.any(String), title: 'Generated teaching', questionCount: 1 })
   expect(generateCompletion).toHaveBeenCalledOnce()
-  expect(reads).toEqual({ ranges: 1, rows: 0 })
+  expect(reads).toEqual({ ...devRequests.quizWizard, ranges: devRequests.quizWizard.ranges + 1 })
   expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
     references: [], targets: [{ table: 'folders', id: s.f.folderId }, { table: 'tasks', id: taskId }],
   })
+})
+
+test('off-state quiz assessment claims and records a pending assessment with dev read counts', async () => {
+  const writeSecret = 'synthetic-quiz-assessment-secret-0000000'
+  vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', writeSecret)
+  vi.stubEnv('QUIZ_GRADING_MODE', '')
+  vi.mocked(useRuntimeConfig).mockReturnValue({ learningDecisionMode: 'advisory', quizAssessmentWriteSecret: writeSecret,
+    public: { convex: { url: 'https://test.convex.cloud' } } } as never)
+  const { quizId } = await s.owner.mutation(api.quizzes.createWithQuestions, { folderId: s.f.folderId, title: 'ATP', language: 'en', questions: [{
+    order: 0, question: 'What does ATP do?', type: 'free-response', correctAnswer: 'It transfers energy.',
+    sourceDocumentId: s.f.documentId, sourceChunkContent: 'ATP transfers energy between reactions.',
+  }] })
+  const detail = await s.owner.query(api.quizzes.getWithQuestions, { id: quizId })
+  const { attemptId } = await s.owner.mutation(api.quizzes.submitAttempt, { quizId, answers: [{
+    questionId: detail!.questions[0]!._id, response: 'It carries energy between reactions.',
+  }] })
+  const assessment = () => s.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
+  expect(await assessment()).toMatchObject({ status: 'pending' })
+  evaluateTypedDecision.mockReset().mockImplementation(async (_event, { items }) => ({
+    status: 'completed', provider: 'laya', modelRevision: 'fixture', decisions: items.map((item: { id: string }) => ({ id: item.id,
+      label: 'fully_correct', confidence: 0.9, probabilities: { fully_correct: 0.9, partially_correct: 0.05, incorrect: 0.025, uncertain: 0.025 } })),
+  }))
+  vi.mocked(readBody).mockResolvedValue({ attemptId })
+  const reads = measureRequestReads()
+  await expect(quizAssess(event)).resolves.toEqual({ status: 'completed' })
+  expect(await assessment()).toMatchObject({ status: 'available', label: 'fully_correct', attemptCount: 1 })
+  expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['quizAnswerAssessments:claimBatch', 'quizAnswerAssessments:recordAvailable'])
+  expect(reads).toEqual({ ...devRequests.quizAssessment, ranges: devRequests.quizAssessment.ranges + 1 })
 })
 
 test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', async name => {
@@ -345,6 +398,45 @@ test('real audio interject handler retains a ready answer without delivery RPC',
   expect(result).toHaveProperty('value')
   expectDev('nitro.audio.interject.ready', result)
   expect(generateCompletion).not.toHaveBeenCalled()
+})
+
+test('off-state audio interjection reserves, scripts and renders with dev read counts', async () => {
+  const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
+  await s.t.run(async ctx => {
+    const row = (await ctx.db.get(r.interjectionV2Id))!
+    await ctx.db.patch(row.episodeId, { audioProfileId: profile.id, audioProfileVersion: String(profile.version), renderer: profile.renderer, hostAVoice: profile.hostA.voiceName, hostBVoice: profile.hostB.voiceName })
+  })
+  const source = 'ATP transfers energy between reactions.'
+  vi.mocked(searchDocuments).mockResolvedValue({ data: [{ id: 'source-chunk', content: source, score: 1,
+    attributes: { documentId: s.f.documentId, contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' } }] })
+  const utterances = ['host_a', 'host_b'].map((speaker, index) => ({ speaker, text: source, claimId: `claim-${index}`, claimText: source,
+    sourceIds: ['source'], evidenceQuotes: [{ sourceId: 'source', quote: source }], emotionalIntent: 'helpful', deliveryIntent: 'clear' }))
+  vi.mocked(generateCompletion).mockImplementation(async ({ messages }) => {
+    const verification = messages[0]?.content.includes('source-grounding verifier')
+    const payload = verification ? { version: CLAIM_ENTAILMENT_VERSION, decisions:
+      (JSON.parse(String(messages[1]?.content)).utterances as SpokenUtteranceEntailmentInput[]).map(row => ({ utteranceId: row.utteranceId,
+        claimIds: row.claims.map(claim => claim.claimId), decision: 'entailed', reason: 'Directly stated.' })) } : { utterances }
+    return { model: SERVER_DEFAULT_MODEL, choices: [{ message: { content: JSON.stringify(payload) } }] }
+  })
+  const render = vi.fn(async (request: Request) => {
+    const { jobId, interjectionId, idempotencyKey } = await request.json() as { jobId: string, interjectionId: string, idempotencyKey: string }
+    const artifact = { objectKey: `audio-overviews/jobs/${jobId}/interjections/${interjectionId}.wav`, checksumSha256: 'c'.repeat(64), byteLength: 48044,
+      contentType: 'audio/wav', durationMs: 1000 }
+    fetchMedia.mockResolvedValue(new Response(null, { headers: { 'content-length': String(artifact.byteLength), 'content-type': artifact.contentType,
+      'x-amz-meta-durationms': String(artifact.durationMs), 'x-amz-meta-checksumsha256': artifact.checksumSha256,
+      'x-amz-meta-interjectionid': interjectionId, 'x-amz-meta-idempotencykey': idempotencyKey } }))
+    return Response.json({ artifact })
+  })
+  const audioEvent = { context: { ...eventContext, cloudflare: { env: { AUDIO_OVERVIEW_WORKFLOW: { fetch: render } } } } } as never
+  vi.mocked(readBody).mockResolvedValue({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'How is energy transferred?' })
+  const reads = measureRequestReads()
+  const response = await audioInterject(audioEvent)
+  expect(response).toMatchObject({ schemaVersion: 2, artifactId: expect.any(String), totalDurationMs: 1000, utterances: [expect.objectContaining({ text: source }), expect.objectContaining({ text: source })] })
+  expect(render).toHaveBeenCalledOnce()
+  expect(generateCompletion).toHaveBeenCalledTimes(2)
+  expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish']
+    .map(name => `audioOverviewInterjectionsV2:${name}`))
+  expect(reads).toEqual({ ...devRequests.audioInterjection, ranges: devRequests.audioInterjection.ranges + 1 })
 })
 
 test('real audio step handler retains the existing workflow plan without new admission RPC', async () => {

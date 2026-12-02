@@ -4,7 +4,7 @@ import {
   learnRevisionSchema, learnScoreSchema, learnObservationSchema, learnReasonCodesSchema, learnTimezoneSchema,
   learnAssistanceSnapshotSchema, learnValiditySnapshotSchema, parseLearnContract, learnSerializedBytes,
 } from './learn-v2-responses'
-import { learnAssessmentClockSchema, learnFirstCheckClaimSchema, learnAssessmentPhaseSchema, isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason } from './learn-v2-delayed-check'
+import { learnAssessmentClockSchema, learnFirstCheckClaimSchema, learnAssessmentPhaseSchema, isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from './learn-v2-delayed-check'
 import { learnMeasurementFlowSchema, learnMeasurementDepthSchema, learnHistoryStatusSchema, learnFamilyStatusSchema, learnMeasurementHorizonSchema, LEARN_V2_FORM_ORDERS } from './learn-v2-measurement'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS } from './learn-v2-measurement-storage-manifest'
 import { addCalendarDays, localDateAt } from './learn-v2-mastery'
@@ -17,6 +17,7 @@ export { LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_REPORT_MINIMUM_CONTRIBUT
 export { LEARN_V2_REPORT_PRECISION } from './learn-v2-measurement-report-math'
 
 export const LEARN_V2_MEASUREMENT_REPORT_VERSION = 'learn-v2.measurement-report.v3' as const
+export const LEARN_REPORT_COLD_CLOSURE_REASONS = ['evidence_unavailable', 'novel_item_unavailable', 'missing_cold', LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY] as const
 export const LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION = 'learn-v2.measurement-report-source.v4' as const
 export const LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION = 'learn-v2.measurement-report-query.v1' as const
 export const LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION = 'learn-v2.report-code.c6.2.v9' as const
@@ -158,7 +159,7 @@ export const learnReportEpisodeSnapshotSchema = z.strictObject({
   learningVoidId: learnIdSchema<'learningVoids'>(), blueprintRevisionId: learnIdSchema<'learnBlueprintRevisions'>(), objectiveId: learnIdSchema<'learnObjectives'>(),
   horizonDays: learnMeasurementHorizonSchema, assignment: learnReportAssignmentSnapshotSchema, clock: learnAssessmentClockSchema.nullable(),
   coldOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>().nullable(),
-  coldClosureReason: z.literal('evidence_unavailable').optional(),
+  coldClosureReason: z.enum(LEARN_REPORT_COLD_CLOSURE_REASONS).optional(),
   originalOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>().nullable(), replacementOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>().nullable(),
   coldAcceptance: learnReportAcceptanceSnapshotSchema.nullable(), delayedAcceptance: learnReportAcceptanceSnapshotSchema.nullable(),
   cold: learnReportResultSnapshotSchema.nullable(), delayed: learnReportResultSnapshotSchema.nullable(),
@@ -204,6 +205,7 @@ export const learnReportFirstClaimSnapshotSchema = z.strictObject({
   stateAtEligibility: learnReportCapturedMasteryStateSchema, stateAtAcceptance: learnReportCapturedMasteryStateSchema.nullable(), acceptance: learnReportAcceptanceSnapshotSchema.nullable(),
   result: learnReportResultSnapshotSchema.nullable(),
   unresolvedReason: learnCodeSchema.nullable(),
+  inventoryLossReason: z.literal('novel_item_unavailable').optional(),
 }).refine(value => acceptedResultMatches(value.acceptance, value.result)
   && ((value.acceptance === null) === (value.stateAtAcceptance === null)), 'First-slot results and state require their accepted submission')
   .refine(value => value.result === null || ['measurement_delayed', 'retained_transfer'].includes(value.result.kind), 'Incorrect first-check endpoint kind')
@@ -385,6 +387,7 @@ export type LearnReportLinkedFirstSlot = z.infer<typeof learnReportLinkedFirstSl
 const linkedFirstSlotSnapshot = learnReportLinkedFirstSlotSchema.safeExtend({
   stateAtEligibility: z.union([masteryState, z.literal('unknown')]), stateAtAcceptance: z.union([masteryState, z.literal('unknown')]).nullable(),
   acceptance: learnReportAcceptanceSnapshotSchema.nullable(), result: learnReportResultSnapshotSchema.nullable(), unresolvedReason: learnCodeSchema.nullable(),
+  inventoryLossReason: z.literal('novel_item_unavailable').optional(),
 }).refine(value => acceptedResultMatches(value.acceptance, value.result)
   && ((value.acceptance === null) === (value.stateAtAcceptance === null)), 'First-slot results and state require their accepted submission')
   .refine(value => value.result === null || ['measurement_delayed', 'retained_transfer'].includes(value.result.kind), 'Incorrect first-check endpoint kind')
@@ -957,6 +960,7 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
   const timeEligible = localDateAt(row.clock.dueAt, row.claim.firstIndependentTimezone) >= addCalendarDays(row.claim.firstIndependentLocalDate, 7)
     && (row.acceptance === null || localDateAt(row.acceptance.acceptedAt, row.claim.firstIndependentTimezone) >= addCalendarDays(row.claim.firstIndependentLocalDate, 7))
   const systemLate = isLearnSystemMissingReason(row.unresolvedReason) && row.acceptance === null
+  const inventoryLoss = row.inventoryLossReason === 'novel_item_unavailable' && row.acceptance === null
   const stateEligible = ['independent', 'retained'].includes(row.stateAtEligibility)
     && (row.stateAtAcceptance === null || ['independent', 'retained'].includes(row.stateAtAcceptance))
   const valid = timeEligible && stateEligible && row.unresolvedReason === null
@@ -965,7 +969,7 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
     && row.stratum.familyValidationStatus !== 'quarantined'
   const reasons = endpointReasons(row.result, row.acceptance, cutoff, row.stratum.scorerConfiguration, row.clock)
   // A check the system never made playable has no eligibility-time state; its outcome is simply missing.
-  const stateKnown = systemLate || (row.stateAtEligibility !== 'unknown' && row.stateAtAcceptance !== 'unknown')
+  const stateKnown = systemLate || inventoryLoss || (row.stateAtEligibility !== 'unknown' && row.stateAtAcceptance !== 'unknown')
   if (!stateKnown) reasons.push('unknown_prior_state')
   if (!timeEligible || (!stateEligible && !systemLate)) reasons.push('invalid_item_novelty')
   if (row.unresolvedReason) {
@@ -976,7 +980,7 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
   const value = valid && result ? (result.scorePercent < result.thresholdPercent ? 1 : 0) : null
   return { learnerKey: row.learnerKey, band: reportBand(cold), stage: slotStage(row.clock, row.claim.firstIndependentAt, cutoff), known: stateKnown,
     reasons: [...new Set(reasons)], observation: { learnerKey: row.learnerKey, value, lower: value ?? 0, upper: value ?? 1 }, secondary: null,
-    disposition: reportDisposition(reasons, valid), eligible: stateEligible && !systemLate, acceptedCold: false, accepted: acceptedBy(row.acceptance, cutoff),
+    disposition: reportDisposition(reasons, valid), eligible: stateEligible && !systemLate && !inventoryLoss, acceptedCold: false, accepted: acceptedBy(row.acceptance, cutoff),
     validCold: false, validDelayed: valid, replacementAccepted: false, replacementValid: false, primaryIncluded: false,
     paste: result?.pasteObserved ?? 'unknown', focus: result?.focusLossObserved ?? 'unknown', order: 'unknown', observedOrder: 'unknown', coldForm: 'unknown',
     delayedForm: 'unknown', observedColdForm: null, observedDelayedForm: acceptedBy(row.acceptance, cutoff) ? result?.formLabel ?? 'unknown' : null }
@@ -1011,7 +1015,8 @@ function sourceReportAccounting(rows: readonly (ReportEpisode | ReportFirstClaim
     const known = row.kind !== 'episode' || row.assignment.sourceCoverage === 'complete'
     const affected = { missingT0: reasons.has('unmeasurable_no_t0'),
       unknownExposure: reasons.has('unknown_exposure') || reasons.has('unknown_history') || (row.kind === 'episode' && row.assignment.historyStatus === 'unknown'),
-      exhaustedInventory: reasons.has('novel_item_unavailable'), purgedEvidence: reasons.has('purged_evidence') || reasons.has('evidence_unavailable') || reasons.has('body_purged'),
+      exhaustedInventory: reasons.has('novel_item_unavailable') || slot?.inventoryLossReason === 'novel_item_unavailable',
+      purgedEvidence: reasons.has('purged_evidence') || reasons.has('evidence_unavailable') || reasons.has('body_purged'),
       replacement: row.kind === 'episode' && (row.coldReplacement !== null || row.replacementOpportunityId !== null),
       treatmentChange: row.kind === 'episode' && row.treatmentEpochChanged,
       outsideHelpUncertainty: reasons.has('outside_help_unknown') || reasons.has('outside_help_reported') }
