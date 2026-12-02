@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
-  formatDateTime, placeholderOf, reasonText,
+  ReportViewerChanged, formatDateTime, placeholderOf, reasonText,
   type PlaceholderKind, type ReportCell, type ReportDiscovery, type ReportTransport, type RunSummary, type SealedManifest, type UnavailableManifest,
 } from './model'
 
@@ -9,7 +9,7 @@ export type ReportView =
   | { kind: 'loading' }
   | { kind: 'denied' }
   | { kind: 'error' }
-  | { kind: 'sealed', manifest: SealedManifest, cells: ReportCell[] }
+  | { kind: 'sealed', manifest: SealedManifest, cells: ReportCell[], latestUnavailable: boolean }
   | { kind: 'placeholder', placeholder: PlaceholderKind, manifest: UnavailableManifest | null, run: RunSummary | null }
 
 export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
@@ -20,8 +20,11 @@ const MAX_RANGE_MS = 90 * 86_400_000
 const MAX_TIMER = 2_147_483_647
 const isDenied = (error: unknown) => error instanceof Error && /access denied/i.test(error.message)
 
+class Stopped extends Error {}
+const isStopped = (error: unknown) => error instanceof Stopped || error instanceof ReportViewerChanged
+
 export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefined>, transport: ReportTransport,
-  options: { now?: () => number, reloadDiscovery?: () => Promise<void> } = {}) {
+  options: { now?: () => number, reloadDiscovery?: () => Promise<void>, confirmViewer?: () => boolean } = {}) {
   const now = options.now ?? (() => Date.now())
   const grant = computed(() => discovery.value?.status === 'available' ? discovery.value.grants[0] ?? null : null)
   const latestRun = computed(() => grant.value?.latestRun ?? null)
@@ -35,16 +38,27 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   const requesting = ref(false)
   const exporting = ref(false)
   const denied = ref(false)
+  let epoch = 0
   let load = 0
+  let disposed = false
   let poll: ReturnType<typeof setTimeout> | undefined
+  let pollLoop: { cancelled: boolean } | null = null
   let boundary: ReturnType<typeof setTimeout> | undefined
 
   const building = computed(() => pending.value ?? buildingRun.value)
 
-  async function readCells(manifest: SealedManifest) {
+  function live(at: number) {
+    return !disposed && at === epoch && !!grant.value && grant.value.expiresAt > now() && (options.confirmViewer?.() ?? true)
+  }
+  function guard(at: number) {
+    if (!live(at)) throw new Stopped()
+  }
+
+  async function readCells(manifest: SealedManifest, at: number) {
     const cells: ReportCell[] = []
     let cursor: string | null = null
     for (let page = 0; page < 200; page++) {
+      guard(at)
       const result = await transport.readCells(manifest.reportRunId, cursor)
       if ('status' in result) return result
       cells.push(...result.cells)
@@ -54,36 +68,48 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     throw new Error('Report pages did not finish')
   }
 
-  async function sealedView(manifest: SealedManifest, run: RunSummary): Promise<ReportView> {
-    const cells = await readCells(manifest)
-    return Array.isArray(cells) ? { kind: 'sealed', manifest, cells } : { kind: 'placeholder', placeholder: placeholderOf(cells), manifest: cells, run }
+  async function sealedView(manifest: SealedManifest, run: RunSummary, at: number, latestUnavailable = false): Promise<ReportView> {
+    const cells = await readCells(manifest, at)
+    return Array.isArray(cells) ? { kind: 'sealed', manifest, cells, latestUnavailable } : { kind: 'placeholder', placeholder: placeholderOf(cells), manifest: cells, run }
   }
-  async function resolve(): Promise<{ view: ReportView, building: BuildingRun | null }> {
+  async function readManifest(reportRunId: RunSummary['reportRunId'], at: number, exactRun = false) {
+    guard(at)
+    return exactRun ? transport.readManifest(reportRunId, true) : transport.readManifest(reportRunId)
+  }
+  async function resolve(at: number): Promise<{ view: ReportView, building: BuildingRun | null }> {
     const latest = latestRun.value
     if (!latest) {
       const placeholder = pending.value ? 'building' : listComplete.value ? 'no_report' : 'list_incomplete'
       return { view: { kind: 'placeholder', placeholder, manifest: null, run: null }, building: null }
     }
-    const manifest = await transport.readManifest(latest.reportRunId)
+    const manifest = await readManifest(latest.reportRunId, at)
     const current = { reportRunId: latest.reportRunId, cutoff: latest.cutoff }
     if (manifest.status === 'sealed' && manifest.reportRunId !== latest.reportRunId) {
-      const exact = await transport.readManifest(latest.reportRunId, true)
-      if (exact.status === 'building') return { view: await sealedView(manifest, latest), building: current }
-      if (exact.status !== 'sealed') return { view: { kind: 'placeholder', placeholder: placeholderOf(exact), manifest: exact, run: latest }, building: null }
-      if (exact.reportRunId === latest.reportRunId) return { view: await sealedView(exact, latest), building: null }
-      return { view: { kind: 'placeholder', placeholder: 'failed', manifest: null, run: latest }, building: null }
+      const exact = await readManifest(latest.reportRunId, at, true)
+      if (exact.status === 'sealed' && exact.reportRunId === latest.reportRunId) return { view: await sealedView(exact, latest, at), building: null }
+      const ended = exact.status !== 'building'
+      return { view: await sealedView(manifest, latest, at, ended), building: ended ? null : current }
     }
-    if (manifest.status === 'sealed') return { view: await sealedView(manifest, latest), building: null }
+    if (manifest.status === 'sealed') return { view: await sealedView(manifest, latest, at), building: null }
     return { view: { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run: latest }, building: manifest.status === 'building' ? current : null }
+  }
+
+  async function settlePending(at: number) {
+    const requested = pending.value
+    if (!requested || latestRun.value?.reportRunId === requested.reportRunId) return
+    const exact = await readManifest(requested.reportRunId as RunSummary['reportRunId'], at, true)
+    if (exact.status !== 'building' && pending.value === requested) pending.value = null
   }
 
   async function reload() {
     if (!grant.value || denied.value) return
     const token = ++load
+    const at = epoch
     const wasBuilding = building.value !== null
     try {
-      const next = await resolve()
-      if (token !== load) return
+      const next = await resolve(at)
+      await settlePending(at)
+      if (token !== load || !live(at)) return
       clock.value = now()
       view.value = next.view
       buildingRun.value = next.building
@@ -93,13 +119,15 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
           ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
       }
     } catch (error) {
-      if (token !== load) return
+      if (token !== load || disposed) return
+      if (isStopped(error)) { if (at === epoch) clear(); return }
       if (isDenied(error)) { denied.value = true; view.value = { kind: 'denied' } }
       else view.value = { kind: 'error' }
     }
   }
 
   function clear() {
+    epoch++
     load++
     view.value = { kind: 'loading' }
     notice.value = null
@@ -112,17 +140,33 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   watch(() => grant.value?.viewerGrantId ?? null, clear)
   watch(target, value => { if (value) void reload() }, { immediate: true })
 
-  watch(building, value => {
+  function stopPolling() {
+    if (pollLoop) pollLoop.cancelled = true
+    pollLoop = null
     clearTimeout(poll)
-    if (!value || denied.value) return
+  }
+  function startPolling() {
+    if (pollLoop || disposed) return
+    const loop = { cancelled: false }
+    pollLoop = loop
     const tick = async () => {
-      await options.reloadDiscovery?.()
+      if (loop.cancelled) return
+      await options.reloadDiscovery?.().catch(() => undefined)
+      if (loop.cancelled) return
       await reload()
+      if (loop.cancelled) return
       if (building.value && !denied.value) poll = setTimeout(tick, POLL_MS)
+      else if (pollLoop === loop) pollLoop = null
     }
     poll = setTimeout(tick, POLL_MS)
+  }
+  watch(() => !!building.value && !denied.value, active => active ? startPolling() : stopPolling())
+  onScopeDispose(() => {
+    disposed = true
+    epoch++
+    stopPolling()
+    clearTimeout(boundary)
   })
-  onScopeDispose(() => { clearTimeout(poll); clearTimeout(boundary) })
 
   const displayedRange = computed(() => {
     const current = view.value
@@ -151,7 +195,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     return null
   })
   const canRefresh = computed(() => !refreshBlock.value && !building.value && !requesting.value && view.value.kind !== 'loading')
-  const canExport = computed(() => view.value.kind === 'sealed' && !exporting.value)
+  const canExport = computed(() => view.value.kind === 'sealed' && !building.value && !exporting.value)
 
   const opensAt = computed(() => {
     if (!grant.value) return null
@@ -161,7 +205,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   })
   function scheduleOpening(value: number | null) {
     clearTimeout(boundary)
-    if (value === null) return
+    if (value === null || disposed) return
     boundary = setTimeout(() => {
       clock.value = now()
       if (opensAt.value === value) scheduleOpening(value)
@@ -174,11 +218,14 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     clock.value = cutoff
     const range = refreshRange()
     if (!canRefresh.value || !grant.value || !range) return
+    const at = epoch
     requesting.value = true
     notice.value = null
     try {
+      guard(at)
       const result = await transport.request({ viewerGrantId: grant.value.viewerGrantId, idempotencyKey: `baseline-refresh-${crypto.randomUUID()}`,
         enrollmentStartAt: range.start, enrollmentEndAt: range.end, cutoff })
+      guard(at)
       if (result.status === 'requested') {
         pending.value = { reportRunId: result.reportRunId, cutoff }
         announcement.value = 'Building a new report. The sealed report stays visible until it finishes.'
@@ -191,6 +238,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
         announcement.value = notice.value.title
       }
     } catch (error) {
+      if (isStopped(error) || disposed || at !== epoch) return
       if (isDenied(error)) { denied.value = true; view.value = { kind: 'denied' }; pending.value = null; announcement.value = 'You don’t have access to this report.' }
       else {
         notice.value = { tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed. Try again in a moment.' }
@@ -204,13 +252,16 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   async function collectExport() {
     const current = view.value
     if (current.kind !== 'sealed' || !canExport.value) return null
+    const at = epoch
     exporting.value = true
     try {
       const pages = []
       let manifest = null
       let cursor: string | null = null
       for (let index = 0; index < 200; index++) {
+        guard(at)
         const page = await transport.download(current.manifest.reportRunId, cursor)
+        guard(at)
         if (page.status !== 'aggregate_page') {
           notice.value = { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }
           announcement.value = notice.value.title
@@ -221,9 +272,12 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
         if (page.page.isDone) break
         cursor = page.page.cursor
       }
-      announcement.value = 'Aggregate report downloaded.'
-      return { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_export' as const, manifest, pages }
+      return {
+        payload: { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_export' as const, manifest, pages },
+        deliverable: () => live(at),
+      }
     } catch (error) {
+      if (isStopped(error) || disposed || at !== epoch) return null
       if (isDenied(error)) { denied.value = true; view.value = { kind: 'denied' } }
       notice.value = { tone: 'destructive', title: 'Export failed', body: 'Nothing was downloaded.' }
       announcement.value = notice.value.title

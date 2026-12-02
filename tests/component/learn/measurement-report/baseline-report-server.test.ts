@@ -19,17 +19,18 @@ vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal
   const original = await importOriginal<typeof import('~~/shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, reports: true } }
 })
-vi.mock('~/components/learn/measurement-report/useReportViewer', async () => {
-  const { computed } = await import('vue')
-  return { useReportViewer: () => ({ identity: computed(() => 'project-owner') }) }
-})
 
 const VIEWER = { tokenIdentifier: 'https://report.example|project-owner', subject: 'project-owner' }
 const OWNER = 'https://learner.example|learner-1'
 const server: { client: any, t: any } = { client: null, t: null }
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
-mockNuxtImport('useConvex', () => () => ({ mutation: (reference: FunctionReference<'mutation'>, args: unknown) => server.client.mutation(reference, args) }))
+mockNuxtImport('reloadNuxtApp', () => vi.fn())
+mockNuxtImport('useUserSession', () => () => ({ user: ref({ id: VIEWER.subject }), loggedIn: ref(true), ready: ref(true) }))
+mockNuxtImport('useConvex', () => () => ({
+  getAuth: () => ({ token: 'token', decoded: { sub: VIEWER.subject } }),
+  mutation: (reference: FunctionReference<'mutation'>, args: unknown) => server.client.mutation(reference, args),
+}))
 mockNuxtImport('useConvexMutation', () => (reference: FunctionReference<'mutation'>) => {
   const error = ref<Error | null>(null)
   return {
@@ -112,6 +113,10 @@ const mounted: { unmount: () => void }[] = []
 const Sidebar = defineComponent({ setup: () => () => h(SidebarProvider, null, { default: () => h(SidebarItem) }) })
 
 beforeEach(() => {
+  if (!(useNuxtApp() as unknown as Record<string, unknown>).$convexAuthReady) {
+    useNuxtApp().provide('convexAuthReady', ref(true))
+    useNuxtApp().provide('convexAuthenticated', ref(true))
+  }
   LEARN_REPORT_APPROVALS.splice(0)
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(REPORT_NOW)
@@ -157,7 +162,7 @@ describe('Baseline report against the registered report endpoints', () => {
     for (const entry of manifest.populationAdmission) {
       const column = page.find(`[data-testid="baseline-matrix"] [data-testid="baseline-population-${entry.population}-${entry.status}"]`)
       if (entry.status === 'published') expect(page.find(`[data-testid="baseline-tile-${entry.population}-vlg-7"]`).exists()).toBe(true)
-      else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admitted${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNot published for this report.')
+      else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admittedAll four measures withheld for this population.0 admitted. ${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNot published for this report.')
     }
     expect(manifest.populationAdmission.map((entry: { status: string }) => entry.status)).toEqual(['published', 'withheld', expect.stringMatching(/withheld|not_admitted/)])
     expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
@@ -195,7 +200,7 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
   }, 120_000)
 
-  it('shows the unavailable state, not a build, when the latest run was invalidated and the server falls back to an older seal', async () => {
+  it('keeps the readable fallback seal, without a build, when the latest run was invalidated', async () => {
     const f = await seed({ learners: 5 })
     const first = await f.sealed()
     vi.setSystemTime(REPORT_NOW + 60_000)
@@ -207,11 +212,24 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: latest, exactRun: true }))
       .toEqual({ version, status: 'failed', reasonCodes: ['report_unavailable'] })
     const page = await mountPage()
-    expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    expect(page.get('[data-testid="baseline-meta"]').text()).toContain('Cutoff 10 Oct 2026, 00:00 UTC')
+    expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
+    expect(page.get('[data-testid="baseline-banner-latest-unavailable"]').text()).toContain('An earlier sealed report for this range is shown instead.')
     expect(page.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
-    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(page.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
     expect(page.get('[data-testid="baseline-refresh"]').text()).toBe('Refresh')
+    expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    const created: Blob[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    await page.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
+    await until(() => !!document.querySelector('[data-testid="baseline-export-json"]'))
+    ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+    await until(() => created.length > 0)
+    expect(JSON.parse(await created[0]!.text())).toMatchObject({ manifest: { reportRunId: first, query: { cutoff: REPORT_NOW } } })
+    vi.restoreAllMocks()
   }, 180_000)
 
   it('discovers a grant with no run, refreshes from enrollableFrom exactly and shows the sealed manifest', async () => {
@@ -263,6 +281,14 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.get('[data-testid="baseline-banner-building"]').text()).toContain('stays unchanged until the new one seals')
     expect(page.get('[data-testid="baseline-live"]').text()).toContain('Building a new report')
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
+    expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+
+    expect(await f.settle(next._id, true)).toMatchObject({ status: 'sealed' })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await until(() => page.find('[data-testid="baseline-meta"]').exists() && page.get('[data-testid="baseline-meta"]').text().includes('00:01 UTC'), true)
+    expect(page.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
+    expect(page.get('[data-testid="baseline-meta"]').text()).toBe('Enrollment 30 Sep 2026 to 2 Oct 2026 · Cutoff 10 Oct 2026, 00:01 UTC · Extracted 10 Oct 2026, 00:01 UTC')
     expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
     const created: Blob[] = []
     vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
@@ -272,15 +298,8 @@ describe('Baseline report against the registered report endpoints', () => {
     await until(() => !!document.querySelector('[data-testid="baseline-export-json"]'), true)
     ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
     await until(() => created.length > 0, true)
-    expect(JSON.parse(await created[0]!.text())).toMatchObject({ manifest: { reportRunId: first, query: { cutoff: REPORT_NOW } } })
+    expect(JSON.parse(await created[0]!.text())).toMatchObject({ manifest: { reportRunId: next._id, query: { cutoff: REPORT_NOW + 60_000 } } })
     vi.restoreAllMocks()
-
-    expect(await f.settle(next._id, true)).toMatchObject({ status: 'sealed' })
-    await vi.advanceTimersByTimeAsync(15_000)
-    await until(() => page.find('[data-testid="baseline-meta"]').exists() && page.get('[data-testid="baseline-meta"]').text().includes('00:01 UTC'), true)
-    expect(page.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
-    expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
-    expect(page.get('[data-testid="baseline-meta"]').text()).toBe('Enrollment 30 Sep 2026 to 2 Oct 2026 · Cutoff 10 Oct 2026, 00:01 UTC · Extracted 10 Oct 2026, 00:01 UTC')
   }, 180_000)
 
   it('shows a direct grant denial from the server and stops showing results', async () => {

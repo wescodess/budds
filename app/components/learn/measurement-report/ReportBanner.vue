@@ -15,7 +15,7 @@ defineProps<{ tone: Tone, icon: Component, title: string, body: string, testid: 
     <component :is="icon" :class="['mt-0.5 size-4 shrink-0', TONE[tone].icon]" aria-hidden="true" />
     <div class="min-w-0">
       <p class="font-medium">{{ title }}</p>
-      <p class="mt-0.5 text-sm text-muted-foreground">{{ body }}</p>
+      <p class="mt-0.5 text-sm text-foreground">{{ body }}</p>
       <slot />
     </div>
   </div>

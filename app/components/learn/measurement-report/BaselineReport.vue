@@ -7,12 +7,15 @@ import {
 } from './model'
 import { useBaselineReport } from './useBaselineReport'
 
-const props = defineProps<{ discovery: ReportDiscovery | null | undefined, transport: ReportTransport, now?: () => number, reloadDiscovery?: () => Promise<void> }>()
-const report = useBaselineReport(toRef(props, 'discovery'), props.transport, { now: props.now, reloadDiscovery: props.reloadDiscovery })
+const props = defineProps<{
+  discovery: ReportDiscovery | null | undefined, transport: ReportTransport, now?: () => number, reloadDiscovery?: () => Promise<void>, confirmViewer?: () => boolean
+}>()
+const report = useBaselineReport(toRef(props, 'discovery'), props.transport, { now: props.now, reloadDiscovery: props.reloadDiscovery, confirmViewer: props.confirmViewer })
 const { view, notice, announcement, building, requesting, exporting, canRefresh, canExport, refreshBlock, grant } = report
 
 const selected = ref<string | null>(null)
 const opener = shallowRef<HTMLElement | null>(null)
+const heading = useTemplateRef<HTMLElement>('heading')
 const drawerOpen = computed({ get: () => selected.value !== null, set: (value) => { if (!value) selected.value = null } })
 const sealed = computed(() => view.value.kind === 'sealed' ? view.value : null)
 const placeholderView = computed(() => view.value.kind === 'placeholder' ? view.value : null)
@@ -22,6 +25,9 @@ const admission = computed(() => sealed.value?.manifest.populationAdmission)
 const columns = computed(() => populationColumns(cells.value, admission.value))
 const audit = computed(() => legacyAudit(cells.value))
 const selectedMeasure = computed(() => selected.value ? grouped.value.measures.get(selected.value) ?? null : null)
+watch(selectedMeasure, (measure) => { if (selected.value && !measure) selected.value = null })
+const returnFocus = () => opener.value?.isConnected ? opener.value : heading.value
+const openable = computed(() => grouped.value.measures.size > 0)
 const showsGrid = computed(() => view.value.kind === 'sealed' || view.value.kind === 'placeholder')
 const showsRefreshNote = computed(() => !!sealed.value || ['failed', 'no_report', 'list_incomplete'].includes(placeholderView.value?.placeholder ?? ''))
 const listIncomplete = computed(() => placeholderView.value?.placeholder === 'list_incomplete' && !building.value)
@@ -33,6 +39,10 @@ const banners = computed<Banner[]>(() => {
   if (building.value) {
     list.push({ tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: 'Building a new report',
       body: `Started with cutoff ${formatDateTime(building.value.cutoff)}. ${sealed.value ? 'The sealed report below stays unchanged until the new one seals.' : 'Results appear here when it seals.'}` })
+  }
+  if (current.kind === 'sealed' && current.latestUnavailable) {
+    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: 'The latest report run isn’t available',
+      body: 'An earlier sealed report for this range is shown instead. Refresh to build a new one.' })
   }
   if (current.kind === 'denied') {
     list.push({ tone: 'destructive', icon: Lock, testid: 'baseline-banner-denied', title: 'You don’t have access to this report',
@@ -83,14 +93,15 @@ async function retryList() {
 }
 async function downloadJson() {
   const result = await report.collectExport()
-  if (!result || !sealed.value) return
-  const blob = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' })
+  if (!result || !sealed.value || !result.deliverable()) return
+  const blob = new Blob([JSON.stringify(result.payload, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = `baseline-report-${sealed.value.manifest.reportRunId}.json`
   link.click()
   URL.revokeObjectURL(url)
+  announcement.value = 'Aggregate report downloaded.'
 }
 async function copyReference() {
   if (!sealed.value) return
@@ -118,10 +129,10 @@ async function copyReference() {
             <li aria-current="page" class="text-foreground">Baseline report</li>
           </ol>
         </nav>
-        <h1 class="mt-1 font-dm-sans text-2xl font-bold leading-tight">Baseline report</h1>
+        <h1 ref="heading" tabindex="-1" class="mt-1 font-dm-sans text-2xl font-bold leading-tight focus-visible:outline-none" data-testid="baseline-heading">Baseline report</h1>
         <p class="mt-1 max-w-2xl text-sm text-muted-foreground">Aggregate results for the frozen baseline. Owner-only. No individual learner appears here.</p>
         <p v-if="metaLine" class="mt-2 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-meta">{{ metaLine }}</p>
-        <p v-if="metaLine" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-provenance-note">
+        <p v-if="metaLine" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-foreground" data-testid="baseline-provenance-note">
           <Info class="mt-px size-3.5 shrink-0" aria-hidden="true" />
           <span class="max-w-2xl text-balance">Evidence provenance unknown. This report doesn’t record whether its evidence is synthetic or&nbsp;live.</span>
         </p>
@@ -175,7 +186,7 @@ async function copyReference() {
       <div class="flex flex-col gap-2 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h2 id="baseline-matrix-heading" class="font-dm-sans text-lg font-semibold">Populations by horizon</h2>
-          <p class="text-sm text-muted-foreground">Each cell stands alone. Day 7 never stands in for day 30, and populations or scorers are never pooled. Open a cell for its denominators.</p>
+          <p class="text-sm text-muted-foreground" data-testid="baseline-matrix-intro">Each cell stands alone. Day 7 never stands in for day 30, and populations or scorers are never pooled.<template v-if="openable"> Open a cell for its denominators.</template></p>
         </div>
         <LearnMeasurementReportChartLegend v-if="sealed" />
       </div>
@@ -196,6 +207,6 @@ async function copyReference() {
 
     <LearnMeasurementReportVersionsPanel v-if="showsGrid" :manifest="sealed?.manifest ?? null" :grant="placeholderView?.placeholder === 'protocol_not_frozen' ? null : grant" :cells="cells" />
 
-    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" :return-to="opener" />
+    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" :return-focus="returnFocus" />
   </div>
 </template>

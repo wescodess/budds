@@ -1,21 +1,24 @@
 import { api } from '#convex/api'
 import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
-import type { ReportTransport } from './model'
+import { ReportViewerChanged, type ReportTransport } from './model'
 
-function command<Args, Result>(mutation: { mutate: (args: Args) => Promise<Result | undefined>, error: { value: Error | null | undefined } }) {
+function command<Args, Result>(mutation: { mutate: (args: Args) => Promise<Result | undefined>, error: { value: Error | null | undefined } }, confirm: () => string | null) {
   return async (args: Args): Promise<Result> => {
+    const viewer = confirm()
+    if (!viewer) throw new ReportViewerChanged()
     const result = await mutation.mutate(args)
+    if (confirm() !== viewer) throw new ReportViewerChanged()
     if (result === undefined) throw mutation.error.value ?? new Error('Report request failed')
     return result
   }
 }
 
-export function useReportTransport(): ReportTransport {
+export function useReportTransport(confirm: () => string | null): ReportTransport {
   const version = LEARN_V2_MEASUREMENT_REPORT_VERSION
-  const manifest = command(useConvexMutation(api.learnV2MeasurementReports.readReportManifest))
-  const cells = command(useConvexMutation(api.learnV2MeasurementReports.readReportCells))
-  const request = command(useConvexMutation(api.learnV2MeasurementReports.requestReport))
-  const download = command(useConvexMutation(api.learnV2MeasurementReports.downloadReportPage))
+  const manifest = command(useConvexMutation(api.learnV2MeasurementReports.readReportManifest), confirm)
+  const cells = command(useConvexMutation(api.learnV2MeasurementReports.readReportCells), confirm)
+  const request = command(useConvexMutation(api.learnV2MeasurementReports.requestReport), confirm)
+  const download = command(useConvexMutation(api.learnV2MeasurementReports.downloadReportPage), confirm)
   return {
     readManifest: (reportRunId, exactRun) => manifest({ version, reportRunId, ...(exactRun ? { exactRun } : {}) }),
     readCells: (reportRunId, cursor) => cells({ version, reportRunId, cursor }),

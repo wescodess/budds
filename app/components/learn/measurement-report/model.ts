@@ -18,6 +18,10 @@ export type RunSummary = NonNullable<DiscoveredGrant['latestRun']>
 export type PopulationAdmission = LearnReportPopulationAdmission[number]
 export type RequestArgs = { viewerGrantId: DiscoveredGrant['viewerGrantId'], idempotencyKey: string, enrollmentStartAt: number, enrollmentEndAt: number, cutoff: number }
 
+export class ReportViewerChanged extends Error {
+  constructor() { super('Report viewer changed') }
+}
+
 export interface ReportTransport {
   readManifest: (reportRunId: RunSummary['reportRunId'], exactRun?: boolean) => Promise<LearnV2Report>
   readCells: (reportRunId: RunSummary['reportRunId'], cursor: string | null) => Promise<LearnV2ReportCells>

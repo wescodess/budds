@@ -6,7 +6,7 @@ import {
 } from './model'
 
 const open = defineModel<boolean>('open', { required: true })
-const { measure, returnTo = null } = defineProps<{ measure: MeasureView | null, returnTo?: HTMLElement | null }>()
+const { measure, returnFocus } = defineProps<{ measure: MeasureView | null, returnFocus?: () => HTMLElement | null | undefined }>()
 
 function focusClose(event: Event) {
   const close = document.querySelector<HTMLElement>('[data-testid=baseline-drawer] [data-slot=sheet-close]')
@@ -15,9 +15,10 @@ function focusClose(event: Event) {
   close.focus()
 }
 function focusOpener(event: Event) {
-  if (!returnTo?.isConnected) return
+  const target = returnFocus?.()
+  if (!target?.isConnected) return
   event.preventDefault()
-  returnTo.focus()
+  target.focus()
 }
 const population = computed(() => POPULATIONS.find(item => item.key === measure?.population) ?? null)
 const metric = computed(() => measure?.metric ?? 'vlg')

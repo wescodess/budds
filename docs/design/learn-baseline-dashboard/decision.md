@@ -105,3 +105,16 @@ Resolve these against the real report API before building:
 **Reason:** publication can withhold a population of five or more learners when its groups or outcome subsets fail disclosure, so the withheld column can't claim the population is small or empty. Discovery can also stop at its read budget (`isComplete: false`) and return no run even when one exists, so "No report yet" would overstate what the API says.
 
 **Change:** the withheld column reads "Not published for this report." When discovery is incomplete and returns no run, every tile shows an "Unconfirmed" chip with "Report list incomplete", the banner reads "The report list couldn’t be read completely" with "A report may exist that isn’t listed here. Try again in a moment.", a Try again button reads discovery again, and Refresh stays off with "Refresh waits until the report list is read in full."
+
+### 2026-12-01: fallback seals, not-admitted copy and climb fidelity (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Reason:** C1.4 says the dashboard displays, pages and exports whatever seal the ordinary manifest read returns, so a failed or invalidated latest run no longer replaces a readable earlier seal. Design climb round 3 asked for the not-admitted column, the disabled Export while building and the matrix hint to match `approved.html`.
+
+**Change:**
+- When the ordinary read returns an earlier seal and the exact read of the latest run is no longer building, the earlier seal stays on screen with a muted banner: "The latest report run isn’t available" and "An earlier sealed report for this range is shown instead. Refresh to build a new one." Polling stops and Refresh is enabled.
+- The not-admitted column restores "All four measures withheld for this population." Its second line reads "0 admitted. Canvas joins only after owner approval." The contract returns `considered: null` for every population, so the approved "N considered" count is not shown, in line with the earlier no-counts amendment. The "0 admitted" part is the contract's policy zero and appears only when the manifest supplies it.
+- Export is disabled while a new report builds, as in `approved.html`, with no extra note.
+- "Open a cell for its denominators." appears only when the matrix has at least one tile that can be opened.
+- Banner bodies and the provenance line use foreground text, because muted text is below AA on light cards.
