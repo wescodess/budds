@@ -509,14 +509,15 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   if (await removeRows(ctx, planReceipts)) return true
 
+  const planBatchSize = LEARN_MEASUREMENT_CAPABILITIES.responses || hasTodayAuthorities ? 1 : BATCH_SIZE
   const plans = await ctx.db.query('studyPlans')
-    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(1)
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(planBatchSize)
   for (const plan of plans) {
     const planRevisions = await ctx.db.query('studyPlanRevisions')
-      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).take(1)
+      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).take(planBatchSize)
     for (const planRevision of planRevisions) {
       const sessions = await ctx.db.query('studySessions')
-        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', userId).eq('studyPlanRevisionId', planRevision._id)).take(1)
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', userId).eq('studyPlanRevisionId', planRevision._id)).take(planBatchSize)
       for (const session of sessions) {
         const retrievalObjectives = await ctx.db.query('studySessionRetrievalObjectives')
           .withIndex('by_userId_and_studySessionId_and_order', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(BATCH_SIZE)
@@ -536,7 +537,7 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
         }
         if (await removeRows(ctx, projections)) return true
         const contents = await ctx.db.query('sessionContent')
-          .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(1)
+          .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(planBatchSize)
         for (const content of contents) {
           const blocks = await ctx.db.query('sessionContentBlocks')
             .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(BATCH_SIZE)

@@ -1,9 +1,10 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { makeFunctionReference } from 'convex/server'
+import { getFunctionName, makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
+import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
@@ -265,13 +266,14 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
 
 test('the coverage observer performs no database reads or writes with all capabilities off', async () => {
   const f = await fixture('learning', false, true)
+  const observe = internal.learnV2Access.recordTodayDeliveryCoverage
+  expect(crons.crons['record Learn V2 delivery coverage']).toEqual({ name: getFunctionName(observe), args: [{}], schedule: { type: 'interval', minutes: 1 } })
   const metrics = await f.t.mutation(async ctx => {
-    await ctx.runMutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+    await ctx.runMutation(observe, {})
     return await ctx.meta.getTransactionMetrics()
   })
-  expect(metrics.databaseQueries.used).toBe(0)
-  expect(metrics.documentsRead.used).toBe(0)
-  expect(metrics.documentsWritten.used).toBe(0)
+  expect([metrics.databaseQueries.used, metrics.documentsRead.used, metrics.bytesRead.used,
+    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 0, 0, 0, 0])
 })
 
 test('the disabled due sweep checks only the rollback queue and schedules nothing', async () => {
@@ -283,7 +285,41 @@ test('the disabled due sweep checks only the rollback queue and schedules nothin
   expect(result).toMatchObject({ status: 'disabled', visited: 0 })
   expect(metrics.databaseQueries.used).toBe(1)
   expect(metrics.documentsRead.used).toBe(0)
+  expect(metrics.documentsWritten.used).toBe(0)
   expect(metrics.functionsScheduled.used).toBe(0)
+})
+
+test.each(['standalone', 'v2_mission'] as const)('responses-off ordinary %s thread deletion matches dev reads', async authorityKind => {
+  const f = await fixture('learning', false, true)
+  const threadId = await f.t.run(async ctx => {
+    const { folderId } = (await ctx.db.get(f.ids.learningVoidId))!
+    return await ctx.db.insert('learningThreads', { userId, authorityKind, intent: 'understand', originalNeed: 'Apply a rule', availableTime: '15',
+      ...(authorityKind === 'v2_mission' ? { learningVoidId: f.ids.learningVoidId, sourceScope: { kind: 'folder', sourceId: String(folderId) } }
+        : { sourceScope: { kind: 'none' } }),
+      lifecycle: 'active', evidenceState: 'ready', revision: 1, createdAt: Date.now(), updatedAt: Date.now() })
+  })
+  const { result, metrics } = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnAdaptive.requestThreadDeletion, { threadId }), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(result).toMatchObject({ status: 'queued' })
+  expect(await f.t.run(ctx => ctx.db.get(result.jobId))).toMatchObject({ userId, threadId, status: 'queued' })
+  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
+    .toEqual([authorityKind === 'standalone' ? 632 : 820, 2, 3, 1])
+})
+
+test('responses-off ordinary Void cleanup with two sessions matches the first dev batch', async () => {
+  const f = await fixture('learning', false, true)
+  const folderId = await f.t.run(async ctx => {
+    const { folderId } = (await ctx.db.get(f.ids.learningVoidId))!
+    await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: f.ids.studyPlanRevisionId, primaryObjectiveId: f.ids.objectiveId,
+      status: 'planned', revision: 1, scheduledStartAt: Date.now() + 60_000 })
+    return folderId
+  })
+  const { result, metrics } = await f.t.mutation(async ctx => ({
+    result: await ctx.runMutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId }), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(result).toEqual({ deleted: 1, hasMore: true })
+  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([3_531, 12, 43, 1])
 })
 
 test.each([false, true])('off-state retained content matches pinned dev when started=%s', async started => {
@@ -310,10 +346,17 @@ test('off-state retained generation retry matches pinned dev', async () => {
 })
 
 test.each(['learning', 'retained_review'] as const)('off-state %s help delivery and replay match pinned dev', async kind => {
-  const f = await fixture(kind)
+  const f = await fixture(kind, true, true)
   const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' as const }
-  expectPinned(`help.${kind}.first`, await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request))
-  expectPinned(`help.${kind}.replay`, await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request))
+  const bytes = kind === 'learning' ? { first: 4_827, replay: 4_118 } : { first: 4_841, replay: 4_125 }
+  for (const attempt of ['first', 'replay'] as const) {
+    const { value, metrics } = await f.owner.mutation(async ctx => ({
+      value: await ctx.runMutation(api.learnV2Mastery.recordAssistanceUse, request), metrics: await ctx.meta.getTransactionMetrics(),
+    }))
+    expectPinned(`help.${kind}.${attempt}`, value)
+    expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
+      .toEqual([bytes[attempt], ...(attempt === 'first' ? [16, 15, 0] : [13, 12, 0])])
+  }
   expect(await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(1))).toEqual([])
 })
 

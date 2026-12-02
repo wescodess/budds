@@ -16,7 +16,7 @@ import type { MeasurementScope } from './learnV2Measurement'
 
 type ReadCtx = QueryCtx | MutationCtx
 
-export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>) {
+export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>, storedTodayAdmission = false) {
   if (dependencies && !await hasTodayReadRoom(ctx, 6)) throwLearnReadBudgetExceeded()
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
@@ -37,7 +37,7 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
     ? await getLearnSession(ctx, pins.studySessionId) : null
   const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
-    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies)
+    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies, storedTodayAdmission)
     || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
   if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
     || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id

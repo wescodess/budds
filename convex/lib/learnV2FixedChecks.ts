@@ -153,7 +153,7 @@ export function evictedLearnReflowPin(lineage: LearnPlanLineage) {
 }
 
 async function readReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || plan.userId !== userId || plan.status !== 'superseded'
+  if (plan.userId !== userId || plan.status !== 'superseded'
     || plan.acceptedAt === undefined || pinnedRecordRevision !== undefined && plan.recordRevision !== pinnedRecordRevision + 1) return null
   const root = await ctx.db.get(plan.studyPlanId)
   if (!root || root.userId !== userId || root.learningVoidId !== plan.learningVoidId) return null
@@ -171,8 +171,9 @@ async function readReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan,
   return { root, lineage, active }
 }
 
-export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>) {
-  return !!await readReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision, dependencies)
+export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>, storedTodayAdmission = false) {
+  return (LEARN_MEASUREMENT_CAPABILITIES.responses || storedTodayAdmission)
+    && !!await readReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision, dependencies)
 }
 
 export async function requireLearnActiveWorkPlan(ctx: ReadCtx, userId: string, source: Plan) {

@@ -6,7 +6,7 @@ import { LearnInputValidationError, LearnScoringProtocolError, LearnScoringInput
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext } from './lib/learnV2AuthorityReads'
 import { defineTeachingMutation } from './lib/learnV2TeachingReads'
-import { queueTodayDeliveryInterruption, readTodayGateInterruptions, recordTodayResponseRefusal } from './lib/learnV2TodayAdmission'
+import { queueTodayDeliveryInterruption, readTodayGateInterruptions, recordTodayDeliveryInterruption, recordTodayResponseRefusal, todayDeliveryAccessDenied } from './lib/learnV2TodayAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
@@ -256,8 +256,8 @@ function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection
   return projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: safeTags })
 }
 
-async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, sessionId: Id<'studySessions'>) {
-  const session = await getLearnSession(ctx, sessionId)
+async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'> | null) {
+  const session = typeof target === 'string' ? await getLearnSession(ctx, target) : target
   if (!session || session.userId !== userId) throw new Error('Study session not found')
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   const root = plan && await ctx.db.get(plan.studyPlanId)
@@ -596,11 +596,25 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
   return { sessionId, scheduledStartAt }
 }
 
+const assistanceDenied = (revision: number) => ({ status: 'denied' as const, revision, reasonCode: 'unavailable' as const })
+
+async function rollbackAssistanceUnavailable(ctx: MutationCtx, userId: string, session: Doc<'studySessions'> | null, revision: number) {
+  if (session?.userId !== userId || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return false
+  try { return await recordTodayDeliveryInterruption(ctx, { sessionId: session._id, sessionRevision: revision }, true) }
+  catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+    return true
+  }
+}
+
 const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery.recordAssistanceUse',scope:async(ctx,userId,args)=>await teachingReadScope(ctx,userId,[{kind:'session',id:args.studySessionId}]),
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), kind: v.union(v.literal('substantive_hint'), v.literal('answer_reveal')) },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)
-    const scope = await sessionScope(ctx, userId, args.studySessionId)
+    const session = await getLearnSession(ctx, args.studySessionId)
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && await rollbackAssistanceUnavailable(ctx, userId, session, args.expectedSessionRevision))
+      return assistanceDenied(args.expectedSessionRevision)
+    const scope = await sessionScope(ctx, userId, session)
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const assessments = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', userId).eq('contextPins.studySessionId', scope.session._id)).take(3)
       if (assessments.length > 2 || assessments.some(row => !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind))) throw new Error('Assessment assistance is unavailable before sealing')
@@ -614,7 +628,7 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
     if (already) return { status: 'recorded' as const, revision: scope.session.revision, replayed: true, assistance }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision) throw new Error('Study session revision conflict')
     const now = Date.now()
-    await patchLearnSession(ctx, scope.session._id, {
+    await patchLearnSession(ctx, scope.session, {
       ...(args.kind === 'substantive_hint' ? { substantiveHintUsedAt: now } : { answerRevealedAt: now }),
       assistanceRevision: (scope.session.assistanceRevision ?? 0) + 1, revision: scope.session.revision + 1,
     })
@@ -649,9 +663,25 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
 export const recordAssistanceUse = mutation({
   args: recordAssistanceUseTeaching.args,
   handler: async (ctx, args) => {
-    if (await queueTodayDeliveryInterruption(ctx, { sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision }, undefined, true))
-      return { status: 'denied' as const, revision: args.expectedSessionRevision, reasonCode: 'unavailable' as const }
-    return await recordAssistanceUseTeaching.handler(ctx, args)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await queueTodayDeliveryInterruption(ctx, {
+      sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision,
+    }, undefined, true))
+      return assistanceDenied(args.expectedSessionRevision)
+    try { return await recordAssistanceUseTeaching.handler(ctx, args) }
+    catch (error) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses || !todayDeliveryAccessDenied(error)) throw error
+      const identity = await ctx.auth.getUserIdentity()
+      if (!identity) throw error
+      let session: Doc<'studySessions'> | null
+      try { session = await getLearnSession(learnReadContext(ctx), args.studySessionId) }
+      catch (cause) {
+        if (!isLearnReadIncomplete(cause)) throw cause
+        return assistanceDenied(args.expectedSessionRevision)
+      }
+      if (await rollbackAssistanceUnavailable(ctx, identity.tokenIdentifier, session, args.expectedSessionRevision))
+        return assistanceDenied(args.expectedSessionRevision)
+      throw error
+    }
   },
 })
 

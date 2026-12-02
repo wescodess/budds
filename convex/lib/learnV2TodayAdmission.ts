@@ -340,7 +340,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     canvasReference = reference
   }
   await requireLearnAuthorityReadRoom(ctx, 6)
-  return await measurementScopeReason(ctx, row.userId, row, new Set())
+  return await measurementScopeReason(ctx, row.userId, row, new Set(), true)
     ?? await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, { checkContents: true, canvasReference, checkDeliverySettings: false })
     ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : null)
 }
@@ -519,7 +519,8 @@ type DeliveryAttempt =
   | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number }
   | { surface: 'today', opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
   | { surface: 'today', sessionId: Entry['studySessionId'] }
-  | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string }
+  | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string,
+    activity?: { id: Id<'learningThreadActivities'>, revision: number, threadRevision: number } }
   | { surface: 'today', opportunityId: Entry['opportunityId'] }
   | { opportunityId: Entry['opportunityId'], presentationRevision: number }
 
@@ -568,7 +569,9 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
       || 'threadId' in target && entry.canvasThreadId !== undefined && entry.canvasThreadId !== target.threadId) continue
     const row = await ctx.db.get(entry.opportunityId)
     if (!matchesLiveAdmission(row, entry, userId, now) || row.contextPins.kind !== 'session'
-      || 'threadId' in target && (row.contextPins.canvas?.threadId !== target.threadId || target.reference !== undefined && row.delayedCheckId !== target.reference)
+      || 'threadId' in target && (row.contextPins.canvas?.threadId !== target.threadId || target.reference !== undefined && row.delayedCheckId !== target.reference
+        || target.activity !== undefined && (row.contextPins.canvas.activityId !== target.activity.id
+          || row.contextPins.canvas.activityRevision !== target.activity.revision || row.contextPins.canvas.threadRevision !== target.activity.threadRevision))
       || 'opportunityRevision' in target && row.revision !== target.opportunityRevision
       || 'sessionRevision' in target && (row.contextPins.sessionRevision !== target.sessionRevision
         && (!entry.grantId || entry.sessionRevision !== target.sessionRevision)
@@ -625,15 +628,19 @@ export async function recordTodayGateInterruptions(ctx: MutationCtx, candidates:
       assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId })
 }
 
+export async function recordTodayDeliveryInterruption(ctx: MutationCtx, target: DeliveryAttempt, gateOnly = false) {
+  ctx = learnReadContext(ctx)
+  const now = Date.now()
+  const attempt = await readPresentedDeliveryAttempt(ctx, target, now)
+  if (!attempt || gateOnly && !await todayDeliveryGateReason(ctx, attempt.row, attempt.entry, now, await readTodayAvailability(ctx))) return false
+  await recordTodayGateInterruptions(ctx, [attempt])
+  return true
+}
+
 export async function queueTodayDeliveryInterruption(ctx: MutationCtx, target: DeliveryAttempt, error?: unknown, gateOnly = false) {
   if (isLearnReadIncomplete(error)) return false
-  ctx = learnReadContext(ctx)
   try {
-    const now = Date.now()
-    const attempt = await readPresentedDeliveryAttempt(ctx, target, now)
-    if (!attempt || gateOnly && !await todayDeliveryGateReason(ctx, attempt.row, attempt.entry, now, await readTodayAvailability(ctx))) return false
-    await recordTodayGateInterruptions(ctx, [attempt])
-    return true
+    return await recordTodayDeliveryInterruption(ctx, target, gateOnly)
   } catch (cause) {
     if (!isLearnReadIncomplete(cause)) throw cause
     return false

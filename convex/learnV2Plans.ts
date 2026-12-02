@@ -2,7 +2,7 @@ import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLea
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
-import { carryTodayAuthority, invalidateTodayAuthority, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { carryTodayAuthority, invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isLearnCanvasColdContinuation, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
@@ -263,14 +263,21 @@ async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVo
     details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt }, nowUtcMs: now })
 }
 
-const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
+const bulkExpiryOperation = {
   args: { learningVoidId: v.id('learningVoids'), idempotencyKey: v.string() },
-  handler: async (ctx, args) => {
+  handler: async (ctx: MutationCtx, args: { learningVoidId: Id<'learningVoids'>, idempotencyKey: string }, bounded: boolean): Promise<Infer<typeof schedulingReceipt>> => {
     assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markExpiredSessionsMissed', args)
     const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
     const learningVoid = await requireLiveVoid(ctx, userId, args.learningVoidId)
+    if (!bounded && learningVoid.hasTodayAuthorities) {
+      try { return await ctx.runMutation(internal.learnV2Plans.markExpiredWithinBudget, args) }
+      catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
+        return schedulingUnavailable
+      }
+    }
     const plans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
     const activeRevisionId = plans.length === 1 ? plans[0]!.activeRevisionId : undefined
     if (!activeRevisionId) throw new Error('Current active Study Plan revision not found')
@@ -323,13 +330,32 @@ const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
     }
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && learningVoid.hasTodayAuthorities) {
+      const ledger = await readTodayAdmissionLedger(ctx, userId)
+      if (ledger && ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
+      for (const entry of ledger?.entries ?? []) {
+        if (entry.learningVoidId !== learningVoid._id || entry.closeAt > now) continue
+        const row = await ctx.db.get(entry.opportunityId)
+        if (row?.userId !== userId || row.learningVoidId !== learningVoid._id || row.assignmentId !== entry.assignmentId
+          || row.todayAdmission !== 'open' || row.closeAt !== entry.closeAt || row.contextPins.kind !== 'session'
+          || row.contextPins.studyPlanId !== revision.studyPlanId || row.contextPins.studySessionId !== entry.studySessionId) continue
+        if (await finalizeExpiredTodayAdmission(ctx, userId, row)) missedSessionIds.push(entry.studySessionId)
+      }
+    }
     const response = { missedSessionIds }
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markExpiredSessionsMissed', requestFingerprint, response, nowUtcMs: now })
     return response
   },
+}
+const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
+  args: bulkExpiryOperation.args, handler: (ctx, args) => bulkExpiryOperation.handler(ctx, args, true),
 }, schedulingUnavailable)
 export const markExpiredWithinBudget = internalMutation({ ...bulkExpiry.internal, returns: schedulingReceipt })
-export const markExpiredSessionsMissed = mutation({ ...bulkExpiry.public, returns: schedulingReceipt })
+export const markExpiredSessionsMissed = mutation({
+  args: bulkExpiryOperation.args, returns: schedulingReceipt,
+  handler: (ctx, args): Promise<Infer<typeof schedulingReceipt>> => LEARN_MEASUREMENT_CAPABILITIES.responses
+    ? bulkExpiry.public.handler(ctx, args) : bulkExpiryOperation.handler(ctx, args, false),
+})
 
 const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinBudget', {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },

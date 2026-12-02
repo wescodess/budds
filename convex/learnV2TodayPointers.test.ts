@@ -3760,6 +3760,53 @@ test.each([['today', 'delivery'], ['today', 'enrollment'], ['today', 'responses'
     }
   })
 
+test.each([
+  ['worker', 'after'], ['bulk', 'before'], ['bulk', 'after'],
+] as const)('%s closes the original reflowed admission with responses turned off %s the deadline', async (path, shutdown) => {
+  const { f, check } = await presentedTodayCheck('today', 4)
+  const { session } = await readTodayDomainState(f, check)
+  if (!session) throw new Error('Expected an admitted session')
+  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+    studyPlanRevisionId: session.studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'rollback_expiry_reflow_12345',
+  })
+  expect(reflow.successorPlanRevisionId).toBeTruthy()
+  expect(reflow.preservedSessionIds).toContain(session._id)
+  await startNativeAdmission(f, check)
+  expect((await readTodayDomainState(f, check)).session?.studyPlanRevisionId).toBe(session.studyPlanRevisionId)
+
+  const pause = async () => {
+    await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+    policy.responses = false
+  }
+  await sampleTodayWindow(f, check, async () => { if (shutdown === 'before') await pause() })
+  vi.setSystemTime(check.closeAt + 1)
+  if (shutdown === 'after') await pause()
+
+  const missed = shutdown === 'after'
+  if (path === 'worker') await processTodayClose(f, check)
+  else {
+    const args = { learningVoidId: check.learningVoidId, idempotencyKey: 'rollback_bulk_expiry_12345' }
+    if (missed) {
+      const before = await readTodayDomainState(f, check)
+      expect(await f.owner.mutation(ctx => ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, args, {
+        transactionLimits: { bytesRead: 4 * 1024 * 1024 },
+      }))).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+      expect(await readTodayDomainState(f, check)).toEqual(before)
+    }
+    const expire = () => f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, args)
+    const expected = { missedSessionIds: missed ? [session._id] : [] }
+    expect.soft(await expire()).toEqual(expected)
+    expect(await expire()).toEqual(expected)
+  }
+  const reasonCode = missed ? 'missed_window' : 'system_today_authority_lost_v1'
+  const after = await readTodayDomainState(f, check)
+  expect(after.row).toMatchObject({ todayAdmission: 'closed', reasonCode, todayWindowOutcome: { closedAt: check.closeAt, reasonCode } })
+  expect(after.ledger?.entries).toEqual([])
+  expect(await f.t.run(ctx => getLearnSession(ctx, session._id))).toMatchObject({ status: missed ? 'missed' : 'cancelled' })
+  expect(after.facts.at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode })
+})
+
 test('Canvas due checks keep verified rows when a later activity loses its binding', async () => {
   const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
   const before = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
@@ -3834,6 +3881,84 @@ async function sampleTodayWindow(f: TodayFixture, check: Doc<'learnAssessmentOpp
   }
 }
 
+test.each([
+  ['responses', 'disabled'], ['delivery', 'disabled'], ['LEARN_V2_ENABLED', 'assessment_unavailable'],
+  ['OPENROUTER_API_KEY', 'provider_blocked'], ['LEARN_ADAPTIVE_V2_PILOT_MANIFEST', 'canvas_not_admitted'],
+] as const)('Canvas preparation refused during %s closes as system loss', async (gate, reasonCode) => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const { session } = await readTodayDomainState(f, check)
+  if (!session) throw new Error('Expected the Canvas admission session')
+  const prepare = () => f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
+    studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'between_samples_canvas_prepare_12345',
+  })
+  expect(await prepare()).toMatchObject({ kind: 'prepared', assessmentOpportunityId: check._id })
+  await sampleTodayWindow(f, check, async () => {
+    expect(await duringTodayGateOutage(gate, prepare)).toMatchObject({ kind: 'not_admitted', reasonCode })
+  })
+  await processTodayClose(f, check)
+  expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
+    closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
+  })
+})
+
+test('incomplete Canvas preparation keeps the admission and can reuse the same key', async () => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const before = await readTodayDomainState(f, check)
+  if (!before.session) throw new Error('Expected the Canvas admission session')
+  const args = { studySessionId: before.session._id, expectedSessionRevision: before.session.revision, idempotencyKey: 'incomplete_canvas_prepare_12345' }
+  expect(await f.owner.mutation(ctx => ctx.runMutation(api.learnAdaptiveCanvas.prepareCanvasSession, args, {
+    transactionLimits: { bytesRead: 4 * 1024 * 1024 },
+  }))).toMatchObject({ kind: 'not_admitted', reasonCode: 'assessment_unavailable' })
+  expect(await readTodayDomainState(f, check)).toEqual(before)
+  const work = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+    q.eq('userId', userId).eq('kind', 'today_authority')).take(8))
+  expect(work.some(row => row.todayDeliveryInterrupted)).toBe(false)
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, args)).toMatchObject({ kind: 'prepared', assessmentOpportunityId: check._id })
+})
+
+test('a current Canvas render failure records one interruption before close', async () => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const { attached, canvas } = await attach(f, check, true)
+  const args = { threadId: attached.threadId, activityId: attached.activityId, expectedPlanRevision: canvas.activity.planRevision,
+    reasonCode: 'renderer_unavailable' as const }
+  const interruptions = () => f.t.run(async ctx => (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+    q.eq('userId', userId).eq('kind', 'today_authority')).take(8)).filter(row => row.todayDeliveryInterrupted))
+  await sampleTodayWindow(f, check, async () => {
+    await expect(f.owner.mutation(api.learnAdaptiveCanvas.reportRenderFailure, { ...args, expectedPlanRevision: args.expectedPlanRevision + 1 }))
+      .rejects.toThrow('Current Canvas render authority is unavailable')
+    await expect(f.owner.mutation(ctx => ctx.runMutation(api.learnAdaptiveCanvas.reportRenderFailure, args, {
+      transactionLimits: { bytesRead: 3 * 1024 * 1024 },
+    }))).rejects.toMatchObject({ data: { code: 'learn_transaction_read_budget' } })
+    expect(await interruptions()).toEqual([])
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.reportRenderFailure, args)).toEqual({ recorded: true })
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.reportRenderFailure, args)).toEqual({ recorded: false })
+    expect.soft(await interruptions()).toEqual([expect.objectContaining({ assessmentOpportunityId: check._id, todayDeliveryInterrupted: true })])
+  })
+  await processTodayClose(f, check)
+  expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
+    closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
+  })
+})
+
+test('deleting the bound Canvas thread during rollback invalidates the stored admission', async () => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const { row, ledger } = await readTodayDomainState(f, check)
+  if (row.contextPins.kind !== 'session' || !row.contextPins.canvas) throw new Error('Expected the bound Canvas thread')
+  const { threadId } = row.contextPins.canvas
+  await sampleTodayWindow(f, check, async () => {
+    await duringTodayGateOutage('responses', async () => {
+      expect(await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId })).toMatchObject({ status: 'queued' })
+    })
+    const pending = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+      q.eq('userId', userId).eq('kind', 'today_authority')).take(8))
+    expect(pending).toContainEqual(expect.objectContaining({ todayAuthorityId: ledger?.entries[0]?.authorityId, assessmentOpportunityId: check._id }))
+  })
+  await processTodayClose(f, check)
+  expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
+    closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
+  })
+})
+
 async function startNativeAdmission(f: TodayFixture, check: Doc<'learnAssessmentOpportunities'>) {
   const { row, session } = await readTodayDomainState(f, check)
   if (row.contextPins.kind !== 'session' || !session) throw new Error('Expected an admission binding')
@@ -3907,7 +4032,7 @@ test.each([['today', 'responses'], ['today', 'full'], ['canvas', 'full']] as con
 
 test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-assessment-state', 'rollback-grant', 'rollback-grant-shutdown',
   'rollback-delivery', 'rollback-canvas-delivery', 'rollback-canvas-delivery-shutdown', 'acknowledgment',
-  'admit-help', 'deliver-help', 'authorize-help', 'record-assistance', 'terminalization'] as const)(
+  'admit-help', 'deliver-help', 'authorize-help', 'record-assistance', 'record-assistance-shutdown', 'terminalization'] as const)(
   'a refused %s between samples journals the stored admission', async step => {
     const canvas = step === 'rollback-canvas-delivery' || step === 'rollback-canvas-delivery-shutdown'
     const { f, check } = await presentedTodayCheck(canvas ? 'canvas' : 'today', 4)
@@ -3916,7 +4041,7 @@ test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-as
     if (!session || row.contextPins.kind !== 'session') throw new Error('Expected an admission binding')
     const pins = row.contextPins
     if (canvas) await attach(f, check, true)
-    else if (['assessment', 'assessment-state', 'rollback-assessment', 'rollback-assessment-state', 'rollback-delivery', 'record-assistance'].includes(step)) await startNativeAdmission(f, check)
+    else if (['assessment', 'assessment-state', 'rollback-assessment', 'rollback-assessment-state', 'rollback-delivery', 'record-assistance', 'record-assistance-shutdown'].includes(step)) await startNativeAdmission(f, check)
     const idempotencyKey = 'rollback_registered_refusal_12345'
     const reference = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: check._id } as const
     const phase = (await readTodayDomainState(f, check)).row
@@ -3979,12 +4104,14 @@ test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-as
             expect(await f.owner.mutation(api.learnV2Assistance.authorizeAssistance, { ...reference, kind: 'hint', idempotencyKey }))
               .toMatchObject({ status: 'denied', reasonCode: 'disabled' })
             break
-          case 'record-assistance':
+          case 'record-assistance': case 'record-assistance-shutdown': {
             if (phase.contextPins.kind !== 'session') throw new Error('Expected a started admission')
-            expect(await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
-              studySessionId: session._id, expectedSessionRevision: phase.contextPins.sessionRevision, kind: 'substantive_hint',
-            })).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
+            const request = { studySessionId: session._id, expectedSessionRevision: phase.contextPins.sessionRevision, kind: 'substantive_hint' as const }
+            const assist = () => f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request)
+            const result = step === 'record-assistance-shutdown' ? await duringTodayGateOutage('LEARN_V2_ENABLED', assist) : await assist()
+            expect(result).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
             break
+          }
           case 'terminalization':
             expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
               version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: reference.assessmentOpportunityId },

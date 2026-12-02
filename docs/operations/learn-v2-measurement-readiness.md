@@ -346,7 +346,10 @@ An owned, presented check interrupted during a valid start, grant or delivery re
 
 Window close uses the verified presentation, coverage through the deadline, and timestamped authority changes. An interruption inside the window produces system loss. A later entitlement or source revocation can stop disclosure while the verified deadline outcome remains fixed. A coverage gap closes as `system_today_authority_lost_v1` even if an entitlement revocation lands before the worker runs. Close retries incomplete verification and resolves as system unavailable after the bounded retry horizon.
 
-During rollback, Today, Hub and Mission resolve compact state only for marked sessions. Mission returns a verified session prefix with `plan.incomplete: true` when the ordinary scan reaches the read budget. Document and folder deletion use the owner watermark already read for report revocation. Void cleanup reads authority rows only when the Void has held an admission. Account deletion removes compact state alongside its session and drains Today records with the marked owner watermark. Rollback dispatch uses one indexed presence check for due Today work.
+During rollback, Today, Hub and Mission resolve compact state only for marked sessions. Mission returns a verified session prefix with `plan.incomplete: true` when the ordinary scan reaches the read budget. Document and folder deletion use the owner watermark already read for report revocation. Void cleanup reads authority rows only when the Void has held an admission. Account deletion removes compact state alongside its session and drains Today records with the marked owner watermark.
+
+- **Disabled due sweep exception.** With all measurement capabilities off and no due rollback work, the existing sweep checks one indexed range. It reads and writes zero documents and schedules no follow-up work. With reports enabled, the sweep can also look for due Today retries.
+- **Disabled coverage observer exception.** With all measurement capabilities off, one scheduled invocation per minute returns with zero database reads or writes. The static schedule preserves per-minute coverage across runtime configuration changes. Auto-accepted under the owner's standing instruction of 2026-12-01.
 
 | Ordinary deletion fixture | Documents read | Index ranges | Scheduled functions |
 | --- | ---: | ---: | ---: |

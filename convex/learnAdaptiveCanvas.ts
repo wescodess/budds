@@ -46,7 +46,7 @@ import { readMeasurementClaims } from './lib/learnV2MeasurementEvidenceReads'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { canvasCheckTiming, todayCheckLabel } from './lib/learnV2TodayCheckLabel'
-import { canvasPilotDecision, isTodayDeliveryRefusal, queueTodayDeliveryInterruption, readTodayAdmission, recordTodayResponseRefusal, requireTodayDeliveryMutation,
+import { canvasPilotDecision, isTodayDeliveryRefusal, queueTodayDeliveryInterruption, readTodayAdmission, recordTodayDeliveryInterruption, recordTodayResponseRefusal, requireTodayDeliveryMutation,
   todayDeliveryAccessDenied, TODAY_PLAYABILITY_READ_LIMIT, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
@@ -60,6 +60,13 @@ type CanvasAttachmentRequest = { studySessionId: Id<'studySessions'>, expectedSe
 const canvasUnavailable = (reasonCode: string) => ({ kind: 'not_admitted' as const, reasonCode, observations: 'no_observations' as const })
 const canvasReadLimit = canvasUnavailable('assessment_unavailable')
 const canvasNotAdmitted = v.object({ kind: v.literal('not_admitted'), reasonCode: v.string(), observations: v.literal('no_observations') })
+
+async function observeCanvasSessionRefusal(ctx: MutationCtx, args: CanvasAttachmentRequest, result?: { kind: string, reasonCode?: string }, error?: unknown) {
+  const refused = todayDeliveryAccessDenied(error) || error instanceof Error && error.message === 'Learn Canvas delivery authority changed'
+    || result?.kind === 'not_admitted' && result.reasonCode !== undefined && isTodayDeliveryRefusal(result.reasonCode)
+  return refused && await queueTodayDeliveryInterruption(ctx, { surface: 'canvas', sessionId: args.studySessionId,
+    sessionRevision: args.expectedSessionRevision, idempotencyKey: args.idempotencyKey }, error)
+}
 
 async function canvasInstructionMatches(ctx: QueryCtx | MutationCtx, userId: string, cold: Doc<'learnAssessmentOpportunities'>,
   checkContent: Doc<'sessionContent'>, session: Doc<'studySessions'>, content: Doc<'sessionContent'>) {
@@ -83,7 +90,7 @@ async function canvasInstructionMatches(ctx: QueryCtx | MutationCtx, userId: str
 }
 
 export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: CanvasAttachmentRequest, entryPoint: 'today' | 'session_deep_link' | 'canvas' = 'canvas') {
-  ctx = learnReadContext(ctx)
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)
   const userId = await requireAdaptiveMutationAccess(ctx)
   ctx = measurementReadContext(ctx, userId)
   const prepared = await prepareAdaptiveCommand({ userId, commandName: 'prepareCanvasSession', targetId: String(args.studySessionId),
@@ -104,10 +111,13 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
   if (session.assessmentOpportunityId) {
     const opportunity = await ctx.db.get(session.assessmentOpportunityId)
-    const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
-    if (!opportunity || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas || await measurementScopeReason(ctx, userId, opportunity)
-      || assignment?.checkSurface && learnAssessmentBoundSurface(assignment.status === 'admitted' ? assignment : null, opportunity.contextPins) !== 'canvas'
-      || await measurementFlowReason(ctx, userId, assignment?.flow ?? 'v2_canvas', opportunity, protocol)) return canvasUnavailable('flow_mismatch')
+    if (opportunity?.userId !== userId || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas) return canvasUnavailable('flow_mismatch')
+    if (opportunity.todayAdmission !== 'open') {
+      const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
+      if (await measurementScopeReason(ctx, userId, opportunity)
+        || assignment?.checkSurface && learnAssessmentBoundSurface(assignment.status === 'admitted' ? assignment : null, opportunity.contextPins) !== 'canvas'
+        || await measurementFlowReason(ctx, userId, assignment?.flow ?? 'v2_canvas', opportunity, protocol)) return canvasUnavailable('flow_mismatch')
+    }
     const state = await readLearnAssessmentStateForOwner(ctx, userId, opportunity._id, 'canvas')
     if (state.status !== 'available') return canvasUnavailable(state.status === 'disabled' ? 'disabled' : state.reasonCodes[0] ?? 'assessment_unavailable')
     return await complete(opportunity.contextPins.canvas.threadId, opportunity._id, opportunity.contextPins.sessionContentId)
@@ -253,7 +263,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
 const prepareCanvas = budgetLearnMutation('learnAdaptiveCanvas:prepareCanvasWithinBudget', {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => await prepareCanvasSessionForOwner(ctx, args),
-}, canvasReadLimit)
+}, canvasReadLimit, observeCanvasSessionRefusal)
 const prepareCanvasResult = v.union(canvasNotAdmitted,
   v.object({ kind: v.literal('prepared'), assessmentOpportunityId: v.id('learnAssessmentOpportunities'), sessionContentId: v.id('sessionContent') }))
 export const prepareCanvasWithinBudget = internalMutation({ ...prepareCanvas.internal, returns: prepareCanvasResult })
@@ -777,12 +787,7 @@ const attachCanvas = budgetLearnMutation('learnAdaptiveCanvas:attachWithinBudget
     })
     return { kind: 'attached' as const, threadId, activityId, receiptId: String(receiptId), replayed: false as const }
   },
-}, canvasReadLimit, async (ctx, args, result, error) => {
-  const refused = todayDeliveryAccessDenied(error) || error instanceof Error && error.message === 'Learn Canvas delivery authority changed'
-    || result?.kind === 'not_admitted' && isTodayDeliveryRefusal(result.reasonCode)
-  return refused && await queueTodayDeliveryInterruption(ctx, { surface: 'canvas', sessionId: args.studySessionId,
-    sessionRevision: args.expectedSessionRevision, idempotencyKey: args.idempotencyKey }, error)
-})
+}, canvasReadLimit, observeCanvasSessionRefusal)
 export const attachWithinBudget = internalMutation(attachCanvas.internal)
 export const attachReadySession = mutation(attachCanvas.public)
 
@@ -1420,11 +1425,10 @@ const renderFailureReasonValidator = v.union(
   v.literal('invalid_props'), v.literal('invalid_evidence_link'),
 )
 
-// Rendering telemetry is scoped to an owned current activity and contains only
-// a closed validation code. It does not change the activity or scoring state.
 export const reportRenderFailure = mutation({
   args: { threadId: v.id('learningThreads'), activityId: v.string(), expectedPlanRevision: v.number(), reasonCode: renderFailureReasonValidator },
   handler: async (ctx, args) => {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)
     const userId = await requireAdaptiveMutationAccess(ctx)
     const thread = await ctx.db.get(args.threadId)
     const activity = thread?.currentActivityId && await ctx.db.get(thread.currentActivityId)
@@ -1432,6 +1436,15 @@ export const reportRenderFailure = mutation({
       || !activity || activity.userId !== userId || activity.threadId !== thread._id
       || activity.activityId !== args.activityId || activity.planRevision !== args.expectedPlanRevision) {
       throw new Error('Current Canvas render authority is unavailable')
+    }
+    if (thread.authorityKind === 'v2_mission' && activity.reasonCode === 'assessment_check') {
+      ctx = learnReadContext(ctx)
+      try { await recordTodayDeliveryInterruption(ctx, { surface: 'canvas', threadId: thread._id,
+        activity: { id: activity._id, revision: activity.planRevision, threadRevision: thread.revision } }) }
+      catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
+        throwLearnReadBudgetExceeded()
+      }
     }
     const result = await writeLearnActivityEvent(ctx, {
       userId, threadId: thread._id, activityId: activity._id,

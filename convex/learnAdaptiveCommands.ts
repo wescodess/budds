@@ -183,15 +183,18 @@ export const redactExpiredReceiptResults = internalMutation({
   },
 })
 
+async function markAdaptiveThreadDeleting(ctx: MutationCtx, thread: Doc<'learningThreads'>, now: number) {
+  if (thread.authorityKind === 'v2_mission' && thread.sourceScope.kind === 'none')
+    await invalidateTodayAuthority(ctx, thread.userId, [thread._id], now)
+  await ctx.db.patch(thread._id, { deletionStartedAt: now })
+}
+
 export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: Doc<'learnAdaptiveThreadDeletionJobs'>) {
   const { userId, threadId } = job
   const thread = await ctx.db.get(threadId)
   if (thread && thread.userId !== userId) throw new Error('Thread deletion authority mismatch')
 
-  if (thread && thread.deletionStartedAt === undefined) {
-    await invalidateTodayAuthority(ctx, userId, [threadId])
-    await ctx.db.patch(threadId, { deletionStartedAt: Date.now() })
-  }
+  if (thread && thread.deletionStartedAt === undefined) await markAdaptiveThreadDeleting(ctx, thread, Date.now())
   if (thread?.authorityKind === 'v2_mission' && thread.nextAction?.reasonCode !== 'canvas_history_detached') {
     const detached: boolean = await ctx.runMutation(internal.learnAdaptiveCommands.detachV2CanvasHistory, { userId, threadId, table: 'learnResponses' })
     if (!detached) return { phase: 'responses' as const, deleted: 0, done: false, waitingExternal: true, jobId: job._id }
@@ -307,8 +310,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
   const jobId = await ctx.db.insert('learnAdaptiveThreadDeletionJobs', {
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })
-  await invalidateTodayAuthority(ctx, userId, [thread._id], now)
-  await ctx.db.patch(thread._id, { deletionStartedAt: now })
+  await markAdaptiveThreadDeleting(ctx, thread, now)
   await ctx.scheduler.runAfter(0, internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
   return { jobId, status: 'queued' as const }
 }
