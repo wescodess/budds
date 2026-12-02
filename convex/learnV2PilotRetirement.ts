@@ -9,6 +9,7 @@ import { assertPilotGenerationAllowed, pilotMarker, recordPilotEvidenceChange } 
 import { isPilotScopedTable, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
+import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from './lib/learnV2MeasurementRetention'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
@@ -41,10 +42,11 @@ async function schedule(ctx: MutationCtx, marker: OwnedMarker, delay = 0) {
   await ctx.scheduler.runAfter(delay, internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId: marker.userId })
 }
 
-export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, userId: string) {
+export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, userId: string, reportRevokedAt?: number) {
   if (marker.userId !== userId) throw new Error('Pilot cleanup authority unavailable')
   if (marker.retirement) return
   await recordPilotEvidenceChange(ctx, userId)
+  await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
   await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
   await schedule(ctx, { ...marker, userId })
 }
@@ -107,8 +109,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
         members.add(row._id)
         found = true
         if (entry.table === 'learnMeasurementReportRows') {
-          const runId = (row as Doc<'learnMeasurementReportRows'>).reportRunId
-          if (await ctx.db.get(runId)) await ctx.db.patch(runId, { status: 'stale', reasonCode: 'source_invalidated' })
+          await invalidateMeasurementReportRun(ctx, (row as Doc<'learnMeasurementReportRows'>).reportRunId)
         }
       }
     }

@@ -1814,6 +1814,7 @@ export default defineSchema({
     .index('by_userId_and_reportRunId_and_cellKey', ['userId', 'reportRunId', 'cellKey']),
   learnMeasurementReportRows: defineTable(measurementStorage.reportRowFields)
     .index('by_userId_and_invalidatedAt', ['userId', 'invalidatedAt'])
+    .index('by_userId_and_invalidatedAt_and_createdAt', ['userId', 'invalidatedAt', 'createdAt'])
     .index('by_userId', ['userId'])
     .index('by_reportRunId_and_sequence', ['reportRunId', 'sequence'])
     .index('by_userId_and_reportRunId_and_sequence', ['userId', 'reportRunId', 'sequence'])
@@ -1828,10 +1829,15 @@ export default defineSchema({
   learnMeasurementReportRuns: defineTable(measurementStorage.reportRunFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_status_and_createdAt', ['userId', 'status', 'createdAt'])
-    .index('by_userId_and_epoch_and_cutoff', ['userId', 'epoch', 'cutoff']),
+    .index('by_userId_and_epoch_and_cutoff', ['userId', 'epoch', 'cutoff'])
+    .index('by_userId_and_cohortVersion_and_epoch_and_createdAt', ['userId', 'cohortVersion', 'epoch', 'createdAt'])
+    .index('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', ['userId', 'cohortVersion', 'epoch', 'approvalDigest', 'status', 'enrollmentStartAt', 'enrollmentEndAt', 'codeVersion', 'cutoff'])
+    .index('by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt', ['userId', 'cohortVersion', 'epoch', 'approvalDigest', 'status', 'progressDeadlineAt']),
   learnMeasurementReportViewerGrants: defineTable(measurementStorage.reportViewerGrantFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_cohortVersion_and_epoch', ['userId', 'cohortVersion', 'epoch'])
+    .index('by_userId_and_status_and_expiresAt', ['userId', 'status', 'expiresAt'])
+    .index('by_userId_and_cohortVersion_and_epoch_and_status_and_expiresAt', ['userId', 'cohortVersion', 'epoch', 'status', 'expiresAt'])
     .index('by_expiresAt', ['expiresAt']),
   learnPostSealSourceLinks: defineTable(measurementStorage.postSealSourceLinkFields)
     .index('by_userId', ['userId'])

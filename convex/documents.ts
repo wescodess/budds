@@ -1,6 +1,7 @@
 import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
+import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { v } from "convex/values";
 import {
@@ -496,10 +497,11 @@ export const removeFailedDocument = internalMutation({
       });
     }
 
+    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId);
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,
-      { userId: doc.userId, documentId: doc._id },
+      { userId: doc.userId, documentId: doc._id, reportRevokedAt },
     );
     await ctx.scheduler.runAfter(
       0,
@@ -541,10 +543,11 @@ export const deleteDocument = mutation({
         // best-effort; blob may already be gone
       }
     }
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId);
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,
-      { userId, documentId: doc._id },
+      { userId, documentId: doc._id, reportRevokedAt },
     );
     await ctx.scheduler.runAfter(
       0,

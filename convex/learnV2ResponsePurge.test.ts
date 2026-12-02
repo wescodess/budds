@@ -39,8 +39,9 @@ test('source cleanup drains lineage batches of eight before response and activit
   const remaining = () => t.run(ctx => ctx.db.query('learnArtifactSourceLinks')
     .withIndex('by_userId_and_dependency_sourceSnapshotId_and_invalidatedAt', q => q.eq('userId', identity.tokenIdentifier)
       .eq('dependency.sourceSnapshotId', f.sourceSnapshotId).eq('invalidatedAt', undefined)).take(16))
-  await t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: identity.tokenIdentifier, sourceIdentityId: f.sourceIdentityId })
   expect(await remaining()).toHaveLength(10)
+  await t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: identity.tokenIdentifier, sourceIdentityId: f.sourceIdentityId })
+  expect(await remaining()).toHaveLength(2)
   expect((await t.run(ctx => ctx.db.get(f.rows.learnResponses)))?.bodyAvailability).toBe('available')
   const denied = await owner.query(api.dataExport.getUserDataPage, pageArgs)
   expect(denied.page.find(row => row._id === f.rows.learnResponseBodies)).not.toHaveProperty('payload')
@@ -55,7 +56,7 @@ test('source cleanup drains lineage batches of eight before response and activit
     if ((await t.run(ctx => ctx.db.get(f.rows.learnResponses)))?.bodyAvailability === 'purged') break
     expect(batch).toBeLessThan(15)
   }
-  expect(sizes).toEqual([8, 2])
+  expect(sizes).toEqual([2])
   await t.finishAllScheduledFunctions(vi.runAllTimers)
   for (const id of lineageIds) expect(await t.run(ctx => ctx.db.get(id))).toMatchObject({ evidenceStatus: 'evidence_unavailable', invalidatedAt: expect.any(Number) })
   const links = await t.run(ctx => ctx.db.query('learnArtifactSourceLinks').withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).take(16))

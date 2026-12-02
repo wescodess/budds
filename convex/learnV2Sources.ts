@@ -13,6 +13,7 @@ import { canReadAssessmentTeaching, canReadSourceEvidence, disclosureLiterals, p
 import type { Doc, Id } from './_generated/dataModel'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
 import { documentMatchesSnapshot } from './lib/learnV2BackingSource'
+import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
 import {
   internalMutation,
   mutation,
@@ -1149,10 +1150,12 @@ async function terminalCommand(ctx: MutationCtx, args: {
         tombstonedAt: identity.tombstonedAt ?? now,
       })
     }
+    const reportRevokedAt = await revokeMeasurementReports(ctx, args.userId)
     await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, {
       userId: args.userId,
       sourceIdentityId: source.sourceIdentityId,
       reason: unavailableReason,
+      reportRevokedAt,
     })
   }
   if (acceptedSourceSetChanged && blueprint.status === 'source_review') {

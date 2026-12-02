@@ -740,9 +740,7 @@ test('owner export omits the new fact payloads and telemetry stays empty', async
   expect(JSON.stringify(exported)).not.toContain(f.basisAttemptId)
   expect(JSON.stringify(exported)).not.toContain(legacy.claimKey)
   const rows = await f.owner.query(api.dataExport.getUserDataPage, { ...args, collection: 'learnMeasurementReportRows' })
-  expect(rows.page).toMatchObject([{ rowKind: 'first_check_claim_v2' }])
-  expect(JSON.stringify(rows)).not.toContain(f.claim.claimKey)
-  expect(rows.page[0]).not.toHaveProperty('snapshot')
+  expect(rows).toEqual({ page: [], isDone: true, continueCursor: '' })
   await expect(f.t.withIdentity(FOREIGN).query(api.dataExport.getUserDataPage, args)).rejects.toThrow()
   await expect(f.t.withIdentity(FOREIGN).mutation(appendRef, { learningVoidId: f.f.learningVoidId, epoch: f.claim.stratum.epoch, occurredAt: NOW, fact: f.claim })).rejects.toThrow('scope mismatch')
   expect(await f.t.run(ctx => ctx.db.query('learnActivityEvents').take(1))).toEqual([])
@@ -762,10 +760,10 @@ test.each(['source_deleted', 'access_lost'] as const)('%s purge retains scalar c
     if (batch === 19) throw new Error('Source cleanup did not finish')
   }
   expect((await f.facts()).slice(1)).toEqual(before)
+  expect(await f.t.run(ctx => ctx.db.get(f.f.rows.learnResponseBodies))).toBeNull()
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
   expect(await f.t.run(ctx => ctx.db.get(f.f.rows.learnMeasurementReportRuns))).toMatchObject({ status: 'stale' })
   expect(await f.t.run(ctx => ctx.db.get(f.f.rows.learnMeasurementReportRows))).toMatchObject({ rowKind: 'first_check_claim_v2', invalidatedAt: NOW })
-  expect(await f.t.run(ctx => ctx.db.get(f.f.rows.learnResponseBodies))).toBeNull()
-  await f.t.finishInProgressScheduledFunctions()
 })
 
 test.each(['void', 'account'] as const)('%s deletion removes both fact copies and preserves another owner', async kind => {
@@ -781,6 +779,7 @@ test.each(['void', 'account'] as const)('%s deletion removes both fact copies an
       if (!result.hasMore) break
       if (batch === 59) throw new Error('Void cleanup did not finish')
     }
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
   }
   else {
     await f.t.run(async ctx => {

@@ -121,7 +121,7 @@ describe('inactive Phase C storage boundaries', () => {
     await expect(t.run(ctx => ctx.db.insert('learnResponseCommandReceipts', { ...fields, commandVersion: 'learn-v2.response-terminalization.v0' } as never))).rejects.toThrow()
   })
 
-  test('round-trips the complete v3 cell and exports only classified metadata', async () => {
+  test('round-trips the complete v3 cell and withholds it from personal export', async () => {
     const t = convexTest(schema, modules)
     const f = await t.run(ctx => seedMeasurementStorage(ctx, owner.tokenIdentifier))
     const cell = partialMeasurementReportCell()
@@ -134,11 +134,7 @@ describe('inactive Phase C storage boundaries', () => {
       reportRunId: _run, reportVersion: _version, cellKey: _key, sequence: _sequence, ...output } = stored
     expect(learnReportMetricSchema.parse(output)).toEqual(cell)
     expect(output.legacyIndependentAudit).toEqual({ unknownCount: 3, sourceCoverage: 'complete' })
-    const exported = await readAll(t, owner, 'learnMeasurementReportCells')
-    expect(exported).toMatchObject([{ reportVersion: LEARN_V2_MEASUREMENT_REPORT_VERSION, weighting: 'learner_sensitivity', metric: cell.metric, status: cell.status }])
-    for (const field of ['legacyIndependentAudit', 'counts', 'stratum', 'replacements', 'instrumentation', 'sensitivity', 'allocations', 'sourceAccounting', 'attritionByStartingBand']) {
-      expect(exported[0]).not.toHaveProperty(field)
-    }
+    expect(await readAll(t, owner, 'learnMeasurementReportCells')).toEqual([])
   })
 
   test('keeps earlier publication policy versions storable while rejecting unknown ones', async () => {
@@ -165,10 +161,7 @@ describe('inactive Phase C storage boundaries', () => {
     const stored = await t.run(ctx => ctx.db.get(f.rows.learnMeasurementReportRows))
     expect(stored?.sourceVersion).toBe(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION)
     expect(learnReportInputSnapshotSchema.parse(stored?.snapshot)).toEqual(snapshot)
-    const exported = await readAll(t, owner, 'learnMeasurementReportRows')
-    expect(exported).toMatchObject([{ sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, rowKind: 'owner_watermark' }])
-    expect(exported[0]).not.toHaveProperty('snapshot')
-    expect(exported[0]).not.toHaveProperty('legacyIndependentAudit')
+    expect(await readAll(t, owner, 'learnMeasurementReportRows')).toEqual([])
   })
 
   test('persists source v3 identities, frozen strata and unscored acceptance and rejects old source envelopes', async () => {
@@ -432,6 +425,7 @@ describe('inactive Phase C storage boundaries', () => {
     const t = convexTest(schema, modules)
     const a = await t.run(ctx => seedMeasurementStorage(ctx, owner.tokenIdentifier))
     const b = await t.run(ctx => seedMeasurementStorage(ctx, foreign.tokenIdentifier))
+    vi.setSystemTime(a.base.createdAt)
     await t.run(ctx => ctx.db.patch(a.rows.learnArtifactLineages, { nextId: a.rows.learnArtifactLineages }))
     await t.run(ctx => ctx.db.patch(a.sourceSnapshotId, { effectiveStatus: 'unavailable', unavailableReason: 'source_deleted' }))
     expect(await readAll(t, owner, 'learnResponseBodies')).toMatchObject([{ bodyAvailability: 'unavailable' }])
@@ -447,10 +441,10 @@ describe('inactive Phase C storage boundaries', () => {
     expect(retainedItems).toHaveLength(3)
     expect(retainedItems.every(item => item.prompt === undefined && item.evidenceStatus === 'evidence_unavailable')).toBe(true)
     expect(await t.run(ctx => ctx.db.get(a.rows.learnMeasurementScoringSpecs))).not.toHaveProperty('payload')
+    expect(await t.run(ctx => ctx.db.get(a.rows.learnMeasurementReportRuns))).toMatchObject({ status: 'sealed' })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
     expect(await t.run(ctx => ctx.db.get(a.rows.learnMeasurementReportRuns))).toMatchObject({ status: 'stale' })
     expect(await t.run(ctx => ctx.db.get(b.rows.learnResponseBodies))).not.toBeNull()
-    await t.finishInProgressScheduledFunctions()
-    vi.clearAllTimers()
   })
 
   test.each(['document', 'folder'] as const)('registers direct %s dependencies without a source snapshot', async (kind) => {
@@ -486,6 +480,9 @@ describe('inactive Phase C storage boundaries', () => {
       if (!result.hasMore) break
       if (batch === 69) throw new Error('Aggregate deletion did not finish')
     }
+    expect(await t.run(ctx => ctx.db.get(a.learningVoidId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(a.rows.learnMeasurementReportRows))).not.toBeNull()
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
     for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
       const row = await t.run(ctx => ctx.db.get(a.rows[entry.table]))
       if (entry.voidDeletion === 'delete') expect(row, entry.table).toBeNull()
@@ -495,8 +492,6 @@ describe('inactive Phase C storage boundaries', () => {
     expect(await t.run(ctx => ctx.db.get(a.rows.learnAssessmentExposures))).not.toHaveProperty('learningVoidId')
     expect(await t.run(ctx => ctx.db.get(a.rows.learnAssessmentCases))).toMatchObject({ usageClass: 'measurement_reserved' })
     expect(await t.run(ctx => ctx.db.get(terminalizationId))).toBeNull()
-    await t.finishInProgressScheduledFunctions()
-    vi.clearAllTimers()
   })
 
   test('deletes standalone response descendants without removing V2 history through a Canvas wrapper', async () => {

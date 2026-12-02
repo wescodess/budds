@@ -26,12 +26,16 @@ const alternateAuthority = {
   learnV2Measurement: ['enrollProspect'],
   learnV2MeasurementDueWork: ['sweepDelayedCheckEligibility', 'continueDelayedCheckSweep', 'processDelayedCheckWork', 'applyDelayedCheckWork', 'materializeDelayedCheckEligibility', 'listDelayedCheckFaults', 'requeueDelayedCheckWork'],
   learnV2MeasurementItems: ['beginFamilyGeneration', 'generateFamilyCandidates', 'validateFamily', 'publishFamily', 'invalidateFamily', 'getValidatedFamily', 'getUnusedReserve'],
-  learnV2MeasurementReports: ['readInventoryRecord'],
+  learnV2MeasurementReports: ['beginReportSnapshot', 'buildReportBatch', 'commitBuildBatch', 'dailyRefresh', 'discoverReports',
+    'downloadReportPage', 'exportAggregateReport', 'exportReportPage', 'failReport', 'finalizeReport', 'getReport', 'getReportCells',
+    'pinReportOwners', 'prepareComputedReport', 'purgeExpiredAccessAudits', 'readBuildState', 'readEvidenceLinkPage', 'readInventoryPage',
+    'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
+    'sealReport', 'validateEvidenceBatch'],
   learnV2PilotRetirement: ['deleteVoid', 'resumeStale', 'runBatch'],
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
-  learnV2Retention: ['purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
+  learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery'],
 }
 
@@ -301,6 +305,9 @@ const secondaryRetirementFixtures = {
   ],
   flashcardRoomCards: [
     { path: 'metadata.source.documentId', target: 'documents' },
+  ],
+  learnMeasurementReportRows: [
+    { path: 'snapshot.learningVoidId', target: 'learningVoids' },
   ],
   learningThreadContributions: [
     { path: 'sourceIdentity', target: 'messages', fields: { sourceFeature: 'chat' } },
