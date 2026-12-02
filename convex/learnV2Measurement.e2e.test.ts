@@ -157,7 +157,7 @@ async function snapshot(learners: MeasurementLearner[], sourceCoverage: 'complet
   const input = await sealedMeasurementReportInput(first.t, reference.reportRunId)
   expect(input.rows.filter(row => row.kind === 'owner_watermark')).toHaveLength(learners.length)
   expect(input.rows.filter(row => row.kind === 'episode')).toHaveLength(learners.length * 2)
-  return { viewer, reference, input, cells, grantId }
+  return { viewer, reference, input, cells, grantId, manifest }
 }
 
 function assertArithmetic(cells: LearnPublishedReportMetric[], route: ProofRoute) {
@@ -263,7 +263,7 @@ test.each(['today', 'today_canvas', 'canvas'] as const)('registered collection, 
   }
   const pinned = structuredClone(report.input.rows)
   await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId: f.userId, submissionId: f.accepted.get(7)! })
-  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'stale', reasonCodes: ['source_invalidated'] })
+  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   expect((await sealedMeasurementReportInput(f.t, report.reference.reportRunId)).rows).toEqual(pinned)
   expect(JSON.stringify(await report.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { ...report.reference, cursor: null }))).not.toContain(ANSWER_CANARY)
 }, 300_000)
@@ -286,6 +286,12 @@ test('server-created watermarks preserve unknown history coverage and null repor
   for (const f of learners) await submitMeasurement(f, (await f.opportunities()).find(row => row.horizonDays === 7)!, 100, setVerdict)
   await advanceProofClock(first.t, day7.closeAt + 1)
   const report = await snapshot(learners, 'unknown')
+  expect(report.manifest).not.toHaveProperty('syntheticEvidence')
+  expect(report.manifest).toMatchObject({ populationAdmission: [
+    { population: 'today', status: 'published', considered: null, admitted: null },
+    { population: 'today_canvas', status: 'withheld', considered: null, admitted: null },
+    { population: 'canvas', status: 'withheld', considered: null, admitted: null },
+  ] })
   expect(report.input.rows.filter(row => row.kind === 'owner_watermark'))
     .toEqual(learners.map(() => expect.objectContaining({ historyCoverage: 'unknown' })))
   const cells = report.cells.filter(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === 7
@@ -404,7 +410,7 @@ test('one trusted snapshot separates teaching flow, check surface and scorer, th
   expect(await first.t.run(ctx => ctx.db.get(first.accepted.get(0)!))).toEqual(response)
   await first.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: first.userId, sourceIdentityId: first.graph.sourceIdentityId })
   await first.t.finishAllScheduledFunctions(() => vi.runAllTimers(), 4000)
-  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'stale' })
+  expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   expect(await report.viewer.mutation(api.learnV2MeasurementReports.downloadReportPage, { ...report.reference, cursor: null })).not.toHaveProperty('cells')
 }, 120_000)
 

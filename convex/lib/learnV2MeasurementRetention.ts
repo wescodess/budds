@@ -43,13 +43,26 @@ export async function readMeasurementSourceDescendants(ctx: QueryCtx | MutationC
   return (await readPostSealSourceLinks(ctx, userId, source)).map(row => ({ collection: 'learnPostSealSourceLinks', id: row._id }))
 }
 
-export async function invalidateMeasurementReportRowsBatch(ctx: MutationCtx, userId: string) {
+export async function revokeMeasurementReports(ctx: MutationCtx, userId: string) {
+  const revokedAt = Date.now()
+  const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
+  if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null
+  await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
+  return revokedAt
+}
+
+export async function invalidateMeasurementReportRowsBatch(ctx: MutationCtx, userId: string, revokedAt?: number) {
   const rows = await ctx.db.query('learnMeasurementReportRows')
-    .withIndex('by_userId_and_invalidatedAt', q => q.eq('userId', userId).eq('invalidatedAt', undefined)).take(BATCH_SIZE)
+    .withIndex('by_userId_and_invalidatedAt_and_createdAt', q => {
+      const active = q.eq('userId', userId).eq('invalidatedAt', undefined)
+      return revokedAt === undefined ? active : active.lte('createdAt', revokedAt)
+    }).take(BATCH_SIZE)
   for (const row of rows) {
     const run = await ctx.db.get(row.reportRunId)
-    if (run) await ctx.db.patch(run._id, { status: 'stale', reasonCode: 'source_invalidated' })
-    await ctx.db.patch(row._id, { invalidatedAt: Date.now() })
+    if (run?.status === 'building' || run?.status === 'sealed') {
+      await ctx.db.patch(run._id, { status: 'stale', reasonCode: 'source_invalidated' })
+    }
+    await ctx.db.patch(row._id, { invalidatedAt: revokedAt ?? Date.now() })
   }
   return rows.length > 0
 }
@@ -74,7 +87,6 @@ export async function deleteMeasurementReportRunsBatch(ctx: MutationCtx, userId:
 }
 
 export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId: string, source: Source) {
-  if (await invalidateMeasurementReportRowsBatch(ctx, userId)) return true
   const references = await readMeasurementSourceDescendants(ctx, userId, source)
   for (const reference of references) {
     if (reference.collection === 'learnPostSealSourceLinks') {
@@ -118,7 +130,7 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
 }
 
 type VoidChild = 'learnMeasurementDueWork' | 'learnPostSealSourceLinks' | 'learnPostSealHelpReceipts' | 'learnPostSealPracticeBindings' | 'learnPostSealTeachingSources' | 'learnMeasurementReportRows' | 'learnResponseBodies' | 'learnResponseEvidenceLinks' | 'learnResponseIntegrityEvents' | 'learnResponseCommandReceipts' | 'learnScoringExecutions' | 'learnResponses' | 'learnResponseSlots' | 'learnAssessmentOpportunities' | 'learnMeasurementAssignments' | 'learnMeasurementSupports' | 'learnMeasurementClaims' | 'learnMeasurementScoringSpecs' | 'learnMeasurementItems' | 'learnMeasurementFamilies' | 'learnMeasurementValidations' | 'learnMeasurementReportFacts'
-const VOID_CHILDREN: VoidChild[] = ['learnMeasurementDueWork', 'learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnMeasurementReportRows', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnScoringExecutions', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnMeasurementAssignments', 'learnMeasurementSupports', 'learnMeasurementClaims', 'learnMeasurementScoringSpecs', 'learnMeasurementItems', 'learnMeasurementFamilies', 'learnMeasurementValidations', 'learnMeasurementReportFacts']
+const VOID_CHILDREN: VoidChild[] = ['learnMeasurementDueWork', 'learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnScoringExecutions', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnMeasurementAssignments', 'learnMeasurementSupports', 'learnMeasurementClaims', 'learnMeasurementScoringSpecs', 'learnMeasurementItems', 'learnMeasurementFamilies', 'learnMeasurementValidations', 'learnMeasurementReportFacts']
 export async function readMeasurementVoidDescendants(ctx: QueryCtx | MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, table: VoidChild): Promise<Reference[]> {
   switch (table) {
     case 'learnMeasurementDueWork': return (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
@@ -149,7 +161,6 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
   const events = await ctx.db.query('learnActivityEvents').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   for (const event of events) await ctx.db.delete(event._id)
   if (events.length) return true
-  if (await invalidateMeasurementReportRowsBatch(ctx, userId)) return true
   for (const table of VOID_CHILDREN) {
     const rows = await readMeasurementVoidDescendants(ctx, userId, learningVoidId, table)
     for (const row of rows) {

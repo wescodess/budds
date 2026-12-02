@@ -57,7 +57,7 @@ test.each(ACTIVITY_RESPONSE_CASES)('%s activity targets stay local and bounded t
     }
     if (f.submissionId && f.target) {
       const bodies = await f.owner.query(api.dataExport.getUserDataPage, { authorizationId, collection: 'learnResponseBodies', paginationOpts: { cursor: null, numItems: 8 } })
-      const body = bodies.page.find(row => row.submissionId === f.submissionId)
+      const body = bodies.page.find(row => 'submissionId' in row && row.submissionId === f.submissionId)
       expect(body).toMatchObject({ submissionId: f.submissionId, bodyAvailability: disclosed ? 'available' : 'unavailable' })
       if (disclosed) expect(body).toMatchObject({ payload: { kind: 'text', text: f.answer } })
       else expect(body).not.toHaveProperty('payload')

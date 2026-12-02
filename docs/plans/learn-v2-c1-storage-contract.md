@@ -22,7 +22,7 @@ Admission is absent in this slice. Every new storage capability is false. Admitt
 
 ## Collection policy matrix
 
-`M` means an explicit metadata allowlist in both direct Convex and HTTP ZIP export; it withholds prompts, keys, rubrics, solutions, private evidence, seeds, fingerprints and scorer payloads. `R` exports the owned canonical answer once after checking its submission, aggregate and current evidence. `W` enumerates a bounded page but exports no grant rows. Every row is removed by account deletion; report runs additionally drain their indexed children across the source-owner roster.
+`M` means an explicit metadata allowlist in both direct Convex and HTTP ZIP export. It withholds prompts, keys, rubrics, solutions, private evidence, seeds, fingerprints and scorer payloads. `R` exports the owned canonical answer once after checking its submission, aggregate and current evidence. `W` withholds the collection. Account deletion removes every row and drains each report run's indexed children across the source-owner roster.
 
 Indexes below omit the common `userId` prefix. Dotted fields use underscores in index names. The registry lists every exact field order.
 
@@ -52,13 +52,13 @@ Indexes below omit the common `userId` prefix. Dotted fields use underscores in 
 | `learnResponseCommandReceipts` | Key/request digests, safe accepted reference or rejected reason | Key hash; Void; thread; expiry; result kind + expiry, globally and per owner | M | Accepted and terminalized receipts follow history. Rejections expire after 90 days. |
 | `learnScoringExecutions` | Submission/opportunity/job/dispatch, intended binding, observed identity, verdict/usage/commit | Submission; opportunity; job + dispatch ordinal; Void | M | Void-owned private scoring history; requested identity never substitutes for observed identity |
 | `learnMeasurementReportFacts` | Append-only owner sequence, immutable scalar source snapshots, separate Independent claim/check sequences | Sequence; epoch + sequence; fact kind + sequence; Void; assignment; opportunity; submission; claim key + claim sequence | M | Void-owned source history; no attempt-only denominator discovery |
-| `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage | Owner + sequence | M | Owner read-model guard; no growing watermark array |
+| `learnMeasurementSourceWatermarks` | Owner source sequence, due-work coverage, history coverage, optional report revocation time | Owner + sequence | M | Owner read-model guard. Timestamps are private |
 | `learnMeasurementDueWork` | Owner-scoped due work, dispatch timestamp/job/generation, processed timestamp/generation, earliest unprocessed dispatch and fault/backoff state | Owner; Void; owner + key; owner + state + due time; state + next attempt; next attempt; in-flight | Withheld | Optional dispatch/outcome fields are additive; receipt expiry cannot clear undelivered work. Void/account deletion remains bounded |
 | `learnMeasurementDueWorkCursors` | Global delayed-check due-work lease: last completed target, rotating lease token and expiry | Key (no owner prefix) | None | One global row; holds no learner data, so export and deletion do not apply |
-| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease | Status + creation; epoch + cutoff | M | Snapshot retained with owner; source-owner invalidation marks dependent runs stale |
-| `learnMeasurementReportRows` | Source owner, run/sequence/watermark, typed scalar episode/claim snapshot | Run + sequence; owner + run + sequence; Void; assignment + horizon; invalidation | M | Source-owner and requester-run descendants; no response/item/scorer payloads |
-| `learnMeasurementReportCells` | Requester/run, report v3, complete typed metric cell including weighting, stratum and aggregate breakdowns | Run + sequence; owner + run + sequence; run + cell key | M | Requester/run descendants; all run/owner indexes and cleanup remain unchanged |
-| `learnMeasurementReportViewerGrants` | Verified principal binding, approved cohort/epoch, grant/revocation/expiry | Cohort + epoch; expiry | W | Server-managed, default deny; no provisioning or public self-grant |
+| `learnMeasurementReportRuns` | Requester, approved scope/epoch/protocol, cutoff/roster/input digests, extraction/cursor/counters/version/precision, continuation/progress lease, optional approval digest | Status + creation; epoch + cutoff; cohort + epoch + creation; cohort + epoch + approval digest + status + range + code + cutoff; cohort + epoch + approval digest + status + progress deadline | W | Snapshot retained with owner. Source-owner invalidation marks dependent active runs stale and preserves terminal diagnostics |
+| `learnMeasurementReportRows` | Source owner, run/sequence/watermark, typed scalar episode/claim snapshot, private provenance flag | Run + sequence; owner + run + sequence; Void; assignment + horizon; invalidation; invalidation + creation | W | Source-owner and requester-run descendants carry scalar measurement inputs |
+| `learnMeasurementReportCells` | Requester/run, report v3, complete typed metric cell including weighting, stratum and aggregate breakdowns | Run + sequence; owner + run + sequence; run + cell key | W | Requester/run descendants |
+| `learnMeasurementReportViewerGrants` | Verified principal binding, approved cohort/epoch, grant/revocation/expiry | Cohort + epoch; status + expiry; cohort + epoch + status + expiry; expiry | W | Server-managed, default deny; no provisioning or public self-grant |
 
 History follows the owning aggregate/account rather than a new 90-day response expiry. Operational rejection expiry is the exception. There are no unbounded history arrays; family children, responses, executions, facts, source-owner watermarks and report output rows are normalized. Source manifests and response/report payloads have the declared finite ceilings in `LEARN_MEASUREMENT_STORAGE_LIMITS`; the next validators own their command-time enforcement.
 
@@ -91,7 +91,7 @@ The source v4 `owner_watermark` snapshot requires the same `legacyIndependentAud
 
 The corrected partial fixture follows [#366 §1](https://github.com/wescodess/budds/issues/366#issuecomment-6652156993): one pair goes from 60 to 40 (−20 percentage points), and the other episode has cold score 40 with no delayed score. That missing contribution is [−40, 60], giving all-eligible bounds [(−20−40)/2, (−20+60)/2] = [−30, 20]. Both the replacement and flag-excluding missing episode use [−40, 60]. Both cold scores belong in [40,80); no unknown starting band is implied.
 
-The collection remains metadata-only for personal export: explicit safe fields are `reportVersion`, `sequence`, `metric`, `horizonDays`, `weighting`, `status`, plus common metadata. The legacy audit, counts, strata and detailed aggregate outputs require the report viewer boundary; owner export does not disclose them by spreading the stored cell. Source-row exports retain `sourceVersion`/`rowKind` metadata and withhold the audit snapshot. No collection enumeration, index, owner/run deletion registration or viewer-grant policy changes.
+Personal export withholds report runs, cells and source rows before pagination in every capability state. The legacy audit, counts, strata and detailed aggregate outputs require the report viewer boundary.
 
 ## 517 report source v3
 
@@ -205,8 +205,15 @@ learner identities, answers, prompts, keys, raw fingerprints or provider payload
 Enabled request/refresh and manifest/page/export/download mutations commit an
 audit before returning their closed result. Each export or download page records
 its own access; repeated calls are separate records. A served fallback manifest
-records the actual returned run. An unavailable request without a run records a
-null reference. Denied attempts use a structured status-only runtime log, with no
+records the actual returned run. The additive range index
+`by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff` covers
+`[userId, cohortVersion, epoch, approvalDigest, status, enrollmentStartAt, enrollmentEndAt, codeVersion, cutoff]`.
+New runs record the approval digest at creation. The resolver examines up to eight
+indexed seals for the current digest and enrollment range at or before the requested
+cutoff. Candidates share the source-validation budget and must match the current
+approval before publication.
+An unavailable request without a run records a null reference. Denied attempts
+use a structured status-only runtime log, with no
 actor, requested reference or exception text; existing and missing foreign runs
 have the same denial. Legacy queries withhold enabled report data and direct
 callers to these mutations, because cached queries cannot write per-access audits.
@@ -228,27 +235,34 @@ scheduled in the same mutation that saves its ID and a 15-minute progress lease.
 Committed source pages, the first computed-input manifest and new cell pages
 renew the lease. Duplicate pages and coalescing requests do not renew it.
 
-Before coalescing onto a building run, a request reads that exact continuation
+Requests and audited manifest reads check a building run's exact continuation
 through `ctx.db.system.get('_scheduled_functions', continuationId)`. A missing
-record or a `success`, `failed` or `canceled` job without a terminal run status
-fails the run as `continuation_lost`. A pending or in-progress job whose lease
-has expired fails as `progress_deadline_exceeded`. Failure and replacement-run
-creation commit in the request's transaction. Recovery retains the existing
-bounded candidate lookup and uses direct system-record reads, with no sweep or
-cron. Old building rows without continuation metadata are rebuilt on request;
-no migration or backfill is needed.
+record or a `success`, `failed` or `canceled` job yields `continuation_lost`
+internally. A pending or in-progress job whose lease has expired yields
+`progress_deadline_exceeded`. A stranded manifest returns the fixed failure
+receipt or a readable prior seal. Failure and replacement-run creation commit in
+the request's transaction. Recovery checks building candidates at the requested
+cutoff for the current approval and uses
+`by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt` to inspect up to
+two of the oldest building leases across cutoffs for the current approval digest.
+Recovery is on demand and requires no migration.
 
 Terminal status and its original reason are preserved: late source, computation,
 cell and seal writes are ignored, and failure recording cannot overwrite a
 sealed, stale or failed run. Continuation IDs and lease timestamps stay internal;
-report DTOs and personal-export allowlists remain fixed. Capability defaults,
-the empty approval catalogue and responses-off learner paths are unchanged.
+run diagnostics stay internal. Source deletion records `reportRevokedAt` on
+the owner's watermark. This invalidates runs started at or before that time
+before an independent worker can drain their cache rows. The worker marks
+rows in bounded owner batches using the revocation time, so a delayed worker
+preserves newer runs. Void deletion schedules removal of its report rows
+separately from the owner graph. Watermark timestamps and aggregate caches stay
+outside personal export throughout rollout and rollback.
 
 ## 524 publication policy and pin conflicts
 
-Report code `learn-v2.report-code.c6.2.v9` pins publication policy `learn-v2.report-publication.minimum-five-learners.v3` (orchestrator decision on #524, 2026-11-22). `buildLearningMeasurementReport` stays an unpublished computation for tests and audits. Every path that releases cells uses `buildPublishedLearningMeasurementReport`: stored cells, the audited `readReportCells`, `exportReportPage` and `downloadReportPage` mutations, and CLI replay. Online manifests use `readReportManifest`. When reports are enabled, the legacy queries `getReport`, `getReportCells` and `exportAggregateReport` return `unavailable` / `audited_access_required`; capability-off behavior is unchanged. A sealed run from an earlier code version is withheld as `stale`/`report_policy_changed`, and a repeated request builds a new run instead of reusing it. Policy v2 added the missing-outcome sets from review A2. Code `c6.2.v5` fixed the starting-band cell set and suppressed metadata. Policy v3 and code `c6.2.v6` (review B2) omit unpublishable groups and scope observed scorer identities and inventory context to released groups. Code `c6.2.v7` (C5) counts a never-playable check's `system_due_work_late` as a missing delayed outcome for episodes and first-check claims. Code `c6.2.v9` retains the v8 rule that treats a closing `system_due_work_late` reason as authoritative over an earlier recorded block, and ranks a block that held at close ahead of an assistance label. Earlier code pins, including `c6.2.v8`, `c6.2.v7`, `c6.2.v6` and `c6.2.v5`, are withheld. Stored cells accept every earlier policy label (`.v1`, `.v2`) so a policy bump never narrows the schema; only current-policy cells are ever returned.
+Report code `learn-v2.report-code.c6.2.v9` pins publication policy `learn-v2.report-publication.minimum-five-learners.v3` (orchestrator decision on #524, 2026-11-22). `buildLearningMeasurementReport` stays an unpublished computation for tests and audits. Every path that releases cells uses `buildPublishedLearningMeasurementReport`: stored cells, the audited `readReportCells`, `exportReportPage` and `downloadReportPage` mutations, and CLI replay. Online manifests use `readReportManifest`. When reports are enabled, the legacy queries `getReport`, `getReportCells` and `exportAggregateReport` return `unavailable` / `audited_access_required`; capability-off behavior is unchanged. A sealed run from an earlier code version is withheld with the fixed online failure receipt when no readable fallback is available. Repeating the request builds under the current policy. Policy v2 added the missing-outcome sets from review A2. Code `c6.2.v5` fixed the starting-band cell set and suppressed metadata. Policy v3 and code `c6.2.v6` (review B2) omit unpublishable groups and scope observed scorer identities and inventory context to released groups. Code `c6.2.v7` (C5) counts a never-playable check's `system_due_work_late` as a missing delayed outcome for episodes and first-check claims. Code `c6.2.v9` retains the v8 rule that treats a closing `system_due_work_late` reason as authoritative over an earlier recorded block, and ranks a block that held at close ahead of an assistance label. Earlier code pins, including `c6.2.v8`, `c6.2.v7`, `c6.2.v6` and `c6.2.v5`, are withheld. Stored cells accept every earlier policy label (`.v1`, `.v2`) so a policy bump never narrows the schema; only current-policy cells are ever returned.
 
-Revocation adds `learnMeasurementReportFacts.by_userId_and_fact_kind_and_sequence` over `[userId, fact.kind, sequence]`, registered in the storage manifest. Each owner lookup selects only integrity facts after its pinned watermark across all epochs and stops at the first match. The nested discriminator is already required on all fact variants, so no historical row needs a new field, migration or backfill. Online report requests reject more than **600 roster owners** with `unavailable` / `roster_capacity_exceeded` before creating a run, pinning owners or scheduling extraction. The ceiling is 3,000 ranges divided by five ranges per owner; the 10,000-assignment/claim and 64-MiB input limits are separate and do not imply 10,000-owner capacity. The guard shares a 3,000-range and 8-MiB document-read budget, reserving five maximum-size documents before each owner. Exhaustion returns `source_validation_incomplete`; deletion, watermark and invalidation reasons remain unchanged.
+Revocation adds `learnMeasurementReportFacts.by_userId_and_fact_kind_and_sequence` over `[userId, fact.kind, sequence]`, registered in the storage manifest. Each owner lookup selects only integrity facts after its pinned watermark across all epochs and stops at the first match. The nested discriminator is already required on all fact variants, so no historical row needs a new field, migration or backfill. Online report requests reject more than **600 roster owners** with `unavailable` / `roster_capacity_exceeded` before creating a run, pinning owners or scheduling extraction. The ceiling is 3,000 ranges divided by five ranges per owner; the 10,000-assignment/claim and 64-MiB input limits are separate and do not imply 10,000-owner capacity. The guard shares a 3,000-range and 8-MiB document-read budget, reserving five maximum-size documents before each owner. Exhaustion produces the internal `source_validation_incomplete` reason. Public reads use the fixed failure receipt when no seal is released.
 
 - **Cell rule.** A cell publishes values only when its rows come from at least five distinct learners. Each learner set that determines a value must also be empty or reach five: all rows, the matured population, the observed-outcome contributors, the missing-outcome contributors, and the missing outcomes whose bound carries data (a missing delayed score with a valid cold score contributes [−c,100−c]). Without the missing-outcome sets, a published mean, count and bound solve for the missing learners. For example, E=6, P=5 and mean −20 with lower bound −26⅔ gives 5×(−20) − 6×(−26⅔) = 60, one learner's cold score (review A2). Otherwise the points, interval, missingness bounds, counts, legacy audit, replacements, instrumentation, sensitivity, allocations, source accounting and band attrition are all null. A suppressed cell retains its metric, horizon, weighting and frozen stratum labels, with status `insufficient_data`, population state, source coverage, outcome coverage, validity and precision all `unknown`, and exactly one reason, `insufficient_learners`. No row-derived reasons remain.
 - **Nested breakdowns.** Within a published cell, each breakdown and its complement must pass the same sets (all, observed, missing and data-bearing missing), or the breakdown is null with `insufficient_learners`. The pairs are: flagged and unflagged rows for the sensitivity estimate, and linked rows under their replacement observations with unlinked rows under primary observations. For allocations, every assigned and observed order and form bucket must pass.
@@ -272,7 +286,7 @@ Revocation adds `learnMeasurementReportFacts.by_userId_and_fact_kind_and_sequenc
   - allocations: every bucket.
 - **Counts only, with no score value:** dispositions, instrumentation, source accounting, distinct-learner counts, the legacy audit, and `considered`/`notAdmitted`. They appear only in cells that already pass.
 **Accepted residuals.** The owner decided "Accept for owner-only (Recommended)" on 2026-11-22, in review rounds A2 and A3, for three residuals:
-- **Temporal differencing:** two sealed snapshots whose cohorts or matured windows differ by one to four learners can be subtracted.
+- **Temporal differencing:** two sealed snapshots whose cohorts or matured windows differ by one to four learners can be subtracted. Released Today gain cells carry exact cohort-wide `counts.notAdmitted` even when the population admission summary withholds observed counts. The frozen protocol identifies the excluded treatment flow, so comparing ranges or cutoffs can reveal a change in that flow's count.
 - **Dual weighting:** the episode-weighted and learner-weighted values of one cell can be solved for a dominant learner whose episode count is known.
 - **Within-report differencing across overlapping cells (review A3):** one snapshot's cells can share learners and be combined.
   - **Horizons:** horizon-7 and horizon-30 cells share cold scores. When their missing-delayed sets differ by one learner, each horizon's missing-cold total (P × observed value − E × lower bound) can be subtracted to give that learner's cold score; the review found 363 − 300 = 63.

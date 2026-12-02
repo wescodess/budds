@@ -246,11 +246,12 @@ Authentication derives ownership from `tokenIdentifier` through `requireAuth`, i
 | `learnV2PostSealTeaching.openPractice` | `postSealTeachingArgs` / `postSealTeachingValidator` | Canvas surface; disabled while responses are off; independently retries teaching publication and prepares one immutable practice binding | C5.6 #535; [runtime amendments](learn-v2-post-seal-teaching-contract.md) |
 | `learnV2PostSealTeaching.publishFeedback` | `postSealTeachingArgs` / `postSealTeachingValidator` | Canvas surface; disabled while responses are off; retries teaching publication only, with no practice binding, slot or exposure | C5.6 #535; [runtime.3 amendment](learn-v2-post-seal-teaching-contract.md) |
 | `learnV2Assistance.authorizePracticeAssistance` | `authorizePracticeAssistanceArgs` / `practiceAssistanceAuthorizationValidator` | Canvas surface; denied with `disabled` while responses are off; practice-slot target only; runtime receipt and lesson/hint gates follow the post-seal amendments | C1.4 #533; C5.6 #535 |
+| `learnV2MeasurementReports.discoverReports` (mutation) | `reportDiscoveryArgs` / `reportDiscoveryValidator` | Read-only lookup of current owned viewer grants and scoped run references with refresh ranges. Reports off returns disabled with an empty grant list | [C1.4 #614](https://github.com/wescodess/budds/issues/614) |
 | `learnV2MeasurementReports.requestReport` | `requestReportArgs` / `requestReportValidator` | Requires an active owned viewer grant; disabled with `protocol_not_frozen`; no run or refresh scheduled | [C6.2 #438](https://github.com/wescodess/budds/issues/438) |
 | `learnV2MeasurementReports.getReport` | `reportReferenceArgs` / `reportValidator` | Owned run plus current scoped viewer grant required; disabled, no snapshot/source rows | C6.2 #438 |
 | `learnV2MeasurementReports.getReportCells` | `reportPageArgs` / `reportCellsValidator` | Same repeated authorization; disabled, no fabricated cells | C6.2 #438 |
 | `learnV2MeasurementReports.exportAggregateReport` | `reportPageArgs` / `aggregateExportValidator` | Same authorization; disabled, no file, learner rows or private inputs | C6.2 #438; replay [C6.3 #439](https://github.com/wescodess/budds/issues/439) |
-| `learnV2MeasurementReports.readReportManifest` (mutation) | `reportReferenceArgs` / `reportValidator` | Same closed manifest/status projection; enabled reads commit a payload-free access audit | C6.2 #438; #366 §5 |
+| `learnV2MeasurementReports.readReportManifest` (mutation) | `reportManifestArgs` / `reportValidator` | Resolves a readable sealed manifest or returns the requested run's receipt. Enabled reads commit a payload-free access audit | C6.2 #438; #366 §5 |
 | `learnV2MeasurementReports.readReportCells` (mutation) | `reportPageArgs` / `reportCellsValidator` | Same closed cell/status projection; one audit per page read | C6.2 #438; #366 §5 |
 | `learnV2MeasurementReports.exportReportPage`, `downloadReportPage` (mutations) | `reportPageArgs` / `aggregateExportValidator` | Same aggregate page DTO; one audit per export/download page before release | C6.2 #438; #366 §5 |
 
@@ -270,7 +271,7 @@ Delivery mutations and prompt reads are separate. A future grant result is only 
 
 ## Frozen report output v3
 
-Report references, disabled receipts, sealed manifests, cell pages and aggregate exports use `learn-v2.measurement-report.v3`. Request queries and source facts use `learn-v2.measurement-report-query.v1` and `learn-v2.measurement-report-source.v4`; VLG and false-mastery definitions remain v1. Other public APIs retain `learn-v2.public-api.v1`. Old report-output v1/v2 and source v1/v2/v3 shapes are rejected. These endpoints still return disabled status and perform no write.
+Report references, disabled receipts, sealed manifests, cell pages and aggregate exports use `learn-v2.measurement-report.v3`. Request queries and source facts use `learn-v2.measurement-report-query.v1` and `learn-v2.measurement-report-source.v4`; VLG and false-mastery definitions remain v1. Other public APIs retain `learn-v2.public-api.v1`. Old report-output v1/v2 and source v1/v2/v3 shapes are rejected. With reports off, the existing report endpoints return their disabled receipts and perform no report write.
 
 `learnReportMetricValidator` in `convex/lib/learnV2MeasurementReportContract.ts` supplies the exact stored/public/exported cell fields. Before a later writer or adapter uses them, `learnReportMetricSchema` and `validateLearnMeasurementReportCells` enforce bounded integers, finite estimates, nested counts, disjoint totals, null/reason states and original-envelope/page bytes. Convex's declared validators enforce the same closed output structure. Cells remain aggregate-only, without learner/assignment/attempt rows or protected payloads.
 
@@ -295,6 +296,60 @@ The [storage field mapping](learn-v2-c1-storage-contract.md#report-cell-v3) name
 Public cell pages, aggregate exports, stored cells and the owner-watermark audit snapshot reuse `convex/lib/learnV2MeasurementReportContract.ts` for the audit's closed structure. Shared schemas apply the integer, null/coverage and parent/sub-estimate refinements before persistence or publication. Unknown owner history requires an unknown/null legacy audit; complete history may still carry an unknown/null audit. `validateLearnMeasurementReportCells` also requires identical `legacyIndependentAudit` coverage and count across every cell on a page. Personal and ZIP exports still withhold the audit and source snapshots; account/source deletion and run invalidation use the existing registrations.
 
 Scorer alias policy `learn-v2.scorer-identity-policy.v2` permits a verified alias only when its `requestedModel` and `configurationDigest` both match the frozen binding; unrelated flat alias lists cannot authorize a different returned model (#380). A valid measurement-only snapshot may carry only `retained_promotion_ineligible` when measurement eligibility is true and mastery eligibility is false; contamination/evidence/unknown exclusions still cannot accompany valid credit. This preserves delayed measurement below Independent without changing the mastery rule (#366 §2 / #364 §5).
+
+### C1.4 dashboard discovery and sealed metadata
+
+`discoverReports({ version: 'learn-v2.measurement-report.v3' })` is a read-only mutation that checks current server approval, binding, revocation and validity times on each call using fresh server time. It identifies the caller by their authenticated token identifier. It returns `{ version, status, grants, isComplete }` with status `available` or `disabled`. Each grant entry has `viewerGrantId`, `cohortVersion`, `epoch`, `protocolVersion`, `enrollableFrom`, `expiresAt` and `latestRun`. The nullable `latestRun` carries exactly `reportRunId`, `enrollmentStartAt`, `enrollmentEndAt` and `cutoff`. Times use epoch milliseconds. `enrollableFrom` is the approval's `frozenAt` and sets the earliest permitted `enrollmentStartAt`. It comes from grant configuration independently of learner records. Indexed reads inspect at most five active grant candidates to return up to four and read at most ten run documents in total. Discovery selects the latest run by creation time and the current approval digest, independently of publication state. `isComplete: false` indicates the search bound was reached before completeness could be established.
+
+Call discovery when the authenticated identity becomes available and on dashboard entry. At the earliest returned `expiresAt`, discard the expired grant, its run reference and any cached report data read under that grant before calling discovery again. Recheck expiry on resume and before using a discovery response. Clear the caller's discovery and report state on identity change. The dashboard can show navigation when the grant list contains a current entry. Refresh uses the half-open enrollment range and its grant with `requestReport`, a fresh idempotency key and the current cutoff. When `latestRun` is null, use `enrollableFrom` as the start of the first refresh range and choose an end after the start, at or before the cutoff, within the 90-day range limit. With reports off, discovery returns `disabled` with an empty list and `isComplete: true`.
+
+Pass `latestRun.reportRunId` to `readReportManifest`. The requested run is the first choice when readable. Otherwise, the audited resolver checks up to eight seals indexed under the current approval digest, enrollment range and report code version, in descending cutoff and creation order at or before the requested cutoff. The requested seal and fallback candidates share the source-validation budget. Before returning any seal, the resolver compares its stored approval with the current grant and checks revocation. The audit records the returned sealed ID or the requested ID on a receipt. Use the returned `reportRunId` and `query.cutoff` for display, cell paging and aggregate export. Pass `exactRun: true` to read the requested run's manifest or receipt directly.
+
+```text
+readReportManifest({ version, reportRunId, exactRun?: boolean })
+  { version, status: 'sealed', reportRunId, query, provenance, populationAdmission? }
+  { version, status: 'building', reasonCodes: ['report_building'] }
+  { version, status: 'failed', reasonCodes: ['report_unavailable'] }
+  { version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] }
+```
+
+The fixed failure receipt also applies to cell, aggregate export and download reads. Direction to a readable seal is an audited publication decision. Completed runs with no released groups, extraction and computation failures, invalidated runs, retained failures and publication-policy mismatches all produce the same receipt when no seal is returned. Failed receipts omit `populationAdmission`. Terminal build reasons stay on the internal run for diagnosis. `report_building` requires a live continuation and an unexpired progress lease. A stranded run returns the same failure receipt when no seal is returned. Request and refresh check matching builds at the requested cutoff and inspect up to two of the oldest building leases indexed under the current approval digest across cutoffs.
+
+Public operational outcomes reflect current configuration, command state and access authority.
+
+| Outcome | Basis |
+| --- | --- |
+| `disabled` with `disabled` and `protocol_not_frozen` | The server capability is off. Discovery uses its fixed disabled envelope. |
+| `unavailable` with `protocol_not_frozen` or `roster_capacity_exceeded` on request | The requested times and the approved configuration determine whether the service can start a build. |
+| `unavailable` with `idempotency_conflict` or `refresh_inventory_overflow` on request | Request keys and run or replay-key inventory determine command admission before source reads. See the viewer-grant residuals below. |
+| `unavailable` with `audited_access_required` | Enabled legacy queries cannot record access audits. |
+| Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. |
+
+Direct personal export returns an empty terminal page for report runs, cached source rows and cells before querying those collections. The ZIP includes empty arrays for those entries. Owner watermark metadata retains the identity, sequence, source version and history coverage without timestamps. Owner facts remain available through their existing allowlist. This applies with reports enabled, disabled or rolled back. It deliberately removes metadata that the previous off-state export exposed, since report row order and watermark updates can depend on another learner. [C4 off-state parity](../qa/c4-off-parity.md#c14-personal-export)
+
+Source deletion records revocation on the owner's watermark before report-cache cleanup. Existing report reads and sealing check that revocation. Owner response cleanup records `bodyPurgedAt` without waiting for report-cache invalidation or removal.
+
+Newly computed manifests carry an optional `populationAdmission` array in fixed order `today` (`v2_today` / Today check), `today_canvas` (`v2_today` / Canvas check) and `canvas` (`v2_canvas` / Canvas check). Each entry has `population`, `status`, `considered` and `admitted`.
+
+- `published` means at least one gain or first-check group for that population passed cell publication. Both counts are null.
+- `not_admitted` means the matching frozen protocol excludes the treatment flow and no group was published. The protocol must match the run's version, cohort, epoch and baseline SHA. `considered` is null and `admitted` is the policy value `0`. Today and Today with Canvas check share the Today treatment flow.
+- `withheld` covers every other non-published population, including empty groups and groups under the publication threshold. Both counts are null. An absent or mismatched frozen protocol supplies no exclusion.
+
+Observed population counts are withheld across all ranges and cutoffs. A five-learner threshold applied to each run separately would allow subtraction of overlapping ranges to isolate a single assignment. The dashboard can show the protocol exclusion and its policy zero. The array accompanies sealed aggregate export manifests.
+
+V3 currently carries no synthetic-evidence marker. Dashboards must show evidence provenance as **unknown** for every v3 report until the follow-up defines and publishes a marker. Keep that state when displaying form or scorer validation. [Marker follow-up #627](https://github.com/wescodess/budds/issues/627)
+
+Older sealed v3 reports can omit `populationAdmission`. [C1.4 #614](https://github.com/wescodess/budds/issues/614)
+
+#### Viewer-grant residuals
+
+Learner-facing outputs, including personal exports and errors, must stay independent of other learners' data. The owner accepts the following report channels for trusted internal viewer-grant holders. Reports remain subject to the existing owner-only publication limits and second-viewer guard. Re-review these residuals before issuing any grant outside the core team. [Cell publication policy](learn-v2-c1-storage-contract.md#524-publication-policy-and-pin-conflicts)
+
+- **Command replay.** Reuse or allocation of a run ID can distinguish terminal states behind the uniform read receipt. Allocations count toward the run inventory that can produce `refresh_inventory_overflow`. That outcome also covers the bounded replay-key inventory.
+- **Cross-approval inventory.** Discovery shares one run-read budget across grants. Runs from other approvals in the indexed scope can consume that budget, leave `latestRun` empty and set `isComplete: false`. Request admission counts rows at the viewer, epoch and cutoff before filtering by approval, so another approval's runs can contribute to `refresh_inventory_overflow`.
+- **Temporal differencing.** Comparing released snapshots across ranges or cutoffs can reveal population changes. Released Today gain cells carry exact cohort-wide `counts.notAdmitted`, and the frozen protocol identifies the excluded treatment flow. This remains inside the existing owner-only disclosure limit.
+- **Fallback scope.** The audited response can reveal whether another seal is readable within the current indexed approval, enrollment range, cutoff and validation budget. Any returned seal passes current grant and source checks and is recorded in the access audit.
+- **Build timing.** Progress and completion latency can vary with asynchronous work and the source inventory. The fixed failure receipt standardizes the terminal response body.
 
 ## 517 report source v3
 
