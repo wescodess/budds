@@ -179,3 +179,9 @@ Resolve these against the real report API before building:
 - While a requested run builds, the last readable seal stays shown under the building banner, even when the list is incomplete or its read fails.
 - A requested run that ends without a readable seal shows the readable fallback with its note, the unavailable state or, when the list can’t be read, the incomplete-list retry state, and is announced as "The refresh didn’t finish." The "The refresh finished, but the report list couldn’t be read completely." announcement is withdrawn.
 - When the signed-in user and the installed token disagree, the "Your sign-in changed" recovery state shows even if this account was denied earlier; the denial returns once the accounts agree.
+
+### 2026-12-02: report states derived from stored inputs (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Change:** the session stores only inputs (authority, Refresh gate, discovery snapshot, the requested run and its exact status, the ordinary read of the displayed target, and a watched build), and every shown state is computed from them through the decision table. Effects a viewer can notice: Export and Copy are available as soon as a Refresh settles; a run that replaces a refresh keeps its building banner and the Refresh gate while it builds; "A newer report replaced this refresh." is announced only while that newer report’s own seal is shown, and an unavailable replacement is announced as "The refresh didn’t finish." No copy is added.

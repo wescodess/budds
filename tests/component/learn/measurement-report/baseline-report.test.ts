@@ -3,6 +3,7 @@ import { computed, defineComponent, h, ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
+import { resolveReportView } from '~/components/learn/measurement-report/reportDecision'
 import type { ReportTransport } from '~/components/learn/measurement-report/model'
 import { useReportSessions, type ReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import type { ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
@@ -661,9 +662,11 @@ describe('Baseline report: session lifecycle', () => {
     expect(mounted.wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('loading')
     return { ...mounted, session, release: async () => { gate.resolve(); await flushPromises() } }
   }
-  function expectNoCommit(session: { state: { view: { kind: string } }, alive: boolean, activeTimers: number }) {
+  function expectNoCommit(session: { state: { read: { state: string, seal: unknown }, pending: unknown }, alive: boolean, activeTimers: number }) {
     expect(session.alive).toBe(false)
-    expect(session.state.view.kind).toBe('loading')
+    expect(session.state.read.state).toBe('none')
+    expect(session.state.read.seal).toBeNull()
+    expect(session.state.pending).toBeNull()
     expect(session.activeTimers).toBe(0)
   }
 
@@ -1403,6 +1406,196 @@ describe('Baseline report: live authority gates every read', () => {
     mismatch.value = false
     await flushPromises()
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 9 driver seams', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const previous = () => sealedManifest('run_sealed', { populationAdmission: FULL })
+  const nextSeal = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+
+  it('enables Export and Copy as soon as a Refresh settles to its own seal on the first read', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: nextSeal(), cells: SCENARIOS.partial() } }
+    const { wrapper, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(await reports().session.value!.copyReference(async () => {})).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('enables Export and Copy as soon as a Refresh settles to a readable fallback on the first read', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: failedReceipt() } }
+    const { wrapper, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The refresh didn’t finish.')
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(await reports().session.value!.copyReference(async () => {})).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps the build state and the Refresh gate when a building run replaces the request', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: failedReceipt(), exact: failedReceipt() },
+      run_other: { manifest: previous(), exact: BUILDING },
+    }
+    const { wrapper, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(text(wrapper, 'baseline-live')).not.toContain('replaced')
+
+    runs.run_other = { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() }
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('announces an honest failure, not a replacement, when the replacing run is unavailable', async () => {
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: failedReceipt(), exact: failedReceipt() },
+      run_other: { manifest: failedReceipt(), exact: failedReceipt() },
+    }
+    const { wrapper, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(text(wrapper, 'baseline-live')).toBe('The refresh didn’t finish.')
+    wrapper.unmount()
+  })
+
+  it('treats a failed exact read as unknown and keeps the pending refresh going', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const original = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (exactRun && id === 'run_next' && api.readManifest.mock.calls.filter(call => call[1] === true).length === 1) throw new Error('network')
+      return original(id, exactRun)
+    })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
+
+    runs.run_next = { manifest: nextSeal(), cells: SCENARIOS.partial() }
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
+    wrapper.unmount()
+  })
+
+  it('still ends the session when an exact read is denied', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const original = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (exactRun) throw new Error('Learn access denied')
+      return original(id, exactRun)
+    })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    wrapper.unmount()
+  })
+
+  it('re-reads the displayed first report after an export finds it unavailable, without a listing', async () => {
+    const { created } = exportSpies()
+    const runs: Record<string, Run> = { run_next: { manifest: nextSeal(), cells: SCENARIOS.partial() } }
+    const { wrapper, api } = await mount(discovery(), runs)
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    api.download.mockResolvedValueOnce(failedReceipt() as never)
+    runs.run_next = { manifest: failedReceipt(), exact: failedReceipt() }
+    await startExport(wrapper)
+    expect(api.readManifest).toHaveBeenLastCalledWith('run_next')
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(created).toHaveLength(0)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: outputs are a pure function of stored inputs', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  function random(seed: number) {
+    let value = seed
+    return (count: number) => {
+      value = (value * 1_103_515_245 + 12_345) % 2_147_483_648
+      return value % count
+    }
+  }
+
+  it.each(Array.from({ length: 24 }, (_, seed) => [seed + 1]))('keeps every rendered output equal to the table for seed %i', async (seed) => {
+    const pick = random(seed * 7919)
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const states = (id: string): Run[] => [
+      { manifest: sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() },
+      { manifest: previous, exact: BUILDING },
+      { manifest: previous, exact: failedReceipt() },
+      { manifest: failedReceipt(), exact: failedReceipt() },
+      { manifest: BUILDING, exact: BUILDING },
+    ]
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: states('run_next')[1]!, run_other: states('run_other')[1]! }
+    const listings = () => [
+      discovery(sealedRun()), discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }),
+      discovery(), { ...discovery(), isComplete: false },
+    ]
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    exportSpies()
+    const { wrapper, discover, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    const check = () => {
+      const session = reports().session.value
+      if (!session) return
+      expect(session.decision.value).toEqual(resolveReportView(session.inputs.value))
+      const decision = session.decision.value
+      const root = wrapper.find('[data-testid="baseline-report"]')
+      if (!root.exists()) return
+      expect(root.attributes('data-view')).toBe(session.view.value.kind)
+      expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled') === undefined).toBe(session.canExport.value)
+      if (session.canExport.value) expect(decision.exportable).toBe(true)
+      expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(session.building.value !== null)
+      expect(session.building.value !== null).toBe(decision.poll)
+      if (decision.poll) expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+      expect(text(wrapper, 'baseline-live')).toBe(session.state.announcement)
+    }
+    check()
+    for (let step = 0; step < 10; step++) {
+      switch (pick(6)) {
+        case 0: setFound(listings()[pick(5)]!); break
+        case 1: discover.mockRejectedValueOnce(new Error('network')); break
+        case 2: runs[pick(2) ? 'run_next' : 'run_other'] = states(pick(2) ? 'run_next' : 'run_other')[pick(5)]!; break
+        case 3: {
+          const refresh = wrapper.find('[data-testid="baseline-refresh"]')
+          if (refresh.exists() && refresh.attributes('disabled') === undefined) await refresh.trigger('click')
+          break
+        }
+        case 4: await vi.advanceTimersByTimeAsync(15_000); break
+        case 5: if (wrapper.find('[data-testid="baseline-list-retry"]').exists()) await wrapper.get('[data-testid="baseline-list-retry"]').trigger('click'); break
+      }
+      await flushPromises()
+      check()
+    }
     wrapper.unmount()
   })
 })

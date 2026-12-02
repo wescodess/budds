@@ -9,7 +9,7 @@ import type { ReportSession, ReportView } from './reportSession'
 
 const { session } = defineProps<{ session: ReportSession | null }>()
 const DENIED: ReportView = { kind: 'denied' }
-const view = computed(() => session?.state.view ?? DENIED)
+const view = computed(() => session?.view.value ?? DENIED)
 const notice = computed(() => session?.state.notice ?? null)
 const announcement = computed(() => session?.state.announcement ?? '')
 const building = computed(() => session?.building.value ?? null)
