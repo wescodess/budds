@@ -248,3 +248,9 @@ Resolve these against the real report API before building:
 **Status:** provisional, on the same basis as the entries above. Text only; no new visual treatment.
 
 **Change:** tile labels and drawer headings are made unique separately. When strata would share a label, the label adds only the published fields that tell them apart, in this order, until each is unique: observed model, observed upstream, entry point, depth, short configuration digest, family status. Drawer headings show them in parentheses; tile labels join them with " · ". Labels that are already distinct are unchanged, and this replaces the digest-only rule above. When a "Try again" button removes itself during a retry, focus moves to the report heading.
+
+### 2026-12-02: one live region per transition (provisional)
+
+**Status:** provisional, on the same basis as the entries above. The visible banners are unchanged.
+
+**Change:** while the page’s hidden live region has text, banners on the report page are not live regions, so the Building banner and the Refresh notice are announced once, through the live region. When the live region is empty, banners keep their status or alert role, for example the denied and load-error banners. After a refused page resolves to an earlier seal, it is shown as a fallback with its note, never as the run’s own new seal.

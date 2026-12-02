@@ -2,12 +2,12 @@
 import type { Component } from 'vue'
 import { TONE, type Tone } from './model'
 
-defineProps<{ tone: Tone, icon: Component, title: string, body: string, testid: string }>()
+const { live = true } = defineProps<{ tone: Tone, icon: Component, title: string, body: string, testid: string, live?: boolean }>()
 </script>
 
 <template>
   <div
-    :role="tone === 'destructive' ? 'alert' : 'status'"
+    :role="!live ? undefined : tone === 'destructive' ? 'alert' : 'status'"
     :data-tone="tone === 'muted' ? 'neutral' : undefined"
     :data-testid="testid"
     :class="['grid grid-cols-[auto_1fr] items-start gap-x-3 gap-y-1 rounded-2xl border bg-card px-5 py-4', TONE[tone].border]"

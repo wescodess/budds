@@ -451,6 +451,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     for (let page = 0; page < REPORT_PAGE_LIMIT; page++) {
       guard(at)
       const result: Awaited<ReturnType<ReportTransport['readCells']>> = await bounded(deps.transport!.readCells(manifest.reportRunId, cursor))
+      if ('status' in result) refuseSeal(manifest.reportRunId)
       guard(at)
       if ('status' in result) return result
       cells.push(...result.cells)
@@ -462,6 +463,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   async function readManifest(reportRunId: RunId, at: number, exactRun = false) {
     guard(at)
     const result = await bounded(exactRun ? deps.transport!.readManifest(reportRunId, true) : deps.transport!.readManifest(reportRunId))
+    if (result.status === 'building') confirmBuild(reportRunId)
     guard(at)
     return result
   }
@@ -489,17 +491,23 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     const cells = await readCells(seal, at)
     if (Array.isArray(cells)) return { read: { target: reportRunId, state: kind, seal, receipt: null, cells }, terminal: false }
-    refuseSeal(seal.reportRunId, facts)
+    facts.refused.push(seal.reportRunId)
     const fresh = await readManifest(reportRunId as RunId, at)
     if (fresh.status === 'building') confirmBuild(reportRunId, facts)
     if (fresh.status !== 'sealed') return placeholderRead(reportRunId, fresh)
     if (fresh.reportRunId === seal.reportRunId) throw new Error('Report page unavailable')
+    let freshKind: DecisionManifest = 'seal'
+    if (fresh.reportRunId !== reportRunId) {
+      const own = exact ?? await readExact(reportRunId, at)
+      if (own.status === 'building') confirmBuild(reportRunId, facts)
+      freshKind = fallbackOf(own.status)
+    }
     const resolved = await readCells(fresh, at)
     if (!Array.isArray(resolved)) {
-      refuseSeal(fresh.reportRunId, facts)
+      facts.refused.push(fresh.reportRunId)
       throw new Error('Report page unavailable')
     }
-    return { read: { target: reportRunId, state: fresh.reportRunId === reportRunId ? 'seal' : kind, seal: fresh, receipt: null, cells: resolved }, terminal: false }
+    return { read: { target: reportRunId, state: freshKind, seal: fresh, receipt: null, cells: resolved }, terminal: false }
   }
 
   async function readReplacedExact(request: ReportRequest, at: number) {
@@ -525,7 +533,8 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function recordFacts(reportRunId: string | null, facts: CycleFacts) {
     if (state.read.seal && facts.refused.includes(state.read.seal.reportRunId)) {
-      state.read = { target: state.read.target, state: 'reading', seal: null, receipt: null, cells: null }
+      const building = BUILD_STATES.includes(state.read.state)
+      state.read = { target: state.read.target, state: building ? 'building' : 'reading', seal: null, receipt: null, cells: null }
     }
     if (!facts.building || !reportRunId || reportRunId !== target.value) return
     const read = state.read
@@ -540,13 +549,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (reportRunId !== state.request?.id) state.watched = reportRunId
     state.build = buildFor(reportRunId, state.read.seal)
   }
-  function confirmBuild(reportRunId: string, facts: CycleFacts) {
-    facts.building = true
-    if (owns()) commit(() => recordFacts(reportRunId, { building: true, refused: [] }))
+  function confirmBuild(reportRunId: string, facts?: CycleFacts) {
+    if (facts) facts.building = true
+    if (owns() && reportRunId === target.value) commit(() => recordFacts(reportRunId, { building: true, refused: [] }))
   }
-  function refuseSeal(reportRunId: string, facts: CycleFacts) {
-    facts.refused.push(reportRunId)
-    if (owns()) commit(() => recordFacts(null, { building: false, refused: [reportRunId] }))
+  function refuseSeal(reportRunId: string) {
+    if (owns() && state.read.seal?.reportRunId === reportRunId) commit(() => recordFacts(null, { building: false, refused: [reportRunId] }))
   }
 
   async function loadOnce() {
@@ -786,6 +794,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get alive() { return alive },
     get activeTimers() { return [expiryTimer, pollTimer, openingTimer].filter(timer => timer !== undefined).length },
     get reading() { return running !== null },
+    get generation() { return generation },
     get busy() { return running !== null || discovering > 0 || state.requesting || exactPending },
     get polling() { return pollTimer !== undefined },
     grant: grant as ComputedRef<DiscoveredGrant | null>,

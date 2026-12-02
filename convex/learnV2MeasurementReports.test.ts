@@ -709,6 +709,27 @@ describe('viewer grants and current revocation', () => {
     expect(log).not.toHaveBeenCalled()
   })
 
+  test('legacy report queries keep their original uncoded errors while reports are off', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    capabilities.reports = false
+    const shapeOf = (call: Promise<unknown>) => call.then(() => null, (error: Error & { data?: unknown }) => ({ data: error.data, message: error.message }))
+    const calls = (caller: typeof f.viewer) => [
+      caller.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }),
+      caller.query(api.learnV2MeasurementReports.getReportCells, { version, reportRunId, cursor: null }),
+      caller.query(api.learnV2MeasurementReports.exportAggregateReport, { version, reportRunId, cursor: null }),
+    ]
+    for (const [caller, message] of [[f.t.withIdentity(FOREIGN), 'Learn access denied'], [f.t, 'Unauthenticated']] as const) {
+      for (const shape of await Promise.all(calls(caller).map(shapeOf))) {
+        expect(shape).toMatchObject({ data: undefined })
+        expect(shape!.message).toContain(message)
+      }
+    }
+    expect(await f.viewer.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))
+      .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
+  })
+
   test('discovery inherits signed-in ownership and hides grant and run metadata while reports are off', async () => {
     const f = await fixture()
     const runId = await f.begin()

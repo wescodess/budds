@@ -200,8 +200,8 @@ async function copyReference() {
       <div class="grid gap-3 md:grid-cols-3"><UiSkeleton v-for="index in 6" :key="index" class="h-32 rounded-xl" /></div>
     </div>
 
-    <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" />
-    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" testid="baseline-banner-notice" />
+    <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" :live="!announcement" />
+    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" :live="!announcement" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
       <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-error-retry" @click="retryFrom">Try again</UiButton>
     </div>

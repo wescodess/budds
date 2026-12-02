@@ -2742,6 +2742,56 @@ describe('Baseline report: round 18 regressions', () => {
     wrapper.unmount()
   })
 
+  it('presents an earlier seal resolved after a refused page as a fallback, never as the run’s own', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    runs.run_next = { manifest: ownSeal('run_next'), exact: failedReceipt(), cells: SCENARIOS.complete() }
+    const manifest = api.readManifest.getMockImplementation()!
+    let ordinary = 0
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && !exactRun) return ++ordinary === 1 ? ownSeal('run_next') : previous()
+      return manifest(id, exactRun)
+    })
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => id === 'run_next' ? failedReceipt() as never : cells(id, cursor))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The refresh didn’t finish.')
+    wrapper.unmount()
+  })
+
+  it('announces each transition through exactly one live region', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), exact: BUILDING } }
+    const { wrapper, setFound } = await mount(discovery(sealedRun()), runs)
+    const live = () => wrapper.findAll('[role="status"], [role="alert"], [aria-live]').filter(node => node.isVisible() || node.attributes('aria-live'))
+      .filter(node => node.text().length > 0).map(node => node.attributes('data-testid'))
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(wrapper, 'baseline-live')).toContain('Building a new report')
+    expect(wrapper.get('[data-testid="baseline-banner-building"]').attributes('role')).toBeUndefined()
+    expect(live()).toEqual(['baseline-live'])
+    wrapper.unmount()
+
+    const declined = await mount(discovery(sealedRun()), sealedRuns())
+    declined.api.request.mockRejectedValueOnce(new Error('network'))
+    await declined.wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(declined.wrapper, 'baseline-live')).toBe('Refresh didn’t start')
+    expect(declined.wrapper.get('[data-testid="baseline-banner-notice"]').attributes('role')).toBeUndefined()
+    declined.wrapper.unmount()
+
+    const denied = await mount(discovery(sealedRun()), { run_sealed: refused('report_access_denied') })
+    expect(text(denied.wrapper, 'baseline-live')).toBe('')
+    expect(denied.wrapper.get('[data-testid="baseline-banner-denied"]').attributes('role')).toBe('alert')
+    denied.wrapper.unmount()
+  })
+
   it('regression: reads the reconciled target when a twice-hung Refresh moved it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: ownSeal('run_other'), cells: SCENARIOS.complete() } }
@@ -2886,7 +2936,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       discovery(sealedRun()), discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }),
       discovery(), { ...discovery(), isComplete: false }, shiftedListing('run_other'),
     ]
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     exportSpies()
     const held: (() => void)[] = []
     const holding = new Set<string>()
@@ -2895,9 +2945,11 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
     const refusedSeals = new Set<string>()
     const confirmedBuilds = new Set<string>()
     let refusePage = false
-    let followup: 'throw' | 'hang' | 'ok' | null = null
+    let followup: 'throw' | 'hang' | 'ok' | 'earlier' | null = null
+    const latestManifest = new Map<string, string>()
     const pendingRuns = new Set<string>()
     let pendingListing = false
+    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms)
     const later = async <T>(kind: string, result: Promise<T>) => {
       if (hanging.delete(kind)) {
         effective.add(`hang_${kind}` as Mutation)
@@ -2939,10 +2991,18 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
         effective.add('refuse_page')
         if (mode === 'throw') throw new Error('network')
         if (mode === 'hang') return new Promise(() => {})
+        if (mode === 'earlier') {
+          latestManifest.set(id, 'run_sealed')
+          return previous
+        }
       }
       if (!exactRun && runs[id]?.ordinaryFails) throw new Error('network')
+      const startedAt = Date.now()
+      const startedIn = reports().session.value?.generation
       const result = await later(exactRun ? 'exact' : 'manifest', manifestOriginal(id, exactRun))
-      if (result.status === 'building') confirmedBuilds.add(id)
+      if (reports().session.value?.generation !== startedIn || Date.now() - startedAt >= READ_DEADLINE_MS) return result
+      latestManifest.set(id, result.status === 'sealed' ? result.reportRunId : result.status)
+      if (result.status === 'building' && reports().session.value?.target.value === id) confirmedBuilds.add(id)
       else if (result.status !== 'sealed' || result.reportRunId === id) {
         confirmedBuilds.delete(id)
         if (!exactRun && result.status !== 'sealed') refusedSeals.add(id)
@@ -2958,7 +3018,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       if (refusePage) {
         refusePage = false
         refusedSeals.add(id)
-        followup = (['throw', 'hang', 'ok'] as const)[pick(3)]!
+        followup = (['throw', 'hang', 'ok', 'earlier'] as const)[pick(4)]!
         return failedReceipt() as never
       }
       const page = await later('cells', cellsOriginal(id, cursor))
@@ -3021,12 +3081,20 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
         || wrapper.find('[data-testid="baseline-refresh"]').attributes('disabled') === undefined
       if (current.kind === 'loading' || session.building.value) expect(session.busy || session.polling || recovery).toBe(true)
       if (current.kind === 'sealed') expect(refusedSeals.has(current.manifest.reportRunId)).toBe(false)
+      const ownTarget = session.target.value
+      if (!session.busy && current.kind === 'sealed' && session.state.read.target === ownTarget && session.state.read.state === 'seal' && ownTarget) {
+        const latest = latestManifest.get(ownTarget)
+        if (latest) {
+          expect(latest).toBe(ownTarget)
+        }
+      }
       if (current.kind !== 'sealed') {
         expect(session.settledSeal.value).toBe(false)
         expect(session.canExport.value).toBe(false)
       }
       if (same && trace!.sealed && refusedSeals.has(trace!.sealed) && current.kind !== 'sealed') observed.add('refused_seal_cleared')
       const watchedTarget = session.target.value
+      if (!same || trace!.target !== watchedTarget) for (const id of [...confirmedBuilds]) if (id !== watchedTarget) confirmedBuilds.delete(id)
       if (watchedTarget && confirmedBuilds.has(watchedTarget) && !stalled) {
         expect(session.building.value).not.toBeNull()
         if (session.state.readFailed) observed.add('confirmed_build_kept_through_failure')
@@ -3081,7 +3149,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
           if (refresh.exists() && refresh.attributes('disabled') === undefined) await refresh.trigger('click')
           break
         }
-        case 'poll': await vi.advanceTimersByTimeAsync(15_000); break
+        case 'poll': await advance(15_000); break
         case 'list_retry': void reports().session.value?.retryList(); break
         case 'export': {
           const exportButton = wrapper.find('[data-testid="baseline-export"]')
@@ -3101,7 +3169,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
           void reports().session.value?.retryList()
           break
         }
-        case 'deadline': await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS); break
+        case 'deadline': await advance(READ_DEADLINE_MS); break
         case 'refresh_storm': {
           const refresh = wrapper.find('[data-testid="baseline-refresh"]')
           if (!refresh.exists() || refresh.attributes('disabled') !== undefined) break
@@ -3113,7 +3181,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
           const id = before === 'run_next' ? 'run_other' : 'run_next'
           runs[id] = states(id)[pick(6)]!
           setFound(discovery({ reportRunId: id, cutoff: FIXTURE_NOW }))
-          await vi.advanceTimersByTimeAsync(2 * READ_DEADLINE_MS)
+          await advance(2 * READ_DEADLINE_MS)
           effective.add('refresh_storm')
           const after = reports().session.value
           if (after && after.target.value !== before && after.view.value.kind !== 'loading') observed.add('reconciled_target_read')
@@ -3121,7 +3189,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
         }
         case 'outage': {
           down = true
-          for (let poll = 0; poll < STALL_AFTER; poll++) await vi.advanceTimersByTimeAsync(15_000)
+          for (let poll = 0; poll < STALL_AFTER; poll++) await advance(15_000)
           down = false
           break
         }
@@ -3129,7 +3197,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
           const id = reports().session.value?.target.value === 'run_next' ? 'run_other' : 'run_next'
           failing.add('manifest')
           setFound(discovery({ reportRunId: id, cutoff: FIXTURE_NOW }))
-          if (reports().session.value?.decision.value.poll) await vi.advanceTimersByTimeAsync(15_000)
+          if (reports().session.value?.decision.value.poll) await advance(15_000)
           else void reports().session.value?.retryList()
           break
         }
@@ -3149,7 +3217,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       await flushPromises()
       check()
     }
-    await vi.advanceTimersByTimeAsync(15_000)
+    await advance(15_000)
     await flushPromises()
     check()
     const session = reports().session.value
