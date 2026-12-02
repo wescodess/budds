@@ -1,6 +1,7 @@
 import { internalMutation, query, mutation } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { observeTodayShutdown } from './lib/learnV2TodayAdmission'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import {
   assessmentReferenceArgs, assessmentReferenceSchema, assessmentDeliveryValidator, assessmentStateValidator,
@@ -37,7 +38,13 @@ const grantAssessment = budgetLearnMutation('learnV2Assessments:grantWithinBudge
   },
 }, assessmentUnavailable)
 export const grantWithinBudget = internalMutation({ ...grantAssessment.internal, returns: grantAssessmentDeliveryValidator })
-export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, returns: grantAssessmentDeliveryValidator })
+export const grantAssessmentDelivery = mutation({
+  args: grantAssessment.public.args, returns: grantAssessmentDeliveryValidator,
+  handler: async (ctx, args) => {
+    await observeTodayShutdown(ctx)
+    return await grantAssessment.public.handler(ctx, args)
+  },
+})
 
 export const getAssessment = query({
   args: assessmentReferenceArgs, returns: assessmentDeliveryValidator,

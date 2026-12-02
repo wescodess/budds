@@ -29,7 +29,7 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
-import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayPreparationRows,
+import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, observeTodayShutdown, readTodayAdmissionInventory, readTodayPreparationRows,
   todayAdmissionEnabled, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 
@@ -347,7 +347,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       batchDone = false
       while (!versionsDone && versions.length < POINTER_VERSION_PAGE) {
         if (!await hasTodayReadRoom(ctx, 1)) return historyUnavailable()
-        const next = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', q =>
+        const next = await ctx.db.query('learnAssessmentOpportunities').withIndex('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', q =>
           q.eq('userId', userId).eq('todayAdmission', undefined).gt('contextPins.canvas.planVersion', versionAfter ?? undefined)).first()
         const version = next?.contextPins.kind === 'session' ? next.contextPins.canvas?.planVersion : undefined
         if (version === undefined) { versionsDone = true; break }
@@ -356,11 +356,11 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       }
       if (!versionsDone) {
         if (!await hasTodayReadRoom(ctx, 2)) return historyUnavailable()
-        let next = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', q =>
+        let next = await ctx.db.query('learnAssessmentOpportunities').withIndex('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', q =>
           q.eq('userId', userId).eq('todayAdmission', undefined).gt('contextPins.canvas.planVersion', versionAfter ?? undefined)).first()
         if (next?.contextPins.kind === 'session' && next.contextPins.canvas?.planVersion === ADAPTIVE_ACTIVITY_PLAN_VERSION) {
           versionAfter = ADAPTIVE_ACTIVITY_PLAN_VERSION
-          next = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', q =>
+          next = await ctx.db.query('learnAssessmentOpportunities').withIndex('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', q =>
             q.eq('userId', userId).eq('todayAdmission', undefined).gt('contextPins.canvas.planVersion', versionAfter ?? undefined)).first()
         }
         versionsDone = !next
@@ -373,7 +373,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     const buckets = batchDone ? [] : await Promise.all(versions.flatMap(version => POINTER_PURPOSES.map(async purpose => {
       if (version === ADAPTIVE_ACTIVITY_PLAN_VERSION) return { version, purpose }
       // This indexed range contains the six saved phases.
-      const saved = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', q =>
+      const saved = await ctx.db.query('learnAssessmentOpportunities').withIndex('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', q =>
         q.eq('userId', userId).eq('todayAdmission', undefined).eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose)
           .gte('phase', 'reconciliation_required').lte('phase', 'submitted_sealed')).first()
       return saved ? { version, purpose } : null
@@ -386,7 +386,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
         const live = phase === 'ready' || phase === 'test_open'
         if (live && (version !== ADAPTIVE_ACTIVITY_PLAN_VERSION || reference !== null && reference.closeAt <= now)) continue
         for (const sameTime of reference === null ? [false] : [false, true]) {
-          const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', q => {
+          const range = ctx.db.query('learnAssessmentOpportunities').withIndex('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', q => {
             const range = q.eq('userId', userId).eq('todayAdmission', undefined).eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose).eq('phase', phase)
             if (sameTime && reference !== null) return range.eq('closeAt', reference.closeAt).lt('delayedCheckId', reference.delayedCheckId)
             if (reference !== null) return live ? range.gt('closeAt', now).lt('closeAt', reference.closeAt) : range.lt('closeAt', reference.closeAt)
@@ -531,7 +531,13 @@ const checkPresentation = budgetLearnMutation('learnV2Today:recordPresentationWi
   },
 }, { status: 'unavailable' as const })
 export const recordPresentationWithinBudget = internalMutation({ ...checkPresentation.internal, returns: presentationStatus })
-export const recordCheckPresentation = mutation({ ...checkPresentation.public, returns: presentationStatus })
+export const recordCheckPresentation = mutation({
+  args: checkPresentation.public.args, returns: presentationStatus,
+  handler: async (ctx, args) => {
+    await observeTodayShutdown(ctx)
+    return await checkPresentation.public.handler(ctx, args)
+  },
+})
 
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.

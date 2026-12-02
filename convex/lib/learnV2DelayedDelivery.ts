@@ -79,6 +79,19 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   return status
 }
 
+export async function releaseLearnCheckForDeletion(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
+  reasonCode: 'void_deleted' | 'account_deleted') {
+  if (row.userId !== userId) throw new Error('Learn check deletion ownership mismatch')
+  const admitted = row.todayAdmission === 'open'
+  if (admitted) {
+    await transitionTodayAdmission(ctx, userId, reasonCode === 'account_deleted' ? { kind: 'release', id: row._id, wake: false } : { kind: 'release', id: row._id })
+    row = { ...row, todayAdmission: 'closed' }
+  }
+  if (admitted || LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: 'cancelled', reasonCode })
+  }
+}
+
 type CanvasPreparation = { providerModel?: string, pilotConfigurationVersion: string }
 
 async function recordCheckCapacityMissing(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {

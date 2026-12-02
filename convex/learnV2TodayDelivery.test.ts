@@ -983,18 +983,32 @@ test.each(['expiry', 'manual'] as const)('%s expiry closes an unseen check on a 
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', assessment: { state: { assessmentOpportunityId: day30._id } } })
 })
 
-test('disabled lifecycle cleanup preserves an existing active check session', async () => {
+test.each(['cron', 'bulk', 'single'] as const)('%s expiry closes a stored admission during capability rollback', async expiry => {
   const f = await fixture()
-  const check = await openDelayedCheck(f)
-  const before = await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))
+  const check = await openDelayedCheck(f, 7, expiry !== 'bulk')
   vi.setSystemTime(check.before.closeAt + 1)
   policy.responses = false
-  await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'off_check_cleanup_1234567890' })
-  await f.t.mutation(due, { userId, through: Date.now() })
+  if (expiry === 'cron') await runLearnDueCron(f.t)
+  else if (expiry === 'bulk') expect(await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+    learningVoidId: f.graph.learningVoidId, idempotencyKey: 'off_check_cleanup_1234567890',
+  })).toEqual({ missedSessionIds: [f.graph.studySessionId] })
+  else {
+    const session = (await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId)))!
+    expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+      studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'off_check_cleanup_1234567890',
+    })).toMatchObject({ status: 'unavailable' })
+  }
   expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
     target: { assessmentOpportunityId: check.before._id }, expectedRevision: check.before.revision,
     idempotencyKey: 'off_check_terminal_1234567890', reason: 'cancelled' })).toMatchObject({ status: 'disabled' })
-  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toEqual(before)
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toMatchObject({
+    status: 'cancelled', auditReasonCode: 'system_today_authority_lost_v1',
+  })
+  expect(await f.t.run(ctx => ctx.db.get(check.before._id))).toMatchObject({
+    phase: 'abandoned', todayAdmission: 'closed', reasonCode: 'system_today_authority_lost_v1',
+  })
+  const ledger = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())
+  expect(ledger?.entries.some(entry => entry.opportunityId === check.before._id)).toBe(false)
 })
 
 test('ordinary completed session recovery keeps its existing behavior', async () => {
@@ -1719,7 +1733,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(checked.value).toMatchObject({ status: 'disabled', scheduledLearners: 0 })
-  expect(checked.metrics.databaseQueries.used).toBe(1)
+  expect(checked.metrics.databaseQueries.used).toBe(3)
   expect(checked.metrics.documentsWritten.used).toBe(0)
   expect(checked.metrics.functionsScheduled.used).toBe(0)
   expect(await f.opportunities()).toEqual(before)
@@ -1729,7 +1743,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(stopped.value).toMatchObject({ status: 'disabled', processed: 0 })
-  expect(stopped.metrics.databaseQueries.used).toBe(0)
+  expect(stopped.metrics.databaseQueries.used).toBe(1)
   expect(stopped.metrics.documentsWritten.used).toBe(0)
   expect(stopped.metrics.functionsScheduled.used).toBe(0)
   const worker = makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:processDelayedCheckWork')
@@ -1740,7 +1754,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     await enqueueLearnDueWork(ctx, { userId, key: 'disabled', kind: 'owner', dueAt: Date.now() })
     return ctx.meta.getTransactionMetrics()
   })
-  expect(durable.databaseQueries.used).toBe(0)
+  expect(durable.databaseQueries.used).toBe(3)
   expect(durable.documentsWritten.used).toBe(0)
   expect(durable.functionsScheduled.used).toBe(0)
 })

@@ -37,13 +37,25 @@ type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' 
   & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId'>>
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
-  if (input.kind !== 'today_authority' && !learnDueWorkEnabled()) return
+  if (input.kind !== 'today_authority' && input.kind !== 'today_close' && !learnDueWorkEnabled()) return
   const previous = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', input.userId).eq('key', input.key)).unique()
-  if (previous) return
+  if (previous) {
+    if (input.kind === 'today_close') {
+      if (!['close', 'today_close'].includes(previous.kind) || previous.assessmentOpportunityId !== input.assessmentOpportunityId
+        || previous.assignmentId !== input.assignmentId || previous.dueAt !== input.dueAt) throw new Error('Learn Today close work conflicts')
+      if (previous.kind === 'close') await ctx.db.patch(previous._id, { kind: 'today_close' })
+    }
+    return
+  }
   const now = Date.now()
   await ctx.db.insert('learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
+}
+
+export async function retainTodayCloseWork(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, assignmentId: Doc<'learnMeasurementAssignments'>['_id']) {
+  await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId,
+    assessmentOpportunityId: row._id, key: `${row._id}:close`, kind: 'today_close', dueAt: row.closeAt })
 }
 
 export async function enqueueLearnOpportunityEdges(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {

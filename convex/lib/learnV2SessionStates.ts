@@ -61,7 +61,7 @@ async function compactSession(ctx: ReadCtx, id: Id<'studySessions'>) {
   }
   let state = states.get(id)
   if (!state) {
-    state = ctx.db.query('learnSessionStates').withIndex('by_session', q => q.eq('sessionId', id)).unique()
+    state = ctx.db.query('learnSessionStates').withIndex('by_sessionId', q => q.eq('sessionId', id)).unique()
     states.set(id, state)
   }
   return await state
@@ -123,7 +123,7 @@ export async function* readLegacyLearnSessionRange(ctx: ReadCtx, range: Range, l
 
 export async function hasCompactOrdinarySessions(ctx: ReadCtx, userId: string) {
   const reads = legacyLearnSessionReads(ctx)
-  reads.compactOrdinaryInventory ??= !!await ctx.db.query('learnSessionStates').withIndex('by_user_fixed', q =>
+  reads.compactOrdinaryInventory ??= !!await ctx.db.query('learnSessionStates').withIndex('by_userId_and_fixed', q =>
     q.eq('userId', userId).eq('fixed', false)).first()
   return reads.compactOrdinaryInventory
 }
@@ -131,7 +131,7 @@ export async function hasCompactOrdinarySessions(ctx: ReadCtx, userId: string) {
 export async function hasLegacyFixedSessionInventory(ctx: ReadCtx, userId: string, legacy: LegacyReads, reserve = 0) {
   if (legacy.fixedInventory !== undefined) return legacy.fixedInventory
   if (!await canReadLegacySession(ctx, legacy, reserve)) return false
-  const row = await ctx.db.query('studySessions').withIndex('by_user_compact_scheduler', q =>
+  const row = await ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).first()
   if (row) {
     legacy.remaining--

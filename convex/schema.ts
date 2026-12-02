@@ -1605,20 +1605,20 @@ export default defineSchema({
   studyPlanRevisions: defineTable({ userId: v.string(), studyPlanId: v.id('studyPlans'), learningVoidId: v.id('learningVoids'), revision: v.number(), recordRevision: v.optional(v.number()), status: v.union(v.literal('draft'), v.literal('accepted'), v.literal('active'), v.literal('superseded')), parentRevisionId: v.optional(v.id('studyPlanRevisions')), changeReason: v.optional(v.union(v.literal('availability_changed'), v.literal('deadline_changed'), v.literal('session_length_changed'), v.literal('future_incomplete_reflow'))), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), blueprintRecordRevision: v.optional(v.number()), schedulerVersion: v.optional(v.string()), timezone: v.optional(v.string()), inputSnapshot: v.optional(v.string()), resultSnapshot: v.optional(v.string()), feasibility: v.optional(v.union(v.literal('feasible'), v.literal('infeasible'))), createdAt: v.number(), acceptedAt: v.optional(v.number()), updatedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_studyPlanId_and_revision', ['userId', 'studyPlanId', 'revision']).index('by_userId_and_studyPlanId_and_status_and_revision', ['userId', 'studyPlanId', 'status', 'revision']).index('by_userId_and_studyPlanId_and_feasibility_and_revision', ['userId', 'studyPlanId', 'feasibility', 'revision']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']),
   studySessions: defineTable({ ...studySessionFields, hasCompactState: v.optional(v.literal(true)) }).index('by_userId', ['userId']).index('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', ['userId', 'studyPlanRevisionId', 'scheduledStartAt']).index('by_userId_and_status_and_scheduledStartAt', ['userId', 'status', 'scheduledStartAt']).index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']).index('by_userId_and_studyPlanRevisionId_and_assessmentPurpose', ['userId', 'studyPlanRevisionId', 'assessmentPurpose']).index('by_userId_and_studyPlanRevisionId_and_schedulerVersion', ['userId', 'studyPlanRevisionId', 'schedulerVersion']).index('by_userId_and_status_and_schedulerVersion', ['userId', 'status', 'schedulerVersion']).index('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', ['userId', 'carriedPlanRevisionId', 'canvasColdCheckId'])
     .index('by_userId_status_carriedPlanRevisionId_schedulerVersion', ['userId', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
-    .index('by_user_compact_plan_start', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'scheduledStartAt'])
-    .index('by_user_compact_status_start', ['userId', 'hasCompactState', 'status', 'scheduledStartAt'])
-    .index('by_user_compact_scheduler', ['userId', 'hasCompactState', 'schedulerVersion'])
-    .index('by_user_compact_plan_scheduler', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'schedulerVersion'])
-    .index('by_user_compact_status_carry_scheduler', ['userId', 'hasCompactState', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
-    .index('by_user_compact_status_scheduler', ['userId', 'hasCompactState', 'status', 'schedulerVersion'])
-    .index('by_user_compact_carry', ['userId', 'hasCompactState', 'carriedPlanRevisionId']),
+    .index('by_userId_hasCompactState_studyPlanRevisionId_scheduledStartAt', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'scheduledStartAt'])
+    .index('by_userId_and_hasCompactState_and_status_and_scheduledStartAt', ['userId', 'hasCompactState', 'status', 'scheduledStartAt'])
+    .index('by_userId_and_hasCompactState_and_schedulerVersion', ['userId', 'hasCompactState', 'schedulerVersion'])
+    .index('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'schedulerVersion'])
+    .index('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', ['userId', 'hasCompactState', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
+    .index('by_userId_and_hasCompactState_and_status_and_schedulerVersion', ['userId', 'hasCompactState', 'status', 'schedulerVersion'])
+    .index('by_userId_and_hasCompactState_and_carriedPlanRevisionId', ['userId', 'hasCompactState', 'carriedPlanRevisionId']),
   learnSessionStates: defineTable({ ...studySessionFields, sessionId: v.id('studySessions'), sessionCreatedAt: v.number(), fixed: v.boolean() })
     .index('by_userId', ['userId'])
-    .index('by_session', ['sessionId'])
-    .index('by_user_fixed', ['userId', 'fixed'])
-    .index('by_user_plan_fixed', ['userId', 'studyPlanRevisionId', 'fixed'])
-    .index('by_user_carry', ['userId', 'carriedPlanRevisionId'])
-    .index('by_user_status_fixed_carry', ['userId', 'status', 'fixed', 'carriedPlanRevisionId']),
+    .index('by_sessionId', ['sessionId'])
+    .index('by_userId_and_fixed', ['userId', 'fixed'])
+    .index('by_userId_and_studyPlanRevisionId_and_fixed', ['userId', 'studyPlanRevisionId', 'fixed'])
+    .index('by_userId_and_carriedPlanRevisionId', ['userId', 'carriedPlanRevisionId'])
+    .index('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', ['userId', 'status', 'fixed', 'carriedPlanRevisionId']),
   learnPlanCommandReceipts: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), idempotencyKey: v.string(), command: v.string(), requestFingerprint: v.string(), response: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnPlanAuditEvents: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), studySessionId: v.optional(v.id('studySessions')), reasonCode: v.string(), details: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_studyPlanRevisionId', ['userId', 'studyPlanRevisionId']),
   studySessionRetrievalObjectives: defineTable({ userId: v.string(), studySessionId: v.id('studySessions'), objectiveId: v.id('learnObjectives'), order: v.number() }).index('by_userId', ['userId']).index('by_userId_and_studySessionId_and_order', ['userId', 'studySessionId', 'order']),
@@ -1909,10 +1909,10 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
-    .index('by_userId_admission_canvasPlan_purpose_phase_closeAt_reference', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
+    .index('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', ['userId', 'todayAdmission', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_openAt', ['userId', 'todayAdmission', 'openAt'])
-    .index('by_userId_admission_phase_purpose_closeAt', ['userId', 'todayAdmission', 'phase', 'purpose.kind', 'closeAt'])
+    .index('by_userId_todayAdmission_phase_purpose_kind_closeAt', ['userId', 'todayAdmission', 'phase', 'purpose.kind', 'closeAt'])
     .index('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', ['userId', 'objectiveId', 'firstSlotEpoch', 'openAt'])
     .index('by_userId', ['userId'])
@@ -1934,7 +1934,8 @@ export default defineSchema({
   learnMeasurementTodayAuthorities: defineTable(measurementStorage.todayAuthorityFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
-  learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)) }),
+  learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
+    resumedAfterShutdown: v.optional(v.literal(true)) }),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_entryPoint_and_status', ['userId', 'flow', 'entryPoint', 'status'])
@@ -2005,7 +2006,7 @@ export default defineSchema({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(), updatedAt: v.number(),
     learningVoidId: v.optional(v.id('learningVoids')), assignmentId: v.optional(v.id('learnMeasurementAssignments')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), key: v.string(),
-    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_retry')),
+    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_close'), v.literal('today_retry')),
     state: v.union(v.literal('scheduled'), v.literal('pending'), v.literal('parked'), v.literal('terminal')),
     dueAt: v.number(), nextAttemptAt: v.number(), attempts: v.number(), generation: v.number(),
     domainChecks: v.optional(v.number()), recoveryAttempts: v.optional(v.number()), inFlight: v.optional(v.boolean()),

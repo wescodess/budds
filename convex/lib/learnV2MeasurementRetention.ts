@@ -1,8 +1,8 @@
 import { v } from 'convex/values'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
-import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
+import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { releaseLearnCheckForDeletion } from './learnV2DelayedDelivery'
 import { invalidateTodayAuthority } from './learnV2TodayAdmission'
 import { readPostSealSourceLinks, purgePostSealSourceLink } from './learnV2PostSealRetention'
 import { learnDueWorkEnabled } from './learnV2DueWorkQueue'
@@ -136,6 +136,10 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
 
 type VoidChild = 'learnMeasurementTodayAuthorities' | 'learnMeasurementDueWork' | 'learnPostSealSourceLinks' | 'learnPostSealHelpReceipts' | 'learnPostSealPracticeBindings' | 'learnPostSealTeachingSources' | 'learnMeasurementReportRows' | 'learnResponseBodies' | 'learnResponseEvidenceLinks' | 'learnResponseIntegrityEvents' | 'learnResponseCommandReceipts' | 'learnScoringExecutions' | 'learnResponses' | 'learnResponseSlots' | 'learnAssessmentOpportunities' | 'learnMeasurementAssignments' | 'learnMeasurementSupports' | 'learnMeasurementClaims' | 'learnMeasurementScoringSpecs' | 'learnMeasurementItems' | 'learnMeasurementFamilies' | 'learnMeasurementValidations' | 'learnMeasurementReportFacts'
 const VOID_CHILDREN: VoidChild[] = ['learnMeasurementDueWork', 'learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnScoringExecutions', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnMeasurementTodayAuthorities', 'learnMeasurementAssignments', 'learnMeasurementSupports', 'learnMeasurementClaims', 'learnMeasurementScoringSpecs', 'learnMeasurementItems', 'learnMeasurementFamilies', 'learnMeasurementValidations', 'learnMeasurementReportFacts']
+const readVoidOpportunities = (ctx: QueryCtx | MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) =>
+  ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
+    q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
+
 export async function readMeasurementVoidDescendants(ctx: QueryCtx | MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, table: VoidChild): Promise<Reference[]> {
   switch (table) {
     case 'learnMeasurementTodayAuthorities': return (await ctx.db.query('learnMeasurementTodayAuthorities').withIndex('by_userId_and_learningVoidId', q =>
@@ -153,7 +157,7 @@ export async function readMeasurementVoidDescendants(ctx: QueryCtx | MutationCtx
     case 'learnScoringExecutions': return (await ctx.db.query('learnScoringExecutions').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
     case 'learnResponses': return (await ctx.db.query('learnResponses').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
     case 'learnResponseSlots': return (await ctx.db.query('learnResponseSlots').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
-    case 'learnAssessmentOpportunities': return (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
+    case 'learnAssessmentOpportunities': return (await readVoidOpportunities(ctx, userId, learningVoidId)).map(row => ({ collection: table, id: row._id }))
     case 'learnMeasurementAssignments': return (await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
     case 'learnMeasurementSupports': return (await ctx.db.query('learnMeasurementSupports').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
     case 'learnMeasurementClaims': return (await ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
@@ -169,6 +173,15 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
   for (const event of events) await ctx.db.delete(event._id)
   if (events.length) return true
   for (const table of VOID_CHILDREN) {
+    if (table === 'learnAssessmentOpportunities') {
+      const opportunities = await readVoidOpportunities(ctx, userId, learningVoidId)
+      for (const row of opportunities) {
+        await releaseLearnCheckForDeletion(ctx, userId, row, 'void_deleted')
+        await ctx.db.delete(row._id)
+      }
+      if (opportunities.length) return true
+      continue
+    }
     const rows = await readMeasurementVoidDescendants(ctx, userId, learningVoidId, table)
     for (const row of rows) {
       if (learnDueWorkEnabled() && row.collection === 'learnMeasurementDueWork') {
@@ -176,11 +189,6 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
         const work = id && await ctx.db.get(id)
         if (work?.userId === userId) await retireLearnMeasurementDueWork(ctx, work)
         continue
-      }
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && row.collection === 'learnAssessmentOpportunities') {
-        const id = ctx.db.normalizeId('learnAssessmentOpportunities', row.id)
-        const opportunity = id && await ctx.db.get(id)
-        if (opportunity) await finalizeLearnDelayedCheckSession(ctx, userId, { ...opportunity, phase: 'cancelled', reasonCode: 'void_deleted' })
       }
       await ctx.db.delete(row.id)
     }

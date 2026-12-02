@@ -46,7 +46,7 @@ import { readMeasurementClaims } from './lib/learnV2MeasurementEvidenceReads'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { canvasCheckTiming, todayCheckLabel } from './lib/learnV2TodayCheckLabel'
-import { readTodayAdmission, recordTodayResponseRefusal, TODAY_PLAYABILITY_READ_LIMIT, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { observeTodayShutdown, readTodayAdmission, recordTodayResponseRefusal, TODAY_PLAYABILITY_READ_LIMIT, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
 import { postSealApplicationAdmissionForOwner, readPostSealTeachingForOwner } from './lib/learnV2PostSealTeaching'
@@ -762,7 +762,13 @@ const attachCanvas = budgetLearnMutation('learnAdaptiveCanvas:attachWithinBudget
   },
 }, canvasReadLimit)
 export const attachWithinBudget = internalMutation(attachCanvas.internal)
-export const attachReadySession = mutation(attachCanvas.public)
+export const attachReadySession = mutation({
+  args: attachCanvas.public.args,
+  handler: async (ctx, args) => {
+    await observeTodayShutdown(ctx)
+    return await attachCanvas.public.handler(ctx, args)
+  },
+})
 
 async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean } = {}) {
     ctx = responsePrivacyReadContext(ctx, userId)
@@ -1395,6 +1401,7 @@ export const submitCanvasWithinBudget = internalMutation({ ...canvasSubmission.i
 export const submitCanvasResponse = mutation({
   args: canvasSubmission.public.args,
   handler: async (ctx, args) => {
+    await observeTodayShutdown(ctx)
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await canvasSubmission.public.handler(ctx, args)
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')

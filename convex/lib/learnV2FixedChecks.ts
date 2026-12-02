@@ -16,9 +16,13 @@ type ReadCtx = QueryCtx | MutationCtx
 type Plan = Doc<'studyPlanRevisions'>
 type PlanRoot = Doc<'studyPlans'>
 
-export function isDedicatedLearnCheck(session: Doc<'studySessions'>) {
-  return LEARN_MEASUREMENT_CAPABILITIES.responses && ['measurement_cold', 'measurement_delayed'].includes(session.assessmentPurpose ?? '')
+export function isStoredDedicatedLearnCheck(session: Doc<'studySessions'>) {
+  return ['measurement_cold', 'measurement_delayed'].includes(session.assessmentPurpose ?? '')
     && session.assessmentOpportunityId !== undefined && session.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION
+}
+
+export function isDedicatedLearnCheck(session: Doc<'studySessions'>) {
+  return LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)
 }
 
 export function learnSessionReadLimit(ordinaryLimit: number, dedicatedLimit = MAX_LEARN_DEDICATED_CHECKS) {
@@ -31,36 +35,36 @@ function sessionOrder(a: Doc<'studySessions'>, b: Doc<'studySessions'>) {
 
 export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string, planId: Id<'studyPlanRevisions'>, limit: number) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const rows = await ctx.db.query('studySessions').withIndex('by_user_compact_plan_start', q =>
+    const rows = await ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_scheduledStartAt', q =>
       q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId)).take(limit + 1)
     if (rows.length > limit) return rows
-    const states = await ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
+    const states = await ctx.db.query('learnSessionStates').withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
       q.eq('userId', userId).eq('studyPlanRevisionId', planId)).take(limit - rows.length + 1)
     return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
   }
   ctx = learnReadContext(ctx)
-  const compact = await ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
+  const compact = await ctx.db.query('learnSessionStates').withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
     q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('fixed', false)).take(limit + 1)
   if (compact.length > limit) return compact.map(projectLearnSessionState)
   limit -= compact.length
-  const before = await ctx.db.query('studySessions').withIndex('by_user_compact_plan_scheduler', q =>
+  const before = await ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
-  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_user_compact_plan_scheduler', q =>
+  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
   return [...compact.map(projectLearnSessionState), ...before, ...after].sort(sessionOrder)
 }
 
 export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number, skipCarried = false) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const rows = await ctx.db.query('studySessions').withIndex('by_user_compact_status_start', q =>
+    const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_status_and_scheduledStartAt', q =>
       q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status)).take(limit + 1)
     if (rows.length > limit) return rows
-    const states = await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q =>
+    const states = await ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q =>
       q.eq('userId', userId).eq('status', status)).take(limit - rows.length + 1)
     return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
   }
   ctx = learnReadContext(ctx)
-  const states = await hasCompactOrdinarySessions(ctx, userId) ? await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q => {
+  const states = await hasCompactOrdinarySessions(ctx, userId) ? await ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q => {
     const range = q.eq('userId', userId).eq('status', status).eq('fixed', false)
     return skipCarried ? range.eq('carriedPlanRevisionId', undefined) : range
   }).take(limit + 1) : []
@@ -69,17 +73,17 @@ export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: stri
   limit -= compact.length
   if (skipCarried) {
     const before = await readTodayPreparationRows(ctx, ctx.db.query('studySessions')
-      .withIndex('by_user_compact_status_carry_scheduler', q =>
+      .withIndex('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', q =>
         q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).eq('carriedPlanRevisionId', undefined).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), limit + 1)
     if (!before || before.length > limit) return before && [...compact, ...before]
     const after = await readTodayPreparationRows(ctx, ctx.db.query('studySessions')
-      .withIndex('by_user_compact_status_carry_scheduler', q =>
+      .withIndex('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', q =>
         q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).eq('carriedPlanRevisionId', undefined).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), limit - before.length + 1)
     return after && [...compact, ...before, ...after]
   }
-  const before = await ctx.db.query('studySessions').withIndex('by_user_compact_status_scheduler', q =>
+  const before = await ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_status_and_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
-  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_user_compact_status_scheduler', q =>
+  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_status_and_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
   return [...compact, ...before, ...after].sort(sessionOrder)
 }
@@ -322,9 +326,9 @@ async function* compactSessions(rows: AsyncIterable<Doc<'learnSessionStates'>>) 
 }
 
 async function* carriedSessionRows(ctx: ReadCtx, userId: string, lineage: LearnPlanLineage, legacy: ReturnType<typeof legacyLearnSessionReads>) {
-  yield* compactSessions(ctx.db.query('learnSessionStates').withIndex('by_user_carry', q =>
+  yield* compactSessions(ctx.db.query('learnSessionStates').withIndex('by_userId_and_carriedPlanRevisionId', q =>
     q.eq('userId', userId).eq('carriedPlanRevisionId', lineage.activeId)))
-  yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_user_compact_carry', q =>
+  yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_carriedPlanRevisionId', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('carriedPlanRevisionId', lineage.activeId)), legacy)
 }
 
@@ -332,7 +336,7 @@ export async function readLearnTodayCarriedSessions(ctx: ReadCtx, userId: string
   ctx = learnReadContext(ctx)
   const sessions: Doc<'studySessions'>[] = []
   const incomplete = legacy.incomplete
-  const compact = compactSessions(ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q =>
+  const compact = compactSessions(ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q =>
     q.eq('userId', userId).eq('status', 'in_progress').eq('fixed', false).gt('carriedPlanRevisionId', undefined)))
   const lineages = new Map<Id<'studyPlanRevisions'>, LearnPlanLineage | null>()
   const plans = new Map<Plan['_id'], Plan | null>()
@@ -349,7 +353,7 @@ export async function readLearnTodayCarriedSessions(ctx: ReadCtx, userId: string
   const unprojected = async function* () {
     let after: Id<'studyPlanRevisions'> | undefined
     for (;;) {
-      const range = ctx.db.query('studySessions').withIndex('by_user_compact_status_carry_scheduler', q =>
+      const range = ctx.db.query('studySessions').withIndex('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', q =>
         q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', 'in_progress').gt('carriedPlanRevisionId', after))
       let brokenDestination: typeof after
       for await (const session of readLegacyLearnSessionRange(ctx, range, legacy)) {
@@ -437,10 +441,10 @@ async function fixedPlanLineage(ctx: ReadCtx, userId: string, active: Plan | Lea
 
 async function* fixedPlanSessions(ctx: ReadCtx, userId: string, activeId: Plan['_id'], lineage: LearnPlanLineage | null, legacy: ReturnType<typeof legacyLearnSessionReads>, reserve = 0) {
   const plans = lineage ? [...lineage.revisions.keys()].reverse() : [activeId]
-  for (const id of plans) yield* compactSessions(ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
+  for (const id of plans) yield* compactSessions(ctx.db.query('learnSessionStates').withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
     q.eq('userId', userId).eq('studyPlanRevisionId', id).eq('fixed', true)))
   if (!await hasLegacyFixedSessionInventory(ctx, userId, legacy, reserve)) return
-  for (const id of plans) yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_user_compact_plan_scheduler', q =>
+  for (const id of plans) yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', id).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)), legacy, reserve)
 }
 
@@ -487,9 +491,9 @@ export async function readLearnFixedStatusSessions(ctx: ReadCtx, userId: string,
   legacy: ReturnType<typeof legacyLearnSessionReads>) {
   ctx = learnReadContext(ctx)
   const incomplete = legacy.incomplete
-  const rows = (await ctx.db.query('learnSessionStates').withIndex('by_user_status_fixed_carry', q =>
+  const rows = (await ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q =>
     q.eq('userId', userId).eq('status', status).eq('fixed', true)).take(limit)).map(projectLearnSessionState)
-  const previous = ctx.db.query('studySessions').withIndex('by_user_compact_status_scheduler', q =>
+  const previous = ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_status_and_schedulerVersion', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION))
   if (rows.length < limit && await hasLegacyFixedSessionInventory(ctx, userId, legacy)) for await (const row of readLegacyLearnSessionRange(ctx, previous, legacy)) {
     rows.push(row)

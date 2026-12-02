@@ -233,7 +233,7 @@ async function timingFixture(options: { teach?: boolean, taughtAt?: number, rese
   const cold = await coldFor(f)
   if (options.surface === 'today') {
     expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
-      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'timing_native_cold_12345678',
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: `timing_native_cold_${cold._id}`,
       response: { target: { assessmentOpportunityId: cold._id }, expectedRevision: cold.revision, payload: { kind: 'text', text: 'A saved learner answer.' } },
     } })).toMatchObject({ kind: 'accepted' })
   } else {
@@ -2363,15 +2363,21 @@ test.each(SWEEP_TARGETS.flatMap(target => SWEEP_CONDITIONS.map(condition => [tar
     if (reason) expect(cancelled.map(row => row.fact.kind === 'opportunity' ? row.fact.reasonCode : null)).toContain(reason)
   }, 60_000)
 
-async function todayAdmissionFixture(count: number, beforeOpen?: (family: Awaited<ReturnType<typeof timingFixture>>,
-  checks: Doc<'learnAssessmentOpportunities'>[]) => Promise<void>, surface?: 'canvas' | 'today') {
+async function pendingTodayAdmissionFixture(count: number, surface?: 'canvas' | 'today',
+  familyOptions: Pick<NonNullable<Parameters<typeof timingFixture>[0]>, 'inventory' | 'reserveCount'> = {}) {
   const families: Awaited<ReturnType<typeof timingFixture>>[] = []
   for (let index = 0; index < count; index++) {
-    families.push(await timingFixture({ test: families[0]?.t, fixtureKey: `admission-${index}`, teach: false, surface }))
+    families.push(await timingFixture({ test: families[0]?.t, fixtureKey: `admission-${index}`, teach: false, surface, ...familyOptions }))
   }
   const f = families[0]!
   const checks = families.map(family => family.delayed).sort((a, b) =>
     a.closeAt - b.closeAt || a.delayedCheckId.localeCompare(b.delayedCheckId) || a._id.localeCompare(b._id))
+  return { f, families, checks }
+}
+
+async function todayAdmissionFixture(count: number, beforeOpen?: (family: Awaited<ReturnType<typeof timingFixture>>,
+  checks: Doc<'learnAssessmentOpportunities'>[]) => Promise<void>, surface?: 'canvas' | 'today') {
+  const { f, families, checks } = await pendingTodayAdmissionFixture(count, surface)
   await beforeOpen?.(f, checks)
   vi.setSystemTime(f.delayed.openAt)
   await runLearnDueCron(f.t)
@@ -2652,6 +2658,22 @@ test('Today admission reads eight near-capacity measurement rows within native t
   console.info('today-admission-budget', { bytes: bytesRead.used, documents: documentsRead.used, ranges: databaseQueries.used })
 }, 30_000)
 
+test('all eight maximum families open through the due-work dispatcher', async () => {
+  const { f, checks } = await pendingTodayAdmissionFixture(8, undefined, {
+    reserveCount: 3, inventory: { claims: 32, supports: 2, sources: 64, backingDocuments: true },
+  })
+  vi.setSystemTime(f.delayed.openAt)
+  const used = []
+  for (const check of checks) {
+    const { metrics } = await processTodayWork(f, check, 'open')
+    used.push([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used])
+  }
+  const { row, ledger } = await readTodayDomainState(f, checks[7]!)
+  expect.soft(row).toMatchObject({ phase: 'ready', todayAdmission: 'open' })
+  expect(ledger?.entries.map(entry => entry.opportunityId)).toEqual(checks.map(check => check._id))
+  console.info('today-maximum-family-admission', used)
+}, 240_000)
+
 test('responses off preserves a large ordinary folder reference scope through document deletion', async () => {
   policy.responses = false
   const f = await fixture()
@@ -2829,6 +2851,81 @@ test.each([false, true])('Today delivery control preserves the exact boundary wh
     reasonCode: afterClose ? 'missed_window' : 'system_today_authority_lost_v1' })
 }, 30_000)
 
+test.each([
+  ['responses', 'cron'], ['delivery', 'observer'], ['enrollment', 'writer'],
+  ['responses', 'presentation'],
+] as const)('Today expiry records system loss after observing %s rollback through the %s', async (capability, observation) => {
+  const { f, check } = await presentedTodayCheck()
+  const before = await readTodayDomainState(f, check)
+  const admission = before.ledger?.entries.find(entry => entry.opportunityId === check._id)
+  const generationId = admission?.availabilityGenerationId
+  expect(generationId).toBeDefined()
+  vi.setSystemTime(check.openAt + 60_000)
+  policy[capability] = false
+  if (observation === 'cron') await runLearnDueCron(f.t)
+  else if (observation === 'observer') await f.t.mutation(internal.learnV2Access.observeTodayDeliveryShutdown, {})
+  else if (observation === 'presentation') expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
+    assessmentOpportunityId: check._id, ledgerRevision: admission!.revision,
+  })).toEqual({ status: 'disabled' })
+  else expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: false })
+  policy[capability] = true
+  const interrupted = await f.t.run(ctx => ctx.db.get(generationId!))
+  expect.soft(interrupted?.endedAt).toBeLessThanOrEqual(check.openAt + 60_000)
+  vi.setSystemTime(check.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  const after = await readTodayDomainState(f, check)
+  expect(after.row).toMatchObject({ phase: 'abandoned', todayAdmission: 'closed', reasonCode: 'system_today_authority_lost_v1' })
+  expect(after.ledger?.entries.some(entry => entry.opportunityId === check._id)).toBe(false)
+  expect(await f.t.run(ctx => ctx.db.get(admission!.authorityId))).toBeNull()
+  expect(after.facts.at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_today_authority_lost_v1' })
+}, 30_000)
+
+test.each(['folder', 'account'] as const)('%s cleanup releases an admission in the batch that deletes its opportunity during rollback', async scope => {
+  const { f, checks: [removed] } = await todayAdmissionFixture(1, undefined, 'today')
+  const before = await readTodayDomainState(f, removed!)
+  const { folderId } = (await f.t.run(ctx => ctx.db.get(removed!.learningVoidId)))!
+  const authorityId = before.ledger?.entries.find(entry => entry.opportunityId === removed!._id)?.authorityId
+  expect(authorityId).toBeDefined()
+  policy.responses = false
+  if (scope === 'folder') await f.owner.mutation(api.folders.deleteFolder, { id: folderId })
+  else await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+  for (let batch = 0; batch < 45; batch++) {
+    const after = await f.t.mutation(async ctx => {
+      if (scope === 'folder') await ctx.runMutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId })
+      else await ctx.runMutation(internal.accountDeletion.runDeletionBatch, { userId })
+      return { row: await ctx.db.get(removed!._id), authority: await ctx.db.get(authorityId!),
+        ledger: await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique() }
+    })
+    if (after.row) continue
+    expect(after.authority).toBeNull()
+    expect(after.ledger?.entries).toEqual([])
+    return
+  }
+  throw new Error('Expected scheduled cleanup to delete the opportunity')
+}, 60_000)
+
+test('a check admitted after a shutdown during its window stays playable and expires as system loss', async () => {
+  const { f, checks: [check] } = await pendingTodayAdmissionFixture(1)
+  vi.setSystemTime(check!.openAt - 1)
+  expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
+  vi.setSystemTime(check!.openAt + 60_000)
+  policy.responses = false
+  await f.t.mutation(internal.learnV2Access.observeTodayDeliveryShutdown, {})
+  policy.responses = true
+  await processTodayWork(f, check!, 'open')
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
+  expect(shown?.assessmentOpportunityId).toBe(check!._id)
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
+    assessmentOpportunityId: shown!.assessmentOpportunityId, ledgerRevision: shown!.ledgerRevision,
+  })).toEqual({ status: 'recorded' })
+  vi.setSystemTime(check!.closeAt)
+  expect(await processTodayClose(f, check!)).toBeNull()
+  expect((await readTodayDomainState(f, check!)).row).toMatchObject({
+    phase: 'abandoned', todayAdmission: 'closed', reasonCode: 'system_today_authority_lost_v1',
+  })
+}, 30_000)
+
 test('Canvas attachment and Today pointers survive nineteen large reflow revisions', async () => {
   vi.setSystemTime(NOW - 8 * 60 * 60_000)
   const f = await fixture()
@@ -2957,10 +3054,10 @@ test.each(['canvas', 'today'] as const)('an incomplete %s submission leaves no r
   expect(await submit()).toMatchObject({ kind: 'accepted' })
 }, 60_000)
 
-async function processTodayClose(f: TodayFixture, check: Doc<'learnAssessmentOpportunities'>, bytesRead?: number) {
+async function processTodayWork(f: TodayFixture, check: Doc<'learnAssessmentOpportunities'>, edge: 'open' | 'close', bytesRead?: number) {
   const work = await f.t.run(async ctx => {
     const row = (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
-      q.eq('userId', userId).eq('key', `${check._id}:close`)).unique())!
+      q.eq('userId', userId).eq('key', `${check._id}:${edge}`)).unique())!
     const generation = row.generation + 1
     await ctx.db.patch(row._id, { inFlight: true, generation })
     return { userId, workId: row._id, generation }
@@ -2970,7 +3067,11 @@ async function processTodayClose(f: TodayFixture, check: Doc<'learnAssessmentOpp
     return await ctx.meta.getTransactionMetrics()
   })
   expect(metrics.bytesRead.remaining).toBeGreaterThan(0)
-  return await f.t.run(ctx => ctx.db.get(work.workId))
+  return { row: await f.t.run(ctx => ctx.db.get(work.workId)), metrics }
+}
+
+async function processTodayClose(f: TodayFixture, check: Doc<'learnAssessmentOpportunities'>, bytesRead?: number) {
+  return (await processTodayWork(f, check, 'close', bytesRead)).row
 }
 
 test('a recovered Today close verifies after four incomplete attempts', async () => {

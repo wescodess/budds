@@ -1564,7 +1564,7 @@ test.each([true, false])('Hub reserves legacy reads for a carry when its binding
   const { _id, _creationTime, hasCompactState: _compact, ...legacyCarry } = f.session
   const { _id: _planned, _creationTime: _time, ...planned } = f.planned
   await f.t.run(async ctx => {
-    const state = (await ctx.db.query('learnSessionStates').withIndex('by_session', q => q.eq('sessionId', _id)).unique())!
+    const state = (await ctx.db.query('learnSessionStates').withIndex('by_sessionId', q => q.eq('sessionId', _id)).unique())!
     await ctx.db.delete(state._id)
     await ctx.db.replace(_id, legacyCarry)
     if (!valid) {
@@ -1671,7 +1671,7 @@ test('an overlapping availability snapshot returns recoverable without changing 
 test('Dev’s parent-linked carry remains available and receives compact lineage on reflow', async () => {
   const f = await startedCarry()
   await f.t.run(async ctx => {
-    const state = (await ctx.db.query('learnSessionStates').withIndex('by_session', q => q.eq('sessionId', f.session._id)).unique())!
+    const state = (await ctx.db.query('learnSessionStates').withIndex('by_sessionId', q => q.eq('sessionId', f.session._id)).unique())!
     const { _id, _creationTime, hasCompactState, ...session } = f.session
     await ctx.db.delete(state._id)
     await ctx.db.replace(_id, session)

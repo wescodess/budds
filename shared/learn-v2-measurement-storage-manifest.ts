@@ -89,9 +89,9 @@ export type LearnMeasurementCollection = typeof LEARN_MEASUREMENT_STORAGE_MANIFE
 export function learnMeasurementIndexName(table: string, fields: readonly string[]) {
   const name = `by_${fields.map(field => field.replaceAll('.', '_')).join('_and_')}`
   if (table === 'learnAssessmentOpportunities' && name === 'by_userId_and_todayAdmission_and_contextPins_canvas_planVersion_and_purpose_kind_and_phase_and_closeAt_and_delayedCheckId')
-    return 'by_userId_admission_canvasPlan_purpose_phase_closeAt_reference'
+    return 'byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId'
   if (table === 'learnAssessmentOpportunities' && name === 'by_userId_and_todayAdmission_and_phase_and_purpose_kind_and_closeAt')
-    return 'by_userId_admission_phase_purpose_closeAt'
+    return 'by_userId_todayAdmission_phase_purpose_kind_closeAt'
   if (table === 'learnMeasurementReportRuns') {
     if (name === 'by_userId_and_cohortVersion_and_epoch_and_approvalDigest_and_status_and_enrollmentStartAt_and_enrollmentEndAt_and_codeVersion_and_cutoff') {
       return 'by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff'

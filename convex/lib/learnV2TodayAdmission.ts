@@ -20,7 +20,7 @@ import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
-import { enqueueLearnDueWork } from './learnV2DueWorkQueue'
+import { enqueueLearnDueWork, learnDueWorkEnabled, retainTodayCloseWork } from './learnV2DueWorkQueue'
 
 export { hasTodayReadRoom, readTodayPreparationRows, TODAY_WRITE_HEADROOM } from './learnV2AuthorityReads'
 
@@ -45,32 +45,33 @@ export const todayAdmissionEnabled = () => LEARN_MEASUREMENT_CAPABILITIES.respon
 const readTodayAvailability = (ctx: ReadCtx) => ctx.db.query('learnMeasurementTodayAvailability').order('desc').first()
 
 export async function setTodayAvailability(ctx: MutationCtx, enabled: boolean, operator = false): Promise<Availability['_id'] | null> {
-  if (!todayAdmissionEnabled()) return null
-  const learnEnabled = process.env.LEARN_V2_ENABLED === 'true'
-  if (enabled && !learnEnabled) return null
+  const available = learnDueWorkEnabled()
   const current = await readTodayAvailability(ctx)
   const now = Date.now()
-  if (enabled) {
+  if (enabled && available) {
     if (current && current.endedAt === undefined) return current._id
     if (current?.operatorPaused && !operator) return null
-    return await ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: now })
+    return await ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: now, ...(current ? { resumedAfterShutdown: true as const } : {}) })
   }
+  const pause = operator && !enabled
   if (current) {
-    if (current.endedAt === undefined || operator && !current.operatorPaused) {
-      const endedAt = current.endedAt ?? (learnEnabled ? now : current.startedAt)
-      await ctx.db.patch(current._id, { endedAt, ...(operator ? { operatorPaused: true as const } : {}) })
+    if (current.endedAt === undefined || pause && !current.operatorPaused) {
+      const endedAt = current.endedAt ?? (available ? now : current.startedAt)
+      await ctx.db.patch(current._id, { endedAt, ...(pause ? { operatorPaused: true as const } : {}) })
     }
-  } else if (operator) await ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: now, endedAt: now, operatorPaused: true })
+  } else if (pause) await ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: now, endedAt: now, operatorPaused: true })
   return null
 }
 
 export async function observeTodayShutdown(ctx: MutationCtx) {
-  if (process.env.LEARN_V2_ENABLED !== 'true') await setTodayAvailability(ctx, false)
+  if (!learnDueWorkEnabled()) await setTodayAvailability(ctx, false)
 }
 
-async function todayAvailabilityCovers(ctx: ReadCtx, entry: Entry, through: number) {
+async function todayAvailabilityCovers(ctx: ReadCtx, entry: Entry, through: number, entireWindow = false) {
   const generation = entry.availabilityGenerationId && await readLearnAuthorityDocument(ctx, entry.availabilityGenerationId)
-  return !!generation && generation.startedAt <= entry.admittedAt && (generation.endedAt ?? Infinity) >= through
+  if (!generation) return false
+  const since = entireWindow && generation.resumedAfterShutdown ? entry.openAt : entry.admittedAt
+  return generation.startedAt <= since && (generation.endedAt ?? Infinity) >= through
 }
 
 export async function wakeTodayAdmission(ctx: MutationCtx, userId: string, includeQueued = true) {
@@ -309,7 +310,7 @@ type Transition =
     availabilityGenerationId: Availability['_id'] }
   | { kind: 'grant', id: Opportunity['_id'], grantId: Grant['_id'] }
   | { kind: 'present', id: Opportunity['_id'], revision: number, afterRevision: number }
-  | { kind: 'release', id: Opportunity['_id'] }
+  | { kind: 'release', id: Opportunity['_id'], wake?: false }
 
 export async function transitionTodayAdmission(ctx: MutationCtx, userId: string, transition: Transition) {
   if (transition.kind !== 'release' && !todayAdmissionEnabled()) return false
@@ -338,6 +339,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     if (getDocumentSize(authority, { customIdLength: 64 }) > TODAY_ADMISSION_BYTES.authority
       || getDocumentSize(row) > TODAY_ADMISSION_BYTES.opportunity) throw new Error('Learn Today authority size exceeds capacity')
     const authorityId = await ctx.db.insert('learnMeasurementTodayAuthorities', authority)
+    await retainTodayCloseWork(ctx, row, assignment._id)
     revision++
     next = [...entries, { opportunityId: row._id, assignmentId: assignment._id, authorityId, authorityRevision: 1, availabilityGenerationId,
       revision, learningVoidId: row.learningVoidId, objectiveId: row.objectiveId, surface,
@@ -352,7 +354,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
       const authority = await ctx.db.get(entry.authorityId)
       if (authority?.userId === userId && authority.opportunityId === entry.opportunityId) await ctx.db.delete(entry.authorityId)
       next = entries.filter(value => value !== entry)
-      await wakeTodayAdmission(ctx, userId)
+      if (transition.wake !== false) await wakeTodayAdmission(ctx, userId)
     } else if (transition.kind === 'grant') {
       if (entry.grantId !== undefined) throw new Error('Learn Today grant already bound')
       next = entries.map(value => value === entry ? { ...value, grantId: transition.grantId } : value)
@@ -395,7 +397,8 @@ export async function freezeTodayWindow(ctx: MutationCtx, row: Opportunity, reas
 
 export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(),
   except?: Id<'learnAssessmentOpportunities'>) {
-  if (!todayAdmissionEnabled()) return
+  await observeTodayShutdown(ctx)
+  if (!todayAdmissionEnabled() && !(await readTodayAdmissionLedger(ctx, userId))?.entries.length) return false
   const changed = [...new Set(keys)]
   for (let offset = 0; offset < changed.length; offset += MAX_TODAY_DEPENDENCIES) {
     await ctx.db.insert('learnMeasurementDueWork', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -403,6 +406,7 @@ export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string,
       createdAt: at, updatedAt: at, nextAttemptAt: at, attempts: 0, generation: 0,
       todayAuthorityChange: { keys: changed.slice(offset, offset + MAX_TODAY_DEPENDENCIES), ...(except ? { except } : {}) } })
   }
+  return changed.length > 0
 }
 
 async function invalidateAdmission(ctx: MutationCtx, authority: Authority, entry: Entry, at: number) {
@@ -425,7 +429,7 @@ export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<
 }
 
 export async function carryTodayAuthority(ctx: MutationCtx, userId: string, previous: Doc<'studyPlanRevisions'>, nextId: Id<'studyPlanRevisions'>) {
-  if (!todayAdmissionEnabled()) return
+  if (!learnDueWorkEnabled()) { await observeTodayShutdown(ctx); return }
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   if (!ledger || ledger.entries.length > MAX_TODAY_ADMISSIONS) return
   for (const entry of ledger.entries) {
@@ -447,7 +451,7 @@ export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: 
   try {
     const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
     if (!sameAuthority(row, entry, authority) || entry.playableUntil < entry.closeAt
-      || !await todayAvailabilityCovers(ctx, entry, entry.closeAt)) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
+      || !await todayAvailabilityCovers(ctx, entry, entry.closeAt, true)) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
     const invalidatedAt = await authorityInvalidatedAt(ctx, authority, entry)
     if (invalidatedAt !== undefined)
       return invalidatedAt < entry.closeAt ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.unavailable

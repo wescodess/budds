@@ -6,6 +6,7 @@ import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../serv
 import { LearnSessionContentInputError, LearnBlueprintAuthorityError, LearnInputValidationError } from '../shared/learn-v2-errors'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { observeTodayShutdown } from './lib/learnV2TodayAdmission'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { lessonBaselineSessionContent, lessonTeachingScope } from './lib/learnV2LessonDisclosure'
 import { v } from "convex/values";
@@ -1643,7 +1644,13 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
   },
 }, { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const });
 export const startStudyWithinBudget = internalMutation(studyStart.internal);
-export const startStudySession = mutation(studyStart.public);
+export const startStudySession = mutation({
+  args: studyStart.public.args,
+  handler: async (ctx, args) => {
+    await observeTodayShutdown(ctx)
+    return await studyStart.public.handler(ctx, args)
+  },
+});
 
 export const recordMeaningfulActivityStarted = mutation({
   args: {

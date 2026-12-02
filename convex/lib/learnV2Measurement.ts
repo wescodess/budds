@@ -186,7 +186,7 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
 }
 
 export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference: Doc<'learnMeasurementDueWork'>) {
-  if (!learnDueWorkEnabled()) return
+  if (!learnDueWorkEnabled() && reference.kind !== 'today_close') return
   const work = await ctx.db.get(reference._id)
   if (!work) return
   if (work.userId !== reference.userId) throw new Error('Learn due-work retirement scope conflicts')

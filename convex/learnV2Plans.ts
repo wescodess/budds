@@ -3,7 +3,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { carryTodayAuthority, invalidateTodayAuthority, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isLearnCanvasColdContinuation,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isLearnCanvasColdContinuation, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
@@ -297,7 +297,8 @@ const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
         await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
         continue
       }
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && session.assessmentPurpose === 'measurement_delayed' && session.assessmentOpportunityId
+      if ((LEARN_MEASUREMENT_CAPABILITIES.responses || isStoredDedicatedLearnCheck(session))
+        && session.assessmentPurpose === 'measurement_delayed' && session.assessmentOpportunityId
         && ['planned', 'ready', 'in_progress'].includes(session.status) && now >= (session.scheduledEndAt ?? session.scheduledStartAt)) {
         const opportunity = await ctx.db.get(session.assessmentOpportunityId)
         const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
@@ -306,6 +307,7 @@ const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
           if (await finalizeExpiredTodayAdmission(ctx, userId, opportunity)) missedSessionIds.push(session._id)
           continue
         }
+        if (!LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (!opportunity && isDedicatedLearnCheck(session)) continue
         const terminal = opportunity && !opportunity.submissionId && await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session)
         if (terminal) {
@@ -343,9 +345,9 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
     const carried = isLearnCanvasColdContinuation(session) && session.carriedPlanRevisionId === planRoot.activeRevisionId
       && session.status === 'in_progress' && await hasLearnReflowPlanAuthority(ctx, userId, plan)
     if (planRoot.activeRevisionId !== plan._id && !carried
-      && !(isDedicatedLearnCheck(session) && await hasLearnReflowPlanAuthority(ctx, userId, plan))) throw new Error('Study-plan revision is not current')
+      && !(isStoredDedicatedLearnCheck(session) && await hasLearnReflowPlanAuthority(ctx, userId, plan))) throw new Error('Study-plan revision is not current')
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId); const now = Date.now()
-    const fixed = isDedicatedLearnCheck(session)
+    const fixed = isStoredDedicatedLearnCheck(session)
     const opportunity = fixed ? await ctx.db.get(session.assessmentOpportunityId!) : null
     const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
     const unavailable = async () => {
@@ -354,7 +356,7 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
       return response
     }
     if (opportunity && (opportunity.userId !== userId || opportunity.assignmentId && assignment?.userId !== userId)) return await unavailable()
-    const todayAdmission = LEARN_MEASUREMENT_CAPABILITIES.responses && opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
+    const todayAdmission = opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
     if (session.revision !== args.expectedSessionRevision || (!['planned', 'ready'].includes(session.status)
       && !(todayAdmission && session.status === 'in_progress') && !carried)) throw new Error('Study Session revision conflict')
     if (todayAdmission ? now < todayAdmission.closeAt : (session.scheduledEndAt ?? session.scheduledStartAt) >= now)

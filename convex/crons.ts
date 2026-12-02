@@ -1,6 +1,5 @@
 import { cronJobs, makeFunctionReference } from 'convex/server'
 import { internal } from './_generated/api'
-import { todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
 
 const crons = cronJobs()
 
@@ -19,7 +18,6 @@ crons.interval('cleanup undispatched Learn V2 searches', { minutes: 5 }, interna
 crons.interval('recover expired Learn V2 blueprint jobs', { minutes: 5 }, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
 crons.interval('recover expired Learn V2 session-content jobs', { minutes: 5 }, internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
 crons.interval('materialize Learn V2 delayed checks', { minutes: 1 }, makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility'), {})
-if (todayAdmissionEnabled()) crons.interval('observe Learn V2 delivery shutdown', { minutes: 1 }, internal.learnV2Access.observeTodayDeliveryShutdown, {})
 crons.interval('recover expired Learn V2 mastery scoring jobs', { minutes: 5 }, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
 crons.interval('cleanup Learn V2 mastery scoring rate events', { hours: 1 }, internal.learnV2Mastery.cleanupExpiredMasteryScoringRateEvents, {})
 crons.interval('expire Learn V2 calendar reconciliation proposals', { hours: 1 }, internal.learnV2CalendarReconciliation.expireProposals, {})

@@ -79,6 +79,20 @@ describe('registered server-derived help admission', () => {
       result.metrics.documentsRead.used, result.metrics.databaseQueries.used)
   }, 30_000)
 
+  test('the 501st conversation message defers help admission and delivery without writing exposure', async () => {
+    const s = await fixture(true, true)
+    const id = await s.owner.mutation(api.conversations.createConversation, { folderId: s.f.folderId, title: 'Long conversation' })
+    for (let index = 0; index < 501; index++) {
+      await s.owner.mutation(api.messages.appendMessage, { conversationId: id, role: 'user', content: 'Learner question' })
+    }
+    const before = await s.exposures()
+    const scope = { references: [{ kind: 'conversation' as const, id }] }
+    for (const endpoint of [api.learnV2Assistance.admitHelp, api.learnV2Assistance.deliverHelp]) {
+      expect(await s.owner.mutation(endpoint, { ...command, scope })).toMatchObject({ status: 'denied', reasonCode: 'disclosure_unknown' })
+      expect(await s.exposures()).toEqual(before)
+    }
+  }, 45_000)
+
   test('ordinary with no open check needs no scope and creates no exposure', async () => {
     const s = await fixture()
     await s.t.run(ctx => ctx.db.patch(s.f.rows.learnAssessmentOpportunities, { phase: 'submitted_sealed', submissionId: s.f.rows.learnResponses }))
@@ -151,14 +165,16 @@ describe('registered server-derived help admission', () => {
     expect(await s.admit([{ kind: 'source_snapshot', id: s.f.sourceSnapshotId }])).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })
     await expect(s.t.mutation(api.learnV2Assistance.admitHelp, { ...command, scope: null })).rejects.toThrow(/authenticated/)
   })
-  test('bounded source overflow is unknown rather than proof of unrelated work', async () => {
-    const s = await fixture()
+  test('bounded source overflow leaves help exposure unchanged', async () => {
+    const s = await fixture(true, true)
     await s.t.run(async ctx => {
       const { _id: _id, _creationTime: _time, ...row } = (await ctx.db.get(s.f.sourceSnapshotId))!
       for (let index = 0; index < LEARN_HELP_LIMITS.sources; index++) await ctx.db.insert('learnSourceSnapshots', { ...row, revision: index + 2 })
     })
     const separate = await s.owner.mutation(api.folders.createFolder, { name: 'Separate' })
+    const before = await s.exposures()
     expect(await s.admit([{ kind: 'folder', id: separate }])).toMatchObject({ status: 'denied', reasonCode: 'disclosure_unknown' })
+    expect(await s.exposures()).toEqual(before)
   })
   test('parent folder scope includes a check in a child folder, without treating sibling folders as the same scope', async () => {
     const s = await fixture()

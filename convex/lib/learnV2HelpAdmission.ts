@@ -8,7 +8,7 @@ import { LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest } from './learnV2P
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
-import { hasTodayReadRoom, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
+import { hasTodayReadRoom, observeTodayShutdown, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
@@ -36,7 +36,8 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
     let current: Id<'folders'> | undefined = id
     const seen = new Set<string>()
     while (current) {
-      if (seen.has(current) || seen.size >= LEARN_HELP_LIMITS.folderDepth) throw new ScopeUnknown()
+      if (seen.has(current)) throw new ScopeUnknown()
+      if (seen.size >= LEARN_HELP_LIMITS.folderDepth) throwLearnReadBudgetExceeded()
       seen.add(current)
       if (bounded && !await hasTodayReadRoom(ctx, 1)) throwLearnReadBudgetExceeded()
       const row: Doc<'folders'> | null = await ctx.db.get(current)
@@ -80,7 +81,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
       voidSources.set(id, pending)
     }
     const sources = await pending
-    if (sources.length > LEARN_HELP_LIMITS.sources) throw new ScopeUnknown()
+    if (sources.length > LEARN_HELP_LIMITS.sources) throwLearnReadBudgetExceeded()
     for (const row of sources) await source(scope, row)
   }
   async function thread(scope: Scope, id: Id<'learningThreads'>) {
@@ -103,13 +104,14 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
     if (!row || row.userId !== userId || ['failed', 'cancelled'].includes(row.status)) throw new ScopeUnavailable()
     await folder(scope, row.folderId)
     const entries = await ctx.db.query('audioOverviewSourceManifestEntries').withIndex('by_jobId', q => q.eq('jobId', id)).take(LEARN_HELP_LIMITS.sources + 1)
+    if (entries.length > LEARN_HELP_LIMITS.sources) throwLearnReadBudgetExceeded()
     const task = await ctx.db.get(row.taskId)
     if (!task || task.userId !== userId) throw new ScopeUnavailable()
     const ids = new Set([...(row.sourceDocumentIds ?? []), ...(task.audioOverviewRequest?.documents.map(document => document.documentId) ?? []), ...entries.map(entry => {
       if (entry.userId !== userId) throw new ScopeUnavailable()
       return entry.documentId
     })])
-    if (entries.length > LEARN_HELP_LIMITS.sources || ids.size > LEARN_HELP_LIMITS.sources) throw new ScopeUnknown()
+    if (ids.size > LEARN_HELP_LIMITS.sources) throwLearnReadBudgetExceeded()
     for (const id of ids) await document(scope, id)
   }
   async function resolveReference(scope: Scope, reference: LearnHelpReference) {
@@ -131,14 +133,15 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
         const references = new Map<string, LearnHelpReference>()
         let count = 0
         for await (const message of messages) {
-          if (++count > 500) throw new ScopeUnknown()
+          if (++count > 500) throwLearnReadBudgetExceeded()
           const proof = await inspectStoredMessageProof(userId, message)
           if (proof.state === 'invalid') throw new ScopeUnknown()
           if (message.role === 'user' && !message.sources?.length && !message.interjectionContext && message.model === undefined) continue
           if (proof.state !== 'known') throw new ScopeUnknown()
           for (const item of proof.references) references.set(`${item.kind}:${item.id}`, item)
+          if (references.size > LEARN_HELP_LIMITS.references) throwLearnReadBudgetExceeded()
         }
-        if (!references.size || references.size > LEARN_HELP_LIMITS.references) throw new ScopeUnknown()
+        if (!references.size) throw new ScopeUnknown()
         for (const item of references.values()) await resolveReference(scope, item)
         return
       }
@@ -147,7 +150,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
         if (!row || row.userId !== userId) throw new ScopeUnavailable()
         if (row.folderId) await folder(scope, row.folderId)
         const links = await ctx.db.query('courseSourceDocs').withIndex('by_courseId', q => q.eq('courseId', row._id)).take(LEARN_HELP_LIMITS.sources + 1)
-        if (links.length > LEARN_HELP_LIMITS.sources) throw new ScopeUnknown()
+        if (links.length > LEARN_HELP_LIMITS.sources) throwLearnReadBudgetExceeded()
         if (!links.length) throw new ScopeUnknown()
         for (const link of links) {
           if (link.userId !== userId) throw new ScopeUnavailable()
@@ -163,7 +166,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, bounded = false) {
         if (!row || row.userId !== userId || row.status !== 'ready') throw new ScopeUnavailable()
         await folder(scope, row.folderId)
         const ids = new Set([...(row.sourceDocumentIds ?? []), ...(row.scopeDocIds ?? [])])
-        if (ids.size > LEARN_HELP_LIMITS.sources) throw new ScopeUnknown()
+        if (ids.size > LEARN_HELP_LIMITS.sources) throwLearnReadBudgetExceeded()
         if (!ids.size && !row.episodeId) throw new ScopeUnknown()
         for (const id of ids) await document(scope, id)
         if (row.episodeId) {
@@ -294,7 +297,7 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
         rows = []
         const purposes = ['calibration', 'independent_application', 'measurement_cold', 'retained_transfer', ...(nativeCanvas ? ['measurement_delayed' as const] : [])] as const
         for (const purpose of purposes) {
-          const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_admission_phase_purpose_closeAt', q =>
+          const range = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_todayAdmission_phase_purpose_kind_closeAt', q =>
             q.eq('userId', userId).eq('todayAdmission', undefined).eq('phase', phase).eq('purpose.kind', purpose).gt('closeAt', now))
           const batch = await readTodayPreparationRows(ctx, range, limit - rows.length)
           if (!batch) return { kind: 'incomplete', open, future }
@@ -397,6 +400,7 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
 
 async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
+  if (!readOnly && isMutationContext(ctx)) await observeTodayShutdown(ctx)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return ordinary
   const now = Date.now()
   const request = parsePublicLearnRequest(admitHelpSchema, input)
@@ -467,12 +471,14 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const key = `help_${(await privacyDigest([request.idempotencyKey, request.kind])).slice(7)}`
   const preparations = []
   for (const row of matches) {
-    const prepared = await prepareLearnResponseAssistanceForOwner(ctx, userId, { version: LEARN_V2_PUBLIC_API_VERSION,
-      kind: request.kind, idempotencyKey: key, assessmentOpportunityId: row._id }).catch((error) => {
-        if (!(error instanceof LearnAccessError)) throw error
-        return null
-      })
-    preparations.push(prepared)
+    try {
+      preparations.push(await prepareLearnResponseAssistanceForOwner(ctx, userId, { version: LEARN_V2_PUBLIC_API_VERSION,
+        kind: request.kind, idempotencyKey: key, assessmentOpportunityId: row._id }))
+    } catch (error) {
+      if (isLearnReadIncomplete(error)) return deny('disclosure_unknown')
+      if (!(error instanceof LearnAccessError)) throw error
+      preparations.push(null)
+    }
   }
   const unavailable = preparations.some(value => !value || 'status' in value)
   const testOnly = preparations.some(value => value && !('status' in value) && value.denied)
