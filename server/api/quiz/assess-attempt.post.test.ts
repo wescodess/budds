@@ -90,7 +90,7 @@ describe('POST /api/quiz/assess-attempt', () => {
     const { attemptId } = await s.t.run(async ctx => {
       await ctx.db.patch(s.f.documentId, { contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' })
       const seeded = await seedTeachingReads(ctx, HELP_OWNER.tokenIdentifier, s.f.folderId, s.f.documentId, await ctx.storage.store(new Blob(['audio'])))
-      await ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId })
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId })
       return seeded
     })
     vi.mocked(useRuntimeConfig).mockReturnValue({

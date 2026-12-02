@@ -1,0 +1,248 @@
+import { v } from 'convex/values'
+import type { GenericDatabaseReader, GenericDataModel } from 'convex/server'
+import { internalMutation, mutation } from './_generated/server'
+import { internal } from './_generated/api'
+import type { Doc, Id, TableNames } from './_generated/dataModel'
+import type { MutationCtx } from './_generated/server'
+import schema from './schema'
+import { assertPilotGenerationAllowed, pilotMarker, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
+import { isPilotScopedTable, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
+import { requireAuth } from './lib/auth'
+import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
+
+type Marker = Doc<'learnPilotFolderTombstones'>
+type Retirement = NonNullable<Marker['retirement']>
+type OwnedMarker = Marker & { userId: string }
+const batchSize = 16
+const initial: Retirement = { phase: 'discover', table: 0, cursor: null, found: false }
+
+const ownerIndexes: Partial<Record<TableNames, string>> = {
+  quizAnswerAssessments: 'by_userId_and_attemptId',
+  tasks: 'by_userId_and_folderId',
+  audioOverviewAlignments: 'by_userId_and_status',
+  audioOverviewInterjectionsV2: 'by_userId_and_audioOverviewId_and_idempotencyKey',
+  learnMeasurementReportRows: 'by_userId_and_invalidatedAt',
+}
+type TablePolicy = { kind: 'authority' | 'attempt' } | { kind: 'owner', index: string }
+export const retirementTablePolicy: Record<string, TablePolicy> = Object.fromEntries(Object.keys(schema.tables)
+  .filter(isPilotScopedTable)
+  .map(table => {
+    if (table === 'learnPilotFolderTombstones' || table === 'learnPilotRetirementRows') return [table, { kind: 'authority' }]
+    if (table === 'attemptAnswers') return [table, { kind: 'attempt' }]
+    return [table, { kind: 'owner', index: ownerIndexes[table as TableNames] ?? 'by_userId' }]
+  }))
+const tables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
+  policy.kind === 'owner' ? [{ table: table as TableNames, index: policy.index }] : [])
+
+async function schedule(ctx: MutationCtx, marker: OwnedMarker, delay = 0) {
+  await ctx.scheduler.runAfter(delay, internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId: marker.userId })
+}
+
+export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, userId: string) {
+  if (marker.userId !== userId) throw new Error('Pilot cleanup authority unavailable')
+  if (marker.retirement) return
+  await recordPilotEvidenceChange(ctx, userId)
+  await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
+  await schedule(ctx, { ...marker, userId })
+}
+
+export async function startNextAccountPilotRetirement(ctx: MutationCtx, userId: string) {
+  const marker = await ctx.db.query('learnPilotFolderTombstones')
+    .withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first()
+  if (marker) await startPilotRetirement(ctx, marker, userId)
+  return !!marker
+}
+
+async function isMember(ctx: MutationCtx, marker: OwnedMarker, id: string) {
+  if (id === marker.folderId || id === marker.learningVoidId || id === marker.objectiveId) return true
+  return !!await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+    q.eq('markerId', marker._id).eq('rowId', id)).first()
+}
+
+async function stage(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, rowId: string) {
+  const prior = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+    q.eq('markerId', marker._id).eq('rowId', rowId)).first()
+  if (prior) return false
+  await ctx.db.insert('learnPilotRetirementRows', { markerId: marker._id, table, rowId, deleted: false })
+  return true
+}
+
+async function scopeMatches(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, row: Doc<TableNames>) {
+  if (row._id === marker.folderId || row._id === marker.learningVoidId || row._id === marker.objectiveId) return true
+  for (const target of retirementReferences(table, row)) {
+    if (isPilotScopedTable(target.table) && ctx.db.normalizeId(target.table as TableNames, target.id) && await isMember(ctx, marker, target.id)) return true
+  }
+  return false
+}
+
+async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): Promise<Retirement> {
+  let { table, cursor, found } = state
+  let paginated = false
+  const db = ctx.db as GenericDatabaseReader<GenericDataModel>
+  for (let checked = 0; checked < 24 && table < tables.length; checked++) {
+    const entry = tables[table]!
+    const owned = () => db.query(entry.table).withIndex(entry.index, q => q.eq('userId', marker.userId))
+    if (!cursor && !await owned().first()) { table++; continue }
+    if (paginated) break
+    const page = await owned().paginate({ cursor, numItems: batchSize, maximumBytesRead: 512 * 1024 })
+    paginated = true
+    for (const candidate of page.page) {
+      const row = candidate as Doc<TableNames>
+      if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
+      if (entry.table === 'folders') {
+        const folder = row as Doc<'folders'>
+        const preference = folder.referenceScope
+        if (preference && !await isMember(ctx, marker, folder._id)) {
+          const folderIds = []
+          const fileIds = []
+          for (const id of preference.folderIds ?? []) if (!await isMember(ctx, marker, id)) folderIds.push(id)
+          for (const id of preference.fileIds ?? []) if (!await isMember(ctx, marker, id)) fileIds.push(id)
+          if (folderIds.length !== (preference.folderIds?.length ?? 0) || fileIds.length !== (preference.fileIds?.length ?? 0))
+            await ctx.db.patch(folder._id, { referenceScope: { folderIds, fileIds } })
+        }
+      }
+      if (!await scopeMatches(ctx, marker, entry.table, row)) continue
+      if (await stage(ctx, marker, entry.table, row._id)) {
+        found = true
+        if (entry.table === 'learnMeasurementReportRows') {
+          const runId = (row as Doc<'learnMeasurementReportRows'>).reportRunId
+          if (await ctx.db.get(runId)) await ctx.db.patch(runId, { status: 'stale', reasonCode: 'source_invalidated' })
+        }
+      }
+    }
+    if (!page.isDone) return { ...state, table, cursor: page.continueCursor, found }
+    cursor = null
+    table++
+  }
+  if (table < tables.length) return { ...state, table, cursor, found }
+  if (found) return initial
+  return { ...initial, phase: state.phase === 'verify' ? 'finish' : 'delete' }
+}
+
+async function queueCleanup(ctx: MutationCtx, marker: OwnedMarker, fields: Pick<Doc<'pendingCleanup'>, 'documentId' | 'kind' | 'r2Key'>) {
+  await ctx.db.insert('pendingCleanup', { ...fields, pilotRetirementId: marker._id, userId: marker.userId, attempts: 0 })
+}
+
+async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPilotRetirementRows'>) {
+  const table = entry.table as TableNames
+  const id = ctx.db.normalizeId(table, entry.rowId)
+  if (!id) throw new Error('Pilot cleanup target unavailable')
+  const row = await ctx.db.get(id)
+  if (!row) return true
+  if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
+  switch (table) {
+    case 'quizQuestions': {
+      const page = await ctx.db.query('attemptAnswers').withIndex('by_questionId', q =>
+        q.eq('questionId', id as Id<'quizQuestions'>)).paginate({ cursor: entry.cursor ?? null, numItems: batchSize })
+      for (const answer of page.page) {
+        const attempt = await ctx.db.get(answer.attemptId)
+        if (!attempt || attempt.userId === marker.userId) await ctx.db.delete(answer._id)
+      }
+      if (!page.isDone) {
+        await ctx.db.patch(entry._id, { cursor: page.continueCursor })
+        return false
+      }
+      break
+    }
+    case 'quizAttempts': {
+      const answers = await ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', id as Id<'quizAttempts'>)).take(batchSize)
+      for (const answer of answers) await ctx.db.delete(answer._id)
+      if (answers.length === batchSize) return false
+      break
+    }
+    case 'documents': {
+      const document = row as Doc<'documents'>
+      if (document.r2Key) await queueCleanup(ctx, marker, { kind: 'r2', documentId: id, r2Key: document.r2Key })
+      if (document.status === 'success' || document.status === 'indexing')
+        await queueCleanup(ctx, marker, { kind: 'ai-search', documentId: id, r2Key: document.r2Key })
+      break
+    }
+    case 'audioOverviewAudioArtifacts': {
+      const artifact = row as Doc<'audioOverviewAudioArtifacts'>
+      if (artifact.status !== 'deleted')
+        await queueCleanup(ctx, marker, { kind: 'r2', documentId: id, r2Key: artifact.objectKey })
+      break
+    }
+    case 'learningThreadArtifacts': {
+      const artifact = row as Doc<'learningThreadArtifacts'>
+      if (artifact.r2ObjectKey && artifact.r2ObjectKey === await privateAdaptiveArtifactR2Key(marker.userId, artifact._id))
+        await queueCleanup(ctx, marker, { kind: 'r2', documentId: id, r2Key: artifact.r2ObjectKey })
+      break
+    }
+    case 'learnMeasurementReportFacts':
+      await ctx.db.patch(row._id as Id<'learnMeasurementReportFacts'>, { learningVoidId: undefined, fact: { kind: 'scope_retired' } })
+      return true
+    case 'pendingCleanup':
+      await ctx.db.patch(row._id as Id<'pendingCleanup'>, { pilotRetirementId: marker._id })
+      return true
+  }
+  for (const target of referenceTargets(scopeFields(schema.tables[table].validator), row)) {
+    if (target.table !== '_storage') continue
+    const fileId = ctx.db.system.normalizeId('_storage', target.id)
+    if (fileId && await ctx.db.system.get(fileId)) await ctx.storage.delete(fileId)
+  }
+  await ctx.db.delete(id)
+  return true
+}
+
+export const runBatch = internalMutation({
+  args: { markerId: v.id('learnPilotFolderTombstones'), userId: v.string() },
+  handler: async (ctx, args) => {
+    const marker = await ctx.db.get(args.markerId)
+    if (!marker?.retirement || marker.userId !== args.userId) return
+    const owned = { ...marker, userId: args.userId }
+    await assertPilotGenerationAllowed(ctx, [{ table: 'folders', id: marker.folderId }], undefined, args)
+    let state = marker.retirement
+    let delay = 0
+    if (state.phase === 'discover' || state.phase === 'verify') state = await scan(ctx, owned, state)
+    else if (state.phase === 'delete') {
+      const entries = await ctx.db.query('learnPilotRetirementRows')
+        .withIndex('by_markerId_and_deleted', q => q.eq('markerId', marker._id).eq('deleted', false)).take(2)
+      for (const entry of entries) {
+        const complete = await remove(ctx, owned, entry)
+        if (complete) await ctx.db.patch(entry._id, { deleted: true })
+        if (!complete || entry.table === 'quizQuestions') break
+      }
+      if (!entries.length) state = { ...initial, phase: 'verify' }
+    } else {
+      const pending = await ctx.db.query('pendingCleanup')
+        .withIndex('by_pilotRetirementId', q => q.eq('pilotRetirementId', marker._id)).first()
+      if (pending) {
+        await ctx.scheduler.runAfter(0, internal.accountDeletion.drainPendingCleanup, { userId: args.userId })
+        delay = 60_000
+      } else {
+        const entries = await ctx.db.query('learnPilotRetirementRows')
+          .withIndex('by_markerId_and_deleted', q => q.eq('markerId', marker._id)).take(64)
+        for (const entry of entries) await ctx.db.delete(entry._id)
+        if (entries.length < 64) {
+          await ctx.db.delete(marker._id)
+          if (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', args.userId)).first())
+            await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId: args.userId })
+          return
+        }
+      }
+    }
+    await ctx.db.patch(marker._id, { retirement: state, retirementUpdatedAt: Date.now() })
+    await schedule(ctx, owned, delay)
+  },
+})
+
+export const resumeStale = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const stale = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_retirementUpdatedAt', q =>
+      q.gt('retirementUpdatedAt', undefined).lt('retirementUpdatedAt', Date.now() - 5 * 60_000)).take(16)
+    for (const marker of stale) if (marker.userId && marker.retirement) await schedule(ctx, { ...marker, userId: marker.userId })
+  },
+})
+
+export const deleteVoid = mutation({
+  args: { learningVoidId: v.id('learningVoids') },
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx)
+    const marker = await pilotMarker(ctx, { learningVoidId: args.learningVoidId })
+    if (!marker || marker.userId !== userId) throw new Error('Learning Void is unavailable')
+    await startPilotRetirement(ctx, marker, userId)
+    return null
+  },
+})

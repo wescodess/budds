@@ -1,3 +1,4 @@
+import { isRetiringPilot } from './lib/learnV2PilotBoundary'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -313,6 +314,9 @@ export const runThreadDeletionJob = retentionMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job) return { state: 'complete' as const }
+    const thread = await ctx.db.get(job.threadId)
+    if (thread?.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }))
+      return { state: 'queued' as const, phase: job.phase }
     if (job.status === 'failed') return { state: 'failed' as const, attempts: job.attempts }
 
     try {

@@ -620,6 +620,28 @@ describe('snapshot failure controls', () => {
     expect(await f.begin()).toBe(retry)
   })
 
+  test('registered inventory preserves a cold separation closure as unavailable evidence', async () => {
+    const f = await fixture(1, 'missing')
+    const sample = f.sources[0]!
+    const factId = await f.t.run(async ctx => {
+      const { folderId } = (await ctx.db.get(sample.learningVoidId))!
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId, learningVoidId: sample.learningVoidId })
+      const id = sample.rows.learnAssessmentOpportunities
+      const cold = (await ctx.db.get(id))!
+      await ctx.db.patch(id, { phase: 'cancelled', reasonCode: 'evidence_unavailable', operationalEligibility: 'blocked', revision: cold.revision + 1 })
+      await appendLearnMeasurementFact(ctx, OWNER, { epoch: 'fixture-epoch', learningVoidId: sample.learningVoidId, occurredAt: REPORT_NOW,
+        fact: { kind: 'opportunity', assessmentOpportunityId: id, recordRevision: cold.revision + 1, status: 'cancelled',
+          dueAt: null, closeAt: cold.closeAt, clock: null, originalSlot: true, reasonCode: 'evidence_unavailable' } })
+      return (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+        q.eq('userId', OWNER).eq('fact.assignmentId', sample.rows.learnMeasurementAssignments)).first())!._id
+    })
+    const reportRunId = await f.begin()
+    await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+    expect(await f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId, ownerIndex: 0, factId }))
+      .toMatchObject([{ snapshot: { kind: 'episode', coldClosureReason: 'evidence_unavailable',
+        reasonCodes: ['evidence_unavailable'], disposition: 'evidence_unavailable', cold: null } }])
+  })
+
   test('rejects nine-record pages and conflicting duplicate pages', async () => {
     const f = await fixture(1)
     const runId = await f.begin()

@@ -50,7 +50,7 @@ export default definePilotRoute(async (event) => {
   const convexClient = makeConvexClient(event)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && !convexClient) throw createError({ statusCode: 503, message: 'Flashcard storage unavailable' })
 
-  const authorizeTeaching = convexClient ? createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'> }) : async () => undefined
+  const authorizeTeaching = convexClient ? createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'> }, 'chat', { flashcardRooms: roomId, tasks: taskId }) : async () => undefined
   const teachingScope = await authorizeTeaching()
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && convexClient && roomId) {
     const target = await convexClient.query(api.flashcardRooms.getRoom, { roomId })

@@ -28,8 +28,8 @@ function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: strin
   }
 }
 
-async function exportOutsidePilot<T extends { page: { _id: string }[] }>(ctx: QueryCtx | null, collection: TableNames, result: T): Promise<T> {
-  return ctx ? { ...result, page: await outsidePilotSpace(ctx, collection, result.page) } : result
+async function exportOutsidePilot<T extends { page: { _id: string }[] }>(ctx: QueryCtx | null, collection: TableNames, result: T, retiringOnly = false): Promise<T> {
+  return ctx ? { ...result, page: await outsidePilotSpace(ctx, collection, result.page, retiringOnly) } : result
 }
 
 function exportPublicLocator(value: string | undefined) {
@@ -98,8 +98,8 @@ export const getUserDataPage = query({
 
     if (args.collection === 'masteryAttempts') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row)))
     if (args.collection === 'learningThreadActivities') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row)))
-    if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
-    if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row))
+    if (args.collection === 'learnResponses') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row)), true)
+    if (args.collection === 'learnResponseBodies') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row)), true)
     // Keep older ZIP handlers working during rollout without caching expiring rejections.
     if (args.collection === 'learnResponseCommandReceipts') return await exportResponseReceiptPage(ctx, userId, paginationOpts)
     if (isLearnMeasurementCollection(args.collection)) {

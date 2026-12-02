@@ -1,11 +1,12 @@
-import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, outsidePilotSpace, pilotMarker } from './lib/learnV2PilotBoundary'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
 import type { QueryCtx, MutationCtx } from './_generated/server'
 import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
-import { internalMutation as pilotInternalMutation, mutation as pilotMutation, query as pilotQuery } from './_generated/server'
+import { mutation as pilotMutation, query as pilotQuery } from './_generated/server'
 import { internal } from './_generated/api'
+import { startPilotRetirement } from './learnV2PilotRetirement'
 import { enqueueDocumentCleanup } from './accountDeletion'
 import { cancelActiveAudioOverviewTasksForFolders } from './tasks'
 import { DEFAULT_COLOR_KEY, isValidColorKey } from './folderPalette'
@@ -50,10 +51,11 @@ export const listAllFolders = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    return await ctx.db
+    const rows = await ctx.db
       .query('folders')
       .withIndex('by_userId', (q) => q.eq('userId', userId))
       .take(500)
+    return await outsidePilotSpace(ctx, 'folders', rows)
   },
 })
 
@@ -63,13 +65,14 @@ export const listTopLevelFolders = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    return await ctx.db
+    const rows = await ctx.db
       .query('folders')
       .withIndex('by_userId_and_parentId', (q) =>
         q.eq('userId', userId).eq('parentId', undefined),
       )
       .order('desc')
       .take(50)
+    return await outsidePilotSpace(ctx, 'folders', rows)
   },
 })
 
@@ -333,26 +336,17 @@ export const deleteFolder = pilotMutation({
   args: { id: v.id('folders') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
+    const marker = await pilotMarker(ctx, { folderId: args.id })
+    if (marker) {
+      if (marker.userId !== userId) throw new Error('Folder not found')
+      await startPilotRetirement(ctx, marker, userId)
+      return { deletedFolders: 1, deletedDocuments: 0 }
+    }
     const folder = await ctx.db.get(args.id)
     if (!folder || folder.userId !== userId) throw new Error('Folder not found')
 
     const descendants = await collectDescendants(ctx, userId, args.id)
     const folderIds: Id<'folders'>[] = [...descendants.map((d) => d._id), args.id]
-
-    const pilotFolders = new Set<Id<'folders'>>()
-    const ancestors = new Set<Id<'folders'>>()
-    for (let parent: Doc<'folders'> | null = folder; parent?.userId === userId && !ancestors.has(parent._id);) {
-      if (parent.pilotSpaceId) { pilotFolders.add(folder._id); break }
-      ancestors.add(parent._id)
-      parent = parent.parentId ? await ctx.db.get(parent.parentId) : null
-    }
-    for (const child of descendants) {
-      if (child.pilotSpaceId || child.parentId && pilotFolders.has(child.parentId)) pilotFolders.add(child._id)
-    }
-    for (const folderId of pilotFolders) {
-      await ctx.db.insert('learnPilotFolderTombstones', { folderId })
-      await ctx.scheduler.runAfter(0, internal.folders.deletePilotFolderCourses, { userId, folderId })
-    }
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,
@@ -435,30 +429,6 @@ export const deleteFolder = pilotMutation({
     }
 
     return { deletedFolders: descendants.length + 1, deletedDocuments }
-  },
-})
-
-export const deletePilotFolderCourses = pilotInternalMutation({
-  args: { userId: v.string(), folderId: v.id('folders') },
-  handler: async (ctx, args) => {
-    const { userId, folderId } = args
-    const tombstone = await ctx.db.query('learnPilotFolderTombstones')
-      .withIndex('by_folderId', q => q.eq('folderId', folderId)).first()
-    if (!tombstone || await ctx.db.get(folderId)) return
-    const course = await ctx.db.query('courses').withIndex('by_userId_and_folderId', q =>
-      q.eq('userId', userId).eq('folderId', folderId)).first()
-    if (!course) return
-    const batches = await Promise.all([
-      ctx.db.query('courseSections').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(32),
-      ctx.db.query('courseSourceDocs').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(32),
-      ctx.db.query('reviewItems').withIndex('by_courseId', q => q.eq('courseId', course._id)).take(32),
-    ])
-    for (const row of batches.flat()) {
-      if (row.userId !== userId) throw new Error('Pilot course ownership mismatch')
-      await ctx.db.delete(row._id)
-    }
-    if (batches.every(batch => batch.length < 32)) await ctx.db.delete(course._id)
-    await ctx.scheduler.runAfter(0, internal.folders.deletePilotFolderCourses, args)
   },
 })
 

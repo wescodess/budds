@@ -130,13 +130,14 @@ const coldReplacement = v.object({
   result: nullableResult,
 })
 export const learnReportInputSnapshotValidator = v.union(
-  v.object({ kind: v.literal('owner_watermark'), learnerKey: v.string(),
+  v.object({ kind: v.literal('owner_watermark'), learnerKey: v.string(), pilotEvidenceRevision: v.optional(v.number()),
     sequence: v.number(), dueWorkThrough: nullableNumber, historyCoverage: sourceCoverage,
     legacyIndependentAudit: rawMetric.legacyIndependentAudit }),
   v.object({ kind: v.literal('episode'), ...computationKeys, assignmentId: v.id('learnMeasurementAssignments'),
     learningVoidId: v.id('learningVoids'), blueprintRevisionId: v.id('learnBlueprintRevisions'), objectiveId: v.id('learnObjectives'),
     horizonDays: v.union(v.literal(7), v.literal(30)), assignment: learnReportAssignmentSnapshotValidator, clock: v.union(reportClock, v.null()),
     coldOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
+    coldClosureReason: v.optional(v.literal('evidence_unavailable')),
     originalOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()), replacementOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
     coldAcceptance: nullableAcceptance, delayedAcceptance: nullableAcceptance, cold: nullableResult, delayed: nullableResult, coldReplacement: v.union(coldReplacement, v.null()),
     replacementClock: v.union(reportClock, v.null()), replacementAcceptance: nullableAcceptance, replacement: nullableResult, replacementPolicy: v.union(replacementPolicy, v.null()),

@@ -1,3 +1,5 @@
+import { hasWithdrawnPilotProof } from './learnV2SeparationEvidence'
+import { isRetiringPilot, pilotMarker } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import {
@@ -60,7 +62,7 @@ async function responseEvidenceAvailable(ctx: QueryCtx, userId: string, response
   }
   return true
 }
-async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'> | null, through: number, cutoff: number, epoch: string) {
+async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'> | null, through: number, cutoff: number, epoch: string, separationLost = false) {
   const empty = { acceptance: null, result: null, validitySnapshot: null, stateAtAcceptance: null, assistanceState: null, flow: null, epoch: null } as const
   if (!opportunity) return empty
   const responses = await ctx.db.query('learnResponses')
@@ -103,7 +105,7 @@ async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAss
         || execution.observedIdentity.servingProvider !== result.observedUpstream))) incomplete('invalid_scorer_identity')
     const evidenceAvailable = await responseEvidenceAvailable(ctx, userId, response)
     const integrity = pinned.some(row => row.fact.kind === 'integrity' && (row.fact.currentEligibility !== 'eligible' || !row.fact.evidenceAvailable))
-    result = { ...result, evidenceAvailable: result.evidenceAvailable && evidenceAvailable && execution.evidenceStatus === 'available' && !integrity }
+    result = { ...result, evidenceAvailable: !separationLost && result.evidenceAvailable && evidenceAvailable && execution.evidenceStatus === 'available' && !integrity }
   }
   let flow = 'flow' in response ? (['today', 'v2_today'].includes(response.flow) ? 'v2_today' as const : 'v2_canvas' as const) : null
   const binding = 'contextPins' in response && response.contextPins.kind !== 'calibration' ? response.contextPins.checkSurface : undefined
@@ -141,7 +143,7 @@ function slotDisposition(facts: Fact[], accepted: Awaited<ReturnType<typeof outc
 }
 async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoidId: Id<'learningVoids'>, blueprintRevisionId: Id<'learnBlueprintRevisions'>, objectiveId: Id<'learnObjectives'> }) {
   const [voidRow, blueprint, objective] = await Promise.all([ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId)])
-  if (!voidRow || !blueprint || !objective || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+  if (!voidRow || !blueprint || !objective || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }) || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || blueprint.learningVoidId !== voidRow._id || objective.blueprintRevisionId !== blueprint._id) incomplete('source_invalidated')
 }
 
@@ -184,8 +186,17 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
     const coldReplacement = coldSlots.find(row => !row.opportunity.originalSlot)
     if (coldSlots.length > (cold ? 1 : 0) + (coldReplacement ? 1 : 0)) incomplete('conflicting_cold_slot')
     if (coldReplacement && coldReplacement.opportunity.replacesOpportunityId !== cold?.opportunity._id) incomplete('invalid_replacement_link')
-    const coldOutcome = await outcome(ctx, userId, cold?.opportunity ?? null, through, run.cutoff, run.epoch)
-    const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch)
+    const marker = await pilotMarker(ctx, { learningVoidId: assignment.learningVoidId })
+    const withdrawn = marker?.userId === userId && await hasWithdrawnPilotProof(ctx, userId, assignment.learningVoidId)
+    const separationReason = (slot: typeof cold) => {
+      if (withdrawn && slot?.opportunity.assessmentPins.kind === 'measurement') return 'evidence_unavailable' as const
+      const latest = slot?.facts.at(-1)?.fact
+      return marker?.userId === userId && latest?.kind === 'opportunity' && latest.reasonCode === 'evidence_unavailable'
+        && ['cancelled', 'invalid'].includes(latest.status) ? latest.reasonCode : null
+    }
+    const coldReason = separationReason(cold)
+    const coldOutcome = await outcome(ctx, userId, cold?.opportunity ?? null, through, run.cutoff, run.epoch, !!coldReason)
+    const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch, !!separationReason(coldReplacement))
     const rows: LearnReportInputSnapshot[] = []
     for (const horizon of [7, 30] as const) {
       if (!(horizon === 7 ? fact.snapshot.assignedDay7 : fact.snapshot.assignedDay30)) continue
@@ -194,18 +205,24 @@ export async function normalizeLearnReportInventory(ctx: QueryCtx, run: Doc<'lea
       const replacement = delayedSlots.find(row => !row.opportunity.originalSlot)
       if (delayedSlots.length > (delayed ? 1 : 0) + (replacement ? 1 : 0)
         || (replacement && replacement.opportunity.replacesOpportunityId !== delayed?.opportunity._id)) incomplete('invalid_replacement_link')
-      const delayedOutcome = await outcome(ctx, userId, delayed?.opportunity ?? null, through, run.cutoff, run.epoch)
-      const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch)
+      const delayedReason = separationReason(delayed)
+      const delayedOutcome = await outcome(ctx, userId, delayed?.opportunity ?? null, through, run.cutoff, run.epoch, !!delayedReason)
+      const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch, !!separationReason(replacement))
       const delayedFact = delayed?.facts.at(-1)?.fact
       rows.push(learnReportEpisodeSnapshotSchema.parse({ ...common, horizonDays: horizon,
         clock: delayed ? savedClock(delayed.facts) : null,
-        coldOpportunityId: cold?.opportunity._id ?? null, originalOpportunityId: delayed?.opportunity._id ?? null,
+        coldOpportunityId: cold?.opportunity._id ?? null,
+        ...(coldReason ? { coldClosureReason: coldReason } : {}), originalOpportunityId: delayed?.opportunity._id ?? null,
         replacementOpportunityId: replacement?.opportunity._id ?? null, replacementClock: replacement ? savedClock(replacement.facts) : null,
         coldAcceptance: coldOutcome.acceptance, delayedAcceptance: delayedOutcome.acceptance, cold: coldOutcome.result, delayed: delayedOutcome.result,
         replacementAcceptance: replacedOutcome.acceptance, replacement: replacedOutcome.result, replacementPolicy: approval.replacementPolicy,
         operationalEligibility: delayed ? operational(delayed.facts) : 'pending',
-        disposition: coldOutcome.assistanceState && coldOutcome.assistanceState !== 'unassisted' ? 'assisted_contaminated' : slotDisposition(delayed?.facts ?? [], delayedOutcome),
-        reasonCodes: delayedFact?.kind === 'opportunity' && isLearnSystemMissingReason(delayedFact.reasonCode) ? [delayedFact.reasonCode!] : [],
+        disposition: coldReason ? 'evidence_unavailable' : coldOutcome.assistanceState && coldOutcome.assistanceState !== 'unassisted' ? 'assisted_contaminated' : slotDisposition(delayed?.facts ?? [], delayedOutcome),
+        reasonCodes: [...new Set([
+          ...(coldReason ? [coldReason] : []),
+          ...(delayedReason ? [delayedReason]
+            : delayedFact?.kind === 'opportunity' && isLearnSystemMissingReason(delayedFact.reasonCode) ? [delayedFact.reasonCode!] : []),
+        ])],
         mixedFlow: [coldOutcome, delayedOutcome].some(outcome => outcome.acceptance !== null && outcome.flow !== fact.snapshot.flow),
         treatmentEpochChanged: [coldOutcome, delayedOutcome].some(outcome => outcome.acceptance !== null && outcome.epoch !== fact.snapshot.epoch),
         coldReplacement: coldReplacement ? { assessmentOpportunityId: coldReplacement.opportunity._id,

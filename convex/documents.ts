@@ -1,3 +1,4 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -335,7 +336,8 @@ export const countsByFolder = query({
       .collect();
 
     const counts = new Map<string, number>();
-    for (const d of docs) {
+    const visible = await outsidePilotSpace(ctx, 'documents', docs);
+    for (const d of visible) {
       const key = d.folderId as unknown as string;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }

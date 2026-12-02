@@ -4,6 +4,7 @@ import { getFunctionName, type FunctionReference } from 'convex/server'
 import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
+import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import type { Id } from '../../convex/_generated/dataModel'
 import type { MessageProvenance } from '../../shared/learn-v2-message-provenance'
 import { artifactManifestDigest, prepareAndRegisterInstructionalArtifacts } from '../../convex/lib/learnV2ArtifactLineage'
@@ -33,6 +34,7 @@ vi.stubGlobal('fetchFolderDocs', vi.fn())
 vi.stubGlobal('generateCompletion', vi.fn())
 vi.stubGlobal('generateCompletionStream', vi.fn())
 vi.stubGlobal('setResponseHeader', vi.fn())
+vi.stubGlobal('getQuery', vi.fn())
 vi.stubGlobal('sendStream', vi.fn())
 vi.stubGlobal('isAllowedModel', isAllowedModel)
 vi.stubGlobal('SERVER_DEFAULT_MODEL', SERVER_DEFAULT_MODEL)
@@ -50,6 +52,7 @@ const flashcards = (await import('./flashcards/generate.post')).default
 const outline = (await import('./course/generate-outline.post')).default
 const section = (await import('./course/generate-section.post')).default
 const audioGenerate = (await import('./audio-overview/generate.post')).default
+const sectionCache = (await import('./learn/section-cache-payload.get')).default
 const audioStep = (await import('./audio-overview/jobs/step.post')).default
 const modules = import.meta.glob('../../convex/**/*.ts')
 const event = { context: { convexToken: `fixture.${Buffer.from(JSON.stringify({ iss: 'https://owner.example', sub: 'help-owner' })).toString('base64url')}.fixture` } } as never
@@ -144,6 +147,75 @@ async function acceptedAssistance() {
   if (state.status !== 'available' || !state.work) throw new Error('Expected accepted response')
   return state.work.assistanceSnapshot.state
 }
+
+const pilotInputs = [
+  ['flashcards destination room', flashcards, (p: PilotRouteRows) => ({ folderId: s.f.folderId, roomId: p.roomId })],
+  ['flashcards task', flashcards, (p: PilotRouteRows) => ({ folderId: s.f.folderId, roomId, taskId: p.taskId })],
+  ['course outline task', outline, (p: PilotRouteRows) => ({ courseId, taskId: p.taskId })],
+  ['course section', section, (p: PilotRouteRows) => ({ courseId, sectionId: p.sectionId })],
+  ['course section task', section, (p: PilotRouteRows) => ({ courseId, sectionId, taskId: p.taskId })],
+  ['quiz source', quiz, (p: PilotRouteRows) => ({ folderId: s.f.folderId, resourceIds: [p.documentId] })],
+  ['quiz task', quiz, (p: PilotRouteRows) => ({ folderId: s.f.folderId, taskId: p.taskId })],
+  ['topics source', topics, (p: PilotRouteRows) => ({ folderId: s.f.folderId, resourceIds: [p.documentId] })],
+  ['audio destination room', audioGenerate, (p: PilotRouteRows) => ({ folderId: s.f.folderId, roomId: p.audioRoomId, scope: { mode: 'folder' } })],
+  ['audio task', audioGenerate, (p: PilotRouteRows) => ({ folderId: s.f.folderId, roomId: p.ordinaryAudioRoomId, taskId: p.taskId, scope: { mode: 'folder' } })],
+  ['audio source', audioGenerate, (p: PilotRouteRows) => ({ folderId: s.f.folderId, roomId: p.ordinaryAudioRoomId, scope: { mode: 'explicit', documentIds: [p.documentId] } })],
+  ['chat scoped folder', rag, (p: PilotRouteRows) => ({ query: 'Question', model: SERVER_DEFAULT_MODEL, folderId: s.f.folderId, scope: { folderIds: [p.folderId] } })],
+  ['chat scoped document with history', rag, (p: PilotRouteRows) => ({ query: 'Question', model: SERVER_DEFAULT_MODEL, folderId: s.f.folderId, scope: { fileIds: [p.documentId] }, history: [{ role: 'user', content: 'Prior question' }] })],
+  ['cache folder pin', sectionCache, (p: PilotRouteRows) => ({ sectionId, courseId, folderId: p.folderId })],
+  ['cache course pin', sectionCache, (p: PilotRouteRows) => ({ sectionId, courseId: p.courseId, folderId: s.f.folderId })],
+] as const
+
+async function seedPilotRouteRows() {
+  return await s.t.run(async ctx => {
+    const userId = HELP_OWNER.tokenIdentifier
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    const { _id: _id, _creationTime: _time, ...course } = (await ctx.db.query('courses').first())!
+    const courseId = await ctx.db.insert('courses', { ...course, folderId })
+    const sectionId = await ctx.db.insert('courseSections', { userId, courseId, order: 0, title: 'Pilot', knowledgeType: 'factual', status: 'completed', masteryLevel: 'new', contentBlocks: [] })
+    const roomId = await ctx.db.insert('flashcardRooms', { userId, folderId, title: 'Pilot', updatedAt: Date.now(), cardCount: 0 })
+    const audioRoomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId, title: 'Pilot audio', createdAt: Date.now(), updatedAt: Date.now() })
+    const ordinaryAudioRoomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId: s.f.folderId, title: 'Ordinary audio', createdAt: Date.now(), updatedAt: Date.now() })
+    const documentId = await ctx.db.insert('documents', { userId, folderId, filename: 'pilot.txt', status: 'success', fileSize: 1 })
+    const taskId = await ctx.db.insert('tasks', { userId, folderId, type: 'quiz-generation', title: 'Pilot task', status: 'pending', createdAt: Date.now(), updatedAt: Date.now() })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId })
+    return { folderId, courseId, sectionId, roomId, audioRoomId, ordinaryAudioRoomId, documentId, taskId }
+  })
+}
+type PilotRouteRows = Awaited<ReturnType<typeof seedPilotRouteRows>>
+
+describe.each([false, true])('secondary pilot inputs with responses %s', responses => {
+  test.each(pilotInputs)('%s refuses the request before retrieval or dispatch', async (_name, handler, input) => {
+    await sealed()
+    policy.responses = responses
+    const ids = await seedPilotRouteRows()
+    vi.mocked(globalThis.readBody).mockResolvedValue(input(ids))
+    if (handler === sectionCache) vi.mocked(globalThis.getQuery).mockReturnValue(input(ids) as ReturnType<typeof getQuery>)
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: expect.objectContaining(
+      responses && handler === rag ? { reasonCode: 'pilot_space_generation_off' } : { code: 'pilot_space_generation_off' }) })
+    expect(globalThis.searchDocuments).not.toHaveBeenCalled()
+    expect(globalThis.fetchFolderDocs).not.toHaveBeenCalled()
+    expect(globalThis.generateCompletion).not.toHaveBeenCalled()
+    expect(globalThis.generateCompletionStream).not.toHaveBeenCalled()
+  })
+})
+
+test.each([false, true])('audio workflow refuses a pilot scene for an ordinary job with responses %s', async responses => {
+  policy.responses = responses
+  const pilot = await seedPilotRouteRows()
+  const { jobId, sceneId } = await s.t.run(async ctx => {
+    const userId = HELP_OWNER.tokenIdentifier
+    const fileId = await ctx.storage.store(new Blob(['audio']))
+    await ctx.db.patch(pilot.documentId, { sourceRevision: 'fixture.r1', contentHash: 'a'.repeat(64) })
+    const ordinary = await seedTeachingReads(ctx, userId, s.f.folderId, s.f.documentId, fileId)
+    const held = await seedTeachingReads(ctx, userId, pilot.folderId, pilot.documentId, fileId)
+    const scene = (await ctx.db.query('audioOverviewScenes').withIndex('by_jobId_and_order', q => q.eq('jobId', held.jobId)).first())!
+    return { jobId: ordinary.jobId, sceneId: scene._id }
+  })
+  vi.mocked(globalThis.readBody).mockResolvedValue({ jobId, stage: 'commit-scene', sceneOrder: 0, artifact: { sceneId }, qualityGate: {} })
+  await expect(audioStep(event)).resolves.toMatchObject({ ok: false, retryable: false, reasonCode: 'pilot_space_generation_off' })
+  expect(globalThis.generateCompletion).not.toHaveBeenCalled()
+})
 
 const generators = [
   ['quiz/topics', topics, () => ({ folderId: s.f.folderId })],

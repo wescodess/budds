@@ -945,6 +945,9 @@ export default definePilotRoute(async (event) => {
   const client = makeJobClient(event)
   const jobId = body.jobId as Id<'audioOverviewJobs'>
   try {
+    if (body.stage === 'commit-scene' && body.artifact && 'sceneId' in body.artifact && typeof body.artifact.sceneId === 'string') {
+      await client.query(api.audioOverviewJobs.getStepContext, { jobId, capability, sceneId: body.artifact.sceneId })
+    }
     if (body.stage !== 'fail') await authorizeJobHelp(client, jobId, capability)
     if (body.stage === 'prepare') return { ok: true, ...await prepare(client, jobId, capability) }
     if (body.stage === 'scene-context') {

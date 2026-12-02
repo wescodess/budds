@@ -476,7 +476,7 @@ export const claimProviderBudget = mutation({
 })
 
 export const getStepContext = query({
-  args: { jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()) },
+  args: { jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()), sceneId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
     await assertAudioJobSources(ctx, job)

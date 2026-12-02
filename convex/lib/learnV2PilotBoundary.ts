@@ -1,110 +1,110 @@
-import { ConvexError, type GenericValidator } from 'convex/values'
+import { memoizedPrivacyRead } from './learnV2PrivacyReadContext'
+import { ConvexError } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
-import type { QueryCtx } from '../_generated/server'
-import schema from '../schema'
-import { EQUAL_GROUPS_PACK } from './learnV2EqualGroupsPack'
+import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { isPilotScopedTable, pilotScopeFields, referenceTargets, type PilotTarget } from './learnV2PilotReferences'
+
+export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
 export const PILOT_SPACE_TITLE = 'Equal Groups pilot'
 export const PILOT_SCOPE_READ_LIMIT = 512
 
 type ReadCtx = Pick<QueryCtx, 'db'>
-export type PilotTarget = { table: string, id: string }
+type Root = { folderId: Id<'folders'> } | { learningVoidId: Id<'learningVoids'> }
+type CleanupAuthority = { markerId: Id<'learnPilotFolderTombstones'>, userId: string }
 
-// These fields identify a resource's enclosing space, including legacy copies.
-// Discover the table from the schema because names such as roomId are shared.
-const parentFields = new Set([
-  'pilotSpaceId', 'learningVoidId', 'folderId', 'parentId', 'studyPlanRevisionId', 'studySessionId',
-  'sessionContentId', 'sessionContentClaimId', 'blueprintRevisionId', 'objectiveId', 'sourceSnapshotId',
-  'sourceIdentityId', 'manifestId', 'threadId', 'activityId', 'assessmentOpportunityId', 'submissionId',
-  'assignmentId', 'practiceBindingId', 'responseSlotId', 'courseId', 'sectionId', 'sourceSectionId',
-  'quizId', 'questionId', 'attemptId', 'documentId', 'sourceDocumentId', 'conversationId', 'roomId',
-  'setId', 'versionId', 'sourceVersionId', 'flashcardRoomCardId', 'audioOverviewId', 'overviewId',
-  'jobId', 'episodeId', 'sceneId', 'interjectionId', 'artifactId',
-  'familyId', 'itemId', 'scoringSpecId', 'alignmentId',
-])
-
-function* targets(validator: GenericValidator, value: unknown): Generator<PilotTarget> {
-  if (value === undefined || value === null) return
-  switch (validator.kind) {
-    case 'id':
-      if (typeof value === 'string') yield { table: validator.tableName, id: value }
-      break
-    case 'object':
-      if (typeof value !== 'object' || Array.isArray(value)) break
-      for (const [field, fieldType] of Object.entries(validator.fields)) {
-        yield* targets(fieldType, (value as Record<string, unknown>)[field])
-      }
-      break
-    case 'union':
-      for (const member of validator.members) yield* targets(member, value)
-      break
-    case 'array':
-      if (Array.isArray(value)) for (const member of value) yield* targets(validator.element, member)
-      break
-    case 'record':
-      if (typeof value !== 'object' || Array.isArray(value)) break
-      for (const [key, member] of Object.entries(value)) {
-        yield* targets(validator.key, key)
-        yield* targets(validator.value, member)
-      }
-      break
-  }
+export async function pilotMarker(ctx: ReadCtx, root: Root) {
+  return 'folderId' in root
+    ? await ctx.db.query('learnPilotFolderTombstones').withIndex('by_folderId', q => q.eq('folderId', root.folderId)).unique()
+    : await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', root.learningVoidId)).unique()
 }
 
-function structuralParents(table: string, validator: GenericValidator): [string, GenericValidator][] {
-  if (validator.kind === 'union') return validator.members.flatMap(member => structuralParents(table, member))
-  return validator.kind === 'object' ? Object.entries(validator.fields).filter(([field]) =>
-    parentFields.has(field) || table === 'audioOverviewUploadClaims' && (field === 'taskId' || field === 'jobTurnId')) : []
+async function pilotMarkersExist(ctx: ReadCtx) {
+  return await memoizedPrivacyRead(ctx, '', ['pilot-markers-exist'], async () => !!await ctx.db.query('learnPilotFolderTombstones').first())
 }
 
-const parents = new Map(Object.entries(schema.tables).map(([table, definition]) => [table, structuralParents(table, definition.validator)]))
-const scopedTables = new Set(['folders', 'learningVoids'])
-let discovered = true
-while (discovered) {
-  discovered = false
-  for (const [table, fields] of parents) {
-    if (scopedTables.has(table) || !fields.some(([, field]) => field.kind === 'id' && scopedTables.has(field.tableName))) continue
-    scopedTables.add(table)
-    discovered = true
-  }
+async function hasLegacyPilotMarker(ctx: ReadCtx) {
+  return await memoizedPrivacyRead(ctx, '', ['legacy-pilot-markers-exist'], async () =>
+    !!await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', undefined)).first())
 }
 
-export function isPilotScopedTable(table: string) {
-  return scopedTables.has(table)
+export async function ownerHasPilotSpace(ctx: ReadCtx, userId: string) {
+  return await memoizedPrivacyRead(ctx, userId, ['pilot-scope-exists'], async () => {
+    if (!await pilotMarkersExist(ctx)) return false
+    return !!await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first()
+      || await hasLegacyPilotMarker(ctx)
+  })
 }
 
-export function* pilotTargets(validator: GenericValidator, value: unknown) {
-  for (const target of targets(validator, value)) if (isPilotScopedTable(target.table)) yield target
+export async function pilotMarkerForOwner(ctx: ReadCtx, userId: string, root: Root) {
+  if (!await ownerHasPilotSpace(ctx, userId)) return null
+  return await memoizedPrivacyRead(ctx, userId, ['pilot-marker', root], async () => {
+    const marker = await pilotMarker(ctx, root)
+    if (marker || 'folderId' in root || !await hasLegacyPilotMarker(ctx)) return marker
+    const space = await ctx.db.get(root.learningVoidId)
+    return space?.userId === userId ? await pilotMarker(ctx, { folderId: space.folderId }) : null
+  })
 }
 
-function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT) {
+export async function isRetiringPilot(ctx: ReadCtx, root: Root, userId?: string) {
+  const marker = userId ? await pilotMarkerForOwner(ctx, userId, root) : await pilotMarker(ctx, root)
+  return !!marker && (!!marker.retirement || marker.userId === undefined)
+}
+
+const primary = new Set(['pilotSpaceId', 'learningVoidId', 'folderId', 'parentId', 'studyPlanRevisionId', 'studySessionId',
+  'sessionContentId', 'sessionContentClaimId', 'blueprintRevisionId', 'objectiveId', 'sourceSnapshotId', 'sourceIdentityId',
+  'manifestId', 'threadId', 'activityId', 'assessmentOpportunityId', 'submissionId', 'assignmentId', 'practiceBindingId',
+  'responseSlotId', 'courseId', 'sectionId', 'sourceSectionId', 'quizId', 'questionId', 'attemptId', 'documentId',
+  'sourceDocumentId', 'conversationId', 'roomId', 'setId', 'versionId', 'sourceVersionId', 'flashcardRoomCardId',
+  'audioOverviewId', 'overviewId', 'jobId', 'episodeId', 'sceneId', 'interjectionId', 'artifactId', 'familyId', 'itemId',
+  'scoringSpecId', 'alignmentId', 'lineageId', 'sourceExcerptId', 'adaptiveThreadId', 'adaptiveActivityId',
+  'projectionId', 'rootFolderId', 'folderDocumentId', 'sourceScope.sourceId', 'artifact.id', 'dependency.folderId',
+  'dependency.documentId', 'dependency.sourceSnapshotId', 'dependency.sourceExcerptId', 'aggregate.learningVoidId',
+  'aggregate.threadId', 'contentBlocks.entityId', 'metadata.source.documentId', 'taskId', 'jobTurnId'])
+const parents = new Map([...pilotScopeFields].map(([table, fields]) => [table, fields.filter(({ path }) => primary.has(path))]))
+
+function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT, retiringOnly = false) {
   const documents = new Map<string, Doc<TableNames> | null>()
+  const markers = new Map<string, boolean>()
+  const owners = new Map<string, boolean>()
+  let markersExist: Promise<boolean> | undefined
   return async (targets: Iterable<PilotTarget>) => {
     const seen = new Set<string>()
     const inside = async ({ table, id }: PilotTarget, depth: number): Promise<boolean> => {
-      if (!scopedTables.has(table)) return false
+      if (!isPilotScopedTable(table) || table === 'pendingCleanup') return false
       const normalized = ctx.db.normalizeId(table as TableNames, id)
       if (!normalized || seen.has(id)) return false
       if (depth >= 16) return true
       seen.add(id)
+      if (table === 'folders' || table === 'learningVoids') {
+        if (!markers.has(id)) {
+          const marker = await pilotMarker(ctx, table === 'folders'
+            ? { folderId: normalized as Id<'folders'> }
+            : { learningVoidId: normalized as Id<'learningVoids'> })
+          markers.set(id, !!marker && (!retiringOnly || !!marker.retirement || marker.userId === undefined))
+        }
+        if (markers.get(id)) return true
+      }
       if (!documents.has(id)) {
         if (documents.size >= readLimit) return true
         documents.set(id, await ctx.db.get(normalized))
       }
       const row = documents.get(id)
-      if (!row) return table === 'folders' && Boolean(await ctx.db.query('learnPilotFolderTombstones')
-        .withIndex('by_folderId', q => q.eq('folderId', normalized as Id<'folders'>)).first())
-      if (table === 'folders' && 'pilotSpaceId' in row && row.pilotSpaceId !== undefined) return true
-      if (table === 'learningVoids' && 'pilotPack' in row && row.pilotPack !== undefined) return true
-      const fields = row as Record<string, unknown>
-      for (const [field, validator] of parents.get(table)!) {
-        for (const parent of pilotTargets(validator, fields[field])) if (await inside(parent, depth + 1)) return true
+      for (const parent of referenceTargets(parents.get(table) ?? [], row))
+        if (await inside(parent, depth + 1)) return true
+      if (row && 'userId' in row && typeof row.userId === 'string') {
+        if (!owners.has(row.userId)) owners.set(row.userId, await ownerHasPilotSpace(ctx, row.userId))
+        if (!owners.get(row.userId)) return false
       }
-      return false
+      const retirement = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
+      return !!retirement && !!(await ctx.db.get(retirement.markerId))?.retirement
     }
-    for (const target of targets) if (await inside(target, 0)) return true
+    for (const target of targets) {
+      if (!await (markersExist ??= pilotMarkersExist(ctx))) return false
+      if (await inside(target, 0)) return true
+    }
     return false
   }
 }
@@ -113,35 +113,40 @@ export async function isPilotTarget(ctx: ReadCtx, targets: Iterable<PilotTarget>
   return await pilotMatcher(ctx)(targets)
 }
 
-export async function assertPilotGenerationAllowed(ctx: ReadCtx, targets: Iterable<PilotTarget>, readLimit?: number) {
+export async function assertPilotGenerationAllowed(ctx: ReadCtx, targets: Iterable<PilotTarget>, readLimit?: number, cleanup?: CleanupAuthority) {
+  if (cleanup) {
+    const marker = await ctx.db.get(cleanup.markerId)
+    if (marker?.userId === cleanup.userId && marker.retirement) return
+    throw new Error('Pilot cleanup authority unavailable')
+  }
   if (await pilotMatcher(ctx, readLimit)(targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
 }
 
-export async function outsidePilotSpace<T extends { _id: string }>(ctx: ReadCtx, table: TableNames, rows: T[]) {
-  if (!scopedTables.has(table)) return rows
-  const inside = pilotMatcher(ctx)
+export async function outsidePilotSpace<T extends { _id: string }>(ctx: ReadCtx, table: TableNames, rows: T[], retiringOnly = false) {
+  if (!rows.length || !isPilotScopedTable(table)) return rows
+  const first = rows[0]!
+  if ('userId' in first && typeof first.userId === 'string'
+    && rows.every(row => 'userId' in row && row.userId === first.userId) && !await ownerHasPilotSpace(ctx, first.userId)) return rows
+  const inside = pilotMatcher(ctx, undefined, retiringOnly)
   const admitted: T[] = []
   for (const row of rows) if (!await inside([{ table, id: row._id }])) admitted.push(row)
   return admitted
 }
 
-export async function ownerHasPilotFolder(ctx: ReadCtx, userId: string) {
-  return Boolean(await ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q =>
-    q.eq('userId', userId).gt('pilotSpaceId', undefined)).first())
-}
-
-export async function ownerHasPilotSpace(ctx: ReadCtx, userId: string) {
-  return await ownerHasPilotFolder(ctx, userId) || Boolean(await ctx.db.query('learningVoids').withIndex('by_userId_and_pilotPack', q =>
-    q.eq('userId', userId).gt('pilotPack', undefined)).first())
+export async function recordPilotEvidenceChange(ctx: Pick<MutationCtx, 'db'>, userId: string) {
+  const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
+  if (watermark) await ctx.db.patch(watermark._id, { pilotEvidenceRevision: (watermark.pilotEvidenceRevision ?? 0) + 1 })
 }
 
 export async function readPilotSpace(ctx: ReadCtx, userId: string, voidId: Id<'learningVoids'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
+  const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: voidId })
+  if (!marker?.objectiveId || marker.userId !== userId || marker.retirement) return null
   const space = await ctx.db.get(voidId)
-  if (space?.userId !== userId || space.pilotPack !== EQUAL_GROUPS_PACK || !space.pilotObjectiveId || space.status === 'archived') return null
-  const folder = await ctx.db.get(space.folderId)
-  if (folder?.userId !== userId || folder.pilotSpaceId !== space._id || folder.parentId !== undefined) return null
-  return { space, folder, objectiveId: space.pilotObjectiveId }
+  if (space?.userId !== userId || space.folderId !== marker.folderId || space.status === 'archived') return null
+  const folder = await ctx.db.get(marker.folderId)
+  if (folder?.userId !== userId || folder.parentId !== undefined) return null
+  return { space, folder, objectiveId: marker.objectiveId }
 }
 
 export async function pilotSessionSpace(ctx: ReadCtx, session: Pick<Doc<'studySessions'>, 'studyPlanRevisionId' | 'userId' | 'primaryObjectiveId'>) {

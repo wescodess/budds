@@ -307,7 +307,8 @@ export default definePilotRoute(async (event) => {
     });
   const checkScope = body?.folderId
     ? createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'>,
-        documentIds: body.scope?.mode === 'explicit' ? body.scope.documentIds as Id<'documents'>[] : undefined }, 'audio')
+        documentIds: body.scope?.mode === 'explicit' ? body.scope.documentIds as Id<'documents'>[] : undefined }, 'audio',
+        { audioOverviewRooms: body.roomId, tasks: body.taskId })
     : createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true, scope: null }, convexClient);
   const authorizeHelp = async () => { await checkScope(); };
   await authorizeHelp();

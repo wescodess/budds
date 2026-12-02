@@ -123,6 +123,7 @@ export const learnReportResultSnapshotSchema = z.strictObject({
 
 export const learnReportWatermarkSnapshotSchema = z.strictObject({
   kind: z.literal('owner_watermark'), learnerKey: learnReportOpaqueKeySchema,
+  pilotEvidenceRevision: learnRevisionSchema.optional(),
   sequence: learnSequenceSchema, dueWorkThrough: learnTimestampSchema.nullable(), historyCoverage: sourceCoverage,
   legacyIndependentAudit: learnReportLegacyIndependentAuditSchema,
 }).refine(value => value.historyCoverage !== 'unknown' || value.legacyIndependentAudit.sourceCoverage === 'unknown', 'Unknown history requires unknown legacy audit coverage')
@@ -146,6 +147,7 @@ export const learnReportEpisodeSnapshotSchema = z.strictObject({
   learningVoidId: learnIdSchema<'learningVoids'>(), blueprintRevisionId: learnIdSchema<'learnBlueprintRevisions'>(), objectiveId: learnIdSchema<'learnObjectives'>(),
   horizonDays: learnMeasurementHorizonSchema, assignment: learnReportAssignmentSnapshotSchema, clock: learnAssessmentClockSchema.nullable(),
   coldOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>().nullable(),
+  coldClosureReason: z.literal('evidence_unavailable').optional(),
   originalOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>().nullable(), replacementOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>().nullable(),
   coldAcceptance: learnReportAcceptanceSnapshotSchema.nullable(), delayedAcceptance: learnReportAcceptanceSnapshotSchema.nullable(),
   cold: learnReportResultSnapshotSchema.nullable(), delayed: learnReportResultSnapshotSchema.nullable(),
@@ -396,6 +398,7 @@ export function qualifiesLearnReportFirstSlot(
     && Object.keys(claim.stratum).every(key => claim.stratum[key as keyof typeof claim.stratum] === slot.stratum[key as keyof typeof claim.stratum])
 }
 export const learnReportFactPayloadSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('scope_retired') }),
   z.strictObject({ kind: z.literal('enrollment'), assignmentId: learnIdSchema<'learnMeasurementAssignments'>(), recordRevision: learnRevisionSchema,
     status: z.enum(['considered', 'not_admitted', 'admitted']), snapshot: learnReportAssignmentSnapshotSchema })
     .refine(value => value.status === value.snapshot.status, 'Enrollment status must match the assignment snapshot'),
@@ -840,7 +843,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   const order = assignment.allocationOrder!
   const coldForm = order[0]!
   const delayedForm = order[order.length === 2 || horizon === 7 ? 1 : 2]!
-  const originalCold = validReportResult(row.cold, cutoff, configuration, null)
+  const originalCold = !row.coldClosureReason && validReportResult(row.cold, cutoff, configuration, null)
     && row.cold?.familyRevision === assignment.familyRevision && row.cold?.formLabel === coldForm ? row.cold : null
   const coldReplacement = row.coldReplacement
   const useColdReplacement = row.replacementPolicy?.kind === 'predeclared' && coldReplacement !== null
@@ -856,7 +859,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   const coldPinConflicts = useColdReplacement ? [] : reportPinConflicts(observedCold, coldForm, assignment.familyRevision)
   const delayedPinConflicts = useDelayedReplacement ? [] : reportPinConflicts(observedDelayed, delayedForm, assignment.familyRevision)
   const familyValid = assignment.familyValidationStatus !== 'quarantined' && assignment.historyStatus !== 'unknown'
-  const coldValid = familyValid && validReportResult(selectedCold, cutoff, configuration, coldWindow)
+  const coldValid = (useColdReplacement || !row.coldClosureReason) && familyValid && validReportResult(selectedCold, cutoff, configuration, coldWindow)
     && selectedCold?.familyRevision === assignment.familyRevision && (useColdReplacement || selectedCold?.formLabel === coldForm)
     && (!useColdReplacement || coldReplacement.closeAt <= cutoff)
   const delayedValid = familyValid && selectedClock !== null && validReportResult(selectedDelayed, cutoff, configuration, selectedClock)
@@ -872,6 +875,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   const stage = assigned ? slotStage(row.clock, assignment.anchorAt, cutoff) : 'not_assigned'
   const reasons = [
     ...row.reasonCodes.filter(isLearnSystemMissingReason),
+    ...(row.coldClosureReason ? [row.coldClosureReason] : []),
     ...endpointReasons(selectedCold, selectedColdAcceptance, cutoff, configuration, coldWindow),
     ...endpointReasons(selectedDelayed, selectedDelayedAcceptance, cutoff, configuration, selectedClock),
   ]
@@ -879,7 +883,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   if (!familyValid || (cold && delayed && !comparableReportPair(cold, delayed))) reasons.push('invalid_item_novelty')
   if (coldPinConflicts.length || delayedPinConflicts.length) reasons.push(...coldPinConflicts, ...delayedPinConflicts, 'pin_flow_treatment_mismatch')
   if (assignment.historyStatus === 'unknown') reasons.push('unknown_history')
-  if (!cold && !coldPinConflicts.length) reasons.push('missing_cold')
+  if (!cold && !coldPinConflicts.length && (!row.coldClosureReason || useColdReplacement)) reasons.push('missing_cold')
   if (!delayed && !delayedPinConflicts.length) reasons.push('missing_delayed')
   if (row.disposition !== 'valid_scored' && !['missing_cold', 'missing_delayed'].includes(row.disposition)) reasons.push(row.disposition)
   const linked = coldReplacement !== null || row.replacementOpportunityId !== null

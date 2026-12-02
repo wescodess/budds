@@ -136,7 +136,7 @@ describe('GET /api/export/me', () => {
     await f.t.run(async ctx => {
       await ctx.db.insert('courseSections', { courseId, userId: f.userId, title: 'Private pilot section', order: 0, status: 'completed',
         knowledgeType: 'factual', masteryLevel: 'new', contentBlocks: [{ type: 'text', order: 0, content: 'Pilot-only export canary' }] })
-      await ctx.db.patch(folderId, { pilotSpaceId: f.learningVoidId })
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: f.userId, folderId, learningVoidId: f.learningVoidId })
     })
     authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
     getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))

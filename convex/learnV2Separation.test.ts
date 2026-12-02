@@ -1,6 +1,7 @@
+import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
 import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
-import { anyApi, type ApiFromModules } from 'convex/server'
+import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
@@ -203,7 +204,8 @@ async function attachPilotCanvas() {
 async function withdrawPilotPair(f: Pilot) {
   const proofs = await f.proofs()
   const proof = proofs.find(row => row.check.itemId === proofs.at(-1)!.check.itemId)!
-  await f.t.run(ctx => ctx.db.delete(proof._id))
+  await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId: proof._id })
+  return proof._id
 }
 
 test('Canvas refuses a grant after withdrawal from a prepared lesson', async () => {
@@ -266,12 +268,57 @@ test.each([false, true])('Today withdraws a check after enrollment (granted=%s)'
     expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, grant))
       .toMatchObject({ status: 'unavailable', reasonCodes: ['evidence_unavailable'] })
   }
-  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'empty', nextScheduledAt: null })
+  await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, {
     studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
     entryPoint: 'today', idempotencyKey: 'withdrawn_today_start_123456',
-  })
-  expect(started).toMatchObject({ status: 'assessment', assessment: { kind: 'teach', reasonCode: 'instructional_holdout_unknown' }, deliveryGrant: null })
+  })).rejects.toThrow('Study session is not ready')
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
+
+test.each(['due work first', 'withdrawal worker first'])('a granted cold check closes through expiry with %s and no learner action', async order => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const reference = await openTodayCold(f, f.graph.studySessionId, false)
+  const cold = (await f.t.run(ctx => ctx.db.get(reference.assessmentOpportunityId)))!
+  const proofId = await withdrawPilotPair(f)
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  vi.setSystemTime(cold.closeAt + 1)
+  if (order === 'withdrawal worker first') await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await materialize()
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await materialize()
+  const closed = await f.t.run(ctx => ctx.db.get(cold._id))
+  expect(closed).toMatchObject({ phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: 'evidence_unavailable' })
+  await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toEqual(closed)
+  const facts = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+    q.eq('userId', userId).eq('fact.assessmentOpportunityId', cold._id)).collect())
+  expect(facts.map(row => row.fact)).not.toEqual(expect.arrayContaining([expect.objectContaining({ status: 'abandoned' })]))
+  expect(facts.at(-1)?.fact).toMatchObject({ status: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
+
+test('withdrawal withholds the sealed prompt while the saved answer remains available', async () => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const { assessmentOpportunityId } = await openTodayCold(f)
+  const ref = { assessmentOpportunityId }
+  const getAssessment = () => f.owner.query(api.learnV2Assessments.getAssessment, { version: LEARN_V2_PUBLIC_API_VERSION, ...ref })
+  const getReceipt = () => f.owner.query(api.learnV2Responses.getResponseState, { version: LEARN_V2_PUBLIC_API_VERSION, target: ref })
+  const before = await getReceipt()
+  expect(before).toMatchObject({ status: 'available', state: 'accepted', work: { body: { bodyAvailability: 'available',
+    payload: { kind: 'numeric', value: 26, unit: 'items' } } } })
+  expect(await getAssessment()).toMatchObject({ status: 'delivered', prompt: expect.any(String) })
+  await withdrawPilotPair(f)
+  for (const drained of [false, true]) {
+    if (drained) await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect(await getAssessment()).toMatchObject({ status: 'unavailable', reasonCodes: ['evidence_unavailable'] })
+    expect(await getReceipt()).toMatchObject({ status: 'available', state: 'accepted', work: before.status === 'available' ? before.work : null })
+  }
+  expect(await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))).toMatchObject({ phase: 'invalid', reasonCode: 'evidence_unavailable', submissionId: expect.any(String) })
 })
 
 test('Canvas can open its first practice after a lost scoring response before attempt commit', async () => {
@@ -520,8 +567,11 @@ test('folder deletion keeps legacy course content private through bounded cleanu
   })
   policy.enabled = false
   await f.owner.mutation(api.folders.deleteFolder, { id: folderId })
+  const marker = await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_folderId', q => q.eq('folderId', folderId)).unique())
+  expect(marker?.retirement?.phase).toBe('discover')
   await expect(f.owner.query(api.courseSections.get, { id: sectionId })).rejects.toThrow('pilot_space_generation_off')
-  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await f.t.run(ctx => ctx.db.get(marker!._id))).toBeNull()
   for (const enabled of [false, true]) {
     policy.enabled = enabled
     expect(await f.owner.query(api.courses.get, { id: courseId })).toBeNull()
@@ -529,6 +579,92 @@ test('folder deletion keeps legacy course content private through bounded cleanu
     expect(await f.owner.query(api.courseSections.get, { id: sectionId })).toBeNull()
     expect(await f.owner.query(api.courseSections.listByCourse, { courseId })).toEqual([])
   }
+})
+
+test('pilot Void retirement resumes after interruption and removes owned content, storage and history', { timeout: 25_000 }, async () => {
+  const { f, attached } = await attachPilotCanvas()
+  const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
+  const activityId = (await f.t.run(ctx => ctx.db.get(attached.threadId)))!.currentActivityId!
+  const ordinary = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary folder' })
+  const { courseId: ordinaryCourse } = await f.owner.mutation(api.courses.create, { folderId: ordinary, title: 'Ordinary course', sourceType: 'web-only' })
+  const legacy = await f.t.run(async ctx => {
+    const audioFileId = await ctx.storage.store(new Blob(['fixture audio']))
+    const documentId = await ctx.db.insert('documents', { userId, folderId: space.folderId, filename: 'legacy.txt', status: 'failed',
+      fileSize: 1, sourceRevision: 'fixture.r1', contentHash: 'a'.repeat(64) })
+    const audio = await seedTeachingReads(ctx, userId, space.folderId, documentId, audioFileId)
+    for (const row of await ctx.db.query('audioOverviewAudioArtifacts').withIndex('by_userId', q => q.eq('userId', userId)).take(8))
+      await ctx.db.patch(row._id, { status: 'deleted' })
+    const preference = await ctx.db.get(ordinary)
+    await ctx.db.patch(ordinary, { referenceScope: { ...preference?.referenceScope, folderIds: [space.folderId], fileIds: [documentId] } })
+    return { ...audio, audioFileId, documentId }
+  })
+  const marker = (await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_folderId', q => q.eq('folderId', space.folderId)).unique()))!
+  const proofs = await f.proofs()
+  expect(proofs.length).toBeGreaterThan(0)
+  await expect(f.t.withIdentity({ tokenIdentifier: 'another-owner' })
+    .mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: space.learningVoidId })).rejects.toThrow('Learning Void is unavailable')
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: space.learningVoidId })
+  const args = { markerId: marker._id, userId }
+  for (let steps = 0; steps < 300; steps++) {
+    await f.t.mutation(internal.learnV2PilotRetirement.runBatch, args)
+    if ((await f.t.run(ctx => ctx.db.get(marker._id)))?.retirement?.phase === 'delete') break
+  }
+  expect((await f.t.run(ctx => ctx.db.get(marker._id)))?.retirement?.phase).toBe('delete')
+  await f.t.mutation(internal.learnV2PilotRetirement.runBatch, args)
+  await f.t.run(async ctx => {
+    const jobs = await ctx.db.system.query('_scheduled_functions').collect()
+    for (const job of jobs) if (job.name === 'learnV2PilotRetirement:runBatch' && job.state.kind === 'pending') await ctx.scheduler.cancel(job._id)
+    expect(await ctx.db.get(space.folderId)).toBeNull()
+    expect(await ctx.db.get(legacy.sectionId)).not.toBeNull()
+    expect(await ctx.db.get(legacy.overviewId)).toMatchObject({ status: 'ready' })
+  })
+  for (const enabled of [false, true]) {
+    policy.enabled = enabled
+    expect(await f.owner.query(api.reviewItems.listDueForUser, {})).toEqual([])
+    await expect(f.owner.query(api.courseSections.getOfflineCachePayload, { sectionId: legacy.sectionId })).rejects.toThrow('pilot_space_generation_off')
+    await expect(f.owner.query(api.audioOverviews.getWithTurns, { id: legacy.overviewId })).rejects.toThrow('pilot_space_generation_off')
+    expect(await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: space.learningVoidId })).toBeNull()
+    expect(await f.owner.query(api.courses.get, { id: ordinaryCourse })).toMatchObject({ title: 'Ordinary course' })
+  }
+  vi.setSystemTime(Date.now() + 6 * 60_000)
+  await f.t.mutation(internal.learnV2PilotRetirement.resumeStale, {})
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  await f.t.run(async ctx => {
+    for (const id of [space.learningVoidId, space.folderId, attached.threadId, activityId, f.graph.studySessionId,
+      legacy.documentId, legacy.courseId, legacy.sectionId, legacy.quizId, legacy.questionId, legacy.attemptId, legacy.roomId,
+      legacy.versionId, legacy.overviewId, legacy.interjectionId, legacy.interjectionV2Id, legacy.artifactId, legacy.jobId, ...proofs.map(proof => proof._id)])
+      expect(await ctx.db.get(id), id).toBeNull()
+    expect(await ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', legacy.attemptId)).first()).toBeNull()
+    expect(await ctx.db.system.get(legacy.audioFileId)).toBeNull()
+    expect(await ctx.db.get(marker._id)).toBeNull()
+    expect(await ctx.db.query('learnPilotRetirementRows').first()).toBeNull()
+    expect(await ctx.db.get(ordinary)).toMatchObject({ referenceScope: { folderIds: [], fileIds: [] } })
+  })
+  expect(await f.owner.query(api.reviewItems.listDueForUser, {})).toEqual([])
+  expect(await f.owner.query(api.courseSections.getOfflineCachePayload, { sectionId: legacy.sectionId })).toBeNull()
+  expect(await f.owner.query(api.courses.get, { id: ordinaryCourse })).toMatchObject({ title: 'Ordinary course' })
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('registered account deletion retires the pilot before the ordinary account sweep', async () => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const ordinary = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary folder' })
+  const marker = (await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q =>
+    q.eq('learningVoidId', f.graph.learningVoidId)).unique()))!
+  await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+  expect((await f.t.run(ctx => ctx.db.get(marker._id)))?.retirement).toMatchObject({ phase: 'discover' })
+  await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+  expect(await f.t.run(ctx => ctx.db.get(ordinary))).not.toBeNull()
+  for (let batch = 0; batch < 300; batch++) {
+    if (!await f.t.run(ctx => ctx.db.get(marker._id))) break
+    await f.t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId })
+  }
+  expect(await f.t.run(ctx => ctx.db.get(marker._id))).toBeNull()
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toBeNull()
+  expect(await f.proofs()).toEqual([])
+  expect(await f.t.run(ctx => ctx.db.get(ordinary))).not.toBeNull()
 })
 
 test('an active pilot rejects generation, notes and uploads in its folder while ordinary generation works', async () => {
@@ -629,7 +765,7 @@ test('the policy rejects concrete overlaps and restricted origins, and abstains 
 })
 
 
-test('pilot Canvas deletion is owner-scoped and the folder cascade detaches history before removing its thread', async () => {
+test('pilot folder retirement hides and removes Canvas threads and history', async () => {
   const { f, attached } = await attachPilotCanvas()
   const threadId = attached.threadId
   const space = (await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: f.graph.learningVoidId }))!
@@ -646,14 +782,13 @@ test('pilot Canvas deletion is owner-scoped and the folder cascade detaches hist
     .mutation(api.learnAdaptive.requestThreadDeletion, { threadId })).rejects.toThrow()
   policy.enabled = false
   await f.owner.mutation(api.folders.deleteFolder, { id: space.folderId })
-  await f.t.mutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId: space.folderId })
-  const job = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId })
-  expect(job).toMatchObject({ status: 'queued' })
-  await f.t.mutation(internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId: job.jobId })
-  const retained = await f.t.run(ctx => ctx.db.get(cold._id))
-  expect(retained?.contextPins).toMatchObject({ kind: 'session' })
-  expect(retained?.contextPins).not.toHaveProperty('canvas')
-  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  for (const enabled of [false, true]) {
+    policy.enabled = enabled
+    expect(await f.owner.query(api.learnV2PilotSpaces.get, { learningVoidId: space.learningVoidId })).toBeNull()
+    expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.studySessionId })).toBeNull()
+    expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'empty' })
+  }
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
   await f.t.run(async ctx => {
     expect(await ctx.db.get(threadId)).toBeNull()
     expect(await ctx.db.get(space.learningVoidId)).toBeNull()

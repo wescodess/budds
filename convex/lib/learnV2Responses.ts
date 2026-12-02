@@ -1,5 +1,5 @@
 import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
-import { closeUnplayableLearnCheck } from './learnV2MeasurementDueWork'
+import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -403,18 +403,18 @@ async function practiceHelpTimestamps(ctx: ReadCtx, userId: string, row: Doc<'le
 
 async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, row: Target, now: number) {
   if (row.submissionId) reject('already_accepted')
-  if (entry.expectedRevision !== row.revision) reject('stale_revision')
-  if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
-  const authority = await currentScope(ctx, userId, row)
-  await requireDelivery(ctx, userId, row, now)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && 'assessmentPins' in row
     && await pilotCheckSeparationUnavailable(ctx, userId, row)) {
     const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
     if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId) {
-      await closeUnplayableLearnCheck(ctx, assignment, row, 'evidence_unavailable')
+      await closePilotCheckForSeparation(ctx, assignment, row)
     }
     reject('evidence_unavailable')
   }
+  if (entry.expectedRevision !== row.revision) reject('stale_revision')
+  if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
+  const authority = await currentScope(ctx, userId, row)
+  await requireDelivery(ctx, userId, row, now)
   const dependencies = await responseDependencies(ctx, userId, authority, row)
   const observation = resolveLearnInstrumentation(entry.instrumentation)
   const exposures = 'assessmentPins' in row ? await ctx.db.query('learnAssessmentExposures')
@@ -677,6 +677,11 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')
+  if ('assessmentPins' in row && await pilotCheckSeparationUnavailable(ctx, userId, row)) {
+    const assignment = await matchingAssignment(ctx, userId, row)
+    if (assignment?.status === 'admitted') await closePilotCheckForSeparation(ctx, assignment, row)
+    return unavailable('evidence_unavailable')
+  }
   const { receipt, idempotencyKeyHash } = await findLiveCommandReceipt(ctx, userId, request.idempotencyKey)
   if (receipt) {
     if (receipt.commandVersion !== LEARN_V2_RESPONSE_TERMINALIZATION_VERSION || receipt.result.kind !== 'terminalized'

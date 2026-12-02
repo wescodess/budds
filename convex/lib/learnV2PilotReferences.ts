@@ -1,0 +1,152 @@
+import type { GenericValidator } from 'convex/values'
+import type { TableNames } from '../_generated/dataModel'
+import schema from '../schema'
+
+export type PilotTarget = { table: string, id: string }
+
+const stringTargets: Readonly<Record<string, readonly TableNames[]>> = {
+  activityId: ['learningThreadActivities'],
+  artifactId: ['learningThreadArtifacts', 'audioOverviewAudioArtifacts', 'sessionContentBlocks'],
+  assessmentOpportunityId: ['learnAssessmentOpportunities'],
+  assignmentId: ['learnMeasurementAssignments'],
+  attemptId: ['masteryAttempts', 'quizAttempts'],
+  audioEntityId: ['audioOverviews'],
+  audioOverviewId: ['audioOverviews'],
+  blueprintRevisionId: ['learnBlueprintRevisions'],
+  blockId: ['sessionContentBlocks'],
+  caseId: ['learnAssessmentCases'],
+  conversationId: ['conversations'],
+  courseId: ['courses'],
+  documentId: ['documents'],
+  entityId: ['audioOverviews', 'flashcardRooms', 'quizzes'],
+  fileId: ['documents'],
+  folderId: ['folders'],
+  interjectionId: ['audioOverviewInterjections', 'audioOverviewInterjectionsV2'],
+  itemId: ['learnMeasurementItems'],
+  jobId: ['learnJobs', 'audioOverviewJobs'],
+  learningVoidId: ['learningVoids'],
+  lineageId: ['learnArtifactLineages'],
+  objectiveId: ['learnObjectives'],
+  resourceId: ['documents'],
+  roomId: ['flashcardRooms', 'audioOverviewRooms'],
+  sceneId: ['audioOverviewScenes'],
+  sectionId: ['courseSections'],
+  sessionContentId: ['sessionContent'],
+  sourceId: ['documents', 'folders', 'learnSourceSnapshots'],
+  sourceSnapshotId: ['learnSourceSnapshots'],
+  studySessionId: ['studySessions'],
+  submissionId: ['learnResponses'],
+  taskId: ['tasks'],
+  threadId: ['learningThreads'],
+  voidId: ['learningVoids'],
+}
+
+export function pilotStringTargets(path: string): readonly TableNames[] {
+  const name = path.split('.').at(-1) ?? ''
+  const field = name.replace(/sJson$|s$/u, '').replace(/^(?:source|prior|parent|replaces|root|supporting|direct)(?=[A-Z])/u, '')
+  return stringTargets[name] ?? stringTargets[field.charAt(0).toLowerCase() + field.slice(1)] ?? []
+}
+
+type Reference = { path: string, tables: readonly string[] }
+export function* scopeFields(validator: GenericValidator, path = ''): Generator<Reference> {
+  switch (validator.kind) {
+    case 'id': yield { path, tables: [validator.tableName] }; break
+    case 'string': {
+      const tables = pilotStringTargets(path)
+      if (tables.length) yield { path, tables }
+      break
+    }
+    case 'object':
+      for (const [key, field] of Object.entries(validator.fields))
+        yield* scopeFields(field, path ? `${path}.${key}` : key)
+      break
+    case 'union':
+      for (const field of validator.members) yield* scopeFields(field, path)
+      break
+    case 'array': yield* scopeFields(validator.element, path); break
+    case 'record':
+      yield* scopeFields(validator.key, `${path}.$key`)
+      yield* scopeFields(validator.value, `${path}.$value`)
+      break
+  }
+}
+
+function atPath(value: unknown, parts: string[], index: number): unknown[] {
+  if (value == null) return []
+  if (Array.isArray(value)) return value.flatMap(member => atPath(member, parts, index))
+  if (index === parts.length) return [value]
+  if (typeof value !== 'object') return []
+  const part = parts[index]!
+  if (part === '$key') return Object.keys(value)
+  if (part === '$value') return Object.values(value).flatMap(member => atPath(member, parts, index + 1))
+  return atPath((value as Record<string, unknown>)[part], parts, index + 1)
+}
+
+export function* referenceTargets(fields: Iterable<Reference>, value: unknown): Generator<PilotTarget> {
+  const seen = new Set<string>()
+  for (const { path, tables } of fields) {
+    for (const field of atPath(value, path ? path.split('.') : [], 0)) {
+      if (typeof field !== 'string') continue
+      let ids = [field]
+      if (path.endsWith('IdsJson')) {
+        try {
+          const parsed: unknown = JSON.parse(field)
+          if (!Array.isArray(parsed)) continue
+          ids = parsed.filter((id): id is string => typeof id === 'string')
+        }
+        catch { continue }
+      }
+      for (const table of tables) {
+        for (const id of ids) {
+          const key = `${table}:${id}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          yield { table, id }
+        }
+      }
+    }
+  }
+}
+
+const excludedFields = (table: string, path: string) =>
+  table === 'folders' && path.startsWith('referenceScope.')
+  || table === 'searchQuotaBuckets' && path !== 'learningVoidId'
+
+export const pilotScopeFields = new Map(Object.entries(schema.tables).map(([table, definition]) =>
+  [table, [...scopeFields(definition.validator)].filter(({ path }) => !excludedFields(table, path))]))
+
+const scopedTables = new Set(['folders', 'learningVoids'])
+let found = true
+while (found) {
+  found = false
+  for (const [table, fields] of pilotScopeFields) {
+    if (scopedTables.has(table) || !fields.some(({ tables }) => tables.some(target => scopedTables.has(target)))) continue
+    scopedTables.add(table)
+    found = true
+  }
+}
+
+export function isPilotScopedTable(table: string) {
+  return scopedTables.has(table)
+}
+
+export function* pilotTargets(validator: GenericValidator, value: unknown) {
+  for (const target of referenceTargets(scopeFields(validator), value)) {
+    if (isPilotScopedTable(target.table)) yield target
+  }
+}
+
+const pendingTargets: Record<string, TableNames> = {
+  'audio-artifact': 'audioOverviewAudioArtifacts',
+  'audio-interjection-turn': 'audioOverviewInterjections',
+  'audio-job-turn': 'audioOverviewJobTurns',
+  'audio-upload': 'audioOverviewUploadClaims',
+}
+
+export function* retirementReferences(table: string, row: unknown) {
+  yield* referenceTargets(pilotScopeFields.get(table) ?? [], row)
+  if (table === 'pendingCleanup' && row && typeof row === 'object' && 'documentId' in row && typeof row.documentId === 'string') {
+    const [prefix, id] = row.documentId.split(':', 2)
+    if (prefix && id && pendingTargets[prefix]) yield { table: pendingTargets[prefix], id }
+  }
+}

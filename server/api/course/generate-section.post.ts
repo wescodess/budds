@@ -70,7 +70,7 @@ export default definePilotRoute(async (event) => {
   const taskId = body.taskId as Id<'tasks'> | undefined
   const convexClient = makeConvexClient(event)
 
-  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { courseId })
+  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { courseId }, 'chat', { courseSections: sectionId, tasks: taskId })
   const teachingScope = await authorizeTeaching()
 
   async function setTaskProgress(progress: string) {

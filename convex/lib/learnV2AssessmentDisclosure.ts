@@ -23,7 +23,7 @@ import { adaptiveFixedNextPlanValidator, adaptiveOverrideOptionValidator } from 
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { readPilotSpace } from './learnV2PilotBoundary'
+import { pilotMarkerForOwner, readPilotSpace } from './learnV2PilotBoundary'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -232,8 +232,9 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
     && 'assessmentOpportunityId' in submission && submission.assessmentOpportunityId === row._id
     && row.deliveryGrantId !== undefined && submission.deliveryGrantId === row.deliveryGrantId
   const folder = owned ? await ctx.db.get(voidRow!.folderId) : null
-  const inPilot = voidRow?.pilotPack !== undefined || folder?.pilotSpaceId !== undefined
-  let accessAvailable = Boolean(owned && folder?.userId === userId)
+  const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: row.learningVoidId })
+  const inPilot = !!marker
+  let accessAvailable = Boolean(owned && folder?.userId === userId && !marker?.retirement)
   let pinsMatch = Boolean(owned && blueprint!.recordRevision === row.blueprintRecordRevision
     && objective!.depth === row.depth && (row.phase !== 'cancelled' || sealedCancellation)
     && (row.phase !== 'invalid' || postSeal && row.submissionId !== undefined) && row.invalidatedAt === undefined)

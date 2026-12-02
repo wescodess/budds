@@ -48,8 +48,8 @@ import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import { createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
-import { assertPilotGenerationAllowed, isPilotTarget, readPilotSpace } from './lib/learnV2PilotBoundary';
-import { readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, readPilotSpace } from './lib/learnV2PilotBoundary';
+import { hasWithdrawnPilotProof, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
 import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment';
@@ -283,6 +283,8 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
   const userId = await requireLearnV2QueryAccess(ctx);
   const session = await ctx.db.get(studySessionId);
   if (!session || session.userId !== userId) return { kind: 'ordinary', lesson: null };
+  const plan = await ctx.db.get(session.studyPlanRevisionId);
+  if (plan && await isRetiringPilot(ctx, { learningVoidId: plan.learningVoidId }, userId)) return { kind: 'withheld', value: null };
   const lesson = await resolveTodayLesson(ctx, userId, session);
   const assessment = lesson.assessment;
   if (assessment.kind === 'ordinary') return { kind: 'ordinary', lesson };
@@ -1518,6 +1520,8 @@ export const startStudySession = pilotMutation({
     const pilotTargets = [{ table: 'learningVoids', id: learningVoid._id }];
     const inPilot = await isPilotTarget(ctx, pilotTargets);
     if (inPilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) await assertPilotGenerationAllowed(ctx, pilotTargets);
+    if (inPilot && await hasWithdrawnPilotProof(ctx, userId, learningVoid._id))
+      throw new LearnSessionContentInputError("Study session is not ready");
     const lesson = LEARN_MEASUREMENT_CAPABILITIES.responses ? await resolveTodayLesson(ctx, userId, session) : null;
     const resolved = lesson?.assessment ?? null;
     if (lesson) await closeUnplayableTodayChecks(ctx, lesson);
@@ -1794,6 +1798,7 @@ const getSessionContentRead = defineTeachingRead({
       || isTestOnlyMeasurementSession(content)
       || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== session.primaryObjectiveId
       || (session.status === "in_progress" && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) return null;
+    if (pilot && !await readPilotSessionProofs(ctx, userId, content)) return null;
     const blocks = await ctx.db
       .query("sessionContentBlocks")
       .withIndex("by_userId_and_sessionContentId_and_order", (q) =>

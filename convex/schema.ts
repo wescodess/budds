@@ -38,7 +38,31 @@ export default defineSchema({
 
   learnPilotFolderTombstones: defineTable({
     folderId: v.id('folders'),
-  }).index('by_folderId', ['folderId']),
+    userId: v.optional(v.string()),
+    learningVoidId: v.optional(v.id('learningVoids')),
+    objectiveId: v.optional(v.id('learnObjectives')),
+    creationKey: v.optional(v.string()),
+    retirement: v.optional(v.object({
+      phase: v.union(v.literal('discover'), v.literal('delete'), v.literal('verify'), v.literal('finish')),
+      table: v.number(),
+      cursor: v.union(v.string(), v.null()),
+      found: v.boolean(),
+    })),
+    retirementUpdatedAt: v.optional(v.number()),
+  }).index('by_folderId', ['folderId'])
+    .index('by_learningVoidId', ['learningVoidId'])
+    .index('by_userId_and_creationKey', ['userId', 'creationKey'])
+    .index('by_retirementUpdatedAt', ['retirementUpdatedAt']),
+
+  learnPilotRetirementRows: defineTable({
+    markerId: v.id('learnPilotFolderTombstones'),
+    table: v.string(),
+    rowId: v.string(),
+    deleted: v.boolean(),
+    cursor: v.optional(v.string()),
+  }).index('by_markerId_and_rowId', ['markerId', 'rowId'])
+    .index('by_markerId_and_deleted', ['markerId', 'deleted'])
+    .index('by_rowId', ['rowId']),
 
   folders: defineTable({
     userId: v.string(),
@@ -344,7 +368,8 @@ export default defineSchema({
     answeredAt: v.number(),
   })
     .index('by_attemptId', ['attemptId'])
-    .index('by_attemptId_and_questionId', ['attemptId', 'questionId']),
+    .index('by_attemptId_and_questionId', ['attemptId', 'questionId'])
+    .index('by_questionId', ['questionId']),
 
   quizAnswerAssessments: defineTable({
     userId: v.string(),
@@ -1387,6 +1412,7 @@ export default defineSchema({
 
   pendingCleanup: defineTable({
     userId: v.string(),
+    pilotRetirementId: v.optional(v.id('learnPilotFolderTombstones')),
     documentId: v.string(),
     r2Key: v.optional(v.string()),
     audioArtifactId: v.optional(v.id('audioOverviewAudioArtifacts')),
@@ -1405,6 +1431,7 @@ export default defineSchema({
     .index('by_audioArtifactId', ['audioArtifactId'])
     .index('by_learningThreadArtifactId', ['learningThreadArtifactId'])
     .index('by_fileId', ['fileId'])
+    .index('by_pilotRetirementId', ['pilotRetirementId'])
     .index('by_r2Key', ['r2Key'])
     .index('by_lastAttemptAt', ['lastAttemptAt'])
     .index('by_kind_and_attempts', ['kind', 'attempts'])
@@ -1727,6 +1754,7 @@ export default defineSchema({
   learnFolderSourceManifestEntries: defineTable({ userId: v.string(), manifestId: v.id('learnFolderSourceManifests'), order: v.number(), documentId: v.optional(v.id('documents')), folderId: v.optional(v.id('folders')), folderRevision: v.string(), sourceIdentityId: v.id('learnSourceIdentities'), sourceSnapshotId: v.id('learnSourceSnapshots'), contentHash: v.optional(v.string()), documentRevision: v.optional(v.string()), availability: v.union(v.literal('available'), v.literal('unavailable')), unavailableReason: v.optional(v.union(v.literal('processing'), v.literal('failed'), v.literal('missing_object_key'), v.literal('invalid_content_hash'), v.literal('invalid_source_revision'), v.literal('source_deleted'), v.literal('access_lost'), v.literal('policy_denied'))), evidencePurgedAt: v.optional(v.number()) }).index('by_userId', ['userId']).index('by_userId_and_manifestId_and_order', ['userId', 'manifestId', 'order']).index('by_userId_and_manifestId_and_documentId', ['userId', 'manifestId', 'documentId']).index('by_userId_and_sourceIdentityId_and_evidencePurgedAt', ['userId', 'sourceIdentityId', 'evidencePurgedAt']),
 
   accountDeletionJobs: defineTable({
+    pilotRetirementPending: v.optional(v.boolean()),
     userId: v.string(),
     status: v.union(v.literal('active'), v.literal('complete')),
     phase: v.union(
@@ -2021,6 +2049,8 @@ export default defineSchema({
   learnSeparationProofs: defineTable({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
     pilotSpaceId: v.id('learningVoids'), decision: v.literal('pass'), coverage: v.literal('complete'),
+    withdrawnAt: v.optional(v.number()),
+    withdrawal: v.optional(v.object({ cursor: v.union(v.string(), v.null()), updatedAt: v.number() })),
     policy: v.object({ policyVersion: v.string(), extractorVersion: v.string(), thresholdVersion: v.string(),
       packVersion: v.string(), teachingRendererVersion: v.string() }),
     teaching: v.object({ lineageId: v.id('learnArtifactLineages'), artifactId: v.string(), artifactRevision: v.string(),
@@ -2032,6 +2062,8 @@ export default defineSchema({
     inventory: v.object({ digest: v.string(), lineages: v.array(v.id('learnArtifactLineages')), items: v.array(v.id('learnMeasurementItems')) }),
     catalogRevision: v.number(), instrumentationEpoch: v.string(), historyBasisVersion: v.string(), coverageWatermark: v.string(),
   }).index('by_userId', ['userId'])
+    .index('by_userId_and_pilotSpaceId_and_withdrawnAt', ['userId', 'pilotSpaceId', 'withdrawnAt'])
+    .index('by_withdrawal_updatedAt', ['withdrawal.updatedAt'])
     .index('by_userId_and_teaching_lineageId_and_check_itemId', ['userId', 'teaching.lineageId', 'check.itemId']),
   learnArtifactLineages: defineTable(artifactLineage.artifactLineageFields)
     .index('by_userId', ['userId'])

@@ -96,6 +96,7 @@ export async function reportRevocationReason(ctx: QueryCtx | MutationCtx, run: D
     if (!watermark || !pin || watermark.sequence < pin.sourceWatermark) return 'missing_owner_watermark'
     // The other three lookups return immediately on a match, so only these accumulate.
     bytes += getDocumentSize(pin) + getDocumentSize(watermark)
+    if (pin.snapshot.kind === 'owner_watermark' && (pin.snapshot.pilotEvidenceRevision ?? 0) !== (watermark.pilotEvidenceRevision ?? 0)) return 'source_invalidated'
     if (pin.snapshot.kind === 'owner_watermark' && pin.snapshot.historyCoverage === 'complete' && watermark.historyCoverage !== 'complete') return 'source_invalidated'
     if (!pin || pin.userId !== owner || pin.rowKind !== 'owner_watermark' || pin.invalidatedAt !== undefined) return 'missing_owner_watermark'
     const lost = await ctx.db.query('learnMeasurementReportRows')

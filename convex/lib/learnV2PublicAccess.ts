@@ -1,3 +1,4 @@
+import { isRetiringPilot, isPilotTarget } from './learnV2PilotBoundary'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
@@ -15,6 +16,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
   if (row.scopeKind === 'standalone') {
     const [thread, activity] = await Promise.all([ctx.db.get(row.threadId), ctx.db.get(row.activityId)])
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone'
+      || await isPilotTarget(ctx, [{ table: 'learningThreads', id: row.threadId }])
       || !activity || activity.userId !== userId || activity.threadId !== thread._id
       || !(await hasAdaptiveExperienceAccess(ctx, userId))) deny()
     return
@@ -23,6 +25,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
     ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId),
   ])
   if (!learningVoid || learningVoid.userId !== userId || !blueprint || blueprint.userId !== userId
+    || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)
     || blueprint.learningVoidId !== learningVoid._id || !objective || objective.userId !== userId
     || objective.blueprintRevisionId !== blueprint._id || !(await hasLearnV2Access(ctx, userId))) deny()
   if (row.contextPins.kind !== 'calibration') {

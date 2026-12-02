@@ -1,3 +1,5 @@
+import { isRetiringPilot } from './learnV2PilotBoundary'
+import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -61,6 +63,13 @@ export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: Ad
   await updateOpportunity(ctx, assignment, (await ctx.db.get(row._id))!, { phase: 'cancelled' })
 }
 
+export async function closePilotCheckForSeparation(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
+  if (!row.submissionId && !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return
+  await updateOpportunity(ctx, assignment, row, {
+    phase: row.submissionId ? 'invalid' : 'cancelled', operationalEligibility: 'blocked', reasonCode: 'evidence_unavailable',
+  })
+}
+
 async function emitEligibility(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   const semanticKey = `opportunity:${row._id}:eligible`
   const dedupeKeyHash = await privacyDigest([LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION, assignment.userId, semanticKey])
@@ -103,6 +112,11 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   row: Doc<'learnAssessmentOpportunities'>, through: number) {
   ctx = measurementReadContext(ctx, assignment.userId)
   const observedAt = Date.now()
+  if (await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return
+  if (await pilotCheckSeparationUnavailable(ctx, assignment.userId, row)) {
+    await closePilotCheckForSeparation(ctx, assignment, row)
+    return
+  }
   if (row.submissionId || ['cancelled', 'abandoned', 'invalid', 'scored_pass', 'scored_fail'].includes(row.phase)) {
     if (learnDueWorkEnabled()) await writeMeasurementOpportunityFact(ctx, assignment, row)
     return
@@ -164,6 +178,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     || original.purpose.kind !== 'measurement_delayed' || original.assessmentPins.kind !== 'measurement'
     || !protocol.replacementReasons.includes(input.reason) || original.reasonCode !== input.reason
     || Date.now() < original.openAt || Date.now() >= original.closeAt) return { status: 'replacement_not_allowed' as const }
+  if (await pilotCheckSeparationUnavailable(ctx, userId, original)) return { status: 'replacement_not_allowed' as const }
   const scopeReason = await measurementScopeReason(ctx, userId, original) ?? await measurementFlowReason(ctx, userId, assignment.flow, original, protocol)
   if (scopeReason) return { status: 'blocked' as const, reasonCode: scopeReason }
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', assignment.familyId).eq('familyRevision', assignment.familyRevision)).take(7)
@@ -204,9 +219,11 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
     || assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion
     || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) return 'protocol_pins_mismatch'
-  const coldSeparationLost = LEARN_MEASUREMENT_CAPABILITIES.responses && assignment.pilotSpaceId !== undefined
-    && cold.phase === 'cancelled' && cold.reasonCode === 'evidence_unavailable'
-  if (!coldSeparationLost && assignment.anchorKind === 'enrollment' && Date.now() >= cold.closeAt && !cold.submissionId) {
+  if (await pilotCheckSeparationUnavailable(ctx, assignment.userId, cold)) {
+    await closePilotCheckForSeparation(ctx, assignment, cold)
+    return 'processed'
+  }
+  if (assignment.anchorKind === 'enrollment' && Date.now() >= cold.closeAt && !cold.submissionId) {
     await updateOpportunity(ctx, assignment, cold, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'missing_cold' })
   }
   if (assignment.anchorAt === null && assignment.anchorKind === 'sealed_cold' && cold.submissionId) {
@@ -218,7 +235,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
     await writeLearnMeasurementEnrollmentFact(ctx, assignment.userId, assignment)
   }
   if (assignment.anchorAt === null || assignment.anchorEventId === null) {
-    if (!coldSeparationLost) await updateOpportunity(ctx, assignment, cold, { reasonCode: 'anchor_not_started', ...(through >= cold.closeAt && !cold.submissionId ? { phase: 'abandoned' as const, operationalEligibility: 'blocked' as const } : {}) })
+    await updateOpportunity(ctx, assignment, cold, { reasonCode: 'anchor_not_started', ...(through >= cold.closeAt && !cold.submissionId ? { phase: 'abandoned' as const, operationalEligibility: 'blocked' as const } : {}) })
     return 'anchor_not_started'
   }
   const allocation = parseLearnContract(learnMeasurementAllocationSchema, assignment.allocation)

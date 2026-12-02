@@ -7,7 +7,7 @@ const scopeKey = Symbol('responsePrivacyReadScope')
 class PrivacyReadBudgetExceeded extends Error {}
 type Scope = { memo: Map<string, Promise<unknown>>, exhausted: () => boolean, remaining: () => number, throwOnBudgetExhaustion: boolean, invalidate: () => void, requireStrict: () => void }
 
-function readScope(ctx: ReadCtx): Scope | undefined {
+function readScope(ctx: Pick<ReadCtx, 'db'>): Scope | undefined {
   const scope = Reflect.get(ctx, scopeKey) as Scope | undefined
   return scope ?? (LEARN_MEASUREMENT_CAPABILITIES.responses ? Reflect.get(ctx.db, scopeKey) as Scope | undefined : undefined)
 }
@@ -87,16 +87,22 @@ export async function privacyRead<T>(ctx: ReadCtx, userId: string, key: readonly
     if (scope.throwOnBudgetExhaustion) throw new PrivacyReadBudgetExceeded('Learn source validation budget exhausted')
     return unavailable
   }
-  const cacheKey = JSON.stringify([userId, ...key])
-  const cached = scope.memo.get(cacheKey)
-  if (cached) return await cached as T
-  const result = (async () => {
+  return await memoizedPrivacyRead(ctx, userId, key, async () => {
     try { return await read(ctx) }
     catch (error) {
       if (!(error instanceof PrivacyReadBudgetExceeded) || scope.throwOnBudgetExhaustion) throw error
       return unavailable
     }
-  })()
+  })
+}
+
+export async function memoizedPrivacyRead<T>(ctx: Pick<ReadCtx, 'db'>, userId: string, key: readonly unknown[], read: () => Promise<T>): Promise<T> {
+  const scope = readScope(ctx)
+  if (!scope) return await read()
+  const cacheKey = JSON.stringify([userId, ...key])
+  const cached = scope.memo.get(cacheKey)
+  if (cached) return await cached as T
+  const result = read()
   scope.memo.set(cacheKey, result)
   return await result
 }

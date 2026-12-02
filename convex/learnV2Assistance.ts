@@ -16,12 +16,12 @@ import { v } from 'convex/values'
 import { admitLearnHelpForOwner } from './lib/learnV2HelpAdmission'
 import { authorizeLearnResponseAssistanceForOwner } from './lib/learnV2Responses'
 
-const boundaryHelpArgs = { ...admitHelpArgs, pilotTarget: v.optional(helpReference) }
+const boundaryHelpArgs = { ...admitHelpArgs, pilotTarget: v.optional(helpReference), pilotReferences: v.optional(v.array(helpReference)) }
 
-async function admitScopedHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference }, delivery = false): Promise<ScopedHelpAdmission> {
+async function admitScopedHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] }, delivery = false): Promise<ScopedHelpAdmission> {
   const userId = await requireAuth(ctx)
-  const { pilotTarget, ...request } = args
-  const references = [...(request.scope?.references ?? []), ...(pilotTarget ? [pilotTarget] : [])]
+  const { pilotTarget, pilotReferences, ...request } = args
+  const references = [...(request.scope?.references ?? []), ...pilotReferences ?? [], ...(pilotTarget ? [pilotTarget] : [])]
   if (await isPilotTarget(ctx, references.flatMap(reference => [...pilotTargets(helpReference, reference)])))
     return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
   return await admitLearnHelpForOwner(ctx, userId, request, delivery)

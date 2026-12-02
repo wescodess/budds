@@ -4,7 +4,7 @@ The first slice of [#618](https://github.com/wescodess/budds/issues/618) impleme
 
 ## Authority and content
 
-An internal, idempotent command creates the pilot Void, its folder, and one fixed objective. The Void and folder link to each other. An assignment, its family, and each reserved case must resolve to that same live Void and objective. The owner inventory still prevents reuse of an exposed check case. Teaching comparison and the reserved inventory are scoped to the pilot Void. Ordinary folders and Voids keep their existing generation and teaching paths.
+An internal, idempotent command creates the pilot Void, its folder, and one fixed objective. Provisioning records the owner, folder, Void and fixed objective in one marker. The marker identifies pilot scope by folder or Void ID, including when either parent is missing. An assignment, its family, and each reserved case must resolve to that marker and the current objective. The owner inventory still prevents reuse of an exposed check case. Teaching comparison and the reserved inventory are scoped to the pilot Void. Ordinary folders and Voids keep their existing generation and teaching paths.
 
 The pilot admits no learner notes, uploads, subfolders, or imported artifacts. Its pack lesson is rendered in a private server command using the accepted source pin. The held-out family is rendered locally from the frozen forms. It has three core forms and an optional reserve. Its ordinary key is an exact integer in `items` with zero tolerance. A bounded-rubric variant is available only to the synthetic lost-response fixture. The sample source cannot be accepted by this renderer outside the test runtime.
 
@@ -14,17 +14,23 @@ The deterministic comparison checks normalized collisions, swapped factors and r
 
 The shared guard resolves resource IDs through their stored parent links to a Void or folder. Typed Convex query, mutation and action registrations use the guard by default. Actions resolve their scope before running a handler. Route-scoped help, stored-share lookups and owner-level lists use the same boundary decision when their targets come from request context or query results. A generation request aimed at the pilot returns `pilot_space_generation_off`. Checked references include output targets and source inputs. Routes with a declared space check it before using a provider. Mutations also check current authority before writing.
 
-Pilot exceptions are limited to provisioning, canonical check operations, deterministic pack publication, proof-bound delivery and retention. The registration audit compares the Convex builders with the runtime exports and covers every Nitro API route and Convex HTTP registration. New registrations without typed scope fall outside the audited inventory and fail the test. A new generator must declare typed targets or resolve its target through the shared guard before any work. The pilot never copies its lesson or check content into a generic generator's input, a search index, or an asset store.
+Pilot exceptions are limited to provisioning, canonical check operations, deterministic pack publication, proof-bound delivery and retention. The registration audit compares runtime Convex validators and the Nitro request fields with their scope policies. The inventory covers nested IDs, legacy string IDs, destination rooms, source inputs and stored references. Generators check every declared scope before retrieval or provider dispatch, including when responses are disabled. The pilot never copies its lesson or check content into a generic generator's input, a search index, or an asset store.
 
-Legacy plan previews, source readers and course starts refuse a pilot target. The course check precedes task creation. Ordinary lists and personal exports skip protected content rows, including session blocks, plan text, and legacy copies scoped to the pilot. Direct and ZIP proof export retains ordinary row metadata, decision and coverage. Account deletion drains the proof collection using the existing bounded registration. Void and thread deletion revoke the authorizing parents and preserve the detached evidence under the existing lineage policy.
+Legacy plan previews, source readers and course starts refuse a pilot target. The course check precedes task creation. Ordinary lists and personal exports skip protected content rows, including session blocks, plan text, and legacy copies scoped to the pilot. Direct and ZIP proof export includes limited metadata for active spaces. Retirement removes protected rows from export and direct reads when the marker changes state.
 
 Ordinary and legacy untagged sections replay from the local cache. The server refuses pilot downloads. Pilot-tagged cache entries require live server authority for the exact folder, course and section. A pilot ID is allocated at creation and is never assigned to a preexisting folder.
+
+## Retirement
+
+Deleting the root folder, deleting the pilot Void through its server command, or deleting the account starts the same owner-scoped worker. The worker records its progress on the marker. Discovery follows exact scope references before deletion begins, including transitive references through threads, courses, sections and sessions. Indexed batches remove scoped content and server caches, drain managed storage cleanup, and verify the scope again before removing the marker. The schema test enumerates scoped tables and checks the ownership index or parent policy for each one.
+
+The marker withholds scoped reads throughout retirement under either responses capability state. A stale worker resumes from its saved progress. Account deletion waits for pilot retirement before its ordinary sweep. Linked report runs become stale. Retired report facts retain a sequence-only entry so unrelated facts in the same owner's ledger still reconcile. Ordinary folder preferences lose any references to the retired scope.
 
 ## Publication and delivery
 
 The second writer records the exact teaching-lineage/check-item pairs in the same transaction as publication or reservation. A pair pins the teaching payload, lineage, source manifest and complete lesson projection. It also pins the check case, family, item, scoring revision, validation and support evidence, plus the complete compared inventory. Catalogue history and current source authority must agree. Retry can reuse canonical cases from a stale family lease. Staging validates all item and scoring-spec write sizes before inserting any member.
 
-Direct lesson delivery and post-seal feedback, practice, hints and citation reads require a current publication for every block and an exact pair for every reserved form, including an unused reserve. A missing pair, withdrawn source or retired form denies delivery. The check prompt, response and saved receipt continue to use the canonical assessment authority. Owner-visible teaching payloads carry no private proof, item key or private source locator.
+Direct lesson delivery and post-seal feedback, practice, hints and citation reads require a current publication for every block and an exact pair for every reserved form, including an unused reserve. A missing pair, withdrawn source or retired form denies delivery. The prompt and saved receipt use the canonical assessment authority during normal delivery. Owner-visible teaching payloads carry no private proof, item key or private source locator.
 
 | Comparison or projection | Bound |
 | --- | --- |
@@ -32,6 +38,12 @@ Direct lesson delivery and post-seal feedback, practice, hints and citation read
 | Reservation comparison | Up to 256 scoped cases, 32 teaching lineages and 16 content revisions, with overflow probes. |
 | Direct or post-seal read | The current publication for each block, exact pairs across the full reserved family and live source and scoring evidence. The existing lineage read budgets apply. |
 | Payload | 32 KiB per typed comparison and 4 KiB per text field. Staging caps item and scoring-spec rows at 32 KiB and 64 KiB. |
+
+## Proof withdrawal
+
+An internal command records withdrawal on the exact proof and schedules bounded, resumable closure. Each check in the pilot relies on the complete pair inventory, including the optional reserve. The worker closes pending, open and sealed checks that depend on that inventory as `evidence_unavailable`. Expiry checks separation before classifying a missed window. A sealed check keeps the learner's saved receipt and withholds its prompt and score projection when separation is unavailable.
+
+Report normalization carries the cold closure reason and excludes the affected outcome. Reports pinned before evidence withdrawal or retirement become stale. Today skips a pilot whose proof was withdrawn and selects the next authorized session or uses its existing empty state. The unproven pack lesson stays withheld.
 
 ## Activation
 

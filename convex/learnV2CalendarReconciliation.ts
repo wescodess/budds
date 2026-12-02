@@ -1,3 +1,4 @@
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
 import { internalAction, internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
@@ -28,7 +29,8 @@ export const listProposals = query({ args: {}, handler: async ctx => {
   const userId = await requireLearnV2QueryAccess(ctx)
   if (!enabled()) return []
   const rows = await ctx.db.query('calendarReconciliationProposals').withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'open').gt('expiresAt', Date.now())).take(50)
-  return rows.map(row => ({ _id: row._id, kind: row.kind, proposedStartAt: row.proposedStartAt, proposedEndAt: row.proposedEndAt, expiresAt: row.expiresAt, createdAt: row.createdAt }))
+  const visible = await outsidePilotSpace(ctx, 'calendarReconciliationProposals', rows)
+  return visible.map(row => ({ _id: row._id, kind: row.kind, proposedStartAt: row.proposedStartAt, proposedEndAt: row.proposedEndAt, expiresAt: row.expiresAt, createdAt: row.createdAt }))
 } })
 
 export const rejectProposal = mutation({ args: { proposalId: v.id('calendarReconciliationProposals') }, handler: async (ctx, args) => {

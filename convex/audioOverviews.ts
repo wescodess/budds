@@ -1,4 +1,6 @@
-import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import { internalMutation as cleanupMutation } from './_generated/server'
+import { startPilotRetirement } from './learnV2PilotRetirement'
+import { assertPilotGenerationAllowed, pilotMarker } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { assertAudioTeaching } from './lib/learnV2AssessmentLineage'
@@ -274,13 +276,18 @@ export async function scheduleAudioOverviewDeletion(
   })
 }
 
-export const deleteFolderOverviews = internalMutation({
+export const deleteFolderOverviews = cleanupMutation({
   args: {
     folderId: v.id('folders'),
     userId: v.string(),
     cursor: v.union(v.string(), v.null()),
   },
   handler: async (ctx, args) => {
+    const marker = await pilotMarker(ctx, { folderId: args.folderId })
+    if (marker) {
+      if (marker.userId === args.userId) await startPilotRetirement(ctx, marker, args.userId)
+      return
+    }
     const batch = await ctx.db
       .query('audioOverviews')
       .withIndex('by_folderId', q => q.eq('folderId', args.folderId))

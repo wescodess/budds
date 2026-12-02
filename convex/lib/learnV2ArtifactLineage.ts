@@ -27,10 +27,10 @@ import {
 import { learnSequenceSchema, learnVersionSchema, learnSerializedBytes, parseLearnContract } from '../../shared/learn-v2-responses'
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import {
-  readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
+  hasWithdrawnPilotProof, readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
 } from './learnV2SeparationEvidence'
 import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
-import { assertPilotGenerationAllowed } from './learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, pilotMarkerForOwner } from './learnV2PilotBoundary'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Lineage = Doc<'learnArtifactLineages'>
@@ -1883,11 +1883,13 @@ export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc
 
 export async function pilotCheckSeparationUnavailable(ctx: ReadCtx, userId: string,
   row: Doc<'learnAssessmentOpportunities'>) {
-  if (row.assessmentPins.kind !== 'measurement' || row.submissionId) return false
-  const space = await ctx.db.get(row.learningVoidId)
-  if (!space?.pilotPack) return false
+  if (row.assessmentPins.kind !== 'measurement') return false
+  const pilotSpaceId = row.learningVoidId
+  const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
+  if (!marker) return false
+  if (marker.userId !== userId || marker.retirement || await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId)) return true
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
   const { itemId } = row.assessmentPins.itemPins
-  const pilotSpaceId = space._id
   try {
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
       const catalog = await readCatalog(scope, userId)

@@ -49,7 +49,7 @@ export default definePilotRoute(async (event) => {
     throw createError({ statusCode: 500, message: 'Failed to initialize Convex client' })
   }
 
-  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { courseId })
+  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { courseId }, 'chat', { tasks: taskId })
   const teachingScope = await authorizeTeaching()
 
   async function setTaskProgress(progress: string) {

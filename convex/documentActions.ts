@@ -1115,14 +1115,11 @@ function isAwsNotFound(error: unknown): boolean {
 }
 
 export const performCleanupAttempt = internalAction({
-  args: {
-    kind: v.union(v.literal('ai-search'), v.literal('r2')),
-    userId: v.string(),
-    documentId: v.string(),
-    r2Key: v.optional(v.string()),
-    scanPage: v.optional(v.number()),
-  },
-  handler: async (_ctx, args): Promise<CleanupAttemptResult> => {
-    return await performCleanupAttemptInternal(args)
+  args: { id: v.id('pendingCleanup') },
+  handler: async (ctx, args): Promise<CleanupAttemptResult> => {
+    const row: Doc<'pendingCleanup'> | null = await ctx.runQuery(internal.accountDeletion.getPendingCleanup, args)
+    if (!row) return { ok: true }
+    if (row.kind === 'convex-storage') return { ok: false, error: 'External cleanup metadata is invalid' }
+    return await performCleanupAttemptInternal({ ...row, kind: row.kind })
   },
 })

@@ -1,3 +1,5 @@
+import { pilotMarker } from './lib/learnV2PilotBoundary'
+import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internalMutation, type MutationCtx } from './_generated/server'
@@ -579,6 +581,11 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
 export const deleteFolderFoundation = internalMutation({
   args: { userId: v.string(), folderId: v.id('folders') },
   handler: async (ctx, args) => {
+    const marker = await pilotMarker(ctx, { folderId: args.folderId })
+    if (marker) {
+      if (marker.userId === args.userId) await startPilotRetirement(ctx, marker, args.userId)
+      return { deleted: 0, hasMore: !!marker.retirement }
+    }
     const voids = await ctx.db.query('learningVoids')
       .withIndex('by_userId_and_folderId', q => q.eq('userId', args.userId).eq('folderId', args.folderId)).take(BATCH_SIZE)
     for (const learningVoid of voids) {

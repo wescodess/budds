@@ -6,7 +6,7 @@ import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { pilotCheckSeparationUnavailable, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
-import { assertPilotGenerationAllowed, isPilotTarget } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, ownerHasPilotSpace } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { v } from 'convex/values'
@@ -873,6 +873,7 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
     || !assessmentContentBound(content, opportunity) || session.assessmentOpportunityId !== opportunity._id
     || content.objectiveId !== opportunity.objectiveId || content.blueprintRevisionId !== opportunity.blueprintRevisionId
     || opportunity.contextPins.kind !== 'session' || !await hasAdaptiveExperienceAccess(ctx, userId)) return null
+  if (await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
   const pins = opportunity.contextPins
   const canvas = pins.canvas
   if (!canvas || canvas.threadId !== thread._id || canvas.activityId !== activity._id
@@ -954,6 +955,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
     || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   return await privacyRead(ctx, userId, ['saved-canvas-check', opportunity._id, opportunity.revision, surface], null, async ctx => {
+    if (await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
     const response = await ctx.db.get(opportunity.submissionId!)
     if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)
       || response.assessmentOpportunityId !== opportunity._id || response.flow !== 'canvas'
@@ -974,6 +976,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
       if (!(error instanceof LearnAccessError)) throw error
     }
     const revoked = ['invalid', 'cancelled', 'abandoned'].includes(opportunity.phase)
+      || await pilotCheckSeparationUnavailable(ctx, userId, opportunity)
       || !assignment || assignment.userId !== userId || assignment.status !== 'admitted'
       || learnAssessmentBoundSurface(assignment.status === 'admitted' ? assignment : null, opportunity.contextPins) !== 'canvas'
       || assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined
@@ -1269,6 +1272,11 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
 }
 
 export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, checkReference?: string } = {}): Promise<CanvasProjection | null> {
+  if (await ownerHasPilotSpace(ctx, userId)) {
+    const thread = await ctx.db.get(threadId)
+    if (thread?.userId === userId && thread.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId))
+      return null
+  }
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const saved = await loadSavedCheckCanvas(ctx, userId, threadId, options)
     if (saved) return saved
@@ -1292,7 +1300,8 @@ const getCanvasRead = defineTeachingRead({name:'learnAdaptiveCanvas.getCanvas',s
   args: canvasCheckReadArgs,
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    return await loadReadyCanvas(createResponsePrivacyReadContext(ctx, userId).ctx, userId, args.threadId, args)
+    const scoped = createResponsePrivacyReadContext(ctx, userId).ctx
+    return await privacyRead(scoped, userId, ['canvas-projection', args], null, readCtx => loadReadyCanvas(readCtx, userId, args.threadId, args))
   },
 }, {hasContent:value=>Boolean(value?.activity.primitive)})
 export const getCanvas = pilotQuery({ ...getCanvasRead.query, handler: async (ctx, args) => {

@@ -38,12 +38,13 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
     tokenIdentifier: userId, idempotencyKey: `equal-groups-fixture-${options.fixtureKey ?? 'primary'}`,
   }) : null
   if (options.equalGroups && !pilotSpaceId) throw new Error('Expected a dedicated pilot space')
+  const pilot = pilotSpaceId ? await owner.query(api.learnV2PilotSpaces.get, { learningVoidId: pilotSpaceId }) : null
   const graph = await t.run(async ctx => {
     const now = Date.now()
     const existing = pilotSpaceId ? await ctx.db.get(pilotSpaceId) : null
     const folderId = existing?.folderId ?? await ctx.db.insert('folders', { userId, name: 'Synthetic rules', documentCount: 0 })
     const learningVoidId = existing?._id ?? await ctx.db.insert('learningVoids', { userId, folderId, title: 'Synthetic capability', status: 'scheduled', revision: 2, createdAt: now, updatedAt: now })
-    const pilotObjective = existing?.pilotObjectiveId ? await ctx.db.get(existing.pilotObjectiveId) : null
+    const pilotObjective = pilot ? await ctx.db.get(pilot.objectiveId) : null
     const blueprintId = pilotObjective ? null : await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
     const blueprintRevisionId = pilotObjective?.blueprintRevisionId
       ?? await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId: blueprintId!, revision: 1, recordRevision: 1, status: 'accepted', acceptedAt: now, createdAt: now, updatedAt: now })

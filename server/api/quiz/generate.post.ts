@@ -53,7 +53,7 @@ export default definePilotRoute(async (event) => {
   const convexClient = makeConvexClient(event)
   if (!convexClient) throw createError({ statusCode: 503, message: 'Quiz storage unavailable' })
 
-  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'>, documentIds: body.resourceIds as Id<'documents'>[] | undefined })
+  const authorizeTeaching = createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'>, documentIds: body.resourceIds as Id<'documents'>[] | undefined }, 'chat', { tasks: taskId })
   const teachingScope = await authorizeTeaching()
 
   async function setTaskProgress(progress: string) {

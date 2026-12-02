@@ -10,6 +10,7 @@ import { calibrationEvidence } from '../learnV2MapCalibration'
 import { learnCalibrationScoringProtocol } from './learnV2MeasurementCalibrationScorer'
 import { measurementItemReason, measurementScopeReason } from './learnV2Measurement'
 import { readMeasurementScoringInput } from './learnV2MeasurementItemContract'
+import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
@@ -27,7 +28,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
     if (mode === 'recovery') {
       const reason = await measurementScopeReason(ctx, userId, opportunity)
         ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(pins), opportunity, opportunity.scoringBinding)
-      if (reason) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      if (reason || await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
     }
     const measured = await readMeasurementScoringInput(ctx, userId, pins.itemId,
       { version: contract.version, criteria: contract.criteria }, learnerResponse, mode)

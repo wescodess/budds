@@ -1,3 +1,5 @@
+import { internalQuery as scopedReportQuery } from './_generated/server'
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
@@ -253,7 +255,8 @@ export const readSourcePage = internalQuery({
     const rows = await ctx.db.query('learnMeasurementReportRows')
       .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', args.after)).take(args.count ?? 8)
     learnSerializedBytes(rows.map(row => row.snapshot), limits.maxReportPageBytes)
-    if (rows.some(row => row.invalidatedAt !== undefined)) throw new Error('source_invalidated')
+    if (rows.some(row => row.invalidatedAt !== undefined)
+      || (await outsidePilotSpace(ctx, 'learnMeasurementReportRows', rows, true)).length !== rows.length) throw new Error('source_invalidated')
     return rows.map(row => ({ userId: row.userId, sourceWatermark: row.sourceWatermark, snapshot: row.snapshot }))
   },
 })
@@ -275,7 +278,7 @@ export const readInventoryPage = internalQuery({
     return readLearnReportFactPage(ctx, owner, run.epoch, args.after, pin.sourceWatermark)
   },
 })
-export const readInventoryRecord = internalQuery({
+export const readInventoryRecord = scopedReportQuery({
   args: { ...ownerPinArgs, factId: v.id('learnMeasurementReportFacts') }, returns: v.array(sourceRow),
   handler: async (ctx, args) => {
     const { run, approval, owner, pin } = await ownerPin(ctx, args)

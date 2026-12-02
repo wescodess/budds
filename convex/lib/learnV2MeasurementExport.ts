@@ -1,3 +1,4 @@
+import { outsidePilotSpace } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -119,7 +120,9 @@ export async function exportMeasurementPage(
   const result = await ctx.db.query(collection)
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const page: ExportRow[] = []
-  for (const row of result.page) {
+  const rows = await outsidePilotSpace(ctx, collection, result.page, true)
+  for (const row of rows) {
+    if ('fact' in row && row.fact.kind === 'scope_retired') continue
     // Grant provisioning is operational access data, not a personal report.
     if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork') continue
     const projected: ExportRow = { _id: row._id, _creationTime: row._creationTime, createdAt: row.createdAt }
@@ -149,7 +152,8 @@ export async function exportResponseReceiptPage(
   const result = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const page: ExportRow[] = []
-  for (const receipt of result.page) {
+  const rows = await outsidePilotSpace(ctx, 'learnResponseCommandReceipts', result.page, true)
+  for (const receipt of rows) {
     if (receipt.result.kind === 'rejected'
       && (rejectionCutoff === undefined || isExpiredLearnRejectionReceipt(receipt, rejectionCutoff))) continue
     const projected: ExportRow = { _id: receipt._id, _creationTime: receipt._creationTime,

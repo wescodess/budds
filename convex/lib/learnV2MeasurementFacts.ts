@@ -44,6 +44,7 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
   })
   const fact = value.fact
   if (fact.kind === 'independent_claim') throw new Error('Learn legacy Independent claims are read-only')
+  if (fact.kind === 'scope_retired') throw new Error('Learn retirement requires cleanup authority')
   if (fact.kind === 'independent_claim_v2' || fact.kind === 'first_slot_link') await assertNoLegacyFirstClaims(ctx, userId)
   const source = fact.kind === 'enrollment' ? await ctx.db.get(fact.assignmentId)
     : fact.kind === 'opportunity' ? await ctx.db.get(fact.assessmentOpportunityId)
@@ -358,7 +359,7 @@ export async function readLearnMeasurementWatermarkSnapshot(ctx: QueryCtx | Muta
   const { watermark } = await nextLearnMeasurementSourceSequence(ctx, userId)
   const unresolved = await hasUnresolvedLearnDueWork(ctx, userId, Date.now())
   return parseLearnContract(learnReportWatermarkSnapshotSchema, {
-    kind: 'owner_watermark', learnerKey: await deriveLearnReportLearnerKey(reportRunId, userId),
+    kind: 'owner_watermark', ...(watermark?.pilotEvidenceRevision === undefined ? {} : { pilotEvidenceRevision: watermark.pilotEvidenceRevision }), learnerKey: await deriveLearnReportLearnerKey(reportRunId, userId),
     sequence: watermark?.sequence ?? 0, dueWorkThrough: unresolved ? null : watermark?.dueWorkThrough ?? null,
     historyCoverage: watermark?.historyCoverage ?? 'unknown', legacyIndependentAudit: { sourceCoverage: 'unknown', unknownCount: null },
   })

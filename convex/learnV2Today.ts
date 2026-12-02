@@ -1,7 +1,8 @@
+import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
 import { pilotCheckSeparationUnavailable } from './lib/learnV2ArtifactLineage'
-import { PILOT_SPACE_TITLE } from './lib/learnV2PilotBoundary'
+import { PILOT_SPACE_TITLE, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
-import type { Doc } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import { v } from 'convex/values'
 import { query } from './lib/pilotSpaceFunctions'
 import type { MutationCtx, QueryCtx } from './_generated/server'
@@ -459,6 +460,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
     if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
     const now = Date.now()
     const candidates: Candidate[] = []
+    const spaces = new Map<Id<'learningVoids'>, { pilot: boolean, hidden: boolean }>()
     for (const session of sessions) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
         const check = await ctx.db.get(session.assessmentOpportunityId)
@@ -477,15 +479,21 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       const currentPlan = plan && root && (root.activeRevisionId === plan._id && plan.status === 'accepted'
         || await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
+      let state = spaces.get(voidRow._id)
+      if (!state) {
+        const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: voidRow._id })
+        state = { pilot: !!marker, hidden: !!marker && (marker.userId !== userId || !!marker.retirement
+          || !LEARN_MEASUREMENT_CAPABILITIES.responses || await hasWithdrawnPilotProof(ctx, userId, voidRow._id)) }
+        spaces.set(voidRow._id, state)
+      }
+      if (state.hidden) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }
       catch (error) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnBlueprintAuthorityError)) throw error
         continue
       }
       const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
-      const pilot = voidRow.pilotPack !== undefined || folder.pilotSpaceId !== undefined
-      if (pilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
-      candidates.push({ session, plan, blueprint, objective, record, pilot })
+      candidates.push({ session, plan, blueprint, objective, record, pilot: state.pilot })
     }
     const nextScheduledAt = candidates.filter(row => row.session.status !== 'in_progress' && row.session.scheduledStartAt > now).map(row => row.session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null
     const selectable = candidates.filter(row => {

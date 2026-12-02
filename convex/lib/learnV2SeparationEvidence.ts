@@ -259,7 +259,7 @@ export async function writeSeparationProofs(ctx: Pick<MutationCtx, 'db'>, catalo
 }
 
 export function separationProofMatches(row: Proof, catalog: Catalogue, pilotSpaceId: Id<'learningVoids'>, teaching: TeachingPins, check: CheckPins) {
-  return row.pilotSpaceId === pilotSpaceId && row.decision === 'pass' && row.coverage === 'complete' && row.userId === catalog.userId && row.catalogRevision <= catalog.catalogRevision
+  return row.pilotSpaceId === pilotSpaceId && row.withdrawnAt === undefined && row.decision === 'pass' && row.coverage === 'complete' && row.userId === catalog.userId && row.catalogRevision <= catalog.catalogRevision
     && catalog.measurementCapability?.enabled === true && catalog.historyCompleteness === 'prospective_complete'
     && row.instrumentationEpoch === catalog.instrumentationEpoch && row.historyBasisVersion === catalog.historyBasisVersion
     && row.coverageWatermark === catalog.historyCoverageWatermark && canonicalPrivacyJson(row.policy) === canonicalPrivacyJson(SEPARATION_POLICY)
@@ -268,4 +268,9 @@ export function separationProofMatches(row: Proof, catalog: Catalogue, pilotSpac
     && row.inventory.lineages.length <= SEPARATION_LIMITS.lineages && row.inventory.lineages.includes(teaching.lineageId)
     && row.inventory.items.length <= SEPARATION_LIMITS.checks && row.inventory.items.includes(check.itemId)
     && new Set(row.inventory.lineages).size === row.inventory.lineages.length && new Set(row.inventory.items).size === row.inventory.items.length
+}
+
+export async function hasWithdrawnPilotProof(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>) {
+  return !!await ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_pilotSpaceId_and_withdrawnAt', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).gt('withdrawnAt', undefined)).first()
 }

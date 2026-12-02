@@ -28,7 +28,7 @@ export function createHelpAdmissionGuard(event: H3Event, input: Pick<LearnHelpRe
   const key = helpAdmissionKey(`nitro:${input.kind}`, suppliedKey || crypto.randomUUID())
   return async (delivery = false) => {
     const result: ScopedHelpAdmission = await client.mutation(delivery ? api.learnV2Assistance.deliverHelp : api.learnV2Assistance.admitHelp, {
-      version: LEARN_HELP_ADMISSION_VERSION, ...request, idempotencyKey: await key,
+      version: LEARN_HELP_ADMISSION_VERSION, ...request, ...(!input.scope && pilotReferences?.length ? { pilotReferences } : {}), idempotencyKey: await key,
     })
     assertHelpAdmission(result, input.ordinaryOnly)
   }

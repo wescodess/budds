@@ -30,8 +30,8 @@ import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { isPilotTarget, readPilotSpace } from './learnV2PilotBoundary'
-import { readPilotSeparationChecks } from './learnV2SeparationEvidence'
+import { isPilotTarget, isRetiringPilot, pilotMarker, readPilotSpace } from './learnV2PilotBoundary'
+import { hasWithdrawnPilotProof, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -67,7 +67,7 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
-    || learningVoid.status === 'archived' || blueprint.learningVoidId !== learningVoid._id
+    || learningVoid.status === 'archived' || await isRetiringPilot(ctx, { learningVoidId: scope.learningVoidId }, userId) || blueprint.learningVoidId !== learningVoid._id
     || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || !['accepted', 'active'].includes(blueprint.status)
     || blueprint.acceptedAt === undefined || blueprint.recordRevision !== scope.blueprintRecordRevision
@@ -259,7 +259,8 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
   if (faulted && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
-    && (row.phase !== 'abandoned' || row.reasonCode !== LEARN_SYSTEM_DUE_WORK_LATE) && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY) {
+    && (row.phase !== 'abandoned' || row.reasonCode !== LEARN_SYSTEM_DUE_WORK_LATE) && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
+    && !(row.reasonCode === 'evidence_unavailable' && await pilotMarker(ctx, { learningVoidId: row.learningVoidId }))) {
     row = { ...row, phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
     await ctx.db.patch(row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, row)
@@ -280,7 +281,8 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const fact = { kind: 'opportunity' as const, assessmentOpportunityId: row._id, recordRevision: row.revision,
     status: ['cancelled', 'abandoned', 'invalid'].includes(row.phase) ? row.phase as 'cancelled' | 'abandoned' | 'invalid' : row.operationalEligibility,
     dueAt: row.dueAt ?? null, closeAt: row.closeAt, clock: 'clock' in row.purpose ? row.purpose.clock : null, originalSlot: row.originalSlot,
-    ...(LEARN_MEASUREMENT_CAPABILITIES.responses && row.reasonCode ? { reasonCode: row.reasonCode } : {}),
+    ...(row.reasonCode && (LEARN_MEASUREMENT_CAPABILITIES.responses || row.reasonCode === 'evidence_unavailable'
+      && await pilotMarker(ctx, { learningVoidId: row.learningVoidId })) ? { reasonCode: row.reasonCode } : {}),
     ...(stateAtEligibility !== undefined ? { stateAtEligibility } : {}) }
   if (previous?.fact.kind === 'opportunity' && learnDueWorkEnabled() && sameOpportunityFact(previous.fact, fact)) {
     return previous.sequence
@@ -298,6 +300,7 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
     const row = await ctx.db.get(work.assessmentOpportunityId)
     if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
+      && !(row.reasonCode === 'evidence_unavailable' && await pilotMarker(ctx, { learningVoidId: row.learningVoidId }))
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {
       const closed = { ...row, phase: 'abandoned' as const, operationalEligibility: 'blocked' as const, reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
@@ -327,6 +330,8 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   if (inPilot && pilot?.objectiveId !== objective._id)
     return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
   const pilotSpaceId = pilot?.space._id
+  if (pilotSpaceId && await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId))
+    return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['evidence_unavailable'] }
   const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, blueprint._id, objective._id), protocol.epoch])
   const existing = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()
   if (existing) {

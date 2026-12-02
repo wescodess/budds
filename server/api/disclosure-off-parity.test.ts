@@ -103,7 +103,7 @@ test('off-state section cache uses the registered dev query and retains deleted-
 })
 
 test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
-  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
   vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, folderId: s.f.folderId })
   for (const handler of [rag, search, topics, flashcards, quiz]) {
     await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
@@ -116,8 +116,8 @@ test('a reserved folder still refuses chat, retrieval and generation after respo
 
 test('off-state Nitro folder chat handles 65 references and classifies the final reference', async () => {
   const { fileIds, pilotFolder } = await s.t.run(async ctx => {
-    const pilotFolder = await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Pilot', documentCount: 1,
-      pilotSpaceId: s.f.learningVoidId })
+    const pilotFolder = await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Pilot', documentCount: 1 })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: pilotFolder })
     const fileIds = [s.f.documentId]
     for (let index = 1; index < 65; index++) fileIds.push(await ctx.db.insert('documents', {
       userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, filename: `source-${index}.txt`, status: 'success', fileSize: 1,
@@ -141,7 +141,7 @@ test.each([
     scope: { mode: 'folder' }, preferences: { lengthMinutes: 5, complexity: 'beginner' }, idempotencyKey: 'pilot_audio_123456' })],
   ['audio interjection', audioInterject, () => ({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'Explain' })],
 ] as const)('Nitro %s refuses pilot scope before dispatch', async (_name, handler, args) => {
-  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
   vi.mocked(getRequestHeader).mockReturnValue('a'.repeat(43))
   vi.mocked(readBody).mockResolvedValue(args())
   await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
@@ -150,7 +150,7 @@ test.each([
 })
 
 test('Nitro audio step returns a terminal denial for pilot scope', async () => {
-  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
   vi.mocked(getRequestHeader).mockReturnValue('a'.repeat(43))
   vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare' })
   expect(await audioStep(event)).toMatchObject({ ok: false, retryable: false, status: 'denied', reasonCode: 'pilot_space_generation_off' })
@@ -164,7 +164,7 @@ test.each([
   ['interjection deletion', interjectionDelete, () => r.interjectionV2Id],
   ['section cache', sectionCache, () => r.sectionId],
 ] as const)('Nitro %s refuses stored pilot scope', async (_name, handler, parameter) => {
-  await s.t.run(ctx => ctx.db.patch(s.f.folderId, { pilotSpaceId: s.f.learningVoidId }))
+  await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
   vi.mocked(getRouterParam).mockReturnValue(parameter())
   vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId })
   await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })

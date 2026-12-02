@@ -1,5 +1,5 @@
 import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
-import { closeUnplayableLearnCheck } from './learnV2MeasurementDueWork'
+import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -55,6 +55,8 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     const reason = await measurementScopeReason(ctx, userId, row)
     if (reason) return deny(reason)
   }
+  if (assignment?.status === 'admitted' && await pilotCheckSeparationUnavailable(ctx, userId, row))
+    return { ...deny('evidence_unavailable'), separationLost: assignment }
   const context = await resolveAssessmentDisclosureContext(ctx, id)
   if (!context?.owned || !context.accessAvailable) return deny('unavailable')
   if (!context.evidenceAvailable) return deny('evidence_unavailable')
@@ -94,7 +96,6 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       || assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
       || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)
       || !protocol.flows.includes(assignment.flow)) return deny('not_admitted')
-    if (await pilotCheckSeparationUnavailable(ctx, userId, row)) return { ...deny('evidence_unavailable'), separationLost: assignment }
     if (!row.submissionId) try {
       const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)
       const itemPins = pins.data.itemPins
@@ -179,7 +180,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   parsePublicLearnRequest(grantAssessmentDeliverySchema, { version: LEARN_V2_PUBLIC_API_VERSION, ...input })
   const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow)
   if ('separationLost' in authority && authority.separationLost?.status === 'admitted') {
-    await closeUnplayableLearnCheck(ctx, authority.separationLost, authority.row, 'evidence_unavailable')
+    await closePilotCheckForSeparation(ctx, authority.separationLost, authority.row)
   }
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const { row } = authority

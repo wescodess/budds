@@ -851,6 +851,7 @@ describe('POST /api/audio-overview/jobs/step v2', () => {
     })
     mockQuery
       .mockResolvedValueOnce(activeJobContext())
+      .mockResolvedValueOnce(activeJobContext())
       .mockResolvedValueOnce({
         episode: { sceneCount: 2 },
         scenes: [{ _id: 'scene_db_1', order: 0, status: 'failed', currentAttempt: 1 }],
@@ -866,6 +867,9 @@ describe('POST /api/audio-overview/jobs/step v2', () => {
 
     await expect(handler({ context: {} })).resolves.toEqual(expect.objectContaining({ ok: true, duplicate: false }))
 
+    expect(mockQuery).toHaveBeenNthCalledWith(1, expect.anything(), {
+      jobId: 'job_1', capability: 'valid-job-capability', sceneId: 'scene_db_1',
+    })
     expect(mockMutation).toHaveBeenNthCalledWith(1, expect.anything(), expect.objectContaining({
       sceneId: 'scene_db_1',
       attempt: 2,

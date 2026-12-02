@@ -9,7 +9,7 @@ import { computeSM2 } from './lib/sm2'
 import { updateStreakForActivity } from './learnProfile'
 import { getTodayInTimezone } from './lib/dates'
 import type { QueryCtx } from './_generated/server'
-import { assertPilotGenerationAllowed, outsidePilotSpace, ownerHasPilotFolder } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 
 function getTomorrowDate(): string {
   const d = new Date()
@@ -24,7 +24,7 @@ function getTodayDate(): string {
 async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
   const rows = await ctx.db.query('reviewItems').withIndex('by_userId_and_nextReviewDate', q =>
     q.eq('userId', userId).lte('nextReviewDate', getTodayDate())).take(limit)
-  return rows.length && await ownerHasPilotFolder(ctx, userId) ? await outsidePilotSpace(ctx, 'reviewItems', rows) : rows
+  return await outsidePilotSpace(ctx, 'reviewItems', rows)
 }
 
 export const extractFromSection = internalMutation({
