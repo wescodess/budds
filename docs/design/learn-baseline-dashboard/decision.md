@@ -191,3 +191,15 @@ Resolve these against the real report API before building:
 **Status:** provisional, on the same basis as the entries above. It refines the entry above.
 
 **Change:** a Refresh keeps its record, including the run that replaced it, after it settles. "A newer report replaced this refresh." is announced whenever the replacing run's own seal is shown, including when it seals after later polls. A failed read no longer ends a known build or re-enables Refresh; the building banner stays until a final result arrives. The live region always reflects the current state and clears when there is nothing to announce. No copy is added.
+
+### 2026-12-02: replacement first, first-build wording and refusals (provisional)
+
+**Status:** provisional, on the same basis as the entries above. It refines the two entries above.
+
+**Change:**
+- A readable seal of the run that replaced a Refresh settles that Refresh at once, even while the original run still reports building or can’t be read. It is announced as "A newer report replaced this refresh.", polling stops, and Export, Copy and Refresh become available.
+- While a first report builds with no sealed report to keep, the live region says "Building a new report. Results appear here when it seals." It joins the building banner’s existing title and body text. **New announcement copy, provisional.**
+- A known build and a confirmed seal stay shown, with the build banner and the Refresh gate, when the newly listed run’s first read fails. They change only when that run returns a final result.
+- A seal confirmed by the exact read of a requested run is shown from that read. A failed ordinary read can no longer hide it.
+- A terminal receipt from the ordinary read settles a Refresh when the exact read keeps failing. A failed cell page stays a retryable error.
+- Refusals from the report endpoints end the report session. "Learn access denied" shows the denied state. "Unauthenticated" and "Account deletion is in progress" return to the neutral loading state with no report shown. No other copy is added.

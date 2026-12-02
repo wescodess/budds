@@ -32,6 +32,7 @@ export const ANNOUNCEMENTS = {
   ended: 'The refresh didn’t finish.',
   displaced: 'A newer report replaced this refresh.',
   building: 'Building a new report. The sealed report stays visible until it finishes.',
+  buildingFirst: 'Building a new report. Results appear here when it seals.',
 } as const
 
 const BUILDING_VIEWS: readonly DecisionView[] = ['building_over_seal', 'building_placeholder']
@@ -78,20 +79,24 @@ export function resolveReportView(input: DecisionInput): Decision {
     return finish(input, { ...base, settle: false, announcement })
   }
 
+  if (!ownsTarget && input.manifest === 'seal') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.displaced })
+
   if (input.requested === 'building' || input.requested === 'unknown') {
     if (ownsTarget && input.manifest === 'seal') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.sealed })
     if (input.manifest === 'protocol') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.ended })
     const overSeal = ['seal', 'fallback_building', 'fallback_unknown', 'fallback_ended'].includes(input.manifest)
     return finish(input, {
-      view: overSeal ? 'building_over_seal' : 'building_placeholder', latestUnavailable: false, settle: false, announcement: ANNOUNCEMENTS.building,
+      view: overSeal ? 'building_over_seal' : 'building_placeholder',
+      latestUnavailable: false,
+      settle: false,
+      announcement: overSeal ? ANNOUNCEMENTS.building : ANNOUNCEMENTS.buildingFirst,
     })
   }
 
   if (waiting) return finish(input, { ...base, settle: false, announcement: null })
   if (!ownsTarget) {
     if (BUILDING_VIEWS.includes(base.view)) return finish(input, { ...base, settle: true, announcement: null })
-    const replaced = base.view === 'report' && !base.latestUnavailable
-    return finish(input, { ...base, settle: true, announcement: replaced ? ANNOUNCEMENTS.displaced : ANNOUNCEMENTS.ended })
+    return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.ended })
   }
   if (BUILDING_VIEWS.includes(base.view)) return finish(input, { ...base, settle: false, announcement: null })
   return finish(input, { ...base, settle: true, announcement: input.manifest === 'seal' ? ANNOUNCEMENTS.sealed : ANNOUNCEMENTS.ended })
