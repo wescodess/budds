@@ -5,8 +5,8 @@ import BaselineReport from '~/components/learn/measurement-report/BaselineReport
 import type { ReportTransport } from '~/components/learn/measurement-report/model'
 import type { LearnV2Report, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
 import {
-  FIXTURE_CUTOFF, FIXTURE_END, FIXTURE_NOW, FIXTURE_START, SCENARIOS, admission, aggregatePage, cellPages, discovery,
-  sealedManifest, unavailableManifest, type RunRef,
+  FIXTURE_CUTOFF, FIXTURE_END, FIXTURE_FROZEN_AT, FIXTURE_NOW, FIXTURE_START, SCENARIOS, admission, aggregatePage, cellPages, discovery,
+  failedReceipt, sealedManifest, unavailableManifest, type RunRef,
 } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
 
 type Run = { manifest: LearnV2Report, cells?: ReturnType<typeof SCENARIOS.complete> }
@@ -59,7 +59,7 @@ describe('Baseline report: sealed results', () => {
     expect(wrapper.text()).not.toMatch(/\bpass(ed)?\b(?! the)/i)
     expect(text(wrapper, 'baseline-meta')).toBe('Enrollment 1 Oct 2026 to 1 Nov 2026 · Cutoff 24 Nov 2026, 06:00 UTC · Extracted 24 Nov 2026, 06:09 UTC')
     expect(text(wrapper, 'baseline-legacy')).toContain('unverifiable provenance: 2')
-    expect(text(wrapper, 'baseline-provenance-note')).toContain('Evidence provenance not recorded')
+    expect(text(wrapper, 'baseline-provenance-note')).toBe('Evidence provenance unknown. This report doesn’t record whether its evidence is synthetic or\u00a0live.')
     expect(wrapper.find('[data-testid="baseline-banner-provenance"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
     expect(text(wrapper, 'baseline-versions')).toContain('learn-v2.report-code.c6.2.v9')
@@ -111,13 +111,16 @@ describe('Baseline report: sealed results', () => {
     wrapper.unmount()
   })
 
-  it('shows the provenance banner on every sealed report and never a Synthetic chip', async () => {
+  it('shows the page-level provenance-unknown line on every sealed report and never a Synthetic chip', async () => {
     const all = admission('published', 'published', 'published')
     const { wrapper } = await mount(discovery(sealedRun()),
       { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: all }), cells: SCENARIOS.threePopulations() } })
-    expect(text(wrapper, 'baseline-provenance-note')).toContain('Evidence provenance not recorded')
+    expect(text(wrapper, 'baseline-provenance-note')).toContain('Evidence provenance unknown')
+    expect(wrapper.findAll('[data-testid="baseline-provenance-note"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="baseline-matrix"] [data-testid="baseline-provenance-note"]').exists()).toBe(false)
     expect(wrapper.find('[role="status"][data-testid="baseline-provenance-note"]').exists()).toBe(false)
     expect(wrapper.text()).not.toMatch(/Synthetic|real evidence|live evidence/)
+    expect(wrapper.find('.border-dashed [data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="baseline-matrix"] [data-testid^="baseline-tile-"]')).toHaveLength(12)
     expect(wrapper.get('[data-testid="baseline-tile-canvas-fm-30"]').text()).toContain('No eligible population')
     wrapper.unmount()
@@ -144,9 +147,8 @@ describe('Baseline report: sealed results', () => {
 describe('Baseline report: unavailable states keep the grid', () => {
   it.each([
     ['protocol', unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']), 'baseline-banner-protocol', 'Protocol not frozen', 'Nothing to export until the protocol is frozen.'],
-    ['stale', unavailableManifest('stale', ['source_invalidated']), 'baseline-banner-stale', 'Source coverage unknown', 'Refresh this report before exporting.'],
-    ['policy', unavailableManifest('stale', ['report_policy_changed']), 'baseline-banner-stale', 'Source coverage unknown', 'Refresh this report before exporting.'],
-    ['failed', unavailableManifest('failed', ['source_incomplete']), 'baseline-banner-failed', 'Not available', 'Nothing to export: no sealed report.'],
+    ['failed', failedReceipt(), 'baseline-banner-failed', 'Not available', 'Nothing to export: no sealed report.'],
+    ['unaudited', unavailableManifest('unavailable', ['audited_access_required']), 'baseline-banner-failed', 'Not available', 'Nothing to export: no sealed report.'],
   ] as const)('%s', async (_name, manifest, banner, chip, note) => {
     const { wrapper } = await mount(discovery({ reportRunId: 'run_x' }), { run_x: { manifest } })
     expect(wrapper.find(`[data-testid="${banner}"]`).exists()).toBe(true)
@@ -164,24 +166,28 @@ describe('Baseline report: unavailable states keep the grid', () => {
     wrapper.unmount()
   })
 
-  it('shows no eligible population with its range and the server’s population statuses, never zeros', async () => {
-    const manifest = unavailableManifest('failed', ['no_eligible_population'], admission('withheld', 'not_admitted', 'not_admitted'))
-    const { wrapper } = await mount(discovery({ reportRunId: 'run_x' }), { run_x: { manifest } })
-    expect(text(wrapper, 'baseline-banner-no-eligible')).toContain('for enrollment 1 Oct 2026 to 1 Nov 2026')
-    expect(text(wrapper, 'baseline-banner-no-eligible')).toContain('not a zero result')
-    expect(wrapper.find('[data-testid="baseline-population-today-withheld"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-testid="baseline-matrix"] [data-testid="baseline-placeholder-tile"]')).toHaveLength(4)
-    expect(wrapper.get('[data-testid="baseline-population-canvas-not_admitted"]').text()).not.toMatch(/considered|\d/)
-    expect(wrapper.text()).not.toContain('0.0%')
+  it('shows the uniform failed receipt as one honest unavailable state without inventing a reason', async () => {
+    const { wrapper, api } = await mount(discovery({ reportRunId: 'run_x' }), { run_x: { manifest: failedReceipt() } })
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(text(wrapper, 'baseline-banner-failed')).toBe('This report isn’t availableNothing from this run can be shown, and the server doesn’t give a reason. Refresh to build a new report.')
+    expect(wrapper.findAll('[data-testid^="baseline-banner-"]')).toHaveLength(1)
+    expect(wrapper.text()).not.toMatch(/report unavailable|report_unavailable|No eligible population|out of date|Source records|computation changed/i)
+    expect(wrapper.find('[data-testid^="baseline-population-"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: FIXTURE_START, enrollmentEndAt: FIXTURE_END, cutoff: FIXTURE_NOW }))
     wrapper.unmount()
   })
 
-  it('renders a completed run without releasable groups as no eligible population', async () => {
-    const manifest = unavailableManifest('failed', ['no_eligible_population'], admission('withheld', 'withheld', 'withheld'))
-    const { wrapper } = await mount(discovery({ reportRunId: 'run_x' }), { run_x: { manifest } })
-    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_eligible_population')
-    expect(wrapper.findAll('[data-testid="baseline-matrix"] [data-testid="baseline-placeholder-tile"]')).toHaveLength(12)
-    expect(text(wrapper, 'baseline-banner-no-eligible')).toContain('No eligible population')
+  it('treats a failed cell page as the same unavailable state', async () => {
+    const api = transport({ run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }) } })
+    api.readCells.mockResolvedValue(failedReceipt() as never)
+    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: discovery(sealedRun()), transport: api, now: () => FIXTURE_NOW } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-failed"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -201,11 +207,42 @@ describe('Baseline report: unavailable states keep the grid', () => {
     first.wrapper.unmount()
   })
 
-  it('shows no report yet when a grant has no run, without a refresh range', async () => {
+  it('shows no report yet and refreshes the first range from enrollableFrom, never earlier', async () => {
     const { wrapper, api } = await mount(discovery(), {})
-    expect(text(wrapper, 'baseline-banner-no-report')).toContain('No report yet')
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(text(wrapper, 'baseline-banner-no-report')).toBe('No report yetNothing has sealed for this cohort. Refresh builds the first report for enrollment from 30 Sep 2026, 12:00 UTC to 1 Dec 2026, 09:00 UTC.')
     expect(api.readManifest).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: FIXTURE_FROZEN_AT, enrollmentEndAt: FIXTURE_NOW, cutoff: FIXTURE_NOW }))
+    wrapper.unmount()
+  })
+
+  it('caps the first range at 90 days from enrollableFrom', async () => {
+    const from = FIXTURE_NOW - 120 * 86_400_000
+    const { wrapper, api } = await mount(discovery(null, 1, from), {})
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: from, enrollmentEndAt: from + 90 * 86_400_000, cutoff: FIXTURE_NOW }))
+    wrapper.unmount()
+  })
+
+  it('waits to refresh until enrollableFrom has passed', async () => {
+    const { wrapper, api } = await mount(discovery(null, 1, FIXTURE_NOW), {})
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(text(wrapper, 'baseline-refresh-note')).toBe('Refresh opens after 1 Dec 2026, 09:00 UTC.')
+    expect(text(wrapper, 'baseline-banner-no-report')).toBe('No report yetNothing has sealed for this cohort.')
+    expect(api.request).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('starts a refresh of an older run no earlier than enrollableFrom', async () => {
+    const from = FIXTURE_START + 86_400_000
+    const { wrapper, api } = await mount(discovery(sealedRun(), 1, from),
+      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: from, enrollmentEndAt: FIXTURE_END }))
     wrapper.unmount()
   })
 

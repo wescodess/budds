@@ -5,12 +5,13 @@ import {
   learnPublishedMeasurementReportSchema, learnPublishedReportMetricSchema, learnReportEstimateSchema, learnReportMetricSchema,
   validateLearnPublishedMeasurementReportCells, type LearnPublishedReportMetric, type LearnReportPopulationAdmission,
 } from '#shared/learn-v2-measurement-report'
-import type { LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '../../convex/lib/learnV2PublicContract'
+import type { LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery, LearnV2ReportOperationalReason } from '../../convex/lib/learnV2PublicContract'
 
 export const FIXTURE_START = Date.UTC(2026, 9, 1)
 export const FIXTURE_END = Date.UTC(2026, 10, 1)
 export const FIXTURE_CUTOFF = Date.UTC(2026, 10, 24, 6)
 export const FIXTURE_NOW = Date.UTC(2026, 11, 1, 9)
+export const FIXTURE_FROZEN_AT = Date.UTC(2026, 8, 30, 12)
 const digest = (seed: string) => `sha256:${seed.repeat(64).slice(0, 64)}`
 
 type Population = 'today' | 'today_canvas' | 'canvas'
@@ -179,9 +180,9 @@ export function sealedManifest(reportRunId: string, extra: { populationAdmission
   }) as LearnV2Report
 }
 
-export function unavailableManifest(status: 'disabled' | 'unavailable' | 'building' | 'failed' | 'stale', reasonCodes: string[], populationAdmission?: LearnReportPopulationAdmission): LearnV2Report {
-  return learnPublishedMeasurementReportSchema.parse({ version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status, reasonCodes,
-    ...(populationAdmission ? { populationAdmission } : {}) }) as LearnV2Report
+export const failedReceipt = (): LearnV2Report => ({ version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'failed', reasonCodes: ['report_unavailable'] })
+export function unavailableManifest(status: 'disabled' | 'unavailable' | 'building', reasonCodes: LearnV2ReportOperationalReason[]): LearnV2Report {
+  return learnPublishedMeasurementReportSchema.parse({ version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status, reasonCodes }) as LearnV2Report
 }
 
 export function aggregatePage(manifest: LearnV2Report, page: Exclude<LearnV2ReportCells, { status: string }>): LearnV2AggregateExport {
@@ -192,11 +193,11 @@ export function aggregatePage(manifest: LearnV2Report, page: Exclude<LearnV2Repo
 }
 
 export type RunRef = { reportRunId: string, cutoff?: number }
-export function discovery(latestRun: RunRef | null = null, grants = 1): LearnV2ReportDiscovery {
+export function discovery(latestRun: RunRef | null = null, grants = 1, enrollableFrom = FIXTURE_FROZEN_AT): LearnV2ReportDiscovery {
   const summary = latestRun ? { reportRunId: latestRun.reportRunId as never, enrollmentStartAt: FIXTURE_START, enrollmentEndAt: FIXTURE_END, cutoff: latestRun.cutoff ?? FIXTURE_CUTOFF } : null
   return { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'available', isComplete: true,
     grants: Array.from({ length: grants }, () => ({ viewerGrantId: 'grant_fixture' as never, cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-10',
-      protocolVersion: 'protocol.baseline.v1', expiresAt: FIXTURE_NOW + 30 * 86_400_000, latestRun: summary })) }
+      protocolVersion: 'protocol.baseline.v1', enrollableFrom, expiresAt: FIXTURE_NOW + 30 * 86_400_000, latestRun: summary })) }
 }
 
 type Admission = 'published' | 'withheld' | 'not_admitted'

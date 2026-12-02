@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
-  placeholderOf, reasonText,
+  formatDateTime, placeholderOf, reasonText,
   type PlaceholderKind, type ReportCell, type ReportDiscovery, type ReportTransport, type RunSummary, type SealedManifest, type UnavailableManifest,
 } from './model'
 
@@ -16,6 +16,7 @@ export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, bo
 type BuildingRun = { reportRunId: string, cutoff: number }
 
 const POLL_MS = 15_000
+const MAX_RANGE_MS = 90 * 86_400_000
 const isDenied = (error: unknown) => error instanceof Error && /access denied/i.test(error.message)
 
 export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefined>, transport: ReportTransport,
@@ -107,19 +108,29 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     return run ? { start: run.enrollmentStartAt, end: run.enrollmentEndAt } : null
   })
 
+  function refreshRange(): { start: number, end: number } | null {
+    if (!grant.value) return null
+    const from = grant.value.enrollableFrom
+    const shown = displayedRange.value
+    if (shown) return { start: Math.max(shown.start, from), end: shown.end }
+    return { start: from, end: Math.min(from + MAX_RANGE_MS, now()) }
+  }
+
   const refreshBlock = computed<string | null>(() => {
     if (denied.value || !grant.value) return 'Refresh needs a viewer grant.'
     if (view.value.kind === 'placeholder' && view.value.placeholder === 'protocol_not_frozen') return 'Nothing to refresh until the protocol is frozen.'
     if (building.value || requesting.value) return null
-    if (!displayedRange.value) return 'The first report is requested on the server.'
-    if (displayedRange.value.end > now()) return `Refresh opens after enrollment ends on ${new Date(displayedRange.value.end).toISOString().slice(0, 10)}.`
+    const range = refreshRange()!
+    if (!displayedRange.value && range.end <= range.start) return `Refresh opens after ${formatDateTime(range.start)}.`
+    if (range.end > now()) return `Refresh opens after enrollment ends on ${new Date(range.end).toISOString().slice(0, 10)}.`
+    if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
     return null
   })
   const canRefresh = computed(() => !refreshBlock.value && !building.value && !requesting.value && view.value.kind !== 'loading')
   const canExport = computed(() => view.value.kind === 'sealed' && !exporting.value)
 
   async function refresh() {
-    const range = displayedRange.value
+    const range = refreshRange()
     if (!canRefresh.value || !grant.value || !range) return
     requesting.value = true
     notice.value = null
@@ -181,6 +192,6 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     }
   }
 
-  return { grant, view, notice, announcement, building, requesting, exporting, canRefresh, canExport, refreshBlock, refresh, collectExport, reload }
+  return { grant, view, notice, announcement, building, requesting, exporting, canRefresh, canExport, refreshBlock, refreshRange, refresh, collectExport, reload }
 }
 export type BaselineReportState = ReturnType<typeof useBaselineReport>

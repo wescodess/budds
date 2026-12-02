@@ -153,7 +153,7 @@ describe('Baseline report against the registered report endpoints', () => {
       else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admitted${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNothing is published for this population. It has fewer than five learners, or none.')
     }
     expect(manifest.populationAdmission.map((entry: { status: string }) => entry.status)).toEqual(['published', 'withheld', expect.stringMatching(/withheld|not_admitted/)])
-    expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance not recorded')
+    expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
     expect(page.find('[data-testid="baseline-synthetic-chip"]').exists()).toBe(false)
 
     const created: Blob[] = []
@@ -173,16 +173,56 @@ describe('Baseline report against the registered report endpoints', () => {
     vi.restoreAllMocks()
   }, 180_000)
 
-  it('withholds a stale report and its export', async () => {
+  it('shows the uniform failed receipt for a run invalidated after sealing, with no reason and no export', async () => {
     const f = await seed({ learners: 5 })
     const runId = await f.sealed()
     await f.t.run((ctx: any) => ctx.db.patch(runId, { codeVersion: 'learn-v2.report-code.c6.2.v5' }))
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId }))
+      .toEqual({ version, status: 'failed', reasonCodes: ['report_unavailable'] })
     const page = await mountPage()
-    expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('stale')
-    expect(page.get('[data-testid="baseline-banner-stale"]').text()).toContain('The computation changed')
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(page.get('[data-testid="baseline-banner-failed"]').text()).toBe('This report isn’t availableNothing from this run can be shown, and the server doesn’t give a reason. Refresh to build a new report.')
+    expect(page.text()).not.toMatch(/report_unavailable|computation changed|out of date|No eligible population/i)
+    expect(page.find('[data-testid^="baseline-population-"]').exists()).toBe(false)
     expect(page.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
   }, 120_000)
+
+  it('discovers a grant with no run, refreshes from enrollableFrom exactly and shows the sealed manifest', async () => {
+    const f = await seed({ learners: 5 })
+    const found = await discover()
+    expect(found).toMatchObject({ status: 'available', grants: [{ viewerGrantId: f.grantId, enrollableFrom: REPORT_START - 1, latestRun: null }] })
+    const { enrollableFrom } = found.grants[0]
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { version: 'learn-v2.measurement-report-query.v1', viewerGrantId: f.grantId!,
+      idempotencyKey: 'baseline-dashboard-early-0001', enrollmentStartAt: enrollableFrom - 1, enrollmentEndAt: REPORT_NOW, cutoff: REPORT_NOW }))
+      .toMatchObject({ status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    expect(await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())).toHaveLength(0)
+
+    const page = await mountPage()
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_report')
+    expect(page.get('[data-testid="baseline-banner-no-report"]').text()).toContain('from 29 Sep 2026, 23:59 UTC to 10 Oct 2026, 00:00 UTC')
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(REPORT_NOW)
+    await page.get('[data-testid="baseline-refresh"]').trigger('click')
+    await until(() => page.find('[data-testid="baseline-banner-building"]').exists(), true)
+    const [run] = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())
+    expect(run).toMatchObject({ enrollmentStartAt: enrollableFrom, enrollmentEndAt: REPORT_NOW, cutoff: REPORT_NOW })
+    expect(await discover()).toMatchObject({ grants: [{ latestRun: { reportRunId: run._id, enrollmentStartAt: enrollableFrom } }] })
+
+    for (let step = 0; step < 200; step++) {
+      await vi.advanceTimersByTimeAsync(100)
+      if ((await f.t.run((ctx: any) => ctx.db.get(run._id))).status !== 'building') break
+    }
+    expect(await f.t.run((ctx: any) => ctx.db.get(run._id))).toMatchObject({ status: 'sealed' })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await until(() => page.get('[data-testid="baseline-report"]').attributes('data-view') === 'sealed', true)
+    const manifest = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: run._id })
+    expect(manifest).toMatchObject({ status: 'sealed', reportRunId: run._id, query: { enrollmentStartAt: enrollableFrom } })
+    expect(page.get('[data-testid="baseline-meta"]').text()).toBe('Enrollment 29 Sep 2026 to 10 Oct 2026 · Cutoff 10 Oct 2026, 00:00 UTC · Extracted 10 Oct 2026, 00:00 UTC')
+    expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('Complete coverage')
+    expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
+    expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
+  }, 180_000)
 
   it('refreshes with the sealed range, keeps the sealed report visible while building, then shows the new report', async () => {
     const f = await seed({ learners: 5 })

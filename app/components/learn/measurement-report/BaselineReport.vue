@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { Ban, ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
+import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
-  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, reasonText, shortDigest,
+  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, shortDigest,
   type ReportDiscovery, type ReportTransport, type Tone,
 } from './model'
 import { useBaselineReport } from './useBaselineReport'
@@ -17,11 +17,12 @@ const sealed = computed(() => view.value.kind === 'sealed' ? view.value : null)
 const placeholderView = computed(() => view.value.kind === 'placeholder' ? view.value : null)
 const cells = computed(() => sealed.value?.cells ?? [])
 const grouped = computed(() => groupMeasures(cells.value))
-const admission = computed(() => sealed.value?.manifest.populationAdmission ?? placeholderView.value?.manifest?.populationAdmission)
+const admission = computed(() => sealed.value?.manifest.populationAdmission)
 const columns = computed(() => populationColumns(cells.value, admission.value))
 const audit = computed(() => legacyAudit(cells.value))
 const selectedMeasure = computed(() => selected.value ? grouped.value.measures.get(selected.value) ?? null : null)
 const showsGrid = computed(() => view.value.kind === 'sealed' || view.value.kind === 'placeholder')
+const showsRefreshNote = computed(() => !!sealed.value || placeholderView.value?.placeholder === 'failed' || placeholderView.value?.placeholder === 'no_report')
 
 type Banner = { tone: Tone, icon: Component, title: string, body: string, testid: string }
 const banners = computed<Banner[]>(() => {
@@ -39,21 +40,15 @@ const banners = computed<Banner[]>(() => {
     list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-error', title: 'The report didn’t load', body: 'Nothing is shown in its place. Try again in a moment.' })
   }
   if (current.kind === 'placeholder') {
-    const reasons = current.manifest?.reasonCodes ?? []
-    const range = current.run ? `${formatDate(current.run.enrollmentStartAt)} to ${formatDate(current.run.enrollmentEndAt)}` : null
     if (current.placeholder === 'protocol_not_frozen') list.push({ tone: 'muted', icon: Lock, testid: 'baseline-banner-protocol', title: 'Nothing measured yet: the protocol isn’t frozen',
       body: 'Reports stay off until the owner freezes the baseline protocol in #362. No learner has been measured, so there are no results to show.' })
-    if (current.placeholder === 'no_eligible_population') list.push({ tone: 'muted', icon: Ban, testid: 'baseline-banner-no-eligible', title: 'No eligible population',
-      body: `No admitted episode has a closed check window${range ? ` for enrollment ${range}` : ''}. There is no denominator, so this is not a zero result.` })
-    if (current.placeholder === 'stale') {
-      const cause = reasons.includes('report_policy_changed') ? 'The computation changed' : reasons.includes('report_access_revoked') ? 'Access changed' : 'Source records changed'
-      list.push({ tone: 'warning', icon: TriangleAlert, testid: 'baseline-banner-stale', title: 'This report is out of date',
-        body: `${cause} after it sealed${current.run ? ` for cutoff ${formatDateTime(current.run.cutoff)}` : ''}, so its numbers are withheld. Refresh to rebuild it from current records.` })
+    if (current.placeholder === 'failed') list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-failed', title: 'This report isn’t available',
+      body: `Nothing from this run can be shown, and the server doesn’t give a reason.${refreshBlock.value ? '' : ' Refresh to build a new report.'}` })
+    if (current.placeholder === 'no_report' && !building.value) {
+      const range = report.refreshRange()
+      list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: 'No report yet',
+        body: `Nothing has sealed for this cohort.${range && !refreshBlock.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
     }
-    if (current.placeholder === 'failed') list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-failed', title: 'This report couldn’t be built',
-      body: `${reasonText(reasons[0] ?? 'source_incomplete')}. Nothing from it is shown. Refresh to try again.` })
-    if (current.placeholder === 'no_report' && !building.value) list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: 'No report yet',
-      body: 'No report has been built for this cohort. The first one is requested on the server; after that, Refresh reuses its enrollment range.' })
   }
   return list
 })
@@ -69,8 +64,7 @@ const exportNote = computed(() => {
   if (current.kind === 'denied') return 'Export needs a viewer grant.'
   if (current.kind !== 'placeholder') return null
   return {
-    stale: 'Refresh this report before exporting.', protocol_not_frozen: 'Nothing to export until the protocol is frozen.',
-    no_eligible_population: 'Nothing to export: no eligible population.', failed: 'Nothing to export: no sealed report.',
+    protocol_not_frozen: 'Nothing to export until the protocol is frozen.', failed: 'Nothing to export: no sealed report.',
     building: 'Export opens when the report seals.', no_report: 'Nothing to export yet.',
   }[current.placeholder]
 })
@@ -117,7 +111,7 @@ async function copyReference() {
         <p v-if="metaLine" class="mt-2 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-meta">{{ metaLine }}</p>
         <p v-if="metaLine" class="mt-1 flex items-start gap-1.5 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-provenance-note">
           <Info class="mt-px size-3.5 shrink-0" aria-hidden="true" />
-          <span class="max-w-2xl text-pretty">Evidence provenance not recorded. This report doesn’t say whether its evidence was synthetic or live, so treat its source as unknown.</span>
+          <span class="max-w-2xl text-balance">Evidence provenance unknown. This report doesn’t record whether its evidence is synthetic or&nbsp;live.</span>
         </p>
       </div>
       <div>
@@ -140,13 +134,13 @@ async function copyReference() {
               </UiDropdownMenuItem>
             </UiDropdownMenuContent>
           </UiDropdownMenu>
-          <UiButton class="h-9 gap-2 rounded-xl" :disabled="!canRefresh" :aria-describedby="refreshBlock && sealed ? 'baseline-refresh-note' : undefined" data-testid="baseline-refresh" @click="report.refresh()">
+          <UiButton class="h-9 gap-2 rounded-xl" :disabled="!canRefresh" :aria-describedby="refreshBlock && showsRefreshNote ? 'baseline-refresh-note' : undefined" data-testid="baseline-refresh" @click="report.refresh()">
             <RefreshCw :class="['size-4', building || requesting ? 'animate-spin motion-reduce:animate-none' : '']" aria-hidden="true" />
             {{ building || requesting ? 'Building…' : 'Refresh' }}
           </UiButton>
         </div>
         <p v-if="exportNote" class="mt-1 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-export-note">{{ exportNote }}</p>
-        <p v-if="refreshBlock && sealed" id="baseline-refresh-note" class="mt-1 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-refresh-note">{{ refreshBlock }}</p>
+        <p v-if="refreshBlock && showsRefreshNote" id="baseline-refresh-note" class="mt-1 font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-refresh-note">{{ refreshBlock }}</p>
       </div>
     </header>
 

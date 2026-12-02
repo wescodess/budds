@@ -73,3 +73,19 @@ Resolve these against the real report API before building:
 **Owner's selected answer (verbatim):** "\"Not admitted\" plus the reason (Recommended)"
 
 **Change:** the dashed not-admitted column shows the "Not admitted" chip and one line, "Canvas joins only after owner approval.", with no counts. `approved.html` is unchanged; this amendment overrides its not-admitted column copy.
+
+### 2026-12-01: provenance-unknown line replaces the Synthetic chip (provisional)
+
+**Status:** provisional. Decided under the owner's standing auto-accept instruction. The owner confirms it before anything reaches `main`.
+
+**Reason:** report v3 carries no synthetic-evidence marker. The marker is follow-up #627. The C1 contract requires dashboards to show evidence provenance as unknown for every v3 report until that marker ships, so no cell can claim to be synthetic or live.
+
+**Change:** the dashed "Synthetic" chip is removed from the approved additions. Every sealed report shows one compact, neutral line under the report metadata instead: "Evidence provenance unknown. This report doesn’t record whether its evidence is synthetic or live." It is page-level, not a per-cell chip, and uses the existing muted metadata text with an info icon. The approved Fixture evidence state has no build counterpart until #627 defines the marker.
+
+### 2026-12-01: one unavailable state for failed reports (provisional)
+
+**Status:** provisional, on the same basis as the entry above.
+
+**Reason:** the final report contract (#616) returns a single `report_unavailable` receipt, with no population admission, for every terminal failure. That includes runs with no eligible population and runs invalidated after sealing. The dashboard cannot know which case applies.
+
+**Change:** the approved "No eligible population" and "stale" report states are not built. Both show the single unavailable state: the "Not available" chip in every tile and the banner "This report isn’t available". The banner gives no reason, because the server does not supply one. Cells inside a sealed report keep their own no-eligible-population status.

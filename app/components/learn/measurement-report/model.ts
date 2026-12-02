@@ -75,11 +75,9 @@ export const REASON: Record<string, string> = {
   pin_flow_treatment_mismatch: 'Flow or treatment changed', access_provider_blocked: 'Access or provider blocked', reconciliation_required: 'Needs reconciliation',
   valid_scored: 'Valid and scored', insufficient_clusters: 'Under 20 learners for an interval', insufficient_variation: 'Too little variation for an interval',
   insufficient_learners: 'Under 5 learners', not_yet_due: 'Windows not closed yet', no_eligible_population: 'No eligible population', not_admitted: 'Not admitted',
-  protocol_not_frozen: 'Protocol not frozen', disabled: 'Reports turned off', source_invalidated: 'Source records changed',
-  report_policy_changed: 'Computation changed', report_access_revoked: 'Access revoked', missing_owner_watermark: 'Source records changed',
-  source_validation_incomplete: 'Source checks incomplete', idempotency_conflict: 'A matching request is already recorded',
-  refresh_inventory_overflow: 'Too many refreshes for this cutoff', roster_capacity_exceeded: 'Roster too large',
-  continuation_lost: 'The build stopped', progress_deadline_exceeded: 'The build timed out', source_incomplete: 'Source records incomplete',
+  protocol_not_frozen: 'Protocol not frozen', disabled: 'Reports turned off', report_unavailable: 'This report isn’t available',
+  idempotency_conflict: 'A matching request is already recorded', refresh_inventory_overflow: 'Too many refreshes for this cutoff',
+  roster_capacity_exceeded: 'Roster too large', audited_access_required: 'This read can’t be audited',
 }
 export const reasonText = (code: string) => REASON[code] ?? code.replaceAll('_', ' ')
 
@@ -202,19 +200,15 @@ export function shortDigest(value: string) {
   return match ? `${match[1]}${match[2]}…${match[3]}` : value
 }
 
-export const EMPTY_REASONS = new Set(['no_eligible_population', 'not_admitted'])
-export type PlaceholderKind = 'protocol_not_frozen' | 'no_eligible_population' | 'stale' | 'failed' | 'building' | 'no_report'
+export type PlaceholderKind = 'protocol_not_frozen' | 'failed' | 'building' | 'no_report'
 export function placeholderOf(manifest: UnavailableManifest): PlaceholderKind {
+  if (manifest.status === 'failed') return 'failed'
   if (manifest.status === 'disabled' || manifest.reasonCodes.includes('protocol_not_frozen')) return 'protocol_not_frozen'
-  if (manifest.status === 'stale') return 'stale'
   if (manifest.status === 'building') return 'building'
-  if (manifest.reasonCodes.some(code => EMPTY_REASONS.has(code)) || manifest.populationAdmission) return 'no_eligible_population'
   return 'failed'
 }
 export const PLACEHOLDER_TILE: Record<PlaceholderKind, { status: StatusKey, note: string }> = {
   protocol_not_frozen: { status: 'protocol_not_frozen', note: 'Nothing measured' },
-  no_eligible_population: { status: 'no_eligible_population', note: 'No denominator' },
-  stale: { status: 'unknown_source_coverage', note: 'Withheld until refreshed' },
   failed: { status: 'report_failed', note: 'No sealed report' },
   building: { status: 'building', note: 'Waiting to seal' },
   no_report: { status: 'no_report', note: 'Nothing sealed yet' },
