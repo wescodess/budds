@@ -463,6 +463,35 @@ describe('audioOverviewJobs terminal-state protection', () => {
 })
 
 describe('audioOverviewJobs retention', () => {
+  test('advances beyond retiring legacy jobs and leaves their tasks for the pilot cascade', async () => {
+    vi.useFakeTimers()
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const userId = USER.tokenIdentifier
+    const old = Date.now() - 8 * 24 * 60 * 60 * 1000
+    const { pilotJobs, ordinary } = await t.run(async ctx => {
+      const pilotFolder = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+      const ordinaryFolder = await ctx.db.insert('folders', { userId, name: 'Ordinary', documentCount: 0 })
+      await ctx.db.insert('learnPilotFolderTombstones', { folderId: pilotFolder, userId,
+        retirement: { phase: 'discover', table: 0, cursor: null, found: false } })
+      const insert = async (folderId: typeof pilotFolder, index: number) => {
+        const terminal = { userId, folderId, status: 'failed' as const, createdAt: old, updatedAt: old + index, completedAt: old }
+        const taskId = await ctx.db.insert('tasks', { ...terminal, title: 'Audio', type: 'audio-overview-generation' })
+        const jobId = await ctx.db.insert('audioOverviewJobs', { ...terminal, taskId, idempotencyKey: `legacy-audio-${index}`,
+          capabilityHash: 'legacy-audio', stage: 'failed', completedTurns: 0 })
+        return { taskId, jobId }
+      }
+      const pilotJobs = []
+      for (let index = 0; index < 25; index++) pilotJobs.push(await insert(pilotFolder, index))
+      return { pilotJobs, ordinary: await insert(ordinaryFolder, 25) }
+    })
+    expect(await t.mutation(internal.audioOverviewJobs.cleanupTerminalJobs, {})).toEqual({ deleted: 0 })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect(await t.run(ctx => ctx.db.get(ordinary.jobId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(ordinary.taskId))).toBeNull()
+    expect(await t.run(ctx => Promise.all(pilotJobs.map(row => ctx.db.get(row.jobId))))).not.toContain(null)
+    expect(await t.run(ctx => Promise.all(pilotJobs.map(row => ctx.db.get(row.taskId))))).not.toContain(null)
+  })
+
   test('[P1] removes terminal operational records after the idempotency window', async () => {
     const { t, asUser, request } = await setup()
     const { jobId, taskId } = await asUser.mutation(api.audioOverviewJobs.request, request)

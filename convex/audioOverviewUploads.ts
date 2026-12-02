@@ -282,15 +282,16 @@ export const discard = mutation({
 })
 
 export const cleanupExpired = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const expired = await ctx.db
+  args: { cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const cutoff = args.cutoff ?? Date.now()
+    const page = await ctx.db
       .query('audioOverviewUploadClaims')
-      .withIndex('by_expiresAt', q => q.lt('expiresAt', Date.now()))
-      .take(25)
+      .withIndex('by_expiresAt', q => q.lt('expiresAt', cutoff))
+      .paginate({ cursor: args.cursor ?? null, numItems: 25, maximumBytesRead: 4 * 1024 * 1024 })
 
     let processed = 0
-    for (const claim of expired) {
+    for (const claim of page.page) {
       if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) continue
       processed++
       const storageId = claim.storageId ?? claim.abortingStorageId
@@ -313,9 +314,7 @@ export const cleanupExpired = internalMutation({
       }
     }
 
-    if (processed && expired.length === 25) {
-      await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupExpired, {})
-    }
+    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupExpired, { cutoff, cursor: page.continueCursor })
     return { processed }
   },
 })

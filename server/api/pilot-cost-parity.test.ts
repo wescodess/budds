@@ -17,6 +17,7 @@ import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-polic
 import { LEARN_TODAY_CHECK_POINTER_VERSION } from '../../shared/learn-v2-today-check'
 import devGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-fd9e49f9.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
+import { openOwnerCursor } from '../../convex/lib/ownerCursor'
 
 const policy = vi.hoisted(() => ({ responses: false, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -153,6 +154,7 @@ async function loadExportZip(owner: Owner) {
 
 async function pointerWorkload(t: Test, owner: Owner) {
   vi.spyOn(Math, 'random').mockReturnValue(0.25)
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-today-cursor-secret')
   const definition = { configurationId: 'parity.measurement.v1', configurationVersion: 'parity.measurement.v1', kind: 'measurement_rubric' as const,
     requestedModel: 'synthetic/model', endpoint: null, identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model',
       family: 'synthetic', snapshotAssurance: 'unknown' as const, verifiedReturnedModels: [] } }
@@ -189,7 +191,12 @@ async function pointerWorkload(t: Test, owner: Owner) {
     const second = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: first.continueCursor! })
     expect(second).toMatchObject({ status: 'available', isDone: true, continueCursor: null })
     expect(first.checks.length + second.checks.length).toBe(5)
-    return [first, second]
+    const state = JSON.parse((await openOwnerCursor('today-checks-v3', canvasIdentity.tokenIdentifier, first.continueCursor!))!)
+    const position = await t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
+      q.eq('userId', canvasIdentity.tokenIdentifier).eq('delayedCheckId', state.position.delayedCheckId)).unique())
+    expect(state.position).toEqual({ closeAt: position?.closeAt, delayedCheckId: position?.delayedCheckId, learningVoidId: position?.learningVoidId })
+    const devCursor = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position }))}`
+    return [{ ...first, continueCursor: devCursor }, second]
   }
 }
 

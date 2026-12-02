@@ -50,7 +50,7 @@ import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, normalizedInstructionalCaseFingerprints, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
-import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, outsidePilotSpace, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
 import { hasWithdrawnPilotProof, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
@@ -706,18 +706,23 @@ export const terminalizeSessionContentGeneration = internalMutation({
 });
 
 export const recoverExpiredSessionContentJobs = internalMutation({
-  args: {},
-  handler: async (ctx) => {
+  args: { status: v.optional(v.union(v.literal("leased"), v.literal("running"))), cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
+  handler: async (ctx, args) => {
     const now = Date.now();
-    const jobs = await ctx.db
-      .query("learnJobs")
-      .withIndex("by_type_and_status_and_leaseExpiresAt", (q) =>
-        q.eq("type", TYPE).eq("status", "leased").lte("leaseExpiresAt", now),
-      )
-      .take(16);
+    const cutoff = args.cutoff ?? now;
+    const readDue = async (status: "leased" | "running") => {
+      if (args.status && args.status !== status) return [];
+      const due = ctx.db.query("learnJobs").withIndex("by_type_and_status_and_leaseExpiresAt", (q) =>
+        q.eq("type", TYPE).eq("status", status).lte("leaseExpiresAt", cutoff));
+      const page = args.status ? await due.paginate({ cursor: args.cursor ?? null, numItems: 16 }) : null;
+      const rows = page?.page ?? await due.take(16);
+      const eligible = await outsidePilotSpace(ctx, "learnJobs", rows, true);
+      if (page ? !page.isDone : rows.length === 16 && eligible.length < rows.length)
+        await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.recoverExpiredSessionContentJobs, { status, cutoff, cursor: page?.continueCursor });
+      return eligible;
+    };
     let recovered = 0;
-    for (const job of jobs) {
-      if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
+    for (const job of await readDue("leased")) {
       recovered++;
       if ((job.attempts ?? 0) >= MAX_ATTEMPTS)
         await ctx.db.patch(job._id, {
@@ -748,16 +753,9 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         );
       }
     }
-    const running = await ctx.db
-      .query("learnJobs")
-      .withIndex("by_type_and_status_and_leaseExpiresAt", (q) =>
-        q.eq("type", TYPE).eq("status", "running").lte("leaseExpiresAt", now),
-      )
-      .take(16);
     let requeued = 0;
     let blocked = 0;
-    for (const job of running) {
-      if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
+    for (const job of await readDue("running")) {
       if (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started") {
         if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
           await ctx.db.patch(job._id, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });

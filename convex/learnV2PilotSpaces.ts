@@ -62,7 +62,8 @@ export const create = internalMutation({
     const now = Date.now()
     const folderId = await ctx.db.insert('folders', { userId, name: PILOT_SPACE_TITLE, documentCount: 0, updatedAt: now })
     const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: PILOT_SPACE_TITLE,
-      status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      pilotScoped: true, status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
     const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
     const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
       revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })

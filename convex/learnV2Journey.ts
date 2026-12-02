@@ -1,4 +1,4 @@
-import { ownerPilotMarker } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarker, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -240,8 +240,9 @@ const journeyValidator = v.object({
 
 async function readOrdinaryVoids(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string) {
   const marker = await ownerPilotMarker(ctx, userId)
-  const voids = ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
-  return await (marker ? voids.filter(q => q.neq(q.field('folderId'), marker.folderId)) : voids).take(MAX_VOIDS + 1)
+  const voids = ctx.db.query('learningVoids')
+  return marker ? await takeWithoutLegacyPilotRows(voids.withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc'),
+    MAX_VOIDS + 1, row => row.folderId === marker.folderId) : await voids.withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
 }
 
 export const listHub = query({

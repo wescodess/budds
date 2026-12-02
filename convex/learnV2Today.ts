@@ -31,6 +31,7 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
+import { openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
 
 const MAX_SESSIONS = 128
 const MAX_CLAIMS = 32
@@ -38,7 +39,7 @@ const POINTER_READ_RESERVE = 896
 const POINTER_CANDIDATE_LIMIT = 8
 const POINTER_PHASES = ['ready', 'test_open', 'submitted_sealed', 'scoring_pending', 'retryable_failure', 'reconciliation_required', 'scored_pass', 'scored_fail'] as const
 const POINTER_PURPOSES = ['measurement_cold', 'measurement_delayed', 'retained_transfer'] as const
-const POINTER_CURSOR_PREFIX = 'today-checks-v2:'
+const POINTER_CURSOR_SCOPE = 'today-checks-v3'
 const POINTER_DISCOVERY_RESERVE = 48
 const POINTER_SAVED_PAGE = 32
 const POINTER_VERSION_PAGE = 4
@@ -277,22 +278,18 @@ export function todayAssessmentSummary(assessment: Exclude<TodayAssessment, { ki
 type PointerContinuation = {
   position: PointerPosition | null, mainDone: boolean, savedCursor: string | null, savedDone: boolean,
   pending: string[], startedAt: number, versions: string[] | null, versionAfter: string | null, versionsDone: boolean, savedOutsidePilot?: true,
-  legacyScan?: { cursor: string | null, isDone: boolean, pending: string[], shown: string[] },
+  legacyScan?: { markerId: Id<'learnPilotFolderTombstones'>, cursor: string | null, isDone: boolean, pending: string[], shown: string[] },
 }
 function pointerReferences(value: unknown, limit: number) {
   return Array.isArray(value) && value.length <= limit && value.every(reference =>
     typeof reference === 'string' && reference.length > 0 && reference.length <= 256)
 }
 
-function pointerCursorReference(cursor: string | null): PointerContinuation {
+async function pointerCursorReference(userId: string, cursor: string | null): Promise<PointerContinuation | null> {
   if (cursor === null) return { position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false }
-  if (!cursor.startsWith(POINTER_CURSOR_PREFIX) || cursor.length > 65_536) throw new Error('Invalid Today check continuation')
-  let value: PointerContinuation
-  try { value = JSON.parse(decodeURIComponent(cursor.slice(POINTER_CURSOR_PREFIX.length))) }
-  catch (error) {
-    if (!(error instanceof URIError) && !(error instanceof SyntaxError)) throw error
-    throw new Error('Invalid Today check continuation', { cause: error })
-  }
+  const payload = await openOwnerCursor(POINTER_CURSOR_SCOPE, userId, cursor)
+  if (payload === null) return null
+  const value: PointerContinuation = JSON.parse(payload)
   const scan = value?.legacyScan
   if (!value || typeof value !== 'object' || typeof value.mainDone !== 'boolean' || typeof value.savedDone !== 'boolean' || typeof value.versionsDone !== 'boolean'
     || value.versionAfter !== null && (typeof value.versionAfter !== 'string' || value.versionAfter.length > 4096)
@@ -301,16 +298,16 @@ function pointerCursorReference(cursor: string | null): PointerContinuation {
     || value.savedCursor !== null && (typeof value.savedCursor !== 'string' || value.savedCursor.length > 8192)
     || value.savedOutsidePilot !== undefined && (value.savedOutsidePilot !== true || !value.savedCursor)
     || !pointerReferences(value.pending, POINTER_SAVED_PAGE)
-    || scan !== undefined && (!scan || typeof scan !== 'object' || typeof scan.isDone !== 'boolean'
+    || scan !== undefined && (!scan || typeof scan.markerId !== 'string' || typeof scan.isDone !== 'boolean'
       || scan.cursor !== null && (typeof scan.cursor !== 'string' || scan.cursor.length > 8192)
       || !pointerReferences(scan.pending, POINTER_SAVED_PAGE) || !pointerReferences(scan.shown, LEARN_TODAY_CHECK_LIMIT))
     || !Number.isFinite(value.startedAt) || value.startedAt > Date.now()
     || value.position !== null && (!value.position || !Number.isFinite(value.position.closeAt) || value.position.closeAt < 0
-      || typeof value.position.delayedCheckId !== 'string' || !value.position.delayedCheckId.length || value.position.delayedCheckId.length > 256)) throw new Error('Invalid Today check continuation')
+      || typeof value.position.learningVoidId !== 'string' || !pointerReferences([value.position.delayedCheckId], 1))) return null
   return value
 }
 
-type PointerPosition = Pick<Doc<'learnAssessmentOpportunities'>, 'closeAt' | 'delayedCheckId'>
+type PointerPosition = Pick<Doc<'learnAssessmentOpportunities'>, 'closeAt' | 'delayedCheckId' | 'learningVoidId'>
 type PointerFields = ['contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId', '_creationTime']
 type PointerRange = IndexRangeBuilder<Doc<'learnAssessmentOpportunities'>, ['userId', ...PointerFields], 1>
   | IndexRangeBuilder<Doc<'learnAssessmentOpportunities'>, ['userId', 'pilotScoped', ...PointerFields], 2>
@@ -319,9 +316,13 @@ function pointerOrder(left: PointerPosition, right: PointerPosition) {
     : left.delayedCheckId === right.delayedCheckId ? 0 : left.delayedCheckId > right.delayedCheckId ? -1 : 1
 }
 
-function pointerPage(checks: LearnTodayCheckPointer[], next: PointerContinuation | null, reasonCode: string | null = null) {
+async function pointerPage(userId: string, checks: LearnTodayCheckPointer[], next: PointerContinuation | null, reasonCode: string | null = null) {
   return { status: 'available' as const, reasonCode, checks, isDone: next === null,
-    continueCursor: next ? `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(next))}` : null }
+    continueCursor: next ? await sealOwnerCursor(POINTER_CURSOR_SCOPE, userId, JSON.stringify(next)) : null }
+}
+
+function restartPointers(reasonCode: string) {
+  return { status: 'restart_required' as const, reasonCode, checks: [], isDone: false, continueCursor: null }
 }
 
 function findTodayCheck(ctx: QueryCtx, userId: string, reference: string) {
@@ -365,18 +366,21 @@ async function resumeLegacyPointerDiscovery(ctx: QueryCtx, userId: string, conti
     const pointer = await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
     if (pointer) checks.push(pointer)
   }
-  if (!isDone || pending.length) return pointerPage(checks, { ...continuation, legacyScan: { cursor, isDone, pending, shown: scan.shown } }, 'pointer_page_budget')
-  if (continuation.savedDone && !continuation.pending.length) return pointerPage(checks, null)
-  return pointerPage(checks, { ...continuation, position: null, mainDone: true, versions: [], versionsDone: true, legacyScan: undefined })
+  if (!isDone || pending.length) return await pointerPage(userId, checks, { ...continuation, legacyScan: { ...scan, cursor, isDone, pending } }, 'pointer_page_budget')
+  if (continuation.savedDone && !continuation.pending.length) return await pointerPage(userId, checks, null)
+  return await pointerPage(userId, checks, { ...continuation, position: null, mainDone: true, versions: [], versionsDone: true, legacyScan: undefined })
 }
 
 async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: string | null = null,
   pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
-  const continuation = pointerCursorReference(cursor)
-  if (continuation.startedAt < Date.now() - 3_600_000) return { status: 'restart_required' as const, reasonCode: 'cursor_expired',
-    checks: [], isDone: false, continueCursor: null }
+  const continuation = await pointerCursorReference(userId, cursor)
+  if (!continuation) return restartPointers('cursor_invalid')
+  if (continuation.startedAt < Date.now() - 3_600_000) return restartPointers('cursor_expired')
   const pilot = await ownerPilotMarker(ctx, userId)
   const retiringVoidId = pilot?.retirement ? pilot.learningVoidId : undefined
+  if (retiringVoidId && continuation.position?.learningVoidId === retiringVoidId
+    || continuation.legacyScan && (!retiringVoidId || continuation.legacyScan.markerId !== pilot?._id))
+    return restartPointers('cursor_scope_retired')
   const findCheck = (reference: string) => findTodayCheck(ctx, userId, reference)
   const pendingRows = new Map<string, Doc<'learnAssessmentOpportunities'>>()
   const pending = [...continuation.pending]
@@ -482,16 +486,12 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       || visited > 0 && remainingPrivacyReadBudget(ctx) < POINTER_READ_RESERVE) break
     const pointer = await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
     if (pointer) checks.push(pointer)
-    last = pilot?.learningVoidId === row.learningVoidId ? { closeAt: row.closeAt, delayedCheckId: row.delayedCheckId } : row
+    last = { closeAt: row.closeAt, delayedCheckId: row.delayedCheckId, learningVoidId: row.learningVoidId }
     visited++
   }
-  if (!discoveryComplete) {
-    const start = continuation.position
-    const previous = start ? await findCheck(start.delayedCheckId) : null
-    const position = start && previous && previous.learningVoidId !== retiringVoidId
-      ? { closeAt: start.closeAt, delayedCheckId: start.delayedCheckId } : null
-    return pointerPage(checks, { ...continuation, position, pending,
-      legacyScan: { cursor: null, isDone: false, pending: [], shown: checks.map(check => check.reference) } }, 'pointer_page_budget')
+  if (!discoveryComplete && pilot) {
+    return await pointerPage(userId, checks, { ...continuation, pending,
+      legacyScan: { markerId: pilot._id, cursor: null, isDone: false, pending: [], shown: checks.map(check => check.reference) } }, 'pointer_page_budget')
   }
   const mainDone = batchDone || visited === candidates.length && full.length === 0
   let savedCursor = continuation.savedCursor
@@ -530,14 +530,9 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     await appendSaved()
   }
   const more = !mainDone || !versionsDone || !savedDone || pending.length > 0
-  if (retiringVoidId && more && last === reference && last) {
-    const previous = await findCheck(last.delayedCheckId)
-    if (!previous || previous.learningVoidId === retiringVoidId)
-      return { status: 'restart_required' as const, reasonCode: 'cursor_scope_retired', checks, isDone: false, continueCursor: null }
-  }
   const next: PointerContinuation = { position: last, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone,
     ...(savedCursor && savedOutsidePilot ? { savedOutsidePilot } : {}) }
-  return pointerPage(checks, more ? next : null)
+  return await pointerPage(userId, checks, more ? next : null)
 }
 
 async function surfaceCanvasPointers(ctx: QueryCtx, userId: string) {

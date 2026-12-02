@@ -11,6 +11,7 @@ import {
 } from './lib/audioOverviewPolicy'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 
 async function requireIdentity(ctx: QueryCtx | MutationCtx) {
   return await requireAuth(ctx)
@@ -576,43 +577,22 @@ export const get = query({
 })
 
 export const cleanupTerminalTasks = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const twentyFourHoursAgo = Date.now() - 24 * 60 * 60 * 1000
-
-    const terminalStatuses = ['completed', 'failed', 'cancelled']
-    let totalDeleted = 0
-
-    for (const status of terminalStatuses) {
-      while (true) {
-        const batch = await ctx.db
-          .query('tasks')
-          .withIndex('by_status', (q) => q.eq('status', status))
-          .take(100)
-
-        const old = batch.filter(
-          (t) => t.completedAt && t.completedAt < twentyFourHoursAgo,
-        )
-        if (old.length === 0) break
-
-        let deletedThisBatch = 0
-        for (const task of old) {
-          if (task.type === 'audio-overview-generation') {
-            const durableJob = await ctx.db
-              .query('audioOverviewJobs')
-              .withIndex('by_taskId', q => q.eq('taskId', task._id))
-              .unique()
-            if (durableJob) continue
-          }
-          await ctx.db.delete(task._id)
-          totalDeleted += 1
-          deletedThisBatch += 1
-        }
-
-        if (batch.length < 100 || deletedThisBatch === 0) break
+  args: { cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const cutoff = args.cutoff ?? Date.now() - 24 * 60 * 60 * 1000
+    const page = await ctx.db.query('tasks').withIndex('by_completedAt', q => q.gt('completedAt', undefined).lt('completedAt', cutoff))
+      .paginate({ cursor: args.cursor ?? null, numItems: 100, maximumBytesRead: 4 * 1024 * 1024 })
+    const terminal = page.page.filter(task => task.completedAt && ['completed', 'failed', 'cancelled'].includes(task.status))
+    let deleted = 0
+    for (const task of await outsidePilotSpace(ctx, 'tasks', terminal, true)) {
+      if (task.type === 'audio-overview-generation') {
+        const durableJob = await ctx.db.query('audioOverviewJobs').withIndex('by_taskId', q => q.eq('taskId', task._id)).unique()
+        if (durableJob) continue
       }
+      await ctx.db.delete(task._id)
+      deleted++
     }
-
-    return { deleted: totalDeleted }
+    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.tasks.cleanupTerminalTasks, { cutoff, cursor: page.continueCursor })
+    return { deleted }
   },
 })

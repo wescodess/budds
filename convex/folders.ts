@@ -1,4 +1,4 @@
-import { ownerPilotMarker, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarker, pilotMarkerForOwner, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
@@ -52,8 +52,10 @@ export const listAllFolders = query({
     if (!userId) return []
 
     const pilot = await ownerPilotMarker(ctx, userId)
-    const folders = ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId))
-    return await (pilot ? folders.filter(q => q.neq(q.field('_id'), pilot.folderId)) : folders).take(500)
+    const folders = ctx.db.query('folders')
+    return pilot ? await takeWithoutLegacyPilotRows(folders.withIndex('by_userId_and_pilotSpaceId', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', undefined)), 500, row => row._id === pilot.folderId)
+      : await folders.withIndex('by_userId', q => q.eq('userId', userId)).take(500)
   },
 })
 
@@ -64,13 +66,10 @@ export const listTopLevelFolders = query({
     if (!userId) return []
 
     const pilot = await ownerPilotMarker(ctx, userId)
-    const folders = ctx.db
-      .query('folders')
-      .withIndex('by_userId_and_parentId', (q) =>
-        q.eq('userId', userId).eq('parentId', undefined),
-      )
-      .order('desc')
-    return await (pilot ? folders.filter(q => q.neq(q.field('_id'), pilot.folderId)) : folders).take(50)
+    const folders = ctx.db.query('folders')
+    return pilot ? await takeWithoutLegacyPilotRows(folders.withIndex('by_userId_and_parentId_and_pilotSpaceId', q =>
+      q.eq('userId', userId).eq('parentId', undefined).eq('pilotSpaceId', undefined)).order('desc'), 50, row => row._id === pilot.folderId)
+      : await folders.withIndex('by_userId_and_parentId', q => q.eq('userId', userId).eq('parentId', undefined)).order('desc').take(50)
   },
 })
 

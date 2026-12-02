@@ -46,9 +46,22 @@ describe('meaningful resume projection', () => {
     expect(first.page.map(item => item.threadId)).toContain(ids[9])
     expect(first.page.map(item => item.threadId)).not.toContain(ids[8])
     expect(first.isDone).toBe(false)
+    const markerId = await t.run(async ctx => {
+      const userId = OWNER.tokenIdentifier
+      const now = Date.now()
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot', pilotScoped: true,
+        status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      return await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
+    })
+    const partitioned = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: null })
+    expect(partitioned.page).toEqual(first.page)
+    expect(partitioned.continueCursor).not.toBe(first.continueCursor)
     const second = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: first.continueCursor })
     expect([...first.page, ...second.page].map(item => item.threadId)).toEqual([...ids].reverse().filter(id => id !== ids[8]))
     expect(second.isDone).toBe(true)
+    await t.run(ctx => ctx.db.delete(markerId))
+    expect(await owner.query(api.learnAdaptive.listThreadHistory, { cursor: partitioned.continueCursor })).toMatchObject({ page: second.page, isDone: true })
     expect(await other.query(api.learnAdaptive.listThreadHistory, { cursor: null })).toMatchObject({ page: [], isDone: true })
     await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
     await expect(owner.query(api.learnAdaptive.listThreadHistory, { cursor: null })).rejects.toThrow(/denied/)

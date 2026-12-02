@@ -27,6 +27,7 @@ import * as canvasPreparation from './learnAdaptiveCanvas'
 import { LEARN_CHECK_SURFACE_VERSION, LEARN_V2_MEASUREMENT_ADMISSION_REASONS } from '../shared/learn-v2-measurement'
 import { todayCheckLabel } from './lib/learnV2TodayCheckLabel'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
+import { openOwnerCursor } from './lib/ownerCursor'
 
 let policy = vi.hoisted(() => ({ pointers: true, responses: true, enrollment: true, delivery: true, reports: false, evidenceRows: 64, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-item-limits', async original => {
@@ -62,6 +63,7 @@ function setUpPointerTest() {
   policy = { pointers: true, responses: true, enrollment: true, delivery: true, reports: false, evidenceRows: 64, protocol: null, scorer: null }
   LEARN_REPORT_APPROVALS.splice(0)
   vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-today-cursor-secret')
   for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
 }
 function tearDownPointerTest() {
@@ -1961,23 +1963,23 @@ test('saved pointer pages drop retiring checks from discovery and from an existi
   })
   await savedCopies(['saved-pilot-legacy'])
   await savedCopies(['saved-pilot-indexed'], true)
-  const queue = (cursor: string | null) => {
+  const queue = async (cursor: string | null) => {
     if (!cursor) throw new Error('Expected pointer continuation')
-    return JSON.parse(decodeURIComponent(cursor.slice('today-checks-v2:'.length))).pending
+    return JSON.parse((await openOwnerCursor('today-checks-v3', userId, cursor))!).pending
   }
   const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
   expect(first.checks).toHaveLength(4)
-  expect(queue(first.continueCursor)).toEqual(expect.arrayContaining(['saved-pilot-legacy', 'saved-pilot-indexed', savedCheck.delayedCheckId]))
+  expect(await queue(first.continueCursor)).toEqual(expect.arrayContaining(['saved-pilot-legacy', 'saved-pilot-indexed', savedCheck.delayedCheckId]))
 
   await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
   const resumed = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: first.continueCursor! })
   expect(resumed.checks).toHaveLength(4)
-  expect(queue(resumed.continueCursor)).toEqual([savedCheck.delayedCheckId])
+  expect(await queue(resumed.continueCursor)).toEqual([savedCheck.delayedCheckId])
 
   await savedCopies(Array.from({ length: 32 }, (_, i) => `saved-pilot-indexed-${i}`), true)
   const fresh = await f.owner.query(api.learnV2Today.getCheckPointers, {})
   expect(fresh.checks).toEqual(first.checks)
-  expect(queue(fresh.continueCursor)).toEqual([savedCheck.delayedCheckId])
+  expect(await queue(fresh.continueCursor)).toEqual([savedCheck.delayedCheckId])
   const last = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: resumed.continueCursor! })
   expect(last).toMatchObject({ isDone: true, continueCursor: null, checks: [expect.objectContaining({ reference: savedCheck.delayedCheckId })] })
   expect([...first.checks, ...resumed.checks].map(row => row.reference).sort()).toEqual(readyReferences.sort())
@@ -2005,7 +2007,7 @@ test('late legacy pointer exhaustion keeps the verified check and resumes unfini
   const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
   expect(first).toMatchObject({ status: 'available', reasonCode: 'pointer_page_budget', isDone: false,
     continueCursor: expect.any(String), checks: [expect.objectContaining({ reference: ready.delayedCheckId })] })
-  const continuation = JSON.parse(decodeURIComponent(first.continueCursor!.slice('today-checks-v2:'.length)))
+  const continuation = JSON.parse((await openOwnerCursor('today-checks-v3', userId, first.continueCursor!))!)
   expect(continuation).toMatchObject({ position: null, mainDone: false, legacyScan: { cursor: null, shown: [ready.delayedCheckId] } })
 
   const references = first.checks.map(row => row.reference)
@@ -2025,6 +2027,66 @@ test('late legacy pointer exhaustion keeps the verified check and resumes unfini
   expect(references).toEqual([ready.delayedCheckId, sealed.delayedCheckId])
   expect(await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
     q.eq('userId', userId).eq('learningVoidId', pilotId)).take(130))).toHaveLength(129)
+  await f.t.run(async ctx => {
+    const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', pilotId)).unique())!
+    await ctx.db.patch(marker._id, { retirement: undefined })
+  })
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: first.continueCursor! }))
+    .toMatchObject({ status: 'restart_required', reasonCode: 'cursor_scope_retired', checks: [] })
+})
+
+test('Today rejects foreign and altered cursors and retains a deleted sort boundary during legacy fallback', async () => {
+  const f = await fixture({ fixtureKey: 'retiring-pointer-boundary-290' })
+  const ready = []
+  for (let i = 0; i < 7; i++) {
+    const current = i === 0 ? f : await fixture({ test: f.t, fixtureKey: `retiring-pointer-boundary-${290 + i}` })
+    await current.start()
+    ready.push(await coldFor(current))
+  }
+  const later = await fixture({ test: f.t, fixtureKey: 'retiring-pointer-boundary-299' })
+  await later.start()
+  const sealed = await coldFor(later)
+  const opened = await attach(later, sealed)
+  expect(await later.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).toMatchObject({ kind: 'accepted' })
+
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first.checks).toHaveLength(4)
+  const cursor = first.continueCursor!
+  const payload = JSON.parse((await openOwnerCursor('today-checks-v3', userId, cursor))!)
+  const issuerBoundary = payload.position
+  expect(cursor).not.toContain(issuerBoundary.delayedCheckId)
+  const otherId = 'https://today.example|other-cursor-owner'
+  const other = f.t.withIdentity({ tokenIdentifier: otherId, subject: 'other-cursor-owner' })
+  await other.mutation(api.users.upsertUser, {})
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: otherId, enabled: true })
+  expect(await other.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ status: 'available', isDone: true })
+  expect(await other.query(api.learnV2Today.getCheckPointers, { cursor })).toMatchObject({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [] })
+  const index = cursor.indexOf(':') + 2
+  const changed = `${cursor.slice(0, index)}${cursor[index] === 'a' ? 'b' : 'a'}${cursor.slice(index + 1)}`
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: changed })).toMatchObject({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [] })
+
+  const pilotId = (await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retiring-pointer-deleted-boundary' }))!
+  await f.t.run(async ctx => {
+    const boundary = (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
+      q.eq('userId', userId).eq('delayedCheckId', issuerBoundary.delayedCheckId)).unique())!
+    await ctx.db.delete(boundary._id)
+    const { _id, _creationTime, ...row } = (await ctx.db.get(sealed._id))!
+    for (let i = 0; i < 129; i++) await ctx.db.insert('learnAssessmentOpportunities', {
+      ...row, learningVoidId: pilotId, pilotScoped: undefined, delayedCheckId: `legacy-deleted-boundary-${i}`, closeAt: issuerBoundary.closeAt - i - 1,
+    })
+  })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  let next = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })
+  expect(next).toMatchObject({ status: 'available', reasonCode: 'pointer_page_budget', isDone: false })
+  expect(JSON.parse((await openOwnerCursor('today-checks-v3', userId, next.continueCursor!))!).position).toEqual(issuerBoundary)
+  const references = [...first.checks, ...next.checks].map(check => check.reference)
+  for (let page = 0; !next.isDone && page < 12; page++) {
+    next = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: next.continueCursor! })
+    expect(next.status).toBe('available')
+    references.push(...next.checks.map(check => check.reference))
+  }
+  expect(next.isDone).toBe(true)
+  expect(references.sort()).toEqual([...ready, sealed].map(row => row.delayedCheckId).sort())
 })
 
 test('expired unanswered candidates do not displace the first-page check before cleanup runs', async () => {

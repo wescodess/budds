@@ -112,6 +112,31 @@ test('large stored rejections drain in smaller batches within transaction limits
   expect(await t.run(ctx => ctx.db.query('learnResponseCommandReceipts').first())).toBeNull()
 })
 
+test('held pilot rejections leave the sweep cursor free to reach later owners and ordinary scopes', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const userId = OWNER.tokenIdentifier
+  const { held, ordinary, foreign } = await t.run(async ctx => {
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Retiring pilot', documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot', status: 'archived', revision: 1, createdAt: NOW, updatedAt: NOW })
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, creationKey: 'held-rejection-fixture',
+      retirement: { phase: 'discover', table: 0, cursor: null, found: false } })
+    const membershipOnly = await insertRejection(ctx, userId, NOW - 3, 'held-by-membership')
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learnResponseCommandReceipts', rowId: membershipOnly, deleted: false })
+    const held = [membershipOnly]
+    for (let i = 0; i < 128; i++) {
+      const id = await insertRejection(ctx, userId, NOW - 2, `held-by-void-${i}`)
+      await ctx.db.patch(id, { learningVoidId })
+      held.push(id)
+    }
+    return { held, ordinary: await insertRejection(ctx, userId, NOW - 1, 'ordinary-expired'),
+      foreign: await insertRejection(ctx, FOREIGN.tokenIdentifier, NOW, 'other-expired') }
+  })
+  expect(await t.mutation(sweep, {})).toEqual({ deleted: 0 })
+  await t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await t.run(ctx => Promise.all([ordinary, foreign].map(id => ctx.db.get(id))))).toEqual([null, null])
+  expect(await t.run(ctx => Promise.all(held.map(id => ctx.db.get(id))))).not.toContain(null)
+})
+
 test('re-reading the same authorized receipt page at expiry omits the stored row and preserves the cursor', async () => {
   const t = convexTest(schema, modules)
   const [due, live, foreign] = await t.run(async ctx => [

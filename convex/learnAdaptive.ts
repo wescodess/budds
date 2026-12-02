@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed, outsidePilotSpace, ownerPilotMarker } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, outsidePilotSpace, ownerPilotMarker, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
 import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -1329,15 +1329,15 @@ export const listResumeCandidates = query({
     const pilot = await ownerPilotMarker(ctx, userId)
     const pilotVoid = pilot?.learningVoidId
     const recent = ctx.db.query('learningThreads')
-      .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
-      .order('desc')
-    const recentThreads = await (pilotVoid ? recent.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : recent).take(RESUME_CANDIDATE_LIMIT)
+    const recentThreads = pilotVoid ? await takeWithoutLegacyPilotRows(recent.withIndex('by_owner_pilot_updatedAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc'), RESUME_CANDIDATE_LIMIT, row => row.learningVoidId === pilotVoid)
+      : await recent.withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId)).order('desc').take(RESUME_CANDIDATE_LIMIT)
     const threads = new Map(recentThreads.map(thread => [String(thread._id), thread]))
     for (const status of ['eligible', 'started', 'feedback'] as const) {
       const activityQuery = ctx.db.query('learningThreadActivities')
-        .withIndex('by_userId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('status', status))
-        .order('desc')
-      const activities = await (pilotVoid ? activityQuery.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : activityQuery).take(RESUME_SIGNAL_LIMIT)
+      const activities = pilotVoid ? await takeWithoutLegacyPilotRows(activityQuery.withIndex('by_owner_pilot_status_updatedAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('status', status)).order('desc'), RESUME_SIGNAL_LIMIT, row => row.learningVoidId === pilotVoid)
+        : await activityQuery.withIndex('by_userId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('status', status)).order('desc').take(RESUME_SIGNAL_LIMIT)
       for (const activity of activities) {
         const thread = await ctx.db.get(activity.threadId)
         if (thread?.userId === userId && thread.currentActivityId === activity._id) threads.set(String(thread._id), thread)
@@ -1345,19 +1345,20 @@ export const listResumeCandidates = query({
     }
     for (const evidenceState of ['stale', 'invalidated', 'unavailable'] as const) {
       const changed = ctx.db.query('learningThreads')
-        .withIndex('by_userId_and_evidenceState_and_updatedAt', q => q.eq('userId', userId).eq('evidenceState', evidenceState))
-        .order('desc')
-      const changedThreads = await (pilotVoid ? changed.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : changed).take(RESUME_SIGNAL_LIMIT)
+      const changedThreads = pilotVoid ? await takeWithoutLegacyPilotRows(changed.withIndex('by_owner_pilot_evidenceState_updatedAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('evidenceState', evidenceState)).order('desc'), RESUME_SIGNAL_LIMIT, row => row.learningVoidId === pilotVoid)
+        : await changed.withIndex('by_userId_and_evidenceState_and_updatedAt', q => q.eq('userId', userId).eq('evidenceState', evidenceState)).order('desc').take(RESUME_SIGNAL_LIMIT)
       for (const thread of changedThreads) threads.set(String(thread._id), thread)
     }
     const vulnerable = ctx.db.query('masteryRecords')
-      .withIndex('by_userId_and_state_and_updatedAt', q => q.eq('userId', userId).eq('state', 'needs_review'))
-      .order('desc')
-    const vulnerableRecords = await (pilot?.objectiveId ? vulnerable.filter(q => q.neq(q.field('objectiveId'), pilot.objectiveId)) : vulnerable).take(RESUME_SIGNAL_LIMIT)
+    const vulnerableRecords = pilot?.objectiveId ? await takeWithoutLegacyPilotRows(vulnerable.withIndex('by_owner_pilot_state_updatedAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined).eq('state', 'needs_review')).order('desc'), RESUME_SIGNAL_LIMIT, row => row.objectiveId === pilot.objectiveId)
+      : await vulnerable.withIndex('by_userId_and_state_and_updatedAt', q => q.eq('userId', userId).eq('state', 'needs_review')).order('desc').take(RESUME_SIGNAL_LIMIT)
     for (const record of vulnerableRecords) {
-      const activities = await ctx.db.query('learningThreadActivities')
-        .withIndex('by_userId_and_objectiveId_and_updatedAt', q => q.eq('userId', userId).eq('objectiveId', record.objectiveId))
-        .order('desc').take(RESUME_SIGNAL_LIMIT)
+      const activityQuery = ctx.db.query('learningThreadActivities')
+      const activities = pilotVoid ? await takeWithoutLegacyPilotRows(activityQuery.withIndex('by_owner_pilot_objective_updatedAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('objectiveId', record.objectiveId)).order('desc'), RESUME_SIGNAL_LIMIT, row => row.learningVoidId === pilotVoid)
+        : await activityQuery.withIndex('by_userId_and_objectiveId_and_updatedAt', q => q.eq('userId', userId).eq('objectiveId', record.objectiveId)).order('desc').take(RESUME_SIGNAL_LIMIT)
       for (const activity of activities) {
         if (activity.blueprintRevisionId !== record.blueprintRevisionId) continue
         const thread = await ctx.db.get(activity.threadId)
@@ -1416,19 +1417,20 @@ export const listThreadHistory = query({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+    const paging = pilotPartitionPage(args.cursor, !!pilotVoid)
     const history = ctx.db.query('learningThreads')
-      .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
-      .order('desc')
-    const result = await (pilotVoid ? history.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : history)
-      .paginate({ cursor: args.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
+    const result = await (paging.partitioned ? history.withIndex('by_owner_pilot_updatedAt', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+      : history.withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))).order('desc')
+      .paginate({ cursor: paging.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
     return {
-      page: (await outsidePilotSpace(ctx, 'learningThreads', result.page)).filter(thread => thread.deletionStartedAt === undefined).map(thread => ({
+      page: (await outsidePilotSpace(ctx, 'learningThreads', result.page)).filter(thread =>
+        thread.deletionStartedAt === undefined && !thread.pilotScoped && (!pilotVoid || thread.learningVoidId !== pilotVoid)).map(thread => ({
         threadId: thread._id,
         outcome: thread.outcome ?? thread.originalNeed,
         lifecycle: thread.lifecycle,
         updatedAt: thread.updatedAt,
       })),
-      continueCursor: result.continueCursor,
+      continueCursor: paging.continuation(result.continueCursor),
       isDone: result.isDone,
     }
   },

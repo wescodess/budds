@@ -148,18 +148,28 @@ export const readActivationInventoryPage = internalQuery({
     let unresolvedRows = 0
     for (const row of page.page) {
       const root = roots.has(row._id)
-      if (root && table !== 'folders') continue
+      const references = inventoryReferences(table, row, true)
+      const extraObjective = references.some(target => target.table === 'learnObjectives' && target.id !== marker.objectiveId
+        && ctx.db.normalizeId('learnObjectives', target.id) !== null)
+      if (root && table !== 'folders') {
+        if (extraObjective) matches.extraObjectives++
+        continue
+      }
       if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) { unresolvedRows++; continue }
       const entries = root ? [] : await membership(row._id).take(2)
       const member = root || entries.length > 0
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
-      if (table !== 'learnObjectives' && owned && allowedPilotTable && verified) continue
-      const { linked, complete } = await resolve(inventoryReferences(table, row, true))
+      if (table !== 'learnObjectives' && owned && allowedPilotTable && verified) {
+        if (extraObjective) matches.extraObjectives++
+        continue
+      }
+      const { linked, complete } = await resolve(references)
       if (!complete) unresolvedRows++
       if (!member && !linked) continue
-      if (table === 'learnObjectives') matches.extraObjectives++
-      else if (table === 'messages') matches.chatSources++
+      if (table === 'learnObjectives' || extraObjective) matches.extraObjectives++
+      if (table === 'learnObjectives') continue
+      if (table === 'messages') matches.chatSources++
       else if (table === 'learningThreadContributions') matches.contributionSources++
       else if (table === 'pendingCleanup') matches.cleanupReferences++
       else if (table === 'folders' && !(row as Doc<'folders'>).parentId && (row as Doc<'folders'>).referenceScope) matches.savedScopes++

@@ -23,6 +23,7 @@ import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { learnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { retirementTablePolicy } from './learnV2PilotRetirement'
 import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2FixedChecks'
+import { openOwnerCursor } from './lib/ownerCursor'
 
 const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -228,6 +229,7 @@ test('Canvas refuses a grant after withdrawal from a prepared lesson', async () 
 })
 
 test('Today pointer continuations omit the pilot check record and skip retiring candidates', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-today-cursor-secret')
   const { f, prepared } = await preparePilotCanvas()
   policy.pointers = true
   const check = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
@@ -240,11 +242,44 @@ test('Today pointer continuations omit the pilot check record and skip retiring 
   const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
   expect(first).toMatchObject({ status: 'available', isDone: false, checks: [expect.objectContaining({ reference: check.delayedCheckId })] })
   const cursor = first.continueCursor!
-  const contents = JSON.parse(decodeURIComponent(cursor.slice('today-checks-v2:'.length)))
-  expect(contents.position).toEqual({ closeAt: check.closeAt, delayedCheckId: check.delayedCheckId })
+  const contents = JSON.parse((await openOwnerCursor('today-checks-v3', userId, cursor))!)
+  expect(contents.position).toEqual({ closeAt: check.closeAt, delayedCheckId: check.delayedCheckId, learningVoidId: check.learningVoidId })
   expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })).toMatchObject({ isDone: true, checks: [] })
   await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })).toMatchObject({ status: 'restart_required', reasonCode: 'cursor_scope_retired', checks: [] })
   expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ isDone: true, continueCursor: null, checks: [] })
+})
+
+test('ordinary thread history and resume use indexed partitions ahead of large pilot rows', async () => {
+  const { f, prepared } = await preparePilotCanvas()
+  const pilotThread = await f.t.run(async ctx => {
+    const check = await ctx.db.get(prepared.assessmentOpportunityId)
+    if (check?.contextPins.kind !== 'session' || !check.contextPins.canvas) throw new Error('Expected pilot Canvas pins')
+    const thread = (await ctx.db.get(check.contextPins.canvas.threadId))!
+    expect(thread.pilotScoped).toBe(true)
+    expect(await ctx.db.get(thread.currentActivityId!)).toMatchObject({ pilotScoped: true })
+    const { _id, _creationTime, ...fields } = thread
+    return fields
+  })
+  const ordinary = await f.t.run(async ctx => {
+    const ids = []
+    for (let i = 0; i < 9; i++) ids.push(await ctx.db.insert('learningThreads', {
+      userId, originalNeed: `Ordinary thread ${i}`, outcome: `Ordinary thread ${i}`, outcomeProvenance: 'explicit', authorityKind: 'standalone',
+      intent: 'understand', availableTime: '15', sourceScope: { kind: 'none' }, evidenceState: 'none', lifecycle: 'ready',
+      revision: 1, createdAt: now - 100, updatedAt: now - 10 + i,
+    }))
+    return ids.reverse()
+  })
+  for (let page = 0; page < 5; page++) await f.t.run(async ctx => {
+    for (let i = 0; i < 5; i++) await ctx.db.insert('learningThreads', {
+      ...pilotThread, originalNeed: 'x'.repeat(800 * 1024), updatedAt: now + page * 5 + i, currentActivityId: undefined,
+    })
+  })
+  const first = await f.owner.query(api.learnAdaptive.listThreadHistory, { cursor: null })
+  expect(first.page.map(thread => thread.threadId)).toEqual(ordinary.slice(0, 8))
+  const second = await f.owner.query(api.learnAdaptive.listThreadHistory, { cursor: first.continueCursor })
+  expect(second.page.map(thread => thread.threadId)).toEqual(ordinary.slice(8))
+  expect((await f.owner.query(api.learnAdaptive.listResumeCandidates, {})).map(thread => thread.threadId)).toEqual(ordinary)
 })
 
 test('Canvas withholds a granted prompt and rejects an answer after proof withdrawal', async () => {

@@ -19,7 +19,7 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
-import { assertPilotGenerationAllowed, isRetiringPilot } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, isRetiringPilot, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 
 const voiceValidator = v.union(
   v.literal('asteria'), v.literal('luna'), v.literal('stella'),
@@ -773,20 +773,17 @@ export const cancelForTask = internalMutation({
 })
 
 export const reconcileStale = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const cutoff = Date.now() - STALE_JOB_MS
+  args: { status: v.optional(v.union(v.literal('accepted'), v.literal('running'))), cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const cutoff = args.cutoff ?? Date.now() - STALE_JOB_MS
     let failed = 0
-    let shouldContinue = false
-    for (const status of ['accepted', 'running'] as const) {
-      const jobs = await ctx.db
+    for (const status of args.status ? [args.status] : ['accepted', 'running'] as const) {
+      const due = ctx.db
         .query('audioOverviewJobs')
         .withIndex('by_status_and_updatedAt', q => q.eq('status', status).lt('updatedAt', cutoff))
-        .take(JOB_CLEANUP_BATCH_SIZE)
-      let advanced = false
-      for (const job of jobs) {
-        if (await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) continue
-        advanced = true
+      const page = args.status ? await due.paginate({ cursor: args.cursor ?? null, numItems: JOB_CLEANUP_BATCH_SIZE }) : null
+      const jobs = page?.page ?? await due.take(JOB_CLEANUP_BATCH_SIZE)
+      for (const job of await outsidePilotSpace(ctx, 'audioOverviewJobs', jobs, true)) {
         const task = await ctx.db.get(job.taskId)
         const now = Date.now()
         if (task?.status === 'cancelled') {
@@ -802,30 +799,27 @@ export const reconcileStale = internalMutation({
         await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })
         failed += 1
       }
-      if (advanced && jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
-    }
-    if (shouldContinue) {
-      await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.reconcileStale, {})
+      if (page ? !page.isDone : jobs.length === JOB_CLEANUP_BATCH_SIZE) {
+        await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.reconcileStale, { status, cutoff, cursor: page?.continueCursor })
+      }
     }
     return { failed }
   },
 })
 
 export const cleanupTerminalJobs = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const cutoff = Date.now() - TERMINAL_JOB_RETENTION_MS
+  args: { status: v.optional(v.union(v.literal('completed'), v.literal('failed'), v.literal('cancelled'))), cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const cutoff = args.cutoff ?? Date.now() - TERMINAL_JOB_RETENTION_MS
     let deleted = 0
-    let shouldContinue = false
-    for (const status of ['completed', 'failed', 'cancelled'] as const) {
-      const jobs = await ctx.db
+    for (const status of args.status ? [args.status] : ['completed', 'failed', 'cancelled'] as const) {
+      const due = ctx.db
         .query('audioOverviewJobs')
         .withIndex('by_status_and_updatedAt', q => q.eq('status', status).lt('updatedAt', cutoff))
-        .take(JOB_CLEANUP_BATCH_SIZE)
-      let advanced = false
-      for (const job of jobs) {
-        if (await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) continue
-        advanced = true
+      const page = args.status ? await due.paginate({ cursor: args.cursor ?? null, numItems: JOB_CLEANUP_BATCH_SIZE }) : null
+      const jobs = page?.page ?? await due.take(JOB_CLEANUP_BATCH_SIZE)
+      let unfinished = false
+      for (const job of await outsidePilotSpace(ctx, 'audioOverviewJobs', jobs, true)) {
         const turns = await ctx.db
           .query('audioOverviewJobTurns')
           .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id))
@@ -839,7 +833,7 @@ export const cleanupTerminalJobs = internalMutation({
           await ctx.db.delete(turn._id)
         }
         if (turns.length > JOB_TURN_CLEANUP_BATCH_SIZE) {
-          shouldContinue = true
+          unfinished = true
           continue
         }
         const task = await ctx.db.get(job.taskId)
@@ -847,10 +841,11 @@ export const cleanupTerminalJobs = internalMutation({
         if (task && ['completed', 'failed', 'cancelled'].includes(task.status)) await ctx.db.delete(task._id)
         deleted += 1
       }
-      if (advanced && jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
-    }
-    if (shouldContinue) {
-      await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupTerminalJobs, {})
+      if (unfinished || (page ? !page.isDone : jobs.length === JOB_CLEANUP_BATCH_SIZE)) {
+        await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupTerminalJobs, {
+          status, cutoff, cursor: unfinished ? args.cursor : page?.continueCursor,
+        })
+      }
     }
     return { deleted }
   },

@@ -1,4 +1,4 @@
-import { isRetiringPilot, isRetiringPilotTarget, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, isRetiringPilotTarget, outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -169,17 +169,18 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
 }
 
 export const redactExpiredReceiptResults = internalMutation({
-  args: { now: v.number() },
+  args: { now: v.number(), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    const expired = await ctx.db.query('learnActivityCommandReceipts')
+    const page = await ctx.db.query('learnActivityCommandReceipts')
       .withIndex('by_redactionStatus_and_resultExpiresAt', q => q.eq('redactionStatus', 'pending').lte('resultExpiresAt', args.now))
-      .take(32)
-    let redacted = 0
+      .paginate({ cursor: args.cursor ?? null, numItems: 32, maximumBytesRead: 4 * 1024 * 1024 })
+    const expired = await outsidePilotSpace(ctx, 'learnActivityCommandReceipts', page.page, true)
     for (const receipt of expired) {
       await ctx.db.patch(receipt._id, { resultReference: null, errorReference: null, resultRedactedAt: args.now, redactionStatus: 'redacted' })
-      redacted++
     }
-    return { scanned: expired.length, redacted }
+    if (!page.isDone && (args.cursor !== undefined || expired.length !== page.page.length))
+      await ctx.scheduler.runAfter(0, internal.learnAdaptiveCommands.redactExpiredReceiptResults, { ...args, cursor: page.continueCursor })
+    return { scanned: page.page.length, redacted: expired.length }
   },
 })
 

@@ -1,5 +1,5 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
-import { isPilotTarget, ownerPilotMarker, pilotTargets, withPilotMembership } from './learnV2PilotBoundary'
+import { isPilotTarget, ownerPilotMarker, pilotTargets, readWithoutLegacyPilotRows, withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -262,10 +262,11 @@ async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, base
   const future: Doc<'learnAssessmentOpportunities'>[] = []
   for (const phase of LEARN_HELP_OPEN_PHASES) {
     const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
-    const openChecks = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase_and_closeAt', q =>
-      q.eq('userId', userId).eq('phase', phase).gt('closeAt', now))
-    const rows = await (excludePilot ? openChecks.filter(q => q.neq(q.field('learningVoidId'), excludePilot)) : openChecks).take(limit)
-    const limited = rows.length === limit
+    const openChecks = ctx.db.query('learnAssessmentOpportunities')
+    const { rows, complete } = excludePilot ? await readWithoutLegacyPilotRows(openChecks.withIndex('by_owner_pilot_phase_closeAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined).eq('phase', phase).gt('closeAt', now)), limit, row => row.learningVoidId === excludePilot)
+      : { rows: await openChecks.withIndex('by_userId_and_phase_and_closeAt', q => q.eq('userId', userId).eq('phase', phase).gt('closeAt', now)).take(limit), complete: true }
+    const limited = !complete || rows.length === limit
     for (const row of rows) {
       if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
         && row.contextPins.sessionContentId === baselineSessionContent) continue

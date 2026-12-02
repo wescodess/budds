@@ -395,6 +395,29 @@ test('activation inventory covers every table and detects stored links across ow
   expect(clean.rows.get('tasks')).toBe(12)
   expect(Object.values(clean.matches).every(count => count === 0)).toBe(true)
 
+  const mismatched = await t.run(async ctx => {
+    const now = Date.now()
+    const { learningVoidId } = (await ctx.db.get(markerId))!
+    const ordinaryScopeFolderId = await ctx.db.insert('folders', { userId, name: 'Ordinary objective', documentCount: 0 })
+    const ordinaryVoidId = await ctx.db.insert('learningVoids', { userId, folderId: ordinaryScopeFolderId,
+      title: 'Ordinary Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId: ordinaryVoidId, revision: 1, createdAt: now })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, blueprintId, learningVoidId: ordinaryVoidId,
+      revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
+    const primaryObjectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Other objective', depth: 'working' })
+    const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId: learningVoidId!, revision: 1, createdAt: now })
+    const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId, learningVoidId: learningVoidId!, revision: 1, status: 'active', createdAt: now })
+    const session = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studyPlans', rowId: studyPlanId, deleted: false })
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studyPlanRevisions', rowId: studyPlanRevisionId, deleted: false })
+    const membership = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studySessions', rowId: session, deleted: false })
+    return { session, membership }
+  })
+  expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+    markerId, tableIndex: [...clean.rows.keys()].indexOf('studySessions'), cursor: null,
+  })).toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { extraObjectives: 1, classicOrForeignRows: 0 } })
+  await t.run(async ctx => { await ctx.db.delete(mismatched.session); await ctx.db.delete(mismatched.membership) })
+
   const secondObjective = await t.run(async ctx => {
     const marker = (await ctx.db.get(markerId))!
     const fixedObjective = (await ctx.db.get(marker.objectiveId!))!
@@ -406,7 +429,7 @@ test('activation inventory covers every table and detects stored links across ow
   const readObjectives = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: [...clean.rows.keys()].indexOf('learnObjectives'), cursor: null,
   })
-  expect(await readObjectives()).toMatchObject({ table: 'learnObjectives', rowsChecked: 2, unresolvedRows: 0, matches: { extraObjectives: 1 } })
+  expect(await readObjectives()).toMatchObject({ table: 'learnObjectives', rowsChecked: 3, unresolvedRows: 0, matches: { extraObjectives: 1 } })
   await t.run(ctx => ctx.db.delete(secondObjective.membershipId))
   expect(await readObjectives()).toMatchObject({ unresolvedRows: 0, matches: { extraObjectives: 1 } })
   await t.run(ctx => ctx.db.delete(secondObjective.objectiveId))

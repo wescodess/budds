@@ -1,6 +1,5 @@
 import { memoizedPrivacyRead } from './learnV2PrivacyReadContext'
-import type { WithoutSystemFields } from 'convex/server'
-import { ConvexError } from 'convex/values'
+import { ConvexError, getDocumentSize, type Value } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
@@ -111,17 +110,15 @@ export async function registerPilotMember(ctx: MutationCtx, markerId: Id<'learnP
 }
 
 const membershipWriter = Symbol('pilotMembershipWriter')
+const pilotPartitionTables = new Set<TableNames>(['learnAssessmentOpportunities', 'learningThreads', 'learningThreadActivities', 'masteryRecords'])
 
 export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>): MutationCtx {
   if (Reflect.get(ctx, membershipWriter) === markerId) return ctx
   const db = new Proxy(ctx.db, {
     get(target, key) {
       if (key === 'insert') return async (table: TableNames, row: never) => {
-        const id = table === 'learnAssessmentOpportunities'
-          ? await target.insert(table, { ...(row as WithoutSystemFields<Doc<'learnAssessmentOpportunities'>>), pilotScoped: true })
-          : table === 'learnResponses' && 'assessmentOpportunityId' in row
-            ? await target.insert(table, { ...(row as WithoutSystemFields<Extract<Doc<'learnResponses'>, { assessmentOpportunityId: unknown }>>), pilotScoped: true })
-            : await target.insert(table, row)
+        const partition = pilotPartitionTables.has(table) || table === 'learnResponses' && 'assessmentOpportunityId' in row
+        const id = await target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
         if (table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
           && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))) {
           await target.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
@@ -256,6 +253,38 @@ export async function assertInternalPilotGenerationAllowed(ctx: GuardCtx, target
 export async function assertPilotCleanupAuthority(ctx: ReadCtx, cleanup: CleanupAuthority) {
   const marker = await ownerPilotMarker(ctx, cleanup.userId)
   if (marker?._id !== cleanup.markerId || !marker.retirement) throw new Error('Pilot cleanup authority unavailable')
+}
+
+export async function readWithoutLegacyPilotRows<T extends Record<string, Value>>(
+  rows: AsyncIterable<T>, limit: number, excluded: (row: T) => boolean,
+) {
+  const result: T[] = []
+  let skipped = 0
+  let bytes = 0
+  for await (const row of rows) {
+    if (excluded(row)) {
+      bytes += getDocumentSize(row)
+      if (++skipped >= 128 || bytes >= 512 * 1024) return { rows: result, complete: false }
+    } else {
+      result.push(row)
+      if (result.length === limit) break
+    }
+  }
+  return { rows: result, complete: true }
+}
+
+export async function takeWithoutLegacyPilotRows<T extends Record<string, Value>>(
+  rows: AsyncIterable<T>, limit: number, excluded: (row: T) => boolean,
+) {
+  return (await readWithoutLegacyPilotRows(rows, limit, excluded)).rows
+}
+
+export function pilotPartitionPage(cursor: string | null, hasPilot: boolean) {
+  const prefix = 'pilot-ordinary-v1:'
+  // Keep in-flight native cursors on the index that issued them through provisioning and retirement.
+  const partitioned = cursor === null ? hasPilot : cursor.startsWith(prefix)
+  return { partitioned, cursor: partitioned ? cursor?.slice(prefix.length) ?? null : cursor,
+    continuation: (native: string) => partitioned ? `${prefix}${native}` : native }
 }
 
 export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table: TableNames, rows: T[], retiringOnly = false, ownerId?: string) {
