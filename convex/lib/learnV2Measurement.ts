@@ -162,8 +162,9 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   if (previous?.fact.kind === 'opportunity' && previous.fact.recordRevision === row.revision) {
     return previous.sequence
   }
-  let stateAtEligibility = LEARN_MEASUREMENT_CAPABILITIES.responses && previous?.fact.kind === 'opportunity' ? previous.fact.stateAtEligibility : undefined
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && stateAtEligibility === undefined && row.originalSlot && 'clock' in row.purpose
+  const tracksMeasurement = LEARN_MEASUREMENT_CAPABILITIES.responses || row.todayAdmission === 'closed'
+  let stateAtEligibility = tracksMeasurement && previous?.fact.kind === 'opportunity' ? previous.fact.stateAtEligibility : undefined
+  if (tracksMeasurement && stateAtEligibility === undefined && row.originalSlot && 'clock' in row.purpose
     && row.operationalEligibility === 'eligible' && ['ready', 'test_open'].includes(row.phase)) {
     const history = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
       q.eq('userId', assignment.userId).eq('fact.assessmentOpportunityId', row._id)).order('asc').take(8)
@@ -175,7 +176,7 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
   const fact = { kind: 'opportunity' as const, assessmentOpportunityId: row._id, recordRevision: row.revision,
     status: outcome ? 'abandoned' as const : ['cancelled', 'abandoned', 'invalid'].includes(row.phase) ? row.phase as 'cancelled' | 'abandoned' | 'invalid' : row.operationalEligibility,
     dueAt: row.dueAt ?? null, closeAt: row.closeAt, clock: 'clock' in row.purpose ? row.purpose.clock : null, originalSlot: row.originalSlot,
-    ...(LEARN_MEASUREMENT_CAPABILITIES.responses && (outcome ?? row.reasonCode) ? { reasonCode: outcome ?? row.reasonCode } : {}),
+    ...(tracksMeasurement && (outcome ?? row.reasonCode) ? { reasonCode: outcome ?? row.reasonCode } : {}),
     ...(stateAtEligibility !== undefined ? { stateAtEligibility } : {}) }
   if (previous?.fact.kind === 'opportunity' && learnDueWorkEnabled() && sameOpportunityFact(previous.fact, fact)) {
     return previous.sequence

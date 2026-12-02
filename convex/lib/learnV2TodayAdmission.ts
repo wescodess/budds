@@ -1,5 +1,4 @@
 import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates'
-import { makeFunctionReference } from 'convex/server'
 import { getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -21,7 +20,7 @@ import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
-import { LEARN_DUE_WORK_LEASE_MS } from './learnV2DueWorkQueue'
+import { enqueueLearnDueWork } from './learnV2DueWorkQueue'
 
 export { hasTodayReadRoom, readTodayPreparationRows, TODAY_WRITE_HEADROOM } from './learnV2AuthorityReads'
 
@@ -74,12 +73,11 @@ async function todayAvailabilityCovers(ctx: ReadCtx, entry: Entry, through: numb
   return !!generation && generation.startedAt <= entry.admittedAt && (generation.endedAt ?? Infinity) >= through
 }
 
-const retry = makeFunctionReference<'mutation', { userId: string }, null>('learnV2MeasurementDueWork:retryTodayCheckAdmission')
 export async function wakeTodayAdmission(ctx: MutationCtx, userId: string, includeQueued = true) {
   if (!todayAdmissionEnabled()) return
   if (!includeQueued && !await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
     q.eq('userId', userId).eq('todayAdmission', 'waiting').gt('closeAt', Date.now())).first()) return
-  await ctx.scheduler.runAfter(0, retry, { userId })
+  await enqueueLearnDueWork(ctx, { userId, key: 'today-admission-retry', kind: 'today_retry', dueAt: Date.now() })
 }
 
 export function isTodayDelayedAssignment(assignment: AdmittedAssignment, row: Opportunity) {
@@ -88,7 +86,9 @@ export function isTodayDelayedAssignment(assignment: AdmittedAssignment, row: Op
 }
 
 export async function usesTodayAdmission(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || row.purpose.kind !== 'measurement_delayed') return false
+  if (row.purpose.kind !== 'measurement_delayed') return false
+  if (row.todayAdmission === 'open' || row.todayAdmission === 'closed') return true
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
   if (row.todayAdmission !== undefined) return true
   if (!todayAdmissionEnabled()) return false
   if (row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface?.measurementFlow === 'v2_today') return true
@@ -102,8 +102,7 @@ export async function readTodayAdmissionLedger(ctx: ReadCtx, userId: string) {
 }
 
 export async function readTodayTeachingScope(ctx: ReadCtx, userId: string, row: Opportunity) {
-  const { entry, reason } = await readTodayAdmission(ctx, userId, row)
-  if (reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
+  const { entry } = await readTodayAdmission(ctx, userId, row)
   if (!entry) return null
   const authority = await ctx.db.get(entry.authorityId)
   return authority?.teachingScope ?? null
@@ -184,7 +183,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     ctx.db.get(entry.assignmentId), ctx.db.get(authority.studyPlanId), getLearnSession(ctx, entry.studySessionId, legacy),
     ctx.db.get(entry.sessionContentId), ctx.db.get(itemPins.familyId),
   ])
-  if (!session && legacy.incomplete !== incomplete) return TODAY_PLAYABILITY_READ_LIMIT
+  if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
   if (!assignment || assignment.userId !== row.userId || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
     || assignment.evidenceStatus !== 'available' || assignment.windowPolicyDigest !== entry.protocolDigest
     || learnAssessmentBoundSurface(assignment, pins) !== entry.surface
@@ -252,7 +251,7 @@ export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Oppo
   const incomplete = { reason: TODAY_PLAYABILITY_READ_LIMIT, entry: null }
   if (!todayAdmissionEnabled() || row.userId !== userId) return { reason: 'assessment_unavailable', entry: null }
   try {
-    return await privacyRead(ctx, userId, ['today-admission', row._id, row.revision, at ?? null], incomplete, async ctx => {
+    const decision = await privacyRead(ctx, userId, ['today-admission', row._id, row.revision, at ?? null], incomplete, async ctx => {
       if (!supplied) await requireLearnAuthorityReadRoom(ctx, 2)
       const entry = supplied ?? (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
       if (!entry) return { reason: 'assessment_unavailable', entry: null }
@@ -265,9 +264,11 @@ export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Oppo
       const reason = await checkPlayability(ctx, row, entry, authority, now)
       return reason ? { reason, entry: null } : { reason: null, entry }
     })
+    if (decision.reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
+    return decision
   } catch (error) {
     if (!isLearnReadIncomplete(error)) throw error
-    return incomplete
+    throwLearnReadBudgetExceeded()
   }
 }
 
@@ -276,18 +277,19 @@ export async function readTodayAdmissionInventory(ctx: ReadCtx, userId: string,
   ctx = learnReadContext(ctx)
   const live: Array<{ entry: Entry, row: Opportunity }> = []
   let lastRevision = afterRevision
+  let inventoryRevision: number | undefined
   let limited = false
   if (todayAdmissionEnabled()) try {
     const ledger = await readTodayAdmissionLedger(ctx, userId)
     if (ledger && ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
+    inventoryRevision = Math.max(afterRevision, Math.min(throughRevision, ledger?.revision ?? 0))
     const now = at ?? Date.now()
     for (const entry of ledger?.entries ?? []) {
-      if (entry.revision <= afterRevision || entry.revision > throughRevision) continue
+      if (entry.revision <= afterRevision || entry.revision > inventoryRevision) continue
       if (now >= entry.openAt && now < entry.closeAt) {
         const row = await readLearnAuthorityDocument(ctx, entry.opportunityId)
         if (row) {
           const decision = await readTodayAdmission(ctx, userId, row, entry, at)
-          if (decision.reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
           if (decision.entry) live.push({ entry: decision.entry, row })
         }
       }
@@ -298,7 +300,7 @@ export async function readTodayAdmissionInventory(ctx: ReadCtx, userId: string,
     limited = true
   }
   live.sort((left, right) => todayAdmissionOrder(left.row, right.row))
-  return { live, limited, lastRevision }
+  return { live, limited, lastRevision, inventoryRevision }
 }
 
 type Transition =
@@ -310,7 +312,7 @@ type Transition =
   | { kind: 'release', id: Opportunity['_id'] }
 
 export async function transitionTodayAdmission(ctx: MutationCtx, userId: string, transition: Transition) {
-  if (!todayAdmissionEnabled()) return false
+  if (transition.kind !== 'release' && !todayAdmissionEnabled()) return false
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   const entries = ledger?.entries ?? []
   if (entries.length > MAX_TODAY_ADMISSIONS) throw new Error('Learn Today admission inventory exceeds capacity')
@@ -391,33 +393,27 @@ export async function freezeTodayWindow(ctx: MutationCtx, row: Opportunity, reas
   await ctx.db.patch(row._id, { todayWindowOutcome: { closedAt: row.closeAt, reasonCode } })
 }
 
-const applyAuthorityChange = makeFunctionReference<'mutation', { workId: Id<'learnMeasurementDueWork'> }, null>(
-  'learnV2MeasurementDueWork:applyTodayAuthorityChange')
-const closeAuthorityChange = makeFunctionReference<'mutation', { userId: string, opportunityId: Opportunity['_id'], authorityId: Authority['_id'] }, null>(
-  'learnV2MeasurementDueWork:closeInvalidatedTodayAdmission')
-
 export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(),
   except?: Id<'learnAssessmentOpportunities'>) {
   if (!todayAdmissionEnabled()) return
   const changed = [...new Set(keys)]
   for (let offset = 0; offset < changed.length; offset += MAX_TODAY_DEPENDENCIES) {
-    const workId = await ctx.db.insert('learnMeasurementDueWork', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+    await ctx.db.insert('learnMeasurementDueWork', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       key: `today-authority:${crypto.randomUUID()}`, kind: 'today_authority', state: 'pending', dueAt: at,
-      createdAt: at, updatedAt: at, nextAttemptAt: at + LEARN_DUE_WORK_LEASE_MS, attempts: 0, generation: 0,
+      createdAt: at, updatedAt: at, nextAttemptAt: at, attempts: 0, generation: 0,
       todayAuthorityChange: { keys: changed.slice(offset, offset + MAX_TODAY_DEPENDENCIES), ...(except ? { except } : {}) } })
-    await ctx.scheduler.runAfter(0, applyAuthorityChange, { workId })
   }
 }
 
 async function invalidateAdmission(ctx: MutationCtx, authority: Authority, entry: Entry, at: number) {
   if (authority.invalidatedAt === undefined || authority.invalidatedAt > at)
     await ctx.db.patch(authority._id, { revision: authority.revision + 1, invalidatedAt: at })
-  await ctx.scheduler.runAfter(0, closeAuthorityChange, { userId: authority.userId,
-    opportunityId: entry.opportunityId, authorityId: authority._id })
+  await enqueueLearnDueWork(ctx, { userId: authority.userId, key: `today-authority-close:${entry.opportunityId}`, kind: 'today_authority',
+    dueAt: Date.now(), assessmentOpportunityId: entry.opportunityId, assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId })
 }
 
 export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
-  if (work.kind !== 'today_authority') return
+  if (work.kind !== 'today_authority' || !work.todayAuthorityChange) return
   const ledger = await hasAccountDeletionTombstone(ctx, work.userId) ? null : await readTodayAdmissionLedger(ctx, work.userId)
   for (const entry of (ledger?.entries ?? []).slice(0, MAX_TODAY_ADMISSIONS)) {
     const authority = await ctx.db.get(entry.authorityId)
@@ -457,8 +453,7 @@ export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: 
       return invalidatedAt < entry.closeAt ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.unavailable
     const at = entry.closeAt - 1
     if (entry.presentedAt === undefined || entry.presentationAfterRevision === undefined) {
-      const { entry: playable, reason } = await readTodayAdmission(ctx, row.userId, row, entry, at)
-      if (reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
+      const { entry: playable } = await readTodayAdmission(ctx, row.userId, row, entry, at)
       return playable ? LEARN_TODAY_SYSTEM_MISSING.neverPresented : LEARN_TODAY_SYSTEM_MISSING.authorityLost
     }
     const inventory = await readTodayAdmissionInventory(ctx, row.userId, {

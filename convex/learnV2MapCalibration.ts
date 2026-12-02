@@ -520,6 +520,7 @@ export const submitCalibrationAttempt = action({
     if (!identity) throw new Error('Learn V2 access denied')
     if (LEARN_MEASUREMENT_CAPABILITIES.scoring) {
       const accepted = await ctx.runMutation(internal.learnV2MapCalibration.acceptCalibrationSubmission, { tokenIdentifier: identity.tokenIdentifier, ...args })
+      if (accepted.kind === 'retryable') return { status: 'retryable_failure', reasonCode: accepted.reasonCode }
       if (accepted.kind !== 'accepted') return { status: 'invalid', reasonCode: accepted.reasonCode }
       return await scoreMasterySubmissionForOwner(ctx, identity.tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION,
         submissionId: accepted.submissionId, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })

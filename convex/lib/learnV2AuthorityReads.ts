@@ -3,6 +3,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { makeFunctionReference, type DefaultFunctionArgs, type PaginationOptions } from 'convex/server'
 import { ConvexError, getDocumentSize, type ObjectType, type PropertyValidators, type Value } from 'convex/values'
 import { PrivacyReadBudgetExceeded, remainingPrivacyReadBudget } from './learnV2PrivacyReadContext'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 
 type ReadCtx = QueryCtx | MutationCtx
 const DOCUMENT_BYTES = 1024 * 1024
@@ -127,6 +128,7 @@ export function learnReadContext<T extends ReadCtx>(ctx: T): T {
 }
 
 export async function withLearnReadBudget<T extends ReadCtx, Result, Unavailable>(ctx: T, handler: (ctx: T) => Promise<Result>, unavailable: Unavailable) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await handler(ctx)
   try { return await handler(learnReadContext(ctx)) }
   catch (error) {
     if (!isLearnReadBudgetExceeded(error)) throw error
@@ -147,6 +149,7 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
       }
     } },
     public: { args: definition.args, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
       // Convex rolls back the inner mutation before the public endpoint returns unavailable.
       try { return await ctx.runMutation(operation, args) }
       catch (error) {

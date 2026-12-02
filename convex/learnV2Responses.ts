@@ -1,13 +1,14 @@
-import { mutation, query, type MutationCtx } from './_generated/server'
+import { internalMutation, mutation, query, type MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import {
   acceptResponseArgs, parsePublicLearnRequest,
-  responseReceiptValidator, responseStateArgs, responseStateSchema, responseStateValidator,
+  responseReceiptValidator, retryableResponseReceipt, responseStateArgs, responseStateSchema, responseStateValidator,
   terminalizeResponseArgs, terminalizeResponseSchema, terminalizeResponseValidator,
   type LearnV2AcceptResponseCommand, type LearnV2ResponseState, type LearnV2Terminalization,
 } from './lib/learnV2PublicContract'
 import type { LearnResponseReceipt } from '../shared/learn-v2-responses'
 import { acceptLearnResponseForOwner, getLearnResponseStateForOwner, terminalizeLearnResponseForOwner } from './lib/learnV2Responses'
+import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
 
 export async function acceptResponseForOwner(
   ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptResponseCommand,
@@ -15,14 +16,16 @@ export async function acceptResponseForOwner(
   return await acceptLearnResponseForOwner(ctx, tokenIdentifier, input)
 }
 
-export const acceptResponse = mutation({
-  args: acceptResponseArgs, returns: responseReceiptValidator,
+const slotResponse = budgetLearnMutation('learnV2Responses:acceptResponseWithinBudget', {
+  args: acceptResponseArgs.fields,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     if (!('responseSlotId' in args.response.target)) throw new Error('Invalid Learn request')
     return await acceptResponseForOwner(ctx, userId, args)
   },
-})
+}, retryableResponseReceipt)
+export const acceptResponseWithinBudget = internalMutation({ ...slotResponse.internal, returns: responseReceiptValidator })
+export const acceptResponse = mutation({ ...slotResponse.public, returns: responseReceiptValidator })
 
 export const getResponseState = query({
   args: responseStateArgs, returns: responseStateValidator,

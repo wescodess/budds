@@ -4,6 +4,7 @@ import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion }
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { LearnInputValidationError, LearnScoringProtocolError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
+import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
 import { defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
@@ -14,7 +15,7 @@ import { requireAuth } from './lib/auth'
 import { requireOwnedSubmission } from './lib/learnV2PublicAccess'
 import {
   acceptMasterySubmissionArgs, acceptMasterySubmissionSchema, parsePublicLearnRequest,
-  responseReceiptValidator, scoreMasterySubmissionArgs, scoreMasterySubmissionSchema, scoreMasterySubmissionValidator,
+  responseReceiptValidator, retryableResponseReceipt, scoreMasterySubmissionArgs, scoreMasterySubmissionSchema, scoreMasterySubmissionValidator,
   type LearnV2AcceptMasterySubmission, type LearnV2ScoreMasterySubmission, type LearnV2SubmissionScore,
 } from './lib/learnV2PublicContract'
 import { acceptResponseForOwner } from './learnV2Responses'
@@ -970,6 +971,7 @@ export async function submitMasteryAttemptForOwner(
     if (LEARN_MEASUREMENT_CAPABILITIES.scoring) {
       const accepted = await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, { tokenIdentifier, ...args,
         ...(adaptiveAdmission ? { adaptiveAdmission } : {}) })
+      if (accepted.kind === 'retryable') return { status: 'blocked', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: true }
       if (accepted.kind !== 'accepted') return { status: 'invalid', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: false }
       const result = await scoreMasterySubmissionForOwner(ctx, tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION, submissionId: accepted.submissionId,
         idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })
@@ -1089,7 +1091,7 @@ export const masteryAttemptArgs = {
   response: v.string(), confidence: v.number(), idempotencyKey: v.string(),
 }
 
-export async function acceptMasterySubmissionForOwner(
+async function acceptMasteryResponse(
   ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptMasterySubmission,
 ): Promise<LearnResponseReceipt> {
   const request = parsePublicLearnRequest(acceptMasterySubmissionSchema, input)
@@ -1129,6 +1131,16 @@ export async function acceptMasterySubmissionForOwner(
     if (assignment?.status === 'admitted') await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
   }
   return receipt
+}
+
+const masterySubmission = budgetLearnMutation('learnV2Mastery:acceptMasteryWithinBudget', {
+  args: { tokenIdentifier: v.string(), ...acceptMasterySubmissionArgs.fields },
+  handler: (ctx, { tokenIdentifier, submission }) => acceptMasteryResponse(ctx, tokenIdentifier, { submission }),
+}, retryableResponseReceipt)
+export const acceptMasteryWithinBudget = internalMutation({ ...masterySubmission.internal, returns: responseReceiptValidator })
+
+export async function acceptMasterySubmissionForOwner(ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptMasterySubmission): Promise<LearnResponseReceipt> {
+  return await masterySubmission.public.handler(ctx, { tokenIdentifier, ...input })
 }
 
 export const acceptMasterySubmission = mutation({
@@ -1269,7 +1281,7 @@ export const getSealedMasteryAttemptOutcome = internalQuery({
   },
 })
 
-export const acceptCompatibilityMasterySubmission = internalMutation({
+const compatibilityMasterySubmission = budgetLearnMutation('learnV2Mastery:acceptCompatibilityWithinBudget', {
   args: { tokenIdentifier: v.string(), ...masteryAttemptArgs,
     adaptiveAdmission: v.optional(v.object({ threadId: v.id('learningThreads'), activityId: v.string(), manifestVersion: v.string() })) },
   handler: async (ctx, args) => {
@@ -1289,13 +1301,15 @@ export const acceptCompatibilityMasterySubmission = internalMutation({
         { ...scope, content: { ...scope.content, providerModel: opportunity.scoringBinding.kind === 'model' ? opportunity.scoringBinding.requestedModel : '' } }, args.adaptiveAdmission)
       if (!authority.allowed || authority.activity._id !== pins.canvas.activityId) throw new Error('Adaptive scoring authority unavailable')
     }
-    const receipt = await acceptMasterySubmissionForOwner(ctx, args.tokenIdentifier, { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+    const receipt = await acceptMasteryResponse(ctx, args.tokenIdentifier, { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
       idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7), response: { target: { assessmentOpportunityId: opportunity._id },
         expectedRevision: opportunity.submissionId ? (await ctx.db.get(opportunity.submissionId))?.masteryAtAcceptance?.opportunityRevision ?? opportunity.revision : opportunity.revision,
         payload: { kind: 'text', text: args.response }, ...(opportunity.deliveryPins?.confidenceRequested ? { confidence: args.confidence } : {}) } } })
     return { ...receipt, replayed: opportunity.submissionId !== undefined }
   },
-})
+}, retryableResponseReceipt)
+export const acceptCompatibilityWithinBudget = internalMutation(compatibilityMasterySubmission.internal)
+export const acceptCompatibilityMasterySubmission = internalMutation(compatibilityMasterySubmission.public)
 
 export const commitSealedMasteryAttempt = internalMutation({
   args: { ...sealedScoringArgs, executionId: v.id('learnScoringExecutions') },

@@ -33,11 +33,11 @@ async function readDelayedCheckSession(ctx: MutationCtx | QueryCtx, id: Id<'stud
 }
 
 export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
-  current?: Doc<'studySessions'>) {
+  current?: Doc<'studySessions'>, closingStoredAdmission = false) {
   const canvasCold = row.purpose.kind === 'measurement_cold' && row.contextPins.kind === 'session'
     && row.contextPins.canvas && row.contextPins.generatorVersion === 'learn-v2.canvas-preparation.v1'
   const cold = row.purpose.kind === 'measurement_cold' && row.contextPins.kind === 'session' && (row.contextPins.checkSurface?.surface === 'canvas' || canvasCold)
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || row.userId !== userId || row.purpose.kind !== 'measurement_delayed' && !cold
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !closingStoredAdmission || row.userId !== userId || row.purpose.kind !== 'measurement_delayed' && !cold
     || row.contextPins.kind !== 'session' || row.contextPins.generatorVersion !== VERSION && !canvasCold) return null
   const session = current ?? await readDelayedCheckSession(ctx, row.contextPins.studySessionId)
   if (!session || session.userId !== userId || session._id !== row.contextPins.studySessionId
@@ -69,7 +69,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
   if (!status) return null
-  const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
+  const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current, row.todayAdmission === 'open' || row.todayAdmission === 'closed')
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
@@ -162,14 +162,12 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const existing = row.contextPins.kind === 'session' ? await readDelayedCheckSession(ctx, row.contextPins.studySessionId) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
   if (existing?.userId !== assignment.userId || existing.assessmentOpportunityId !== row._id || priorContent?.assessmentOpportunityId !== row._id) {
-    if (dependencies && !await hasTodayReadRoom(ctx, 3)) return blocked('today_preparation_budget')
+    if (dependencies && !await hasTodayReadRoom(ctx, 3)) throwLearnReadBudgetExceeded()
     const source = await ctx.db.get(row.contextPins.studyPlanRevisionId)
     const root = source && dependencies ? await ctx.db.get(source.studyPlanId) : null
     const active = root?.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null
     if (dependencies && !active) return blocked('pins_mismatch')
-    const capacity = source && await hasLearnDedicatedCheckCapacity(ctx, assignment.userId, source, active ?? undefined)
-    if (source && capacity === null) return blocked('today_preparation_budget')
-    if (capacity === false) {
+    if (source && !await hasLearnDedicatedCheckCapacity(ctx, assignment.userId, source, active ?? undefined)) {
       await recordCheckCapacityMissing(ctx, assignment, row)
       return blocked(LEARN_SYSTEM_CHECK_CAPACITY)
     }
@@ -184,7 +182,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const canvasClaims = canvasSurface && item.responseSpec.kind === 'bounded_rubric'
     ? ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id)) : null
   const claims = canvasClaims ? dependencies ? await readTodayPreparationRows(ctx, canvasClaims, 33) : await canvasClaims.take(33) : []
-  if (!claims) return blocked('today_preparation_budget')
+  if (!claims) throwLearnReadBudgetExceeded()
   const timezone = row.purpose.kind === 'measurement_delayed' ? row.purpose.clock.timezone : assignment.enrollmentTimezone
   const purpose = cold ? 'measurement_cold' as const : 'measurement_delayed' as const
   const pilotConfigurationVersion = canvasPreparation?.pilotConfigurationVersion

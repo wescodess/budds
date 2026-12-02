@@ -31,9 +31,9 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../shared/adaptive-v2-pilot-policy'
 import type { LearnV2AssessmentDelivery } from './lib/learnV2PublicContract'
-import { canvasCheckReadArgs } from './lib/learnV2PublicContract'
+import { canvasCheckReadArgs, responseReceiptValidator, retryableResponseReceipt } from './lib/learnV2PublicContract'
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner, readLearnAssessmentStateForOwner, readLearnAssessmentGrantReason } from './lib/learnV2AssessmentDelivery'
-import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, type LearnResponsePayload } from '../shared/learn-v2-responses'
+import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, type LearnResponsePayload, type LearnResponseReceipt } from '../shared/learn-v2-responses'
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses'
 import { acceptMasterySubmissionForOwner } from './learnV2Mastery'
 import { enrollLearnMeasurementForOwner, measurementFlowReason, measurementItemReason, measurementScopeReason, recordLearnMeasurementInstructionForOwner, requireMeasurementSession } from './lib/learnV2Measurement'
@@ -875,7 +875,10 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
   const thread = await ctx.db.get(threadId)
   const activity = thread?.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   const content = activity?.sessionContentId ? await ctx.db.get(activity.sessionContentId) : null
-  const session = content ? await getLearnSession(ctx, content.studySessionId, legacyLearnSessionReads(ctx)) : null
+  const legacy = legacyLearnSessionReads(ctx)
+  const priorIncomplete = legacy.incomplete
+  const session = content ? await getLearnSession(ctx, content.studySessionId, legacy) : null
+  if (legacy.incomplete !== priorIncomplete) throwLearnReadBudgetExceeded()
   const opportunityId = session?.assessmentOpportunityId ?? content?.assessmentOpportunityId
   const opportunity = opportunityId ? await ctx.db.get(opportunityId) : null
   if (!thread || !activity || !content || !session || !opportunity
@@ -1382,10 +1385,17 @@ export const reportRenderFailure = mutation({
   },
 })
 
+const canvasSubmission = budgetLearnMutation('learnAdaptiveCanvas:submitCanvasWithinBudget', {
+  args: { threadId: v.id('learningThreads'), activityId: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(),
+    expectedRevision: v.number(), response: v.string(), confidence: v.number(), idempotencyKey: v.string() },
+  handler: acceptCanvasSubmission,
+}, retryableResponseReceipt)
+export const submitCanvasWithinBudget = internalMutation({ ...canvasSubmission.internal, returns: responseReceiptValidator })
+
 export const submitCanvasResponse = mutation({
-  args: { threadId: v.id('learningThreads'), activityId: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedRevision: v.number(), response: v.string(), confidence: v.number(), idempotencyKey: v.string() },
+  args: canvasSubmission.public.args,
   handler: async (ctx, args) => {
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await acceptCanvasSubmission(ctx, args)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await canvasSubmission.public.handler(ctx, args)
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')
     const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`
@@ -1468,7 +1478,7 @@ async function recordCanvasResponseRefusal(ctx: MutationCtx, userId: string, arg
   return await recordTodayResponseRefusal(ctx, userId, opportunity, 'unavailable')
 }
 
-async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRequest) {
+async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRequest): Promise<LearnResponseReceipt> {
   const unavailable = { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'unavailable' as const }
   let userId: string
   try {

@@ -30,7 +30,6 @@ function sessionOrder(a: Doc<'studySessions'>, b: Doc<'studySessions'>) {
 }
 
 export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string, planId: Id<'studyPlanRevisions'>, limit: number) {
-  ctx = learnReadContext(ctx)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const rows = await ctx.db.query('studySessions').withIndex('by_user_compact_plan_start', q =>
       q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId)).take(limit + 1)
@@ -39,6 +38,7 @@ export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string
       q.eq('userId', userId).eq('studyPlanRevisionId', planId)).take(limit - rows.length + 1)
     return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
   }
+  ctx = learnReadContext(ctx)
   const compact = await ctx.db.query('learnSessionStates').withIndex('by_user_plan_fixed', q =>
     q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('fixed', false)).take(limit + 1)
   if (compact.length > limit) return compact.map(projectLearnSessionState)
@@ -451,12 +451,13 @@ export async function hasLearnDedicatedCheckCapacity(ctx: ReadCtx, userId: strin
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
   const lineage = await fixedPlanLineage(ctx, userId, active)
-  if (lineage?.legacyParentRevisionId) return null
+  if (lineage?.legacyParentRevisionId) throwLearnReadBudgetExceeded()
   let remaining = MAX_LEARN_DEDICATED_CHECKS
   for await (const _ of fixedPlanSessions(ctx, userId, active._id, lineage, legacy)) {
     if (--remaining === 0) return false
   }
-  return legacy.incomplete === incomplete ? true : null
+  if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
+  return true
 }
 
 export async function readLearnFixedPlanChecks(ctx: ReadCtx, userId: string, active: Plan | LearnPlanLineage,

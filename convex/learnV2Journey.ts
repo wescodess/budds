@@ -277,11 +277,14 @@ export const listHub = query({
   handler: async ctx => {
     const items = []
     let incomplete = false
+    const enabled = LEARN_MEASUREMENT_CAPABILITIES.responses
     try {
-      ctx = learnReadContext(ctx)
+      if (enabled) ctx = learnReadContext(ctx)
       const userId = await requireLearnV2QueryAccess(ctx)
       ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-      const rows = ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
+      const range = ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
+      const rows = enabled ? range : await range.take(MAX_VOIDS + 1)
+      if (Array.isArray(rows) && rows.length > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
       let visited = 0
       for await (const row of rows) {
         if (++visited > MAX_VOIDS) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
@@ -295,7 +298,7 @@ export const listHub = query({
         items.push({ _id: row._id, title: row.title, status: row.status, revision: row.revision, folderId: row.folderId, blueprintRevisionId: blueprint?._id ?? null, nextAction: nextAction(row, blueprint, sources, plan), nextScheduledAt: plan.incomplete ? null : scheduled.filter(session => session.status === 'planned' || session.status === 'ready').map(session => session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null })
       }
     } catch (error) {
-      if (!isLearnReadIncomplete(error)) throw error
+      if (!enabled || !isLearnReadIncomplete(error)) throw error
       incomplete = true
     }
     return incomplete ? { items, status: 'unavailable' as const } : { items }

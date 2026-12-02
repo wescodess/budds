@@ -45,10 +45,10 @@ export const setCohortEntitlement = internalMutation({
     await ctx.db.patch(user._id, { learnV2Entitlement })
     if (!args.enabled) {
       await invalidateTodayAuthority(ctx, args.tokenIdentifier, ['learn-entitlement'], learnV2Entitlement.updatedAt)
-      const purge = todayAdmissionEnabled()
-        || !!await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()
-        || !!await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()
-      if (purge) await ctx.scheduler.runAfter(0, internal.learnV2PostSealTeaching.purgeAccess, { userId: args.tokenIdentifier, table: 0, cursor: null })
+      if (!todayAdmissionEnabled()
+        && (await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()
+          || await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()))
+        await ctx.scheduler.runAfter(0, internal.learnV2PostSealTeaching.purgeAccess, { userId: args.tokenIdentifier, table: 0, cursor: null })
     }
     return learnV2Entitlement
   },

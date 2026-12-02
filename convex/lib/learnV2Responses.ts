@@ -1,4 +1,5 @@
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
+import { throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -199,14 +200,15 @@ async function responseDependencies(ctx: ReadCtx, userId: string, authority: Awa
   if (item) {
     const claimQuery = ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item.itemId))
     const claims = today ? await readTodayPreparationRows(ctx, claimQuery, itemLimits.claims + 1) : await claimQuery.take(itemLimits.claims + 1)
-    if (!claims?.length || claims.length > itemLimits.claims) reject('evidence_unavailable')
+    if (!claims) throwLearnReadBudgetExceeded()
+    if (!claims.length || claims.length > itemLimits.claims) reject('evidence_unavailable')
     let evidenceRows = 0
     for (const claim of claims) {
       requireAvailable(claim)
       if (claim.scoringSpecId !== item.scoringSpecId) reject('pins_mismatch')
       const supportQuery = ctx.db.query('learnMeasurementSupports').withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id))
       const supports = today ? await readTodayPreparationRows(ctx, supportQuery, itemLimits.supportsPerClaim + 1) : await supportQuery.take(itemLimits.supportsPerClaim + 1)
-      if (!supports) reject('evidence_unavailable')
+      if (!supports) throwLearnReadBudgetExceeded()
       evidenceRows += supports.length
       if (evidenceRows > itemLimits.evidenceRows) reject('item_evidence_limit')
       if (!supports.length || supports.length > itemLimits.supportsPerClaim) reject('evidence_unavailable')
@@ -252,7 +254,7 @@ async function responseDependencies(ctx: ReadCtx, userId: string, authority: Awa
     ? row.assessmentPins.supportManifestDigest : await digest(supportPins))
   const result: Dependency[] = []
   for (const id of [...sources].sort()) {
-    if (today && !await hasTodayReadRoom(ctx, 8)) reject('evidence_unavailable')
+    if (today && !await hasTodayReadRoom(ctx, 8)) throwLearnReadBudgetExceeded()
     result.push(await snapshotDependency(ctx, userId, pins.learningVoidId, id, manifest))
   }
   if (pins.contextPins.kind === 'session' && pins.contextPins.canvas) {
@@ -331,7 +333,7 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
   if (today) previous = await todayMeasurementCaseExposed(ctx, userId, caseId, row._id)
   else {
     const exposures = await responseExposureHistory(ctx, userId, { caseId })
-    if (!exposures || exposures.length > 64) reject('unavailable')
+    if (exposures.length > 64) reject('unavailable')
     previous = exposures.some(exposure => exposure.status !== 'requested_denied' && exposure.serverTime <= now && exposure.assessmentOpportunityId !== row._id)
   }
   const novel = previous ? 'no' : historyKnown && caseRow.identityValidationId ? 'yes' as const : 'unknown' as const
@@ -368,7 +370,7 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
     if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId) reject('pins_mismatch')
   }
   const teachings = today ? [] : await responseExposureHistory(ctx, userId, { learningVoidId: row.learningVoidId })
-  const coldBeforeTeaching = teachings !== null && teachings.length <= 64 && !teachings.some(exposure => exposure.objectiveId === row.objectiveId
+  const coldBeforeTeaching = teachings.length <= 64 && !teachings.some(exposure => exposure.objectiveId === row.objectiveId
     && exposure.serverTime <= now && exposure.status !== 'requested_denied' && ['teaching', 'practice', 'feedback'].includes(exposure.purpose))
   const eligibility = evaluateLearnAssessmentEligibility({ purpose, acceptedAt: now, acceptedT0: true, evidenceAvailable: true,
     pinsMatch: true, deliveryGranted: true, historyKnown, novelCase: novel, inAssignedWindow: true,
@@ -418,7 +420,8 @@ async function responseExposureHistory(ctx: ReadCtx, userId: string, scope: { op
       : ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
         q.eq('userId', userId).eq('caseId', scope.caseId).lt('status', 'requested_denied'))
   const before = await readTodayPreparationRows(ctx, lower, 65)
-  if (!before || before.length === 65) return before
+  if (!before) throwLearnReadBudgetExceeded()
+  if (before.length === 65) return before
   const upper = 'opportunity' in scope ? ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId_and_status', q =>
     q.eq('userId', userId).eq('assessmentOpportunityId', scope.opportunity._id).eq('status', 'unknown'))
     : 'learningVoidId' in scope ? ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_learningVoidId_and_status', q =>
@@ -426,7 +429,8 @@ async function responseExposureHistory(ctx: ReadCtx, userId: string, scope: { op
       : ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
         q.eq('userId', userId).eq('caseId', scope.caseId).eq('status', 'unknown'))
   const after = await readTodayPreparationRows(ctx, upper, 65 - before.length)
-  return after && [...before, ...after]
+  if (!after) throwLearnReadBudgetExceeded()
+  return [...before, ...after]
 }
 
 async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: Target, now: number) {
@@ -442,7 +446,7 @@ async function prepareResponse(ctx: ReadCtx, userId: string, entry: Entry, row: 
   const dependencies = await responseDependencies(ctx, userId, authority, row)
   const observation = resolveLearnInstrumentation(entry.instrumentation)
   const exposures = 'assessmentPins' in row ? await responseExposureHistory(ctx, userId, { opportunity: row }) : []
-  if (!exposures || exposures.length > 64) reject('unavailable')
+  if (exposures.length > 64) reject('unavailable')
   const priorExposures = exposures.filter(value => value._id !== ('deliveryGrantId' in row ? row.deliveryGrantId : undefined)
     && value.serverTime <= now && value.status !== 'requested_denied' && value.purpose !== 'assistance_requested_denied')
   const actualHelp = priorExposures.some(value => ['granted', 'acknowledged', 'known'].includes(value.status)

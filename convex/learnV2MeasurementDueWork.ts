@@ -1,58 +1,75 @@
 import { ConvexError, v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
+import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { closeUnplayableLearnCheck, finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
-import { learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
+import { enqueueLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { applyTodayAuthorityChangeWork, observeTodayShutdown, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
+import { applyTodayAuthorityChangeWork, observeTodayShutdown, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { budgetLearnMutation, hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
 export const LEARN_DUE_WORK_IDLE_PASSES = 8
 const MAX_INCOMPLETE_TODAY_CLOSES = 4
 const TODAY_CLOSE_RETRY_HORIZON_MS = 24 * LEARN_DUE_WORK_HOUR_MS
-type Chain = { leaseId: string, target: number, idlePasses?: number }
-type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean }
+type Chain = { leaseId: string, target: number, idlePasses?: number, authorityOnly?: boolean }
+type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean, todayWork?: boolean }
 type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'complete', visited: number, scheduledLearners: number, continued: boolean }
-const workArgs = { userId: v.string(), workId: v.id('learnMeasurementDueWork'), generation: v.number(), recovering: v.optional(v.boolean()) }
+const workArgs = { userId: v.string(), workId: v.id('learnMeasurementDueWork'), generation: v.number(), recovering: v.optional(v.boolean()), todayWork: v.optional(v.boolean()) }
 const step = makeFunctionReference<'mutation', Chain, SweepResult>('learnV2MeasurementDueWork:continueDelayedCheckSweep')
 const ownerWork = makeFunctionReference<'mutation', WorkArgs, null>('learnV2MeasurementDueWork:processDelayedCheckWork')
+const todayBatch = makeFunctionReference<'mutation', { items: WorkArgs[] }, null>('learnV2MeasurementDueWork:processTodayWorkBatch')
 const applyWork = makeFunctionReference<'mutation', WorkArgs, null>('learnV2MeasurementDueWork:applyDelayedCheckWork')
 const continuation = makeFunctionReference<'mutation', { userId: string, cursor?: string, through: number, expectedSequence?: number, coverageComplete?: boolean, fromCron?: boolean }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
 const sweepResult = v.object({ status: v.union(v.literal('disabled'), v.literal('busy'), v.literal('stale'), v.literal('scheduled'), v.literal('complete')),
   visited: v.number(), scheduledLearners: v.number(), continued: v.boolean() })
 const idle = (status: SweepResult['status']): SweepResult => ({ status, visited: 0, scheduledLearners: 0, continued: false })
 const readCursor = (ctx: MutationCtx) => ctx.db.query('learnMeasurementDueWorkCursors').withIndex('by_key', q => q.eq('key', 'delayed_checks')).unique()
-const dueRange = (ctx: MutationCtx, target: number) => ctx.db.query('learnMeasurementDueWork')
-  .withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', target))
+function dueRange(ctx: MutationCtx, target: number, authorityOnly: boolean) {
+  const work = ctx.db.query('learnMeasurementDueWork')
+  return authorityOnly ? work.withIndex('by_kind_and_nextAttemptAt', q => q.eq('kind', 'today_authority').lte('nextAttemptAt', target))
+    : work.withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', target))
+}
+
+function dispatchArgs(work: Doc<'learnMeasurementDueWork'>): WorkArgs {
+  const todayWork = work.kind === 'today_authority' || work.kind === 'today_retry'
+  return { userId: work.userId, workId: work._id, generation: work.generation + 1,
+    recovering: work.state === 'parked' || work.state === 'terminal' || work.attempts >= LEARN_DUE_WORK_MAX_ATTEMPTS,
+    ...(todayWork ? { todayWork: true } : {}) }
+}
 
 async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult> {
   const cursor = await readCursor(ctx)
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
-  const rows = await dueRange(ctx, chain.target).take(LEARN_DUE_WORK_PAGE_SIZE)
+  const authorityOnly = !learnDueWorkEnabled()
+  const rows = await dueRange(ctx, chain.target, authorityOnly).take(LEARN_DUE_WORK_PAGE_SIZE)
+  const batch = rows.map(dispatchArgs).filter(input => input.todayWork)
+  const batchId = batch.length ? await ctx.scheduler.runAfter(0, todayBatch, { items: batch }) : null
   for (const work of rows) {
     const now = Date.now()
-    const generation = work.generation + 1
-    const recovering = work.state === 'parked' || work.state === 'terminal' || work.attempts >= LEARN_DUE_WORK_MAX_ATTEMPTS
-    const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, { userId: work.userId, workId: work._id, generation, recovering })
+    const input = dispatchArgs(work)
+    const { generation, recovering } = input
+    const scheduledFunctionId = input.todayWork ? batchId! : await ctx.scheduler.runAfter(0, ownerWork, input)
     await ctx.db.patch(work._id, { state: work.state === 'terminal' ? 'terminal' : recovering ? 'parked' : 'pending', generation, scheduledFunctionId, inFlight: true,
       previousScheduledFunctionId: work.inFlight ? work.scheduledFunctionId : undefined,
       ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
         undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
       nextAttemptAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
   }
-  const moreDue = await dueRange(ctx, chain.target).first() !== null
-  const inFlight = await ctx.db.query('learnMeasurementDueWork').withIndex('by_inFlight', q => q.eq('inFlight', true)).first() !== null
+  const moreDue = await dueRange(ctx, chain.target, authorityOnly).first() !== null
+  const work = ctx.db.query('learnMeasurementDueWork')
+  const inFlight = await (authorityOnly ? work.withIndex('by_kind_and_inFlight', q => q.eq('kind', 'today_authority').eq('inFlight', true))
+    : work.withIndex('by_inFlight', q => q.eq('inFlight', true))).first() !== null
   const idlePasses = rows.length ? 0 : (chain.idlePasses ?? 0) + 1
   const continued = moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
   if (continued) {
     const leaseId = crypto.randomUUID()
     await ctx.db.patch(cursor._id, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
-    await ctx.scheduler.runAfter(0, step, { leaseId, target: Date.now(), idlePasses })
+    await ctx.scheduler.runAfter(0, step, { leaseId, target: Date.now(), idlePasses, authorityOnly })
   } else await ctx.db.patch(cursor._id, { through: chain.target, leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
   return { status: rows.length ? 'scheduled' : continued ? 'busy' : 'complete', visited: rows.length, scheduledLearners: rows.length, continued }
 }
@@ -60,8 +77,8 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
 export const sweepDelayedCheckEligibility = internalMutation({
   args: {}, returns: sweepResult,
   handler: async (ctx): Promise<SweepResult> => {
-    if (!learnDueWorkEnabled()) return idle('disabled')
     const now = Date.now()
+    if (!learnDueWorkEnabled() && !await dueRange(ctx, now, true).first()) return idle('disabled')
     const cursor = await readCursor(ctx)
     if (cursor?.leaseId && cursor.leaseExpiresAt > now) return idle('busy')
     const leaseId = crypto.randomUUID()
@@ -73,9 +90,9 @@ export const sweepDelayedCheckEligibility = internalMutation({
 })
 
 export const continueDelayedCheckSweep = internalMutation({
-  args: { leaseId: v.string(), target: v.number(), idlePasses: v.optional(v.number()) }, returns: sweepResult,
+  args: { leaseId: v.string(), target: v.number(), idlePasses: v.optional(v.number()), authorityOnly: v.optional(v.boolean()) }, returns: sweepResult,
   handler: async (ctx, chain): Promise<SweepResult> => {
-    if (!learnDueWorkEnabled()) return idle('disabled')
+    if (!learnDueWorkEnabled() && chain.authorityOnly === undefined) return idle('disabled')
     return runSweepStep(ctx, chain)
   },
 })
@@ -90,39 +107,59 @@ const retryAdmission = budgetLearnMutation('learnV2MeasurementDueWork:retryAdmis
 export const retryAdmissionWithinBudget = internalMutation({ ...retryAdmission.internal, returns: v.null() })
 export const retryTodayCheckAdmission = internalMutation({ ...retryAdmission.public, returns: v.null() })
 
+async function applyTodayAuthorityEvent(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
+  await applyTodayAuthorityChangeWork(ctx, work)
+  if (work.todayAuthorityChange?.keys.includes('learn-entitlement')
+    && (await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', work.userId)).first()
+      || await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', work.userId)).first()))
+    await ctx.scheduler.runAfter(0, internal.learnV2PostSealTeaching.purgeAccess, { userId: work.userId, table: 0, cursor: null })
+}
+
 export const applyTodayAuthorityChange = internalMutation({
   args: { workId: v.id('learnMeasurementDueWork') }, returns: v.null(),
   handler: async (ctx, { workId }) => {
     ctx = learnReadContext(ctx)
     const work = await ctx.db.get(workId)
-    if (work) await applyTodayAuthorityChangeWork(ctx, work)
+    if (work?.kind === 'today_authority' && work.todayAuthorityChange) {
+      if (await hasAccountDeletionTombstone(ctx, work.userId)) await ctx.db.delete(work._id)
+      else await applyTodayAuthorityEvent(ctx, work)
+    }
     return null
   },
 })
 
-const closeInvalidated = budgetLearnMutation('learnV2MeasurementDueWork:closeInvalidatedTodayWithinBudget', {
+export const closeInvalidatedTodayAdmission = internalMutation({
   args: { userId: v.string(), opportunityId: v.id('learnAssessmentOpportunities'), authorityId: v.id('learnMeasurementTodayAuthorities') },
+  returns: v.null(),
   handler: async (ctx, { userId, opportunityId, authorityId }) => {
     if (await hasAccountDeletionTombstone(ctx, userId)) return null
     const authority = await ctx.db.get(authorityId)
     if (authority?.userId !== userId || authority.opportunityId !== opportunityId || authority.invalidatedAt === undefined) return null
-    const row = await ctx.db.get(opportunityId)
-    if (!row?.assignmentId || row.userId !== userId) return null
-    const assignment = await ctx.db.get(row.assignmentId)
-    if (assignment?.userId === userId && assignment.status === 'admitted')
-      await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
+    await enqueueLearnDueWork(ctx, { userId, key: `today-authority-close:${opportunityId}`, kind: 'today_authority',
+      assessmentOpportunityId: opportunityId, learningVoidId: authority.learningVoidId, dueAt: Date.now() })
     return null
   },
-}, null)
-export const closeInvalidatedTodayWithinBudget = internalMutation({ ...closeInvalidated.internal, returns: v.null() })
-export const closeInvalidatedTodayAdmission = internalMutation({ ...closeInvalidated.public, returns: v.null() })
+})
 
-async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, retryBy: number, incomplete = false) {
+async function closeInvalidatedToday(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
+  const ledger = await readTodayAdmissionLedger(ctx, work.userId)
+  const entry = ledger?.entries.find(entry => entry.opportunityId === work.assessmentOpportunityId)
+  if (!entry || work.assignmentId !== undefined && work.assignmentId !== entry.assignmentId) return
+  const [authority, row, assignment] = await Promise.all([ctx.db.get(entry.authorityId), ctx.db.get(entry.opportunityId), ctx.db.get(entry.assignmentId)])
+  if (authority?.userId !== work.userId || authority.opportunityId !== entry.opportunityId || authority.invalidatedAt === undefined
+    || row?.userId !== work.userId || row.todayAdmission !== 'open' || row.assignmentId !== entry.assignmentId
+    || assignment?.userId !== work.userId || assignment.status !== 'admitted') return
+  await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
+}
+
+async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, retryBy: number, incomplete = false, lastVerificationFailed = false) {
   const domainChecks = Math.min((work.domainChecks ?? 0) + 1, 7)
   const now = Date.now()
   await ctx.db.patch(work._id, { state: 'pending', inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
     domainChecks, ...(incomplete ? { incompleteChecks: Math.min((work.incompleteChecks ?? 0) + 1, MAX_INCOMPLETE_TODAY_CLOSES) } : {}),
-    nextAttemptAt: Math.min(now + learnDueWorkBackoff(domainChecks), retryBy > now ? retryBy : Infinity), updatedAt: now })
+    ...(lastVerificationFailed ? { todayVerificationExhausted: true as const } : {}),
+    nextAttemptAt: lastVerificationFailed && !work.todayVerificationExhausted ? now
+      : Math.min(now + learnDueWorkBackoff(domainChecks), retryBy > now ? retryBy : Infinity), updatedAt: now })
 }
 
 const errorClass = (error: unknown) => {
@@ -152,7 +189,7 @@ async function recordFault(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'
 export const processDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
   handler: async (ctx, input): Promise<null> => {
-    if (!learnDueWorkEnabled()) return null
+    if (!learnDueWorkEnabled() && !input.todayWork) return null
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
     if (work.previousScheduledFunctionId) {
@@ -166,7 +203,11 @@ export const processDelayedCheckWork = internalMutation({
     catch (error) {
       if (isLearnReadIncomplete(error)) {
         const closing = work.kind === 'close'
-        await waitForDomain(ctx, work, closing ? work.dueAt + TODAY_CLOSE_RETRY_HORIZON_MS : Infinity, closing)
+        const attempts = work.incompleteChecks ?? 0
+        const now = Date.now()
+        const lastVerificationFailed = closing && now >= work.dueAt
+          && (attempts >= MAX_INCOMPLETE_TODAY_CLOSES || now >= work.dueAt + TODAY_CLOSE_RETRY_HORIZON_MS)
+        await waitForDomain(ctx, work, closing ? work.dueAt + TODAY_CLOSE_RETRY_HORIZON_MS : Infinity, closing, lastVerificationFailed)
         return null
       }
       const job = work.kind === 'open' && work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
@@ -176,14 +217,35 @@ export const processDelayedCheckWork = internalMutation({
   },
 })
 
+export const processTodayWorkBatch = internalMutation({
+  args: { items: v.array(v.object(workArgs)) }, returns: v.null(),
+  handler: async (ctx, { items }) => {
+    if (items.length > LEARN_DUE_WORK_PAGE_SIZE) throw new Error('Today due work exceeds its batch bound')
+    for (const input of items) {
+      if (!await hasTodayReadRoom(ctx, 2)) break
+      await ctx.runMutation(ownerWork, input)
+    }
+    return null
+  },
+})
+
 async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkArgs): Promise<null> {
   ctx = learnReadContext(ctx)
-  if (!learnDueWorkEnabled()) return null
   const work = await ctx.db.get(input.workId)
   if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
   if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
   if (work.kind === 'today_authority') {
-    await applyTodayAuthorityChangeWork(ctx, work)
+    if (work.todayAuthorityChange) await applyTodayAuthorityEvent(ctx, work)
+    else {
+      await closeInvalidatedToday(ctx, work)
+      await ctx.db.delete(work._id)
+    }
+    return null
+  }
+  if (!learnDueWorkEnabled()) return null
+  if (work.kind === 'today_retry') {
+    await ctx.db.delete(work._id)
+    await retryTodayAdmissionForOwner(ctx, work.userId)
     return null
   }
   if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
@@ -207,9 +269,8 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
       if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
       if (opportunity?.purpose.kind === 'measurement_delayed') {
         const now = Date.now()
-        const attempts = work.incompleteChecks ?? 0
-        const closeUnverified = work.kind === 'close' && now >= opportunity.closeAt && attempts > 0
-          && (attempts >= MAX_INCOMPLETE_TODAY_CLOSES || now >= opportunity.closeAt + TODAY_CLOSE_RETRY_HORIZON_MS)
+        const closeUnverified = work.kind === 'close' && work.todayVerificationExhausted
+          && work.dueAt === opportunity.closeAt && now >= opportunity.closeAt
         if (closeUnverified && await usesTodayAdmission(ctx, opportunity, assignment))
           await finalizeExpiredTodayAdmission(ctx, work.userId, opportunity, true)
         else await processLearnMeasurementDueOpportunity(ctx, assignment, getFrozenLearnMeasurementProtocol()!, opportunity, now)
@@ -265,7 +326,7 @@ const OPERATOR_PAGE = 100
 
 export const listDelayedCheckFaults = internalQuery({
   args: { state: faultState, limit: v.optional(v.number()) },
-  returns: v.array(v.object({ workId: v.id('learnMeasurementDueWork'), kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority')),
+  returns: v.array(v.object({ workId: v.id('learnMeasurementDueWork'), kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_retry')),
     state: faultState, assignmentId: v.union(v.id('learnMeasurementAssignments'), v.null()), assessmentOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
     attempts: v.number(), recoveryAttempts: v.number(), dueAt: v.number(), nextAttemptAt: v.number(), windowFaultAt: v.union(v.number(), v.null()), updatedAt: v.number() })),
   handler: async (ctx, input) => {
@@ -286,7 +347,8 @@ export const requeueDelayedCheckWork = internalMutation({
     for (const workId of new Set(input.workIds)) {
       const work = await ctx.db.get(workId)
       if (!work || !['parked', 'terminal'].includes(work.state)) continue
-      await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, incompleteChecks: undefined, reasonCode: undefined, generation: work.generation + 1,
+      await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, incompleteChecks: undefined,
+        todayVerificationExhausted: undefined, reasonCode: undefined, generation: work.generation + 1,
         ...(work.kind === 'open' ? { undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
         inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now(), updatedAt: Date.now() })
       requeued++

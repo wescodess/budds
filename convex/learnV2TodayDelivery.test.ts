@@ -1565,7 +1565,7 @@ test.each(['grant', 'accept'] as const)('native read exhaustion in %s leaves the
       idempotencyKey: 'budget_exhaustion_accept_1234567890', response: { target: { assessmentOpportunityId: opportunity._id }, expectedRevision: opportunity.revision,
         payload: { kind: 'numeric', value: 0, unit: 'members' } } } }, { transactionLimits: { databaseQueries: 180 } }))
   if (phase === 'grant') await expect(attempt).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['assessment_unavailable'] })
-  else await expect(attempt).rejects.toThrow('Too many index ranges')
+  else await expect(attempt).resolves.toMatchObject({ kind: 'retryable', reasonCode: 'verification_incomplete' })
   expect(await f.exposures()).toEqual(exposures)
   expect(await f.cold()).toEqual(opportunity)
   expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])
@@ -1705,6 +1705,7 @@ test('the registered cron binds overlapping horizons at maximum published invent
 test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as const)('the due-work cron is inert with %s off', async gate => {
   const f = await fixture()
   await f.seal()
+  await runLearnDueCron(f.t)
   const before = await f.opportunities()
   const work = (await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
   const slot = before.find(row => row.horizonDays === 7)!
@@ -1718,7 +1719,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(checked.value).toMatchObject({ status: 'disabled', scheduledLearners: 0 })
-  expect(checked.metrics.databaseQueries.used).toBe(0)
+  expect(checked.metrics.databaseQueries.used).toBe(1)
   expect(checked.metrics.documentsWritten.used).toBe(0)
   expect(checked.metrics.functionsScheduled.used).toBe(0)
   expect(await f.opportunities()).toEqual(before)

@@ -1,4 +1,4 @@
-import { getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
+import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import * as assessmentDelivery from './lib/learnV2AssessmentDelivery'
 import * as scoringContract from '../server/utils/learn-v2-measurement-item-contract'
 /// <reference types="vite/client" />
@@ -1297,7 +1297,7 @@ test('Canvas capacity/start agreement: refused cold preparation never projects a
   if (attached.kind !== 'attached') throw new Error('Expected the ordinary Canvas')
   policy.responses = true
   await s.t.run(async ctx => {
-    for (let index = 0; index < 128; index++) await ctx.db.insert('studySessions', { userId: OWNER.tokenIdentifier,
+    for (let index = 0; index < 128; index++) await insertLearnSession(ctx, { userId: OWNER.tokenIdentifier,
       studyPlanRevisionId: s.family.graph.studyPlanRevisionId, primaryObjectiveId: s.family.graph.objectiveId,
       status: 'completed', revision: 1, scheduledStartAt: NOW, schedulerVersion: 'learn-v2.delayed-delivery.v1' })
   })

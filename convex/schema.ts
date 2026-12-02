@@ -2005,11 +2005,12 @@ export default defineSchema({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(), updatedAt: v.number(),
     learningVoidId: v.optional(v.id('learningVoids')), assignmentId: v.optional(v.id('learnMeasurementAssignments')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), key: v.string(),
-    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority')),
+    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_retry')),
     state: v.union(v.literal('scheduled'), v.literal('pending'), v.literal('parked'), v.literal('terminal')),
     dueAt: v.number(), nextAttemptAt: v.number(), attempts: v.number(), generation: v.number(),
     domainChecks: v.optional(v.number()), recoveryAttempts: v.optional(v.number()), inFlight: v.optional(v.boolean()),
     incompleteChecks: v.optional(v.number()),
+    todayVerificationExhausted: v.optional(v.literal(true)),
     todayAuthorityChange: v.optional(v.object({ keys: v.array(v.string()), except: v.optional(v.id('learnAssessmentOpportunities')) })),
     previousScheduledFunctionId: v.optional(v.id('_scheduled_functions')),
     scheduledFunctionId: v.optional(v.id('_scheduled_functions')), reasonCode: v.optional(v.literal('retries_exhausted')),
@@ -2023,6 +2024,8 @@ export default defineSchema({
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_key', ['userId', 'key'])
     .index('by_userId_and_kind_and_dueAt', ['userId', 'kind', 'dueAt'])
+    .index('by_kind_and_nextAttemptAt', ['kind', 'nextAttemptAt'])
+    .index('by_kind_and_inFlight', ['kind', 'inFlight'])
     .index('by_userId_and_state_and_dueAt', ['userId', 'state', 'dueAt'])
     .index('by_state_and_nextAttemptAt', ['state', 'nextAttemptAt'])
     .index('by_nextAttemptAt', ['nextAttemptAt'])

@@ -11,13 +11,13 @@ import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
-import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
+import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import type { MeasurementScope } from './learnV2Measurement'
 
 type ReadCtx = QueryCtx | MutationCtx
 
 export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>) {
-  if (dependencies && !await hasTodayReadRoom(ctx, 6)) return 'today_preparation_budget'
+  if (dependencies && !await hasTodayReadRoom(ctx, 6)) throwLearnReadBudgetExceeded()
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
   ])
@@ -60,7 +60,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
   } = {}) {
   ctx = measurementReadContext(ctx, userId)
   if (checkContents) await requireLearnAuthorityReadRoom(ctx, 5)
-  if (dependencies && !await hasTodayReadRoom(ctx, 5)) return 'today_preparation_budget'
+  if (dependencies && !await hasTodayReadRoom(ctx, 5)) throwLearnReadBudgetExceeded()
   const [item, family, spec, caseRow, validation] = await Promise.all([
     ctx.db.get(pins.itemId), ctx.db.get(pins.familyId), ctx.db.get(pins.scoringSpecId), ctx.db.get(pins.caseId), ctx.db.get(pins.publicationValidationId),
   ])
@@ -92,7 +92,10 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id))
   const claims = checkContents ? await readLearnAuthorityRows(ctx, claimsRange(), claimLimit, 2 * itemLimits.publicationBytes)
     : dependencies ? await readTodayPreparationRows(ctx, claimsRange(), claimLimit + 1) : await readMeasurementClaims(ctx, userId, item._id, claimLimit)
-  if (!claims) return checkContents ? 'item_evidence_limit' : 'today_preparation_budget'
+  if (!claims) {
+    if (checkContents) return 'item_evidence_limit'
+    throwLearnReadBudgetExceeded()
+  }
   if (!claims.length || claims.length > claimLimit) return 'unmeasurable_no_t0'
   if (canvasReference && (canvasReference.claims.length !== claims.length || claims.some((claim, index) => {
     const reference = canvasReference.claims[index]
@@ -108,7 +111,10 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id))
     const supports = checkContents ? await readLearnAuthorityRows(ctx, supportsRange(), supportLimit, 2 * itemLimits.publicationBytes)
       : dependencies ? await readTodayPreparationRows(ctx, supportsRange(), supportLimit + 1) : await readMeasurementSupports(ctx, userId, claim._id, supportLimit)
-    if (!supports) return checkContents ? 'item_evidence_limit' : 'today_preparation_budget'
+    if (!supports) {
+      if (checkContents) return 'item_evidence_limit'
+      throwLearnReadBudgetExceeded()
+    }
     evidenceRows += supports.length
     if (!scope.submissionId && evidenceRows > itemLimits.evidenceRows) return 'item_evidence_limit'
     if (!supports.length || supports.length > supportLimit) return 'unmeasurable_no_t0'
@@ -116,7 +122,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       revision: claim.revision, supports: supports.map(measurementSupportPins) })
     for (const support of supports) {
       if (checkContents) await requireLearnAuthorityReadRoom(ctx, 8)
-      if (dependencies && !await hasTodayReadRoom(ctx, 8)) return 'today_preparation_budget'
+      if (dependencies && !await hasTodayReadRoom(ctx, 8)) throwLearnReadBudgetExceeded()
       const [source, excerpt] = await Promise.all([ctx.db.get(support.sourceSnapshotId), ctx.db.get(support.sourceExcerptId)])
       if (!source || !excerpt || source.userId !== userId || excerpt.userId !== userId || source.learningVoidId !== scope.learningVoidId
         || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'

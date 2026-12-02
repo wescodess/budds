@@ -4,6 +4,7 @@ import { api, internal } from './_generated/api'
 import { getFunctionName, makeFunctionReference } from 'convex/server'
 import type { Doc } from './_generated/dataModel'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { prepareAndRegisterInstructionalArtifactsForOwner, instructionalReservationSemanticAdapter } from './lib/learnV2ArtifactLineage'
 import * as responsePrivacy from './lib/learnV2ResponsePrivacy'
 import * as helpAdmission from './lib/learnV2HelpAdmission'
@@ -496,14 +497,14 @@ test('account deletion drains runtime content, bindings, receipts, source links 
   }
 })
 
-test('entitlement revocation schedules bounded redaction and regrant cannot restore the withdrawn copies', async () => {
+test('entitlement revocation queues bounded redaction and regrant cannot restore the withdrawn copies', async () => {
   const f = await fixture({ score: true })
   await f.publish(); await f.help()
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: false })
   await expect(f.read()).rejects.toThrow(/access denied/)
   await expect(f.help()).rejects.toThrow(/access denied/)
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: true })
-  await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+  await runLearnDueCron(f.t)
   for (const table of ['learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnPostSealHelpReceipts'] as const) {
     for (const row of await f.t.run(ctx => ctx.db.query(table).take(8))) expect(row).toMatchObject({ evidenceStatus: 'evidence_unavailable', content: { status: 'purged' } })
   }

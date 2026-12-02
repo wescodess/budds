@@ -277,9 +277,9 @@ The measurements use Convex test limits of 16 MiB, 32,000 documents and 4,096 in
 
 ### Stage A round 5
 
-An incomplete read defers admission, expiry and due-work coverage. A budget-limited open attempt leaves the candidate and its facts pending. Only verified occupancy can record a capacity wait. A close requires the saved acknowledgment and a verified inventory prefix through the addressed check at the deadline before it can record a learner miss. The close worker retries incomplete verification. It uses `system_today_unavailable_v1` after four incomplete attempts or once a previous incomplete close reaches 24 hours past the deadline. The result is reused on subsequent processing.
+An incomplete read defers admission, expiry and due-work coverage. A budget-limited open attempt leaves the candidate and its facts pending. Only verified occupancy can record a capacity wait. A close requires the saved acknowledgment and a verified inventory prefix through the addressed check at the deadline before it can record a learner miss. The close worker retries incomplete verification and retains the terminal disposition once recorded.
 
-Entitlement and authority changes commit with durable, owner-scoped work in the existing due queue. Reads consult pending changes during the interval before the worker applies them. The authority worker reads up to eight admission records and schedules independent close-out for each match. Playability reads consult up to 16 pending changes per relevant admission timestamp. A larger pending range causes an incomplete verification while the worker drains the queue. Report coverage waits for work that may still affect the source.
+Entitlement and authority changes commit with durable, owner-scoped work in the existing due queue. Reads consult pending changes during the interval before the worker applies them. The authority worker reads up to eight admission records and queues independent close-out for each match. Playability reads consult up to 16 pending changes per relevant admission timestamp. A larger pending range causes an incomplete verification while the worker drains the queue. Report coverage waits for work that may still affect the source.
 
 Today returns verified admissions with `admittedChecksContinuation`, and Canvas resumes those admissions through its existing opaque pointer cursor. Hub retains verified items with its unavailable status. Mission retains projected plan metadata with `plan.incomplete`. Conversation-scoped help walks messages under the shared native meter and returns its existing recoverable disclosure denial if the scope remains unresolved. Responses-off Today enters the legacy projection before the new read guard.
 
@@ -292,3 +292,13 @@ The registered regressions enforce native Convex limits for new admission after 
 | Entitlement revocation after 15 wide prior reads | 15,211,531 | 17 | 17 |
 | Help admission with 17 wide messages | 15,214,051 | 17 | 7 |
 | Responses-off Today with 16 wide ordinary sessions | 16,259,032 | 129 | 140 |
+
+### Stage A round 6
+
+Canvas and native Today submission keep incomplete authority checks retryable using the original submission key. The response savepoint rolls back any receipt or refusal writes. Item evidence, prior cases and exposure history, and dedicated-check capacity carry the same incomplete result through enrollment, Canvas preparation, and retained-review binding. A confirmed refusal still requires a presented check and a valid delivery step.
+
+Authority writers journal compact owner-scoped events in their own transaction. The existing minute dispatcher leases up to 16 rows per page and uses one job for that page's authority and admission retry work. Folder deletion schedules exactly 1,000 jobs with responses on and off in the 333-folder test. Pending revocations use the saved admission after a capability rollback, preserve the reason on the opportunity and report fact, and release the slot in the closing transaction.
+
+The close worker attempts verification again after four incomplete attempts or at 24 hours past the deadline. A complete observation determines the outcome. If that attempt is incomplete, the worker records the exhausted verification in queue metadata and closes as `system_today_unavailable_v1` in a fresh transaction.
+
+Responses-off Hub, Mission and Today use the legacy projection ahead of the shared read guard. The native-limit fixtures compare all three surfaces, including current Mission and both Mission delivery endpoints, with output captured at `dev` head `fd9e49f9` using sixteen 990-KiB sessions. Canvas pointer cursors retain up to eight already-returned admissions through subsequent pages so that a check saved between pages appears once per traversal.

@@ -354,7 +354,7 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
       return response
     }
     if (opportunity && (opportunity.userId !== userId || opportunity.assignmentId && assignment?.userId !== userId)) return await unavailable()
-    const todayAdmission = opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
+    const todayAdmission = LEARN_MEASUREMENT_CAPABILITIES.responses && opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
     if (session.revision !== args.expectedSessionRevision || (!['planned', 'ready'].includes(session.status)
       && !(todayAdmission && session.status === 'in_progress') && !carried)) throw new Error('Study Session revision conflict')
     if (todayAdmission ? now < todayAdmission.closeAt : (session.scheduledEndAt ?? session.scheduledStartAt) >= now)

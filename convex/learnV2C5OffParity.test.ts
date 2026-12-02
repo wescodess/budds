@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import schema from './schema'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
+import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 const pin = '427bd0fa7f0542732a6597f89da89763d7faf57f'
 const modules = import.meta.glob('./**/*.ts')
@@ -49,7 +51,8 @@ async function fixture(placementKind: 'learning' | 'retained_review' = 'learning
   return { t, owner, ids }
 }
 
-test('off-state Today preserves dev projection at sixteen maximum-width ordinary sessions', async () => {
+test.each(['today', 'hub', 'mission', 'currentMission', 'missionDelivery', 'currentMissionDelivery'] as const)(
+  'off-state %s matches current dev at sixteen maximum-width ordinary sessions', async surface => {
   const f = await fixture('learning', false, true)
   const now = Date.now()
   await f.t.run(async ctx => {
@@ -59,19 +62,41 @@ test('off-state Today preserves dev projection at sixteen maximum-width ordinary
       status: 'planned', revision: 1, scheduledStartAt: now + index,
     })
   })
-  const before = await f.owner.query(api.learnV2Today.getToday, {})
-  expect(before).toMatchObject({ status: 'pending', sessionId: f.ids.studySessionId })
   const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
     q.eq('userId', userId).eq('status', 'planned')).take(16))
   for (const row of sessions) await f.t.run(ctx => ctx.db.patch(row._id, { auditReasonCode: 'x'.repeat(990 * 1024) }))
-  const after = await f.owner.query(async ctx => ({
-    today: await ctx.runQuery(api.learnV2Today.getToday, {}), metrics: await ctx.meta.getTransactionMetrics(),
-  }))
-  expect(after.today).toEqual(before)
+  const query = {
+    today: () => f.owner.query(async ctx => ({
+      value: await ctx.runQuery(api.learnV2Today.getToday, {}), metrics: await ctx.meta.getTransactionMetrics(),
+    })),
+    hub: () => f.owner.query(async ctx => ({
+      value: await ctx.runQuery(api.learnV2Journey.listHub, {}), metrics: await ctx.meta.getTransactionMetrics(),
+    })),
+    mission: () => f.owner.query(async ctx => ({
+      value: await ctx.runQuery(api.learnV2Journey.getMission, { learningVoidId: f.ids.learningVoidId }),
+      metrics: await ctx.meta.getTransactionMetrics(),
+    })),
+    currentMission: () => f.owner.query(async ctx => ({
+      value: await ctx.runQuery(api.learnV2Journey.getCurrentMission, {}), metrics: await ctx.meta.getTransactionMetrics(),
+    })),
+    missionDelivery: () => f.owner.mutation(async ctx => ({
+      value: await ctx.runMutation(api.learnV2Journey.getMissionDelivery, {
+        learningVoidId: f.ids.learningVoidId, idempotencyKey: 'wide_mission_delivery_12345',
+      }), metrics: await ctx.meta.getTransactionMetrics(),
+    })),
+    currentMissionDelivery: () => f.owner.mutation(async ctx => ({
+      value: await ctx.runMutation(api.learnV2Journey.getCurrentMissionDelivery, {
+        idempotencyKey: 'wide_current_mission_delivery_12345',
+      }), metrics: await ctx.meta.getTransactionMetrics(),
+    })),
+  }
+  const after = await query[surface]()
   expect(after.metrics.bytesRead.used).toBeGreaterThan(15 * 1024 * 1024)
   expect(after.metrics.bytesRead.remaining).toBeGreaterThan(0)
-  console.info('round-5-budget', 'responses-off Today', after.metrics.bytesRead.used,
-    after.metrics.documentsRead.used, after.metrics.databaseQueries.used)
+  const digest = await privacyDigest(JSON.parse(JSON.stringify(after.value)))
+  if (import.meta.env.C5_WIDE_DEV_CAPTURE === 'fd9e49f9') console.info('C5_WIDE_DEV', surface, digest)
+  else expect(digest).toBe(wideDev[surface])
+  console.info('round-6-parity-budget', surface, after.metrics.bytesRead.used, after.metrics.documentsRead.used, after.metrics.databaseQueries.used)
 }, 30_000)
 
 test.each([false, true])('off-state retained content matches pinned dev when started=%s', async started => {

@@ -37,7 +37,7 @@ type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' 
   & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId'>>
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
-  if (!learnDueWorkEnabled()) return
+  if (input.kind !== 'today_authority' && !learnDueWorkEnabled()) return
   const previous = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', input.userId).eq('key', input.key)).unique()
   if (previous) return
@@ -55,7 +55,8 @@ export async function enqueueLearnOpportunityEdges(ctx: MutationCtx, row: Doc<'l
 }
 
 export async function retireLearnOpportunityDueWork(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {
-  if (!learnDueWorkEnabled() || !row.submissionId && !['invalid', 'cancelled', 'abandoned', 'scored_pass', 'scored_fail'].includes(row.phase)) return false
+  if (row.todayAdmission !== 'closed' && !learnDueWorkEnabled()
+    || !row.submissionId && !['invalid', 'cancelled', 'abandoned', 'scored_pass', 'scored_fail'].includes(row.phase)) return false
   let faulted = false
   for (const kind of ['open', 'close'] as const) {
     const work = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>

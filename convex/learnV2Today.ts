@@ -29,7 +29,7 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
-import { hasTodayReadRoom, readTodayAdmissionInventory, readTodayPreparationRows,
+import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayPreparationRows,
   todayAdmissionEnabled, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 
@@ -278,10 +278,17 @@ export function todayAssessmentSummary(assessment: Exclude<TodayAssessment, { ki
 type PointerContinuation = {
   position: PointerPosition | null, mainDone: boolean, savedCursor: string | null, savedDone: boolean,
   pending: string[], startedAt: number, versions: string[] | null, versionAfter: string | null, versionsDone: boolean,
-  admissionAfter?: number,
+  admissionAfter?: number, admissionThrough?: number, emittedAdmissions?: string[],
 }
 const validAdmissionCursor = (value: number) => Number.isSafeInteger(value) && value >= 0
 const pointerCursor = (value: PointerContinuation) => `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(value))}`
+function rememberAdmissions(continuation: PointerContinuation, checks: LearnTodayCheckPointer[]) {
+  if (!checks.length) return continuation
+  const emittedAdmissions = [...new Set([...(continuation.emittedAdmissions ?? []), ...checks.map(check => check.reference)])]
+  if (emittedAdmissions.length > MAX_TODAY_ADMISSIONS) throw new Error('Invalid Today check continuation')
+  return { ...continuation, emittedAdmissions }
+}
+
 function pointerCursorReference(cursor: string | null): PointerContinuation {
   if (cursor === null) return { position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false }
   if (!cursor.startsWith(POINTER_CURSOR_PREFIX) || cursor.length > 65_536) throw new Error('Invalid Today check continuation')
@@ -293,6 +300,10 @@ function pointerCursorReference(cursor: string | null): PointerContinuation {
   }
   if (!value || typeof value !== 'object' || typeof value.mainDone !== 'boolean' || typeof value.savedDone !== 'boolean' || typeof value.versionsDone !== 'boolean'
     || value.admissionAfter !== undefined && !validAdmissionCursor(value.admissionAfter)
+    || value.admissionThrough !== undefined && (!validAdmissionCursor(value.admissionThrough) || value.admissionThrough < (value.admissionAfter ?? 0))
+    || value.emittedAdmissions !== undefined && (!Array.isArray(value.emittedAdmissions) || value.emittedAdmissions.length > MAX_TODAY_ADMISSIONS
+      || new Set(value.emittedAdmissions).size !== value.emittedAdmissions.length
+      || value.emittedAdmissions.some(reference => typeof reference !== 'string' || !reference.length || reference.length > 256))
     || value.versionAfter !== null && (typeof value.versionAfter !== 'string' || value.versionAfter.length > 4096)
     || value.versions !== null && (!Array.isArray(value.versions) || value.versions.length > POINTER_VERSION_PAGE || new Set(value.versions).size !== value.versions.length
       || value.versions.some(version => typeof version !== 'string' || version.length > 4096))
@@ -313,12 +324,13 @@ function pointerOrder(left: PointerPosition, right: PointerPosition) {
 
 async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: string | null = null,
   pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION, active: LearnTodayCheckPointer[] = []) {
-  const continuation = pointerCursorReference(cursor)
+  const continuation = rememberAdmissions(pointerCursorReference(cursor), active)
+  const emitted = new Set(continuation.emittedAdmissions)
   const checks = [...active]
   let progress = continuation
   const historyUnavailable = () => ({ status: checks.length ? 'available' as const : 'unavailable' as const,
     reasonCode: checks.length ? null : 'pointer_page_budget', checks, isDone: false,
-    continueCursor: checks.length ? pointerCursor(progress) : null })
+    continueCursor: checks.length || emitted.size ? pointerCursor(progress) : null })
   try {
     if (active.length >= LEARN_TODAY_CHECK_LIMIT || active.length
       && remainingPrivacyReadBudget(ctx) < POINTER_READ_RESERVE + POINTER_DISCOVERY_RESERVE) return historyUnavailable()
@@ -397,7 +409,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     for (const row of candidates) {
       if (checks.length === pageLimit || visited === POINTER_CANDIDATE_LIMIT
         || visited > 0 && remainingPrivacyReadBudget(ctx) < POINTER_READ_RESERVE || !await hasTodayReadRoom(ctx, 2)) break
-      const pointer = row.todayAdmission !== undefined || !row.submissionId && await usesTodayAdmission(ctx, row) ? null
+      const pointer = emitted.has(row.delayedCheckId) || row.todayAdmission !== undefined || !row.submissionId && await usesTodayAdmission(ctx, row) ? null
         : await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
       if (pointer) checks.push(pointer)
       last = { closeAt: row.closeAt, delayedCheckId: row.delayedCheckId }
@@ -408,12 +420,13 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     const pending = [...continuation.pending]
     let savedCursor = continuation.savedCursor
     let savedDone = continuation.savedDone
-    const bookmark = () => { progress = { position: last, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone } }
+    const bookmark = () => { progress = { ...continuation, position: last, mainDone, savedCursor, savedDone, pending, versions, versionAfter, versionsDone } }
     bookmark()
     const since = continuation.startedAt - LEARN_TODAY_CLOSED_CHECK_DAYS * 86_400_000
     const appendSaved = async () => {
       while (pending.length && checks.length < pageLimit && remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE) {
         const reference = pending[0]!
+        if (emitted.has(reference)) { pending.shift(); continue }
         const row = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
           q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
         const response = row?.submissionId ? await ctx.db.get(row.submissionId) : null
@@ -437,7 +450,8 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
         if (!row || row.userId !== userId || row.submissionId !== response._id || row.contextPins.kind !== 'session' || !row.contextPins.canvas
           || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(row.purpose.kind)) continue
         if (row.todayAdmission === undefined && POINTER_PHASES.some(phase => phase === row.phase)) continue
-        if (!pageReferences.includes(row.delayedCheckId) && !checks.some(check => check.reference === row.delayedCheckId)) pageReferences.push(row.delayedCheckId)
+        if (!emitted.has(row.delayedCheckId) && !pageReferences.includes(row.delayedCheckId) && !checks.some(check => check.reference === row.delayedCheckId))
+          pageReferences.push(row.delayedCheckId)
       }
       pending.push(...pageReferences)
       savedDone = page.isDone
@@ -476,12 +490,13 @@ export const getCheckPointers = query({
     const userId = await requireLearnV2QueryAccess(ctx)
     if (!await surfaceCanvasPointers(ctx, userId)) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [], isDone: true, continueCursor: null }
     ctx = measurementReadContext(ctx, userId)
-    const { admissionAfter, ...continuation } = pointerCursorReference(args.cursor ?? null)
+    const { admissionAfter, admissionThrough, ...continuation } = pointerCursorReference(args.cursor ?? null)
     if (continuation.startedAt < Date.now() - 3_600_000) return { ...pointerReadLimit, status: 'restart_required' as const, reasonCode: 'cursor_expired', checks: [] }
     if (args.cursor && admissionAfter === undefined) return await readTodayCheckPointers(ctx, userId, args.cursor, args.pointerVersion)
-    const inventory = await readTodayAdmissionInventory(ctx, userId, { afterRevision: admissionAfter })
+    const inventory = await readTodayAdmissionInventory(ctx, userId, { afterRevision: admissionAfter, throughRevision: admissionThrough })
     const active = await readTodayCanvasAdmissions(ctx, userId, inventory.live, args.pointerVersion)
-    if (inventory.limited) return pendingAdmissionPointers(active, inventory.lastRevision, continuation)
+    if (inventory.limited)
+      return pendingAdmissionPointers(active, { ...inventory, inventoryRevision: admissionThrough ?? inventory.inventoryRevision }, continuation)
     return await readTodayCheckPointers(ctx, userId, pointerCursor(continuation), args.pointerVersion, active)
   }, { ...pointerReadLimit, checks: [] }),
 })
@@ -492,9 +507,10 @@ async function readTodayCanvasAdmissions(ctx: QueryCtx, userId: string, admissio
     projectVerifiedTodayCanvasCheckPointer(ctx, userId, row, pointerVersion)))
 }
 
-function pendingAdmissionPointers(checks: LearnTodayCheckPointer[], lastRevision: number, continuation = pointerCursorReference(null)) {
+function pendingAdmissionPointers(checks: LearnTodayCheckPointer[], inventory: { lastRevision: number, inventoryRevision?: number }, continuation = pointerCursorReference(null)) {
   return { status: checks.length ? 'available' as const : 'unavailable' as const, reasonCode: checks.length ? null : 'pointer_page_budget',
-    checks, isDone: false, continueCursor: pointerCursor({ ...continuation, admissionAfter: lastRevision }) }
+    checks, isDone: false, continueCursor: pointerCursor({ ...rememberAdmissions(continuation, checks), admissionAfter: inventory.lastRevision,
+      ...(inventory.inventoryRevision !== undefined ? { admissionThrough: inventory.inventoryRevision } : {}) }) }
 }
 
 const presentationStatus = v.object({ status: v.union(v.literal('disabled'), v.literal('unavailable'), v.literal('recorded')) })
@@ -679,7 +695,8 @@ export const getToday = query({
       ctx = measurementReadContext(ctx, userId)
       const afterRevision = args.admissionCursor ?? 0
       if (!validAdmissionCursor(afterRevision)) throw new Error('Invalid Today admission continuation')
-      const { live, limited, lastRevision } = await readTodayAdmissionInventory(ctx, userId, { afterRevision })
+      const inventory = await readTodayAdmissionInventory(ctx, userId, { afterRevision })
+      const { live, limited, lastRevision } = inventory
       const canvas = await readTodayCanvasAdmissions(ctx, userId, live, args.pointerVersion)
       const admittedChecks = live.map((admission, index) => projectAdmission(admission, afterRevision === 0 && index === 0))
       const rows = { ...(admittedChecks.length ? { admittedChecks } : {}), ...(limited ? { admittedChecksContinuation: lastRevision } : {}) }
@@ -692,11 +709,11 @@ export const getToday = query({
         return limited
       })
       if (!showCanvas) return { ...today, ...rows }
-      if (limited) return { ...today, ...rows, checkPointers: pendingAdmissionPointers(canvas, lastRevision) }
+      if (limited) return { ...today, ...rows, checkPointers: pendingAdmissionPointers(canvas, inventory) }
       const checkPointers = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6
         ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, canvas)
         : canvas.length ? { status: 'available' as const, reasonCode: null, checks: canvas, isDone: false,
-          continueCursor: pointerCursor(pointerCursorReference(null)) }
+          continueCursor: pointerCursor(rememberAdmissions(pointerCursorReference(null), canvas)) }
           : { ...pointerReadLimit, checks: [] }
       return { ...today, ...rows, checkPointers }
     }, todayReadLimit)

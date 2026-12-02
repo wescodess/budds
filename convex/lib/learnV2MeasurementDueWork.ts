@@ -309,6 +309,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   }
   if (through < row.openAt || observedAt < row.openAt) return
   if (await usesTodayAdmission(ctx, row, assignment)) {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
     if (observedAt >= row.closeAt) await finalizeExpiredTodayAdmission(ctx, row.userId, row)
     else if (todayAdmissionEnabled()) await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
     return
