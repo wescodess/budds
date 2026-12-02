@@ -19,7 +19,8 @@ export const detachV2CanvasHistory = retentionMutation({
   returns: v.boolean(),
   handler: async (ctx, args): Promise<boolean> => {
     const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== args.userId || !thread.learningVoidId || thread.deletionStartedAt === undefined) return false
+    if (!thread || thread.userId !== args.userId || !thread.learningVoidId || thread.deletionStartedAt === undefined
+      || await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, args.userId)) return false
     const page = await ctx.db.query(args.table).withIndex('by_userId_and_learningVoidId', q => q.eq('userId', args.userId).eq('learningVoidId', thread.learningVoidId)).paginate({ cursor: args.cursor ?? null, numItems: THREAD_DELETION_BATCH_SIZE })
     for (const row of page.page) {
       // Unfinished work retains its Canvas admission pins. Wrapper deletion
@@ -292,6 +293,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
     .unique()
   const thread = await ctx.db.get(threadId)
   if (!thread || thread.userId !== userId) throw new Error('Thread not found')
+  if (thread.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId)) throw new Error('Thread not found')
   if (existing) {
     if (existing.status === 'failed') {
       await ctx.db.patch(existing._id, { status: 'queued', attempts: 0, terminalReason: undefined, updatedAt: Date.now() })
@@ -301,10 +303,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
     return { jobId: existing._id, status: existing.status }
   }
   const now = Date.now()
-  if (thread.learningVoidId) {
-    if (await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId)) throw new Error('Thread not found')
-    ctx = await withPilotMembership(ctx, userId, thread.learningVoidId)
-  }
+  if (thread.learningVoidId) ctx = await withPilotMembership(ctx, userId, thread.learningVoidId)
   const jobId = await ctx.db.insert('learnAdaptiveThreadDeletionJobs', {
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })

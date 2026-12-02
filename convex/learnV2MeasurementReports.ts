@@ -1,4 +1,4 @@
-import { outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { outsidePilotSpace, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext } from './lib/learnV2PilotBoundary'
 import { getDocumentSize, v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
@@ -267,6 +267,7 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     return
   }
   if (sequence !== run.rowCount + 1 || sequence + rows.length - 1 > 40_000) throw new Error('missing_source_page')
+  ctx = pilotMarkerReadContext(ctx)
   for (const userId of new Set(rows.map(row => row.userId))) await requireLiveReportWatermark(ctx, run, userId)
   for (const [index, row] of rows.entries()) {
     const snapshot = snapshots[index]!
@@ -283,7 +284,9 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
       learningVoidId = blueprint.learningVoidId
     }
     const scope = snapshot.kind === 'episode' ? snapshot.learningVoidId : learningVoidId
-    const writer = scope ? await withPilotMembership(ctx, row.userId, scope) : ctx
+    const marker = scope ? await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: scope }) : null
+    if (marker?.retirement) throw new Error('source_invalidated')
+    const writer = marker ? pilotWriteContext(ctx, marker._id) : ctx
     await writer.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
       reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot,
       ...(snapshot.kind === 'episode' ? { learningVoidId: snapshot.learningVoidId, assignmentId: snapshot.assignmentId, horizonDays: snapshot.horizonDays }

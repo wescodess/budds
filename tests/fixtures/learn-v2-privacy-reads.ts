@@ -1,5 +1,5 @@
 import type { TestConvex } from 'convex-test'
-import type { QueryCtx } from '../../convex/_generated/server'
+import type { MutationCtx, QueryCtx } from '../../convex/_generated/server'
 import type { DefaultFunctionArgs, RegisteredQuery } from 'convex/server'
 import schema from '../../convex/schema'
 import { legacyActivityResponseFixture } from './learn-v2-activity-responses'
@@ -106,7 +106,7 @@ export function invokePrivacyQuery<A extends DefaultFunctionArgs, R>(fn: Registe
   return Reflect.apply(handler, undefined, [ctx, args]) as R
 }
 
-export function tracePrivacyReads(ctx: QueryCtx, ceiling = 4096) {
+export function tracePrivacyReads<T extends MutationCtx | QueryCtx>(ctx: T, ceiling = 4096) {
   const stats = { calls: 0, byTable: {} as Record<string, number> }
   const charge = (key: string) => {
     stats.byTable[key] = (stats.byTable[key] ?? 0) + 1

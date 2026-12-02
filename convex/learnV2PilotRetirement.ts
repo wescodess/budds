@@ -5,10 +5,11 @@ import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
-import { assertPilotCleanupAuthority, pilotMarkerForOwner, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
-import { isPilotScopedTable, retirementReferences, referenceTargets, scopeFields, type PilotTarget } from './lib/learnV2PilotReferences'
+import { assertPilotCleanupAuthority, forgetOwnerPilotMarker, pilotMarkerForOwner, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
+import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields, type PilotTarget } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
+import { interjectionAudioObjectKey } from './lib/audioOverviewPolicy'
 import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from './lib/learnV2MeasurementRetention'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
@@ -45,47 +46,71 @@ const inventoryLinkReads = 512
 const inventoryLinksPerRow = 4096
 const inventoryReadBytes = 10 * 1024 * 1024
 
-function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false) {
+type InventoryTarget = PilotTarget & { encoded?: true }
+
+function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
   const references = [...retirementReferences(table, row)]
   if (includeSavedScope && table === 'folders') {
     const scope = (row as Doc<'folders'>).referenceScope
     references.push(...(scope?.folderIds ?? []).map(id => ({ table: 'folders', id })),
       ...(scope?.fileIds ?? []).map(id => ({ table: 'documents', id })))
   }
-  return references
+  const encoded = table === 'pendingCleanup' ? pendingCleanupReference(row) : null
+  return encoded ? references.map(target => target.table === encoded.table && target.id === encoded.id ? { ...target, encoded: true } : target) : references
 }
 
-function inventoryResolver(ctx: QueryCtx, roots: ReadonlySet<string>, table: TableNames, rows: Doc<TableNames>[]) {
-  const cached = new Map<string, PilotTarget[]>(rows.map(row => [row._id, inventoryReferences(table, row)]))
+function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, table: TableNames, rows: Doc<TableNames>[]) {
+  const pageRows = new Map<string, InventoryTarget[]>(rows.map(row => [row._id, inventoryReferences(table, row)]))
+  const cached = new Map<string, true | InventoryTarget[] | null>()
   let remaining = inventoryLinkReads
-  return async (targets: PilotTarget[]) => {
+  const canRead = async () => remaining-- > 0 && (await ctx.meta.getTransactionMetrics()).bytesRead.used < inventoryReadBytes
+  const readTarget = async (id: Id<TableNames>, table: TableNames) => {
+    const prior = cached.get(id)
+    if (prior !== undefined) return prior
+    if (!await canRead()) return null
+    const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
+      q.eq('markerId', markerId).eq('table', table).eq('rowId', id)).first()
+    if (member) { cached.set(id, true); return true as const }
+    let references = pageRows.get(id)
+    if (!references) {
+      if (!await canRead()) return null
+      const row = await ctx.db.get(id)
+      if (row) references = inventoryReferences(table, row)
+    }
+    let result = references ?? null
+    if (result === null && await canRead()) {
+      const otherMember = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
+      if (otherMember?.table === table) result = []
+    }
+    cached.set(id, result)
+    return result
+  }
+  return async (targets: InventoryTarget[]) => {
     const visited = new Set<string>()
     const queued = new Map<Id<TableNames>, TableNames>()
-    const enqueue = (references: PilotTarget[]) => {
+    let linked = false
+    let complete = true
+    const enqueue = (references: InventoryTarget[]) => {
       for (const target of references) {
         if (!isPilotScopedTable(target.table)) continue
         const table = target.table as TableNames
         const id = ctx.db.normalizeId(table, target.id)
-        if (!id || visited.has(id)) continue
-        if (roots.has(id)) return true
+        if (!id) { if (target.encoded) complete = false; continue }
+        if (roots.has(id)) { linked = true; continue }
+        if (visited.has(id)) continue
+        if (visited.size >= inventoryLinksPerRow) { complete = false; continue }
         visited.add(id)
-        if (visited.size <= inventoryLinksPerRow) queued.set(id, table)
+        queued.set(id, table)
       }
-      return false
     }
-    if (enqueue(targets)) return true
+    enqueue(targets)
     for (const [id, table] of queued) {
-      if (visited.size > inventoryLinksPerRow) return null
-      let references = cached.get(id)
-      if (!references) {
-        if (remaining-- <= 0 || (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) return null
-        const row = await ctx.db.get(id)
-        references = row ? inventoryReferences(table, row) : []
-        cached.set(id, references)
-      }
-      if (enqueue(references)) return true
+      const references = await readTarget(id, table)
+      if (references === true) linked = true
+      else if (references === null) complete = false
+      else enqueue(references)
     }
-    return false
+    return { linked, complete }
   }
 }
 
@@ -117,7 +142,7 @@ export const readActivationInventoryPage = internalQuery({
     }
 
     const page = await ctx.db.query(table).paginate({ cursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes })
-    const resolve = inventoryResolver(ctx, new Set(roots.keys()), table, page.page)
+    const resolve = inventoryResolver(ctx, markerId, new Set(roots.keys()), table, page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0
@@ -130,9 +155,9 @@ export const readActivationInventoryPage = internalQuery({
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
       if (owned && allowedPilotTable && verified) continue
-      const linked = member || await resolve(inventoryReferences(table, row, true))
-      if (linked === null) { unresolvedRows++; continue }
-      if (!linked) continue
+      const { linked, complete } = await resolve(inventoryReferences(table, row, true))
+      if (!complete) unresolvedRows++
+      if (!member && !linked) continue
       if (table === 'messages') matches.chatSources++
       else if (table === 'learningThreadContributions') matches.contributionSources++
       else if (table === 'pendingCleanup') matches.cleanupReferences++
@@ -155,6 +180,7 @@ export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, use
   await recordPilotEvidenceChange(ctx, userId)
   await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
   await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
+  forgetOwnerPilotMarker(ctx, userId)
   await schedule(ctx, { ...marker, userId })
 }
 
@@ -274,6 +300,15 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
       const artifact = row as Doc<'audioOverviewAudioArtifacts'>
       if (artifact.status !== 'deleted')
         await queueCleanup(ctx, marker, { kind: 'r2', documentId: id, r2Key: artifact.objectKey })
+      break
+    }
+    case 'audioOverviewInterjectionsV2': {
+      const interjection = row as Doc<'audioOverviewInterjectionsV2'>
+      if (interjection.renderAttemptedAt === undefined || interjection.artifactId) break
+      const r2Key = interjectionAudioObjectKey(interjection.jobId, interjection._id)
+      const existing = await ctx.db.query('pendingCleanup').withIndex('by_r2Key', q => q.eq('r2Key', r2Key)).first()
+      if (existing?.userId === marker.userId) await stage(ctx, marker, 'pendingCleanup', existing._id)
+      else await queueCleanup(ctx, marker, { kind: 'r2', documentId: `audio-interjection:${id}`, r2Key })
       break
     }
     case 'learningThreadArtifacts': {

@@ -334,9 +334,11 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
-  const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+  const pilot = await ownerPilotMarker(ctx, userId)
+  const pilotVoid = pilot?.learningVoidId
   const includePilot = pilotVoid && request.scope && await isPilotTarget(ctx,
     request.scope.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId)
+  if (includePilot && pilot?.retirement) return deny('unavailable')
   const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent, includePilot ? undefined : pilotVoid)
   if (collected.kind === 'limit') return deny('disclosure_unknown')
   const { open, future } = collected

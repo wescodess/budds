@@ -1907,6 +1907,7 @@ export default defineSchema({
   learnResponses: defineTable(measurementStorage.responseValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_assessmentPins_kind_and_acceptedAt', ['userId', 'flow', 'assessmentPins.kind', 'acceptedAt'])
+    .index('by_owner_flow_assessmentKind_pilotScoped_acceptedAt', ['userId', 'flow', 'assessmentPins.kind', 'pilotScoped', 'acceptedAt'])
     .index('by_userId_and_contextPins_canvas_threadId_and_acceptedAt', ['userId', 'contextPins.canvas.threadId', 'acceptedAt'])
     .index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId'])
     .index('by_userId_and_responseSlotId', ['userId', 'responseSlotId'])
@@ -1923,6 +1924,7 @@ export default defineSchema({
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
     .index('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
+    .index('by_owner_pilot_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'pilotScoped', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', ['userId', 'objectiveId', 'firstSlotEpoch', 'openAt'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_phase', ['userId', 'phase'])

@@ -3,7 +3,8 @@ import { makeFunctionReference } from 'convex/server'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity } from './lib/learnV2MeasurementDueWork'
-import { learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
+import { isRetiringLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
+import { pilotMarkerReadContext } from './lib/learnV2PilotBoundary'
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
@@ -11,7 +12,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
 export const LEARN_DUE_WORK_IDLE_PASSES = 8
-type Chain = { leaseId: string, target: number, idlePasses?: number }
+type Chain = { leaseId: string, target: number, idlePasses?: number, queueCursor?: string }
 type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean }
 type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'complete', visited: number, scheduledLearners: number, continued: boolean }
 const workArgs = { userId: v.string(), workId: v.id('learnMeasurementDueWork'), generation: v.number(), recovering: v.optional(v.boolean()) }
@@ -27,10 +28,15 @@ const dueRange = (ctx: MutationCtx, target: number) => ctx.db.query('learnMeasur
   .withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', target))
 
 async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult> {
+  ctx = pilotMarkerReadContext(ctx)
   const cursor = await readCursor(ctx)
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
-  const rows = await dueRange(ctx, chain.target).take(LEARN_DUE_WORK_PAGE_SIZE)
+  const page = await dueRange(ctx, chain.target).paginate({ cursor: chain.queueCursor ?? null, numItems: LEARN_DUE_WORK_PAGE_SIZE })
+  const rows = page.page
+  let skipped = !!chain.queueCursor
+  let scheduled = 0
   for (const work of rows) {
+    if (await isRetiringLearnDueWork(ctx, work)) { skipped = true; continue }
     const now = Date.now()
     const generation = work.generation + 1
     const recovering = work.state === 'parked' || work.state === 'terminal' || work.attempts >= LEARN_DUE_WORK_MAX_ATTEMPTS
@@ -40,17 +46,19 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
       ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
         undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
       nextAttemptAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
+    scheduled++
   }
   const moreDue = await dueRange(ctx, chain.target).first() !== null
   const inFlight = await ctx.db.query('learnMeasurementDueWork').withIndex('by_inFlight', q => q.eq('inFlight', true)).first() !== null
-  const idlePasses = rows.length ? 0 : (chain.idlePasses ?? 0) + 1
-  const continued = moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
+  const idlePasses = scheduled ? 0 : (chain.idlePasses ?? 0) + 1
+  const queueCursor = skipped && !page.isDone ? page.continueCursor : undefined
+  const continued = !!queueCursor || !skipped && scheduled > 0 && moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
   if (continued) {
     const leaseId = crypto.randomUUID()
     await ctx.db.patch(cursor._id, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
-    await ctx.scheduler.runAfter(0, step, { leaseId, target: Date.now(), idlePasses })
-  } else await ctx.db.patch(cursor._id, { through: chain.target, leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
-  return { status: rows.length ? 'scheduled' : continued ? 'busy' : 'complete', visited: rows.length, scheduledLearners: rows.length, continued }
+    await ctx.scheduler.runAfter(0, step, queueCursor ? { leaseId, target: chain.target, queueCursor, idlePasses } : { leaseId, target: Date.now(), idlePasses })
+  } else await ctx.db.patch(cursor._id, { ...(!moreDue ? { through: chain.target } : {}), leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
+  return { status: scheduled ? 'scheduled' : continued || moreDue ? 'busy' : 'complete', visited: rows.length, scheduledLearners: scheduled, continued }
 }
 
 export const sweepDelayedCheckEligibility = internalMutation({
@@ -69,7 +77,7 @@ export const sweepDelayedCheckEligibility = internalMutation({
 })
 
 export const continueDelayedCheckSweep = internalMutation({
-  args: { leaseId: v.string(), target: v.number(), idlePasses: v.optional(v.number()) }, returns: sweepResult,
+  args: { leaseId: v.string(), target: v.number(), idlePasses: v.optional(v.number()), queueCursor: v.optional(v.string()) }, returns: sweepResult,
   handler: async (ctx, chain): Promise<SweepResult> => {
     if (!learnDueWorkEnabled()) return idle('disabled')
     return runSweepStep(ctx, chain)
@@ -110,8 +118,10 @@ export const processDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
   handler: async (ctx, input): Promise<null> => {
     if (!learnDueWorkEnabled()) return null
+    ctx = pilotMarkerReadContext(ctx)
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
+    if (await isRetiringLearnDueWork(ctx, work)) return null
     if (work.previousScheduledFunctionId) {
       const previous = await ctx.db.system.get(work.previousScheduledFunctionId)
       if (previous?.state.kind === 'failed') {
@@ -132,8 +142,10 @@ export const applyDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
   handler: async (ctx, input): Promise<null> => {
     if (!learnDueWorkEnabled()) return null
+    ctx = pilotMarkerReadContext(ctx)
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
+    if (await isRetiringLearnDueWork(ctx, work)) return null
     if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
     if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
     if (work.kind === 'owner') {
@@ -207,10 +219,11 @@ export const requeueDelayedCheckWork = internalMutation({
   handler: async (ctx, input) => {
     if (input.workIds.length > OPERATOR_PAGE) throw new Error('Requeue at most 100 records per call')
     if (!learnDueWorkEnabled()) return { requeued: 0 }
+    ctx = pilotMarkerReadContext(ctx)
     let requeued = 0
     for (const workId of new Set(input.workIds)) {
       const work = await ctx.db.get(workId)
-      if (!work || !['parked', 'terminal'].includes(work.state)) continue
+      if (!work || !['parked', 'terminal'].includes(work.state) || await isRetiringLearnDueWork(ctx, work)) continue
       await ctx.db.patch(work._id, { state: 'pending', attempts: 0, recoveryAttempts: 0, reasonCode: undefined, generation: work.generation + 1,
         ...(work.kind === 'open' ? { undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
         inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined, nextAttemptAt: Date.now(), updatedAt: Date.now() })

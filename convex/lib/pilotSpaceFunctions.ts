@@ -1,7 +1,7 @@
 import { makeFunctionReference } from 'convex/server'
 import { asObjectValidator, type GenericValidator, type PropertyValidators } from 'convex/values'
 import * as server from '../_generated/server'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, pilotTargets, type PilotTarget } from './learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, pilotMarkerReadContext, pilotTargets, type PilotTarget } from './learnV2PilotBoundary'
 import { isPilotScopedTable, scopeFields } from './learnV2PilotReferences'
 
 export type { ActionCtx, MutationCtx, QueryCtx } from '../_generated/server'
@@ -24,6 +24,7 @@ function guarded<Builder>(builder: Builder, internal = false): Builder {
     return register({
       ...definition,
       async handler(ctx, args) {
+        if ('db' in ctx) ctx = pilotMarkerReadContext(ctx)
         if (hasScope) {
           const targets = pilotTargets(validator, args)
           const input = args as Record<string, unknown>

@@ -5,7 +5,7 @@ import { internalMutation, internalQuery, query } from './_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarker, pilotTargets, readPilotSpace, recordPilotEvidenceChange, registerPilotMember } from './lib/learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarker, pilotMarkerReadContext, pilotTargets, readPilotSpace, recordPilotEvidenceChange, registerPilotMember } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { requireAuth } from './lib/auth'
@@ -54,6 +54,7 @@ export const create = internalMutation({
     if (!await hasLearnV2Access(ctx, userId)) return null
     await requireMeasurementCapability(ctx, userId)
     if (!/^[a-zA-Z0-9_-]{8,128}$/u.test(idempotencyKey)) throw new Error('Pilot space unavailable')
+    ctx = pilotMarkerReadContext(ctx)
     const existing = await ownerPilotMarker(ctx, userId)
     if (existing) {
       if (existing.retirement || existing.creationKey !== idempotencyKey) throw new ConvexError({ code: PILOT_OWNER_LIMIT })
@@ -69,6 +70,7 @@ export const create = internalMutation({
     const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working',
       assessmentContract: renderEqualGroupsSession('unused').assessmentRubric })
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
+    forgetOwnerPilotMarker(ctx, userId)
     await registerPilotMember(ctx, markerId, 'folders', folderId)
     await registerPilotMember(ctx, markerId, 'learningVoids', learningVoidId)
     await registerPilotMember(ctx, markerId, 'learnBlueprints', blueprintId)
@@ -117,8 +119,10 @@ export const closeWithdrawnChecks = internalMutation({
 export const resumeStaleWithdrawals = internalMutation({
   args: {},
   handler: async (ctx) => {
+    ctx = pilotMarkerReadContext(ctx)
     const stale = await ctx.db.query('learnSeparationProofs').withIndex('by_withdrawal_updatedAt', q =>
       q.gt('withdrawal.updatedAt', undefined).lt('withdrawal.updatedAt', Date.now() - 5 * 60_000)).take(16)
-    for (const row of stale) await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks, { proofId: row._id })
+    for (const row of stale) if (!await isRetiringPilot(ctx, { learningVoidId: row.pilotSpaceId }, row.userId))
+      await ctx.scheduler.runAfter(0, internal.learnV2PilotSpaces.closeWithdrawnChecks, { proofId: row._id })
   },
 })

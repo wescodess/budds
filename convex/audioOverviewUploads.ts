@@ -5,6 +5,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
+import { isRetiringPilotTarget } from './lib/learnV2PilotBoundary'
 
 const ABORT_RECONCILIATION_MS = 24 * 60 * 60 * 1000
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i
@@ -288,7 +289,10 @@ export const cleanupExpired = internalMutation({
       .withIndex('by_expiresAt', q => q.lt('expiresAt', Date.now()))
       .take(25)
 
+    let processed = 0
     for (const claim of expired) {
+      if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) continue
+      processed++
       const storageId = claim.storageId ?? claim.abortingStorageId
       if (!storageId) {
         if (claim.begunAt && claim.begunAt + ABORT_RECONCILIATION_MS > Date.now()) {
@@ -309,10 +313,10 @@ export const cleanupExpired = internalMutation({
       }
     }
 
-    if (expired.length === 25) {
+    if (processed && expired.length === 25) {
       await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupExpired, {})
     }
-    return { processed: expired.length }
+    return { processed }
   },
 })
 

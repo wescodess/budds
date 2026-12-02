@@ -158,14 +158,22 @@ export function contributionSourceReference(row: unknown): PilotTarget | null {
   return { table: contributionSourceTables[row.sourceFeature as keyof typeof contributionSourceTables], id: row.sourceIdentity }
 }
 
+export function pendingCleanupReference(row: unknown): PilotTarget | null {
+  if (!row || typeof row !== 'object' || !('documentId' in row) || typeof row.documentId !== 'string') return null
+  const colon = row.documentId.indexOf(':')
+  if (colon === -1) return null
+  const prefix = row.documentId.slice(0, colon)
+  return Object.hasOwn(pendingTargets, prefix) ? { table: pendingTargets[prefix]!, id: row.documentId.slice(colon + 1) } : null
+}
+
 export function* retirementReferences(table: string, row: unknown) {
   yield* referenceTargets(pilotScopeFields.get(table) ?? [], row)
   if (table === 'learningThreadContributions') {
     const source = contributionSourceReference(row)
     if (source) yield source
   }
-  if (table === 'pendingCleanup' && row && typeof row === 'object' && 'documentId' in row && typeof row.documentId === 'string') {
-    const [prefix, id] = row.documentId.split(':', 2)
-    if (prefix && id && Object.hasOwn(pendingTargets, prefix)) yield { table: pendingTargets[prefix]!, id }
+  if (table === 'pendingCleanup') {
+    const target = pendingCleanupReference(row)
+    if (target) yield target
   }
 }

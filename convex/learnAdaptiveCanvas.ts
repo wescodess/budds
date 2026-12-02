@@ -98,6 +98,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   if (!frozen) return canvasUnavailable('protocol_not_frozen')
   const protocol = learnMeasurementProtocolSchema.parse(frozen)
   const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
+  if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return canvasUnavailable('evidence_unavailable')
   ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   if (session.assessmentOpportunityId) {
     const opportunity = await ctx.db.get(session.assessmentOpportunityId)

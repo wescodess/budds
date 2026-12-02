@@ -381,7 +381,7 @@ test('activation inventory covers every table and detects stored links across ow
       const page = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
       expect(page.next).not.toEqual(next)
       expect(page.rowsChecked).toBeLessThanOrEqual(8)
-      expect(page.unresolvedRows).toBe(0)
+      expect(page.unresolvedRows, page.table).toBe(0)
       rows.set(page.table, (rows.get(page.table) ?? 0) + page.rowsChecked)
       for (const key of Object.keys(matches) as (keyof typeof matches)[]) matches[key] += page.matches[key]
       next = page.next
@@ -394,7 +394,7 @@ test('activation inventory covers every table and detects stored links across ow
   expect(clean.rows.get('tasks')).toBe(12)
   expect(Object.values(clean.matches)).toEqual([0, 0, 0, 0, 0])
 
-  await t.run(async ctx => {
+  const retiredTargetMembership = await t.run(async ctx => {
     const conversationId = await ctx.db.insert('conversations', { userId: foreign, folderId: ordinaryFolderId, title: 'Legacy chat' })
     const documentId = await ctx.db.insert('documents', { userId: foreign, folderId, filename: 'Foreign attachment', status: 'failed', fileSize: 1 })
     const messageId = await ctx.db.insert('messages', { userId: foreign, conversationId, role: 'assistant', content: 'Legacy answer',
@@ -405,21 +405,44 @@ test('activation inventory covers every table and detects stored links across ow
     await ctx.db.insert('learningThreadContributions', { userId: foreign, threadId, sourceFeature: 'chat', sourceIdentity: messageId,
       sourceRevision: 'legacy', contributionKind: 'context', provenanceVersion: 'learn-adaptive.contribution.v1', provenanceKey: 'legacy',
       classification: 'non_factual', idempotencyKeyHash: 'legacy', requestFingerprint: 'legacy', metadata: {}, sourceStatus: 'available', createdAt: Date.now() })
-    const legacyAudio = async (table: 'audioOverviews' | 'audioOverviewInterjectionsV2', field: Input & { id: string }) => {
-      const row = testArguments(schema.tables[table].validator.json as ArgValidator, field, new Set(), '', true) as Record<string, Value>
-      return await ctx.db.insert(table, { ...row, userId: foreign } as never)
-    }
-    const overviewId = await legacyAudio('audioOverviews', { path: 'folderId', target: 'folders', id: folderId })
-    const cleanupTarget = await legacyAudio('audioOverviewInterjectionsV2', { path: 'audioOverviewId', target: 'audioOverviews', id: overviewId })
+    const now = Date.now()
+    const taskId = await ctx.db.insert('tasks', { userId: foreign, folderId: ordinaryFolderId, type: 'audio-overview-generation', title: 'Ordinary audio', status: 'completed', createdAt: now, updatedAt: now })
+    const jobId = await ctx.db.insert('audioOverviewJobs', { taskId, userId: foreign, folderId: ordinaryFolderId, idempotencyKey: 'legacy-job',
+      capabilityHash: 'fixture', status: 'completed', stage: 'complete', completedTurns: 0, createdAt: now, updatedAt: now })
+    const job = { taskId, jobId, userId: foreign }
+    const sourceManifestId = await ctx.db.insert('audioOverviewSourceManifests', { ...job, folderId: ordinaryFolderId, schemaVersion: 2,
+      revision: 'v1', contentHash: 'fixture', planFingerprint: 'fixture', entryCount: 0, frozenAt: now })
+    const outlineId = await ctx.db.insert('audioOverviewOutlines', { ...job, narrativeArc: 'Example', learningObjectiveCount: 0, createdAt: now })
+    const claimLedgerId = await ctx.db.insert('audioOverviewClaimLedgers', { ...job, claimCount: 0, supportedClaimCount: 0, createdAt: now })
+    const render = { model: 'fixture', audioProfileId: 'fixture', audioProfileVersion: 'v1', renderer: 'fixture', hostAVoice: 'A', hostBVoice: 'B' }
+    const episodeId = await ctx.db.insert('audioOverviewEpisodes', { ...job, ...render, sourceManifestId, outlineId, claimLedgerId,
+      folderId: ordinaryFolderId, schemaVersion: 2, title: 'Ordinary episode', requestedLengthMinutes: 5, complexity: 'beginner',
+      status: 'ready', sceneCount: 0, utteranceCount: 0, createdAt: now, updatedAt: now })
+    const overviewId = await ctx.db.insert('audioOverviews', { userId: foreign, folderId, title: 'Legacy overview', status: 'ready',
+      turns: [], voiceProfile: { hostA: 'A', hostB: 'B' }, totalDurationMs: 0 })
+    const legacyInterjection = (idempotencyKey: string) => ctx.db.insert('audioOverviewInterjectionsV2', {
+      ...render, userId: foreign, audioOverviewId: overviewId, jobId, episodeId, sourceManifestId, idempotencyKey,
+      question: 'Example', insertedAfterTurnIndex: 0, status: 'failed', utteranceCount: 0, createdAt: now, updatedAt: now })
+    const cleanupTarget = await legacyInterjection('live-reference')
     for (const [table, rowId] of [['messages', messageId], ['audioOverviewInterjectionsV2', cleanupTarget]]) {
       const membership = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: table!, rowId: rowId!, deleted: false })
       await ctx.db.delete(membership)
     }
     await ctx.db.insert('pendingCleanup', { userId: foreign, kind: 'r2', documentId: `audio-interjection:${cleanupTarget}`, attempts: 0 })
+    const deletedTarget = await legacyInterjection('retired-reference')
+    const member = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'audioOverviewInterjectionsV2', rowId: deletedTarget, deleted: true })
+    await ctx.db.delete(deletedTarget)
+    await ctx.db.insert('pendingCleanup', { userId: foreign, kind: 'r2', documentId: `audio-interjection:${deletedTarget}`,
+      r2Key: 'inventory/retired-interjection.wav', attempts: 0 })
     await ctx.db.patch(ordinaryFolderId, { referenceScope: { folderIds: [folderId] } })
+    return member
   })
   const dirty = await scan()
-  expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 1, savedScopes: 1 })
+  expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 2, savedScopes: 1 })
+  await t.run(ctx => ctx.db.delete(retiredTargetMembership))
+  expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+    markerId, tableIndex: [...dirty.rows.keys()].indexOf('pendingCleanup'), cursor: null,
+  })).toMatchObject({ table: 'pendingCleanup', rowsChecked: 1, unresolvedRows: 1, matches: { cleanupReferences: 1 } })
   await t.run(async ctx => {
     const fileIds: Id<'documents'>[] = []
     for (let i = 0; i < 513; i++) fileIds.push(await ctx.db.insert('documents', {
@@ -448,12 +471,20 @@ test('registered retirement handles every scoped table and independent secondary
   vi.stubEnv('R2_ENDPOINT', 'https://inventory.example')
   vi.stubEnv('R2_ACCESS_KEY_ID', 'fixture')
   vi.stubEnv('R2_SECRET_ACCESS_KEY', 'fixture')
-  const send = vi.spyOn(S3Client.prototype, 'send').mockRejectedValue(new Error('Unexpected deletion attempt'))
-    .mockRejectedValueOnce(new Error('Synthetic deletion failure')).mockResolvedValueOnce({} as never)
+  const retryKey = 'fixture/retirement/interjection-v2.mp3'
+  let failed = false
+  const send = vi.spyOn(S3Client.prototype, 'send').mockImplementation((command) => {
+    if (!(command instanceof DeleteObjectCommand)) return Promise.reject(new Error('Unexpected cleanup command'))
+    if (!failed && command.input.Key === retryKey) {
+      failed = true
+      return Promise.reject(new Error('Synthetic deletion failure'))
+    }
+    return Promise.resolve({} as never)
+  })
   try {
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
     const userId = 'https://inventory.example|retirement-owner'
-    const { learningVoidId, markerId, rows, cleanup, fileId, interjectionCleanup } = await t.run(async ctx => {
+    const { learningVoidId, markerId, rows, cleanup, fileId, interjectionCleanup, rendering } = await t.run(async ctx => {
       const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot folder', documentCount: 0 })
       const learningVoidId = await ctx.db.insert('learningVoids', {
         userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: Date.now(), updatedAt: Date.now(),
@@ -503,12 +534,23 @@ test('registered retirement handles every scoped table and independent secondary
       }
       const cleanup = seeded.filter(([table]) => table === 'pendingCleanup').map(([, id]) => ctx.db.normalizeId('pendingCleanup', id)!)
       const cleanupRows = await Promise.all(cleanup.map(id => ctx.db.get(id)))
-      const interjectionCleanup = cleanupRows.find(row => row?.r2Key === 'fixture/retirement/interjection-v2.mp3')!._id
+      const interjectionCleanup = cleanupRows.find(row => row?.r2Key === retryKey)!._id
+      const { _id, _creationTime, ...interjection } = (await ctx.db.get(ctx.db.normalizeId('audioOverviewInterjectionsV2', rows.get('audioOverviewInterjectionsV2')!)!))!
+      const claimedAt = Date.now()
+      const interjectionId = await ctx.db.insert('audioOverviewInterjectionsV2', { ...interjection, status: 'rendering', renderAttemptedAt: claimedAt,
+        artifactId: undefined, audioOverviewId: ctx.db.normalizeId('audioOverviews', rows.get('audioOverviews')!)!, idempotencyKey: 'in-flight-render' })
+      seeded.push(['audioOverviewInterjectionsV2', interjectionId])
+      const rendering = { interjectionId, claimedAt, r2Key: `audio-overviews/jobs/${interjection.jobId}/interjections/${interjectionId}.wav` }
       const fileId = await ctx.storage.store(new Blob(['retirement fixture']))
       await ctx.db.patch(cleanup[0]!, { kind: 'convex-storage', fileId })
-      return { learningVoidId, markerId, rows: seeded, cleanup, fileId, interjectionCleanup }
+      return { learningVoidId, markerId, rows: seeded, cleanup, fileId, interjectionCleanup, rendering }
     })
     await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    expect(await t.mutation(internal.audioOverviewInterjectionsV2.expireStaleAttempt, {
+      interjectionId: rendering.interjectionId, phase: 'rendering', claimedAt: rendering.claimedAt,
+    })).toEqual({ expired: false })
+    const renderCleanup = () => t.run(ctx => ctx.db.query('pendingCleanup').withIndex('by_r2Key', q => q.eq('r2Key', rendering.r2Key)).unique())
+    expect(await renderCleanup()).toBeNull()
     let checkedPendingCleanup = false
     for (let batch = 0; batch < 512; batch++) {
       const marker = await t.run(ctx => ctx.db.get(markerId))
@@ -517,19 +559,20 @@ test('registered retirement handles every scoped table and independent secondary
       if (!checkedPendingCleanup && marker.retirement?.phase === 'finish') {
         expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
         for (const id of cleanup) expect(await t.run(ctx => ctx.db.get(id)), id).toMatchObject({ pilotRetirementId: markerId })
+        expect(await renderCleanup()).toMatchObject({ pilotRetirementId: markerId, r2Key: rendering.r2Key })
         await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
         const retry = await t.run(ctx => ctx.db.get(interjectionCleanup))
-        expect(retry).toMatchObject({ attempts: 1, pilotRetirementId: markerId, r2Key: 'fixture/retirement/interjection-v2.mp3' })
-        expect(send).toHaveBeenCalledTimes(1)
+        expect(retry).toMatchObject({ attempts: 1, pilotRetirementId: markerId, r2Key: retryKey })
+        expect(send).toHaveBeenCalledTimes(2)
+        expect(await renderCleanup()).toBeNull()
         await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
         expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
         vi.setSystemTime(retry!.nextAttemptAt!)
         await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
-        expect(send).toHaveBeenCalledTimes(2)
-        for (const [command] of send.mock.calls) {
-          expect(command).toBeInstanceOf(DeleteObjectCommand)
-          expect((command as DeleteObjectCommand).input).toEqual({ Bucket: 'inventory-fixture', Key: 'fixture/retirement/interjection-v2.mp3' })
-        }
+        expect(send).toHaveBeenCalledTimes(3)
+        const requests = send.mock.calls.map(([command]) => (command as DeleteObjectCommand).input)
+        expect(requests.every(request => request.Bucket === 'inventory-fixture')).toBe(true)
+        expect(requests.map(request => request.Key).sort()).toEqual([retryKey, retryKey, rendering.r2Key].sort())
         expect(await t.run(ctx => ctx.db.get(interjectionCleanup))).toBeNull()
         checkedPendingCleanup = true
       }

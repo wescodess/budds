@@ -1933,6 +1933,56 @@ test('overflow continues across saved, ready and both scored phases without expo
   expect(JSON.stringify([today.checkPointers, next])).not.toMatch(/scored_pass|scored_fail|criterionResults|scorePercent|feedbackCodes/)
 })
 
+test('saved pointer pages drop retiring checks from discovery and from an existing queue', async () => {
+  const f = await fixture({ fixtureKey: 'ordinary-saved-99' })
+  await f.start()
+  const savedCheck = await coldFor(f)
+  const opened = await attach(f, savedCheck)
+  const receipt = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)
+  if (receipt.kind !== 'accepted') throw new Error('Expected a saved response')
+  const readyReferences = []
+  for (let i = 0; i < 8; i++) {
+    const current = await fixture({ test: f.t, fixtureKey: `retiring-pointer-ordinary-${i}` })
+    await current.start()
+    readyReferences.push((await coldFor(current)).delayedCheckId)
+  }
+
+  const pilotId = (await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retiring-pointer-pilot' }))!
+  await f.t.run(ctx => ctx.db.patch(savedCheck._id, { phase: 'cancelled' }))
+  const savedCopies = (references: string[], pilotScoped?: true) => f.t.run(async ctx => {
+    const { _id: _checkId, _creationTime: _checkTime, ...check } = (await ctx.db.get(savedCheck._id))!
+    const { _id: _responseId, _creationTime: _responseTime, ...response } = (await ctx.db.get(receipt.submissionId))!
+    if (!('assessmentOpportunityId' in response)) throw new Error('Expected Canvas assessment response')
+    for (const reference of references) {
+      const assessmentOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...check, learningVoidId: pilotId, delayedCheckId: reference, pilotScoped })
+      const submissionId = await ctx.db.insert('learnResponses', { ...response, learningVoidId: pilotId, assessmentOpportunityId, acceptedAt: response.acceptedAt + 1, pilotScoped })
+      await ctx.db.patch(assessmentOpportunityId, { submissionId })
+    }
+  })
+  await savedCopies(['saved-pilot-legacy'])
+  await savedCopies(['saved-pilot-indexed'], true)
+  const queue = (cursor: string | null) => {
+    if (!cursor) throw new Error('Expected pointer continuation')
+    return JSON.parse(decodeURIComponent(cursor.slice('today-checks-v2:'.length))).pending
+  }
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first.checks).toHaveLength(4)
+  expect(queue(first.continueCursor)).toEqual(expect.arrayContaining(['saved-pilot-legacy', 'saved-pilot-indexed', savedCheck.delayedCheckId]))
+
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  const resumed = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: first.continueCursor! })
+  expect(resumed.checks).toHaveLength(4)
+  expect(queue(resumed.continueCursor)).toEqual([savedCheck.delayedCheckId])
+
+  await savedCopies(Array.from({ length: 32 }, (_, i) => `saved-pilot-indexed-${i}`), true)
+  const fresh = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(fresh.checks).toEqual(first.checks)
+  expect(queue(fresh.continueCursor)).toEqual([savedCheck.delayedCheckId])
+  const last = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor: resumed.continueCursor! })
+  expect(last).toMatchObject({ isDone: true, continueCursor: null, checks: [expect.objectContaining({ reference: savedCheck.delayedCheckId })] })
+  expect([...first.checks, ...resumed.checks].map(row => row.reference).sort()).toEqual(readyReferences.sort())
+})
+
 test('expired unanswered candidates do not displace the first-page check before cleanup runs', async () => {
   const f = await fixture()
   await f.start()

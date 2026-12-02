@@ -158,6 +158,7 @@ async function requireCapability(
     throw new Error('Audio overview job not found')
   }
   await rejectAccountDeletion(ctx, job.userId)
+  await assertPilotGenerationAllowed(ctx, [{ table: 'folders', id: job.folderId }], job.userId)
   return job
 }
 

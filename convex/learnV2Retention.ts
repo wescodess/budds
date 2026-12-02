@@ -1,4 +1,4 @@
-import { isRetiringPilot, pilotMarker, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, isRetiringPilotTarget, pilotMarker, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -136,6 +136,7 @@ async function objectiveKeepsOtherSupport(ctx: MutationCtx, userId: string, obje
 export const purgeLegacyObjectiveCopies = internalMutation({
   args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), objectiveId: v.id('learnObjectives'), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
+    if (await isRetiringPilotTarget(ctx, args.userId, { table: 'learnObjectives', id: args.objectiveId })) return
     const support = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('objectiveId', args.objectiveId).eq('sourceSnapshotId', args.sourceSnapshotId)).first()
     const objective = await ctx.db.get(args.objectiveId)
     const backsObjective = !!support && support.coverage !== 'gap'
@@ -221,7 +222,7 @@ export const purgeLegacySourceCopies = internalMutation({
   args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), phase: v.optional(v.union(v.literal('jobs'), v.literal('lifecycle'), v.literal('plans'), v.literal('plan_receipts'))), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const snapshot = await ctx.db.get(args.sourceSnapshotId)
-    if (!snapshot || snapshot.userId !== args.userId) return
+    if (!snapshot || snapshot.userId !== args.userId || await isRetiringPilot(ctx, { learningVoidId: snapshot.learningVoidId }, args.userId)) return
     if (!args.phase) {
       const page = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const link of page.page) await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacyObjectiveCopies, { userId: args.userId, sourceSnapshotId: snapshot._id, objectiveId: link.objectiveId })
@@ -253,6 +254,7 @@ export const purgeLegacySourceCopies = internalMutation({
 export const purgeContentCopies = internalMutation({
   args: { userId: v.string(), sessionContentId: v.id('sessionContent'), phase: v.optional(v.literal('activities')), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
+    if (await isRetiringPilotTarget(ctx, args.userId, { table: 'sessionContent', id: args.sessionContentId })) return
     const content = await ctx.db.get(args.sessionContentId)
     if (!content || content.userId !== args.userId) return
     await ctx.db.patch(content._id, { assessmentRubricSnapshot: undefined })
@@ -285,7 +287,8 @@ export const purgeScopedActivityCopies = internalMutation({
   handler: async (ctx, args) => {
     if (args.threadId) {
       const thread = await ctx.db.get(args.threadId)
-      if (!thread || thread.userId !== args.userId) return
+      if (!thread || thread.userId !== args.userId
+        || thread.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, args.userId)) return
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_threadId_and_boundaryOrdinal', q => q.eq('userId', args.userId).eq('threadId', thread._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const activity of page.page) {
         if (activity.masteryAttemptId) {
@@ -355,6 +358,7 @@ async function invalidateLinkedAdaptiveActivities(
 export const purgeAdaptiveCopies = internalMutation({
   args: { userId: v.string(), threadId: v.id('learningThreads'), activityId: v.string(), phase: v.optional(v.literal('receipts')), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
+    if (await isRetiringPilotTarget(ctx, args.userId, { table: 'learningThreads', id: args.threadId })) return
     if (!args.phase) {
       const page = await ctx.db.query('learnActivityDecisions').withIndex('by_userId_and_activityId_and_createdAt', q => q.eq('userId', args.userId).eq('activityId', args.activityId)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const decision of page.page) await ctx.db.patch(decision._id, { inputSnapshot: '[purged]' })
@@ -693,6 +697,10 @@ export const purgeSourceEvidence = internalMutation({
   },
   handler: async (ctx, input) => {
     const identity = await ctx.db.get(input.sourceIdentityId)
+    const retiring = identity?.userId === input.userId
+      ? await isRetiringPilot(ctx, { learningVoidId: identity.learningVoidId }, input.userId)
+      : await isRetiringPilotTarget(ctx, input.userId, { table: 'learnSourceIdentities', id: input.sourceIdentityId })
+    if (retiring) return { pending: false }
     const entries = await ctx.db.query('learnFolderSourceManifestEntries')
       .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
         .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))

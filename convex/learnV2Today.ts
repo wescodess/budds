@@ -2,9 +2,9 @@ import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, pilotCheckSeparationUnavailable } from './lib/learnV2ArtifactLineage'
 import { PILOT_SPACE_TITLE, ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
-import type { DataModel, Doc, Id } from './_generated/dataModel'
-import type { NamedTableInfo, Query } from 'convex/server'
-import { v } from 'convex/values'
+import type { Doc, Id } from './_generated/dataModel'
+import type { IndexRange, IndexRangeBuilder } from 'convex/server'
+import { getDocumentSize, v } from 'convex/values'
 import { query } from './lib/pilotSpaceFunctions'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -42,6 +42,8 @@ const POINTER_CURSOR_PREFIX = 'today-checks-v2:'
 const POINTER_DISCOVERY_RESERVE = 48
 const POINTER_SAVED_PAGE = 32
 const POINTER_VERSION_PAGE = 4
+const POINTER_LEGACY_ROWS = 128
+const POINTER_LEGACY_BYTES = 1024 * 1024
 const TODAY_CANVAS_CHECK_SURFACE = { version: LEARN_CHECK_SURFACE_VERSION, surface: 'canvas' as const, measurementFlow: 'v2_today' as const }
 // Temporary system states retry on a later start; every other preparation outcome is an honest non-admission.
 const TRANSIENT_TODAY_CHECK_REASONS: ReadonlySet<string> = new Set(['disabled', 'protocol_not_frozen', 'session_unavailable',
@@ -274,7 +276,7 @@ export function todayAssessmentSummary(assessment: Exclude<TodayAssessment, { ki
 
 type PointerContinuation = {
   position: PointerPosition | null, mainDone: boolean, savedCursor: string | null, savedDone: boolean,
-  pending: string[], startedAt: number, versions: string[] | null, versionAfter: string | null, versionsDone: boolean,
+  pending: string[], startedAt: number, versions: string[] | null, versionAfter: string | null, versionsDone: boolean, savedOutsidePilot?: true,
 }
 function pointerCursorReference(cursor: string | null): PointerContinuation {
   if (cursor === null) return { position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false }
@@ -290,6 +292,7 @@ function pointerCursorReference(cursor: string | null): PointerContinuation {
     || value.versions !== null && (!Array.isArray(value.versions) || value.versions.length > POINTER_VERSION_PAGE || new Set(value.versions).size !== value.versions.length
       || value.versions.some(version => typeof version !== 'string' || version.length > 4096))
     || value.savedCursor !== null && (typeof value.savedCursor !== 'string' || value.savedCursor.length > 8192)
+    || value.savedOutsidePilot !== undefined && (value.savedOutsidePilot !== true || !value.savedCursor)
     || !Array.isArray(value.pending) || value.pending.length > POINTER_SAVED_PAGE
     || value.pending.some(reference => typeof reference !== 'string' || !reference.length || reference.length > 256)
     || !Number.isFinite(value.startedAt) || value.startedAt > Date.now()
@@ -299,6 +302,9 @@ function pointerCursorReference(cursor: string | null): PointerContinuation {
 }
 
 type PointerPosition = Pick<Doc<'learnAssessmentOpportunities'>, 'closeAt' | 'delayedCheckId'>
+type PointerFields = ['contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId', '_creationTime']
+type PointerRange = IndexRangeBuilder<Doc<'learnAssessmentOpportunities'>, ['userId', ...PointerFields], 1>
+  | IndexRangeBuilder<Doc<'learnAssessmentOpportunities'>, ['userId', 'pilotScoped', ...PointerFields], 2>
 function pointerOrder(left: PointerPosition, right: PointerPosition) {
   return left.closeAt !== right.closeAt ? left.closeAt > right.closeAt ? -1 : 1
     : left.delayedCheckId === right.delayedCheckId ? 0 : left.delayedCheckId > right.delayedCheckId ? -1 : 1
@@ -311,11 +317,50 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     checks: [], isDone: false, continueCursor: null }
   const pilot = await ownerPilotMarker(ctx, userId)
   const retiringVoidId = pilot?.retirement ? pilot.learningVoidId : undefined
-  const visibleChecks = (rows: Query<NamedTableInfo<DataModel, 'learnAssessmentOpportunities'>>) =>
-    retiringVoidId ? rows.filter(q => q.neq(q.field('learningVoidId'), retiringVoidId)) : rows
-  const nextPlanVersion = (after: string | null) => visibleChecks(
-    ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
-      q.eq('userId', userId).gt('contextPins.canvas.planVersion', after ?? undefined))).first()
+  const findCheck = (reference: string) => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
+    q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
+  const pendingRows = new Map<string, Doc<'learnAssessmentOpportunities'>>()
+  const pending = [...continuation.pending]
+  if (retiringVoidId) for (const id of pending.splice(0)) {
+    const row = await findCheck(id)
+    if (!row || row.learningVoidId === retiringVoidId) continue
+    pending.push(id)
+    pendingRows.set(id, row)
+  }
+
+  let legacyRows = 0
+  let legacyBytes = 0
+  let discoveryComplete = true
+  const readChecks = async (range: (q: PointerRange) => IndexRange, limit: number, order: 'asc' | 'desc' = 'asc') => {
+    if (!retiringVoidId) return await ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q => range(q.eq('userId', userId))).order(order).take(limit)
+    const checks: Doc<'learnAssessmentOpportunities'>[] = []
+    if (!discoveryComplete) return checks
+    const rows = ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_owner_pilot_canvasPlan_purpose_phase_closeAt_delayedCheckId', q => range(q.eq('userId', userId).eq('pilotScoped', undefined))).order(order)
+    for await (const row of rows) {
+      // Older pilot rows can lack the indexed field.
+      if (row.learningVoidId === retiringVoidId) {
+        legacyBytes += getDocumentSize(row)
+        if (++legacyRows > POINTER_LEGACY_ROWS || legacyBytes >= POINTER_LEGACY_BYTES) {
+          discoveryComplete = false
+          break
+        }
+      } else {
+        checks.push(row)
+        if (checks.length === limit) break
+      }
+    }
+    return checks
+  }
+  const discover = async <T>(ranges: (() => Promise<T>)[]) => {
+    if (!retiringVoidId) return await Promise.all(ranges.map(read => read()))
+    const results: T[] = []
+    for (const read of ranges) results.push(await read())
+    return results
+  }
+  const nextPlanVersion = async (after: string | null) =>
+    (await readChecks(q => q.gt('contextPins.canvas.planVersion', after ?? undefined), 1))[0]
   let reference = continuation.position
   let versions = continuation.versions
   let versionAfter = continuation.versionAfter
@@ -343,29 +388,28 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
   }
 
   const now = Date.now()
-  const buckets = batchDone ? [] : await Promise.all(versions.flatMap(version => POINTER_PURPOSES.map(async purpose => {
+  const buckets = batchDone ? [] : await discover(versions.flatMap(version => POINTER_PURPOSES.map(purpose => async () => {
     if (version === ADAPTIVE_ACTIVITY_PLAN_VERSION) return { version, purpose }
     // This indexed range contains the six saved phases.
-    const saved = await visibleChecks(ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
-      q.eq('userId', userId).eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose)
-        .gte('phase', 'reconciliation_required').lte('phase', 'submitted_sealed'))).first()
-    return saved ? { version, purpose } : null
+    const saved = await readChecks(q => q.eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose)
+      .gte('phase', 'reconciliation_required').lte('phase', 'submitted_sealed'), 1)
+    return saved.length ? { version, purpose } : null
   })))
-  const sources = await Promise.all(buckets.flatMap(bucket => bucket === null ? [] : POINTER_PHASES.flatMap(phase => {
+  const sources = await discover(buckets.flatMap(bucket => bucket === null ? [] : POINTER_PHASES.flatMap(phase => {
     const { version, purpose } = bucket
     const live = phase === 'ready' || phase === 'test_open'
     const segments = reference === null ? [false] : [false, true]
-    return segments.map(async sameTime => {
+    return segments.map(sameTime => async () => {
       if (live && version !== ADAPTIVE_ACTIVITY_PLAN_VERSION || live && reference !== null && reference.closeAt <= now) return []
-      const rows = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q => {
-        const range = q.eq('userId', userId).eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose).eq('phase', phase)
+      return await readChecks(q => {
+        const range = q.eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose).eq('phase', phase)
         if (sameTime && reference !== null) return range.eq('closeAt', reference.closeAt).lt('delayedCheckId', reference.delayedCheckId)
         if (reference !== null) return live ? range.gt('closeAt', now).lt('closeAt', reference.closeAt) : range.lt('closeAt', reference.closeAt)
         return live ? range.gt('closeAt', now) : range
-      })
-      return await visibleChecks(rows).order('desc').take(POINTER_CANDIDATE_LIMIT + 1)
+      }, POINTER_CANDIDATE_LIMIT + 1, 'desc')
     })
   })))
+  if (!discoveryComplete) return { status: 'unavailable' as const, reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null }
 
   const full = sources.filter(rows => rows.length === POINTER_CANDIDATE_LIMIT + 1)
   const boundary = full.map(rows => rows.at(-1)!).sort(pointerOrder)[0]
@@ -383,15 +427,14 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     visited++
   }
   const mainDone = batchDone || visited === candidates.length && full.length === 0
-  const pending = [...continuation.pending]
   let savedCursor = continuation.savedCursor
   let savedDone = continuation.savedDone
+  let savedOutsidePilot = continuation.savedOutsidePilot
   const since = continuation.startedAt - LEARN_TODAY_CLOSED_CHECK_DAYS * 86_400_000
   const appendSaved = async () => {
     while (pending.length && checks.length < LEARN_TODAY_CHECK_LIMIT && remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE) {
       const reference = pending.shift()!
-      const row = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
-        q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
+      const row = pendingRows.get(reference) ?? await findCheck(reference)
       const response = row?.submissionId ? await ctx.db.get(row.submissionId) : null
       if (!row || !response || response.userId !== userId || response.acceptedAt < since || checks.some(check => check.reference === reference)) continue
       const pointer = await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
@@ -400,15 +443,19 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
   }
   await appendSaved()
   if (!pending.length && !savedDone && remainingPrivacyReadBudget(ctx) >= POINTER_DISCOVERY_RESERVE) {
-    const page = await ctx.db.query('learnResponses').withIndex('by_userId_and_flow_and_assessmentPins_kind_and_acceptedAt', q =>
-      q.eq('userId', userId).eq('flow', 'canvas').eq('assessmentPins.kind', 'measurement').gte('acceptedAt', since)).order('desc')
-      .paginate({ cursor: savedCursor, numItems: POINTER_SAVED_PAGE })
+    if (savedCursor === null && retiringVoidId) savedOutsidePilot = true
+    const responses = savedOutsidePilot ? ctx.db.query('learnResponses').withIndex('by_owner_flow_assessmentKind_pilotScoped_acceptedAt', q =>
+      q.eq('userId', userId).eq('flow', 'canvas').eq('assessmentPins.kind', 'measurement').eq('pilotScoped', undefined).gte('acceptedAt', since))
+      : ctx.db.query('learnResponses').withIndex('by_userId_and_flow_and_assessmentPins_kind_and_acceptedAt', q =>
+        q.eq('userId', userId).eq('flow', 'canvas').eq('assessmentPins.kind', 'measurement').gte('acceptedAt', since))
+    const page = await responses.order('desc').paginate({ cursor: savedCursor, numItems: POINTER_SAVED_PAGE })
     savedDone = page.isDone
     savedCursor = page.isDone ? null : page.continueCursor
     for (const response of page.page) {
-      if (!('assessmentOpportunityId' in response)) continue
+      if (!('assessmentOpportunityId' in response) || retiringVoidId && response.learningVoidId === retiringVoidId) continue
       const row = await ctx.db.get(response.assessmentOpportunityId)
       if (!row || row.userId !== userId || row.submissionId !== response._id || row.contextPins.kind !== 'session' || !row.contextPins.canvas
+        || retiringVoidId && row.learningVoidId === retiringVoidId
         || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(row.purpose.kind)) continue
       if (POINTER_PHASES.some(phase => phase === row.phase)) continue
       if (!pending.includes(row.delayedCheckId) && !checks.some(check => check.reference === row.delayedCheckId)) pending.push(row.delayedCheckId)
@@ -416,7 +463,13 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     await appendSaved()
   }
   const more = !mainDone || !versionsDone || !savedDone || pending.length > 0
-  const next: PointerContinuation = { position: last, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone }
+  if (retiringVoidId && more && last === reference && last) {
+    const previous = await findCheck(last.delayedCheckId)
+    if (!previous || previous.learningVoidId === retiringVoidId)
+      return { status: 'restart_required' as const, reasonCode: 'cursor_scope_retired', checks, isDone: false, continueCursor: null }
+  }
+  const next: PointerContinuation = { position: last, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone,
+    ...(savedCursor && savedOutsidePilot ? { savedOutsidePilot } : {}) }
   return { status: 'available' as const, reasonCode: null, checks, isDone: !more,
     continueCursor: more ? `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(next))}` : null }
 }

@@ -20,6 +20,7 @@ import {
 } from './lib/learnV2EqualGroupsPack'
 import { compareLearnSeparation, SEPARATION_POLICY, type SeparationCheck, type SeparationSource } from './lib/learnV2SeparationPolicy'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { learnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { retirementTablePolicy } from './learnV2PilotRetirement'
 import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2FixedChecks'
 
@@ -230,6 +231,7 @@ test('Today pointer continuations omit the pilot check record and skip retiring 
   const { f, prepared } = await preparePilotCanvas()
   policy.pointers = true
   const check = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  expect(check.pilotScoped).toBe(true)
   await f.t.run(async ctx => {
     const { _id, _creationTime, ...fields } = check
     for (let i = 0; i < 7; i++) await ctx.db.insert('learnAssessmentOpportunities', { ...fields, delayedCheckId: `z-${i}` })
@@ -584,6 +586,67 @@ test('the registered pilot journey indexes its scoped writes through delayed sco
   expect(await f.t.run(ctx => ctx.db.get(check._id))).toBeNull()
   expect(await f.t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).first())).toBeNull()
 }, 30_000)
+
+test('retirement leaves dispatched delayed work and its opportunity facts unchanged', async () => {
+  const f = await pilot(false, 'ABCD')
+  await f.reserve()
+  await f.publish()
+  const cold = await openTodayCold(f)
+  const enrolled = (await f.t.run(ctx => ctx.db.get(cold.assessmentOpportunityId)))!
+  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+    version: LEARN_V2_PUBLIC_API_VERSION, submissionId: enrolled.submissionId!, idempotencyKey: 'pilot_delay_retirement_score',
+  })).toMatchObject({ status: 'scored' })
+  await f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(delayed.openAt + 1)
+  const cron = learnDueCron()
+  await f.t.mutation(cron.reference, cron.args)
+  const work = (await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+    q.eq('userId', userId).eq('key', `${delayed._id}:open`)).unique()))!
+  expect(work).toMatchObject({ inFlight: true, generation: 1, scheduledFunctionId: expect.any(String) })
+  const scheduled = () => f.t.run(ctx => ctx.db.system.get(work.scheduledFunctionId!))
+  expect(await scheduled()).toMatchObject({ name: 'learnV2MeasurementDueWork:processDelayedCheckWork', state: { kind: 'pending' } })
+
+  vi.setSystemTime(delayed.closeAt + 1)
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  const state = () => f.t.run(async ctx => ({ work: await ctx.db.get(work._id), opportunity: await ctx.db.get(delayed._id),
+    facts: await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('fact.assessmentOpportunityId', delayed._id)).take(8) }))
+  const before = await state()
+  await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:applyDelayedCheckWork'), { userId, workId: work._id, generation: work.generation })
+  expect(await state()).toEqual(before)
+  await vi.advanceTimersByTimeAsync(0)
+  await f.t.finishInProgressScheduledFunctions()
+  expect(await scheduled()).toMatchObject({ state: { kind: 'success' } })
+  expect(await state()).toEqual(before)
+
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await state()).toEqual({ work: null, opportunity: null, facts: [] })
+})
+
+test('a page of retiring delayed work does not block dispatch for another learner', async () => {
+  const f = await pilot()
+  const ordinaryWorkId = await f.t.run(async ctx => {
+    const fields = { storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, updatedAt: now,
+      state: 'scheduled', attempts: 0, generation: 0 } as const
+    for (let i = 0; i < 17; i++) await ctx.db.insert('learnMeasurementDueWork', { ...fields, userId,
+      learningVoidId: f.graph.learningVoidId, kind: 'assignment', key: `held-assignment-${i}`, dueAt: now - 1, nextAttemptAt: now - 1 })
+    return await ctx.db.insert('learnMeasurementDueWork', { ...fields, userId: 'ordinary-due-learner',
+      kind: 'owner', key: 'owner', dueAt: now, nextAttemptAt: now })
+  })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  const cron = learnDueCron()
+  expect(await f.t.mutation(cron.reference, cron.args)).toMatchObject({ visited: 16, scheduledLearners: 0, continued: true })
+  const next = (await f.t.run(ctx => ctx.db.system.query('_scheduled_functions').take(16)))
+    .find(row => row.name === 'learnV2MeasurementDueWork:continueDelayedCheckSweep')!
+  expect(await f.t.mutation(makeFunctionReference<'mutation'>(next.name), next.args[0])).toMatchObject({ visited: 2, scheduledLearners: 1 })
+  expect(await f.t.run(ctx => ctx.db.get(ordinaryWorkId))).toMatchObject({ inFlight: true, generation: 1 })
+  const held = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_learningVoidId', q =>
+    q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(18))
+  expect(held).toHaveLength(17)
+  expect(held.every(row => row.generation === 0 && row.scheduledFunctionId === undefined)).toBe(true)
+})
 
 test('post-seal teaching, citation, practice and help recheck an unused form', async () => {
   const f = await pilot(false, 'ABCD')

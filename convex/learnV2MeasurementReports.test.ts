@@ -19,6 +19,7 @@ import {
 import { REPORT_NOW, REPORT_START, REPORT_END, seedReportSource, seedOrdinaryReportClaim, seedReportClaimLink } from '../tests/fixtures/learn-v2-measurement-report-source'
 import { sealedMeasurementReportInput } from '../tests/fixtures/learn-v2-measurement-report-run'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { seedSeparationProof, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_V2_PUBLIC_API_VERSION, reportPopulationAdmissionValidator, type LearnV2ReportCells } from './lib/learnV2PublicContract'
@@ -1348,6 +1349,30 @@ describe('snapshot failure controls', () => {
     if (row.snapshot.kind !== 'episode') throw new Error('Expected episode')
     await expect(f.t.mutation(internal.learnV2MeasurementReports.saveSourcePage, { reportRunId: runId, sequence: 2,
       rows: [{ ...row, snapshot: { ...row.snapshot, operationalEligibility: 'blocked' } }] })).rejects.toThrow('conflicting_source_page')
+  })
+
+  test('saving an ordinary report page reads the owner pilot marker once for all scoped rows', async () => {
+    const f = await fixture(1, 'scored', {}, true)
+    const sample = f.sources[0]!
+    const { claim } = await f.t.run(ctx => seedOrdinaryReportClaim(ctx, sample))
+    const facts = await f.t.run(async ctx => [
+      (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+        q.eq('userId', OWNER).eq('fact.assignmentId', sample.rows.learnMeasurementAssignments)).first())!._id,
+      (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
+        q.eq('userId', OWNER).eq('sequence', claim.claimFactSequence)).unique())!._id,
+    ])
+    const reportRunId = await f.begin()
+    await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+    const pages = await Promise.all(facts.map(factId => f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId, ownerIndex: 0, factId })))
+    const rows = pages.flatMap(page => page.rows)
+    expect(rows.map(row => row.snapshot.kind)).toEqual(expect.arrayContaining(['episode', 'first_check_claim_v2']))
+    await f.t.run(async ctx => {
+      const { ctx: traced, stats } = tracePrivacyReads(ctx)
+      const handler = Reflect.get(reportFunctions.saveSourcePage, '_handler')
+      expect(await handler(traced, { reportRunId, sequence: 2, rows })).toBeNull()
+      expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
+    })
+    expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ rowCount: rows.length + 1 })
   })
 
   test('a real table-backed history overflow fails incomplete', async () => {

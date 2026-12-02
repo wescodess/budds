@@ -1,6 +1,6 @@
 import { internalMutation as cleanupMutation } from './_generated/server'
 import { startPilotRetirement } from './learnV2PilotRetirement'
-import { assertPilotGenerationAllowed, pilotMarker } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, isRetiringPilot, pilotMarker } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { assertAudioTeaching } from './lib/learnV2AssessmentLineage'
@@ -260,7 +260,7 @@ export async function scheduleAudioOverviewDeletion(
   userId: string,
 ): Promise<void> {
   const overview = await ctx.db.get(overviewId)
-  if (!overview || overview.userId !== userId) return
+  if (!overview || overview.userId !== userId || await isRetiringPilot(ctx, { folderId: overview.folderId }, userId)) return
   if (overview.status !== 'deleting' || overview.shareToken || overview.publishedAt) {
     await ctx.db.patch(overview._id, {
       status: 'deleting',

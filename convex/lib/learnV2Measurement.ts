@@ -6,7 +6,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
-import { enqueueLearnOpportunityEdges, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
+import { enqueueLearnOpportunityEdges, isRetiringLearnDueWork, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -30,7 +30,7 @@ import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { isPilotTarget, isRetiringPilot, pilotMarkerForOwner, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
+import { isPilotTarget, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { hasWithdrawnPilotProof, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -256,6 +256,8 @@ function sameOpportunityFact(previous: Record<string, unknown>, next: Record<str
 }
 
 export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignment: Pick<AdmittedAssignment, 'userId' | 'epoch' | 'learningVoidId'>, row: Doc<'learnAssessmentOpportunities'>) {
+  ctx = pilotMarkerReadContext(ctx)
+  if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
   if (faulted && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
@@ -293,11 +295,14 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
 
 export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference: Doc<'learnMeasurementDueWork'>) {
   if (!learnDueWorkEnabled()) return
+  ctx = pilotMarkerReadContext(ctx)
   const work = await ctx.db.get(reference._id)
   if (!work) return
   if (work.userId !== reference.userId) throw new Error('Learn due-work retirement scope conflicts')
+  if (await isRetiringLearnDueWork(ctx, work)) return
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
+    if (row?.userId === work.userId && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, work.userId)) return
     if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
       && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))

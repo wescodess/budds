@@ -1,4 +1,4 @@
-import { outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
@@ -840,6 +840,7 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
         .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
         .take(SCORING_RECOVERY_BATCH - recovered - blocked)
       for (const job of jobs) {
+        if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
         if (status === 'running') {
           blocked += 1
           await blockAmbiguousMasteryJob(ctx, job, now)

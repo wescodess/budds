@@ -48,7 +48,7 @@ import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, normalizedInstructionalCaseFingerprints, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
-import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
 import { hasWithdrawnPilotProof, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
@@ -706,6 +706,7 @@ export const terminalizeSessionContentGeneration = internalMutation({
 export const recoverExpiredSessionContentJobs = internalMutation({
   args: {},
   handler: async (ctx) => {
+    ctx = pilotMarkerReadContext(ctx);
     const now = Date.now();
     const jobs = await ctx.db
       .query("learnJobs")
@@ -713,7 +714,10 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         q.eq("type", TYPE).eq("status", "leased").lte("leaseExpiresAt", now),
       )
       .take(16);
+    let recovered = 0;
     for (const job of jobs) {
+      if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
+      recovered++;
       if ((job.attempts ?? 0) >= MAX_ATTEMPTS)
         await ctx.db.patch(job._id, {
           status: "failed",
@@ -750,10 +754,13 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       )
       .take(16);
     let requeued = 0;
+    let blocked = 0;
     for (const job of running) {
+      if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
       if (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started") {
         if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
           await ctx.db.patch(job._id, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
+          blocked++;
         } else {
           await ctx.db.patch(job._id, { status: "queued", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
           await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, { tokenIdentifier: job.userId, jobId: job._id, expectedRevision: job.revision + 1 });
@@ -761,6 +768,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         }
         continue;
       }
+      blocked++;
       if (job.studySessionId) {
         const session = await ctx.db.get(job.studySessionId);
         if (session?.status === "planned")
@@ -780,7 +788,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         updatedAt: now,
       });
     }
-    return { recovered: jobs.length + requeued, blocked: running.length - requeued };
+    return { recovered: recovered + requeued, blocked };
   },
 });
 

@@ -1,4 +1,4 @@
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -49,7 +49,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const systemLate = isLearnSystemMissingReason(row.reasonCode)
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
-  if (!status) return null
+  if (!status || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)) return null
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
@@ -63,7 +63,8 @@ type CanvasPreparation = { providerModel?: string, pilotConfigurationVersion: st
 
 async function recordCheckCapacityMissing(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id) throw new Error('Learn check capacity scope conflicts')
-  if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
+  if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)
+    || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
   await ctx.db.patch(row._id, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
     eligibleAt: undefined, revision: row.revision + 1 })
   const closed = (await ctx.db.get(row._id))!

@@ -10,8 +10,9 @@ import type { MutationCtx, QueryCtx } from './_generated/server'
 import { interjectionUtteranceVerificationId } from '../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../shared/audio-overview-profile'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
-import { AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES, todayUtcYmd } from './lib/audioOverviewPolicy'
+import { AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES, interjectionAudioObjectKey, todayUtcYmd } from './lib/audioOverviewPolicy'
 import { requireAudioOverviewOrchestrationCredential } from './lib/audioOverviewOrchestrationAuth'
+import { isPilotTarget } from './lib/learnV2PilotBoundary'
 
 const MAX_UTTERANCES = 4
 const MAX_SOURCES_PER_UTTERANCE = 4
@@ -114,7 +115,7 @@ async function stageDeterministicArtifactCleanup(
   ctx: MutationCtx,
   interjection: Doc<'audioOverviewInterjectionsV2'>,
 ) {
-  const objectKey = `audio-overviews/jobs/${interjection.jobId}/interjections/${interjection._id}.wav`
+  const objectKey = interjectionAudioObjectKey(interjection.jobId, interjection._id)
   const existingCleanup = await ctx.db
     .query('pendingCleanup')
     .withIndex('by_r2Key', q => q.eq('r2Key', objectKey))
@@ -435,7 +436,7 @@ export const expireStaleAttempt = internalMutation({
     const matches = args.phase === 'scripting'
       ? interjection.status === 'scripting' && interjection.scriptingClaimedAt === args.claimedAt
       : interjection.status === 'rendering' && interjection.renderAttemptedAt === args.claimedAt
-    if (!matches) return { expired: false }
+    if (!matches || await isPilotTarget(ctx, [{ table: 'audioOverviewInterjectionsV2', id: interjection._id }], interjection.userId)) return { expired: false }
 
     const now = Date.now()
     await ctx.db.patch(interjection._id, {
@@ -465,7 +466,7 @@ export const publish = mutation({
     if (interjection.status === 'failed') throw new Error('Interjection has failed')
     if (interjection.renderAttemptedAt === undefined) throw new Error('Interjection render attempt was not claimed')
     await assertInterjectionTeaching(ctx, userId, interjection)
-    const expectedKey = `audio-overviews/jobs/${interjection.jobId}/interjections/${interjection._id}.wav`
+    const expectedKey = interjectionAudioObjectKey(interjection.jobId, interjection._id)
     const checksum = args.artifact.checksumSha256.trim().toLowerCase()
     if (args.artifact.objectKey !== expectedKey) throw new Error('Invalid private R2 object key')
     if (!SHA256.test(checksum)) throw new Error('Invalid interjection artifact checksum')

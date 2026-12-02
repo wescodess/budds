@@ -1,8 +1,10 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
 import { convexTest } from 'convex-test'
 import { afterAll, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
+import { recordContribution } from './learnAdaptive'
 import schema from './schema'
 
 const modules = import.meta.glob('./**/*.ts')
@@ -40,7 +42,7 @@ test('string-valued contribution input refuses a legacy pilot chat source', asyn
 })
 
 test('a source-attributed contribution can be retried and exported without private content', async () => {
-  const t = convexTest(schema, modules)
+  const t = convexTest({ schema, modules, transactionLimits: true })
   const owner = t.withIdentity(identity)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
@@ -68,6 +70,12 @@ test('a source-attributed contribution can be retried and exported without priva
   const provenanceBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(provenanceTuple))))
   expect(persisted?.provenanceKey).toBe(`sha256:${[...provenanceBytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`)
   expect(await owner.mutation(api.learnAdaptive.recordContribution, args)).toMatchObject({ kind: 'recorded', contributionId: recorded.contributionId, replayed: true })
+  await owner.run(async ctx => {
+    const { ctx: traced, stats } = tracePrivacyReads(ctx)
+    const handler = Reflect.get(recordContribution, '_handler')
+    expect(await handler(traced, args)).toMatchObject({ kind: 'recorded', contributionId: recorded.contributionId, replayed: true })
+    expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
+  })
   const listed = await owner.query(api.learnAdaptive.listThreadContributions, { threadId, paginationOpts })
   expect(listed.page).toHaveLength(1)
   expect(JSON.stringify(listed.page)).not.toContain('Private biology notes')

@@ -19,6 +19,7 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
+import { assertPilotGenerationAllowed, isRetiringPilot } from './lib/learnV2PilotBoundary'
 
 const voiceValidator = v.union(
   v.literal('asteria'), v.literal('luna'), v.literal('stella'),
@@ -134,6 +135,7 @@ async function requireCapability(
   const candidate = await capabilityHash(capability)
   if (!job || !equalConstantTime(job.capabilityHash, candidate)) throw new Error('Audio overview job not found')
   await rejectAccountDeletion(ctx, job.userId)
+  await assertPilotGenerationAllowed(ctx, [{ table: 'folders', id: job.folderId }], job.userId)
   return job
 }
 
@@ -761,7 +763,8 @@ export const cancelForTask = internalMutation({
       .query('audioOverviewJobs')
       .withIndex('by_taskId', q => q.eq('taskId', args.taskId))
       .unique()
-    if (!job || job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') return null
+    if (!job || job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+      || await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) return null
     const now = Date.now()
     await ctx.db.patch(job._id, { status: 'cancelled', stage: 'cancelled', completedAt: now, updatedAt: now })
     await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })
@@ -780,8 +783,10 @@ export const reconcileStale = internalMutation({
         .query('audioOverviewJobs')
         .withIndex('by_status_and_updatedAt', q => q.eq('status', status).lt('updatedAt', cutoff))
         .take(JOB_CLEANUP_BATCH_SIZE)
-      if (jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
+      let advanced = false
       for (const job of jobs) {
+        if (await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) continue
+        advanced = true
         const task = await ctx.db.get(job.taskId)
         const now = Date.now()
         if (task?.status === 'cancelled') {
@@ -797,6 +802,7 @@ export const reconcileStale = internalMutation({
         await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })
         failed += 1
       }
+      if (advanced && jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
     }
     if (shouldContinue) {
       await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.reconcileStale, {})
@@ -816,8 +822,10 @@ export const cleanupTerminalJobs = internalMutation({
         .query('audioOverviewJobs')
         .withIndex('by_status_and_updatedAt', q => q.eq('status', status).lt('updatedAt', cutoff))
         .take(JOB_CLEANUP_BATCH_SIZE)
-      if (jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
+      let advanced = false
       for (const job of jobs) {
+        if (await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) continue
+        advanced = true
         const turns = await ctx.db
           .query('audioOverviewJobTurns')
           .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id))
@@ -839,6 +847,7 @@ export const cleanupTerminalJobs = internalMutation({
         if (task && ['completed', 'failed', 'cancelled'].includes(task.status)) await ctx.db.delete(task._id)
         deleted += 1
       }
+      if (advanced && jobs.length === JOB_CLEANUP_BATCH_SIZE) shouldContinue = true
     }
     if (shouldContinue) {
       await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupTerminalJobs, {})
@@ -854,7 +863,8 @@ export const cleanupStagedMedia = internalMutation({
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
-    if (!job || (job.status !== 'failed' && job.status !== 'cancelled')) return { deleted: 0 }
+    if (!job || (job.status !== 'failed' && job.status !== 'cancelled')
+      || await isRetiringPilot(ctx, { folderId: job.folderId }, job.userId)) return { deleted: 0 }
     const turns = await ctx.db
       .query('audioOverviewJobTurns')
       .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id))

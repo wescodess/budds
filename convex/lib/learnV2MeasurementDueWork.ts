@@ -1,4 +1,4 @@
-import { isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
+import { isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
@@ -51,6 +51,8 @@ export async function extendLearnDueWorkCoverage(ctx: MutationCtx, watermark: Do
 async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
   patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding'>>) {
   if (Object.entries(patch).every(([key, value]) => row[key as keyof typeof row] === value)) return
+  ctx = pilotMarkerReadContext(ctx)
+  if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
   await ctx.db.patch(row._id, { ...patch, revision: row.revision + 1 })
   if (patch.phase && ['invalid', 'cancelled', 'abandoned'].includes(patch.phase))
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, { ...row, ...patch })
@@ -215,6 +217,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
 
 export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, assignment: AdmittedAssignment, protocol: LearnMeasurementProtocol, through: number) {
   ctx = measurementReadContext(ctx, assignment.userId)
+  if (await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return 'pilot_retiring'
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', assignment.userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
   if (!cold || cold.purpose.kind !== 'measurement_cold') return 'missing_cold_opportunity'
   if (!await liveResponseAggregate(ctx, assignment.userId, cold)) return 'aggregate_unavailable'
