@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ChartColumn } from '@lucide/vue'
-import { useReportDiscovery } from './useReportDiscovery'
+import { useReportSessions } from './useReportSessions'
 
-const { hasGrant } = useReportDiscovery({ reload: true })
+const { status } = useReportSessions({ full: false })
+const hasGrant = computed(() => status.value === 'active')
 const route = useRoute()
 const to = '/app/learn/internal/baseline-report'
 const active = computed(() => route.meta.navActive === 'baseline-report')

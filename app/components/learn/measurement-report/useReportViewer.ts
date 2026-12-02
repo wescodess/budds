@@ -1,29 +1,30 @@
-import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { computed, ref, type ComputedRef, type Ref } from 'vue'
+import type { ConvexTokenClaims } from '~/utils/convex-token'
 
+export type ReportAuthority = { principal: string, expiresAt: number }
+export type ReportViewer = { authority: ComputedRef<ReportAuthority | null>, current: () => ReportAuthority | null }
 export type ConvexAuthSource = { getAuth?: () => { decoded?: Record<string, unknown> } | undefined }
 
-export function useReportViewer(client: ConvexAuthSource): {
-  identity: ComputedRef<string | null>, mismatch: ComputedRef<boolean>, confirm: () => string | null
-} {
+export function useReportViewer(client: ConvexAuthSource): ReportViewer {
   const { user, loggedIn, ready } = useUserSession()
   const nuxtApp = useNuxtApp()
   const convexReady = (nuxtApp.$convexAuthReady as Ref<boolean> | undefined) ?? ref(false)
   const convexAuthenticated = (nuxtApp.$convexAuthenticated as Ref<boolean> | undefined) ?? ref(false)
-  const session = computed(() => ready.value && loggedIn.value ? user.value?.id ?? null : null)
-  const principal = ref<string | null>(null)
+  const convexToken = (nuxtApp.$convexToken as Ref<ConvexTokenClaims | null> | undefined) ?? ref(null)
 
-  function readPrincipal() {
-    const subject = convexReady.value && convexAuthenticated.value ? client.getAuth?.()?.decoded?.sub : undefined
-    principal.value = typeof subject === 'string' && subject ? subject : null
-    return principal.value
-  }
-  watch([session, convexReady, convexAuthenticated], readPrincipal, { immediate: true })
+  const authority = computed<ReportAuthority | null>(() => {
+    if (!ready.value || !loggedIn.value || !convexReady.value || !convexAuthenticated.value) return null
+    const id = user.value?.id
+    const token = convexToken.value
+    if (!id || !token || token.subject !== id) return null
+    return { principal: id, expiresAt: token.expiresAt }
+  })
 
-  const identity = computed(() => session.value && principal.value === session.value ? session.value : null)
-  const mismatch = computed(() => !!session.value && !!principal.value && principal.value !== session.value)
-  function confirm() {
-    readPrincipal()
-    return identity.value
+  function current() {
+    const value = authority.value
+    if (!value || value.expiresAt <= Date.now()) return null
+    if (client.getAuth && client.getAuth()?.decoded?.sub !== value.principal) return null
+    return value
   }
-  return { identity, mismatch, confirm }
+  return { authority, current }
 }

@@ -8,7 +8,7 @@ const { columns, measures, placeholder = null, selected = null } = defineProps<{
   selected?: string | null
 }>()
 const emit = defineEmits<{ open: [id: string, element: HTMLElement] }>()
-const tab = ref<PopulationKey>('today')
+const tab = defineModel<PopulationKey>('tab', { default: 'today' })
 
 const tileId = (population: PopulationKey, metric: MetricKey, horizon: number) => `${population}|${metric}|${horizon}`
 const column = (population: PopulationKey) => columns.find(item => item.population === population)!

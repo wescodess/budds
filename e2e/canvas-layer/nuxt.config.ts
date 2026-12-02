@@ -15,6 +15,8 @@ const renderers = new Set([
   'ReadySessionCanvas.vue', 'DiagnosticCanvas.vue', 'ArtifactWorkspace.vue', 'ReflectionNextMove.vue',
 ].map(name => fileURLToPath(new URL(`../../app/components/learn-adaptive/${name}`, import.meta.url))))
 const stubModule = fileURLToPath(new URL('./projection-stubs', import.meta.url))
+const reportSidebar = fileURLToPath(new URL('../../app/components/learn/measurement-report/SidebarItem.vue', import.meta.url))
+const reportSidebarGrant = 'const hasGrant = computed(() => status.value === \'active\')'
 
 export default defineNuxtConfig({
   hooks: {
@@ -46,6 +48,10 @@ export default defineNuxtConfig({
         name: 'canvas-browser-projection-only',
         enforce: 'pre',
         transform(code, id) {
+          if (id === reportSidebar) {
+            if (!code.includes(reportSidebarGrant)) throw new Error(`Unexpected report sidebar shape: ${id}`)
+            return code.replace(reportSidebarGrant, 'const hasGrant = computed(() => status.value === \'active\' || useRoute().path === \'/__e2e/learn/baseline-report-harness\')')
+          }
           if (!renderers.has(id)) return
           if (!code.includes('<script setup lang="ts">')) throw new Error(`Unexpected Canvas renderer shape: ${id}`)
           const transformed = code

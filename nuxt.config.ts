@@ -41,6 +41,7 @@ const routeRules = {
   '/chat': { auth: serverAuthEnabled ? 'user' as const : undefined },
   '/app': { auth: serverAuthEnabled ? 'user' as const : undefined },
   '/app/**': { auth: serverAuthEnabled ? 'user' as const : undefined },
+  '/app/learn/internal/**': { auth: serverAuthEnabled ? 'user' as const : undefined, ssr: false },
   '/login': { auth: serverAuthEnabled ? 'guest' as const : undefined },
   '/audio/**': { swr: 300 },
 } as unknown as NonNullable<NuxtConfig['routeRules']>
@@ -48,6 +49,9 @@ const routeRules = {
 export default defineNuxtConfig({
   css: ['~/assets/css/tailwind.css'],
   compatibilityDate: '2025-01-01',
+  app: {
+    head: { title: 'Budds' },
+  },
   vite: {
     plugins: [tailwindcss()],
   },

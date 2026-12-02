@@ -3,20 +3,28 @@ import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } f
 import type { Component } from 'vue'
 import {
   formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, shortDigest,
-  type ReportDiscovery, type ReportTransport, type Tone,
+  type PopulationKey, type Tone,
 } from './model'
-import { useBaselineReport } from './useBaselineReport'
+import type { ReportSession, ReportView } from './reportSession'
 
-const props = defineProps<{
-  discovery: ReportDiscovery | null | undefined, transport: ReportTransport, now?: () => number, reloadDiscovery?: () => Promise<void>, confirmViewer?: () => boolean
-}>()
-const report = useBaselineReport(toRef(props, 'discovery'), props.transport, { now: props.now, reloadDiscovery: props.reloadDiscovery, confirmViewer: props.confirmViewer })
-const { view, notice, announcement, building, requesting, exporting, canRefresh, canExport, refreshBlock, grant } = report
+const { session } = defineProps<{ session: ReportSession | null }>()
+const DENIED: ReportView = { kind: 'denied' }
+const view = computed(() => session?.state.view ?? DENIED)
+const notice = computed(() => session?.state.notice ?? null)
+const announcement = computed(() => session?.state.announcement ?? '')
+const building = computed(() => session?.building.value ?? null)
+const requesting = computed(() => session?.state.requesting ?? false)
+const exporting = computed(() => session?.state.exporting ?? false)
+const canRefresh = computed(() => session?.canRefresh.value ?? false)
+const canExport = computed(() => session?.canExport.value ?? false)
+const refreshBlock = computed(() => session ? session.refreshBlock.value : 'Refresh needs a viewer grant.')
+const grant = computed(() => session?.grant.value ?? null)
 
-const selected = ref<string | null>(null)
 const opener = shallowRef<HTMLElement | null>(null)
 const heading = useTemplateRef<HTMLElement>('heading')
-const drawerOpen = computed({ get: () => selected.value !== null, set: (value) => { if (!value) selected.value = null } })
+const tab = ref<PopulationKey>('today')
+const selected = computed(() => session?.state.selected ?? null)
+const drawerOpen = computed({ get: () => selected.value !== null, set: (value) => { if (!value) session?.select(null) } })
 const sealed = computed(() => view.value.kind === 'sealed' ? view.value : null)
 const placeholderView = computed(() => view.value.kind === 'placeholder' ? view.value : null)
 const cells = computed(() => sealed.value?.cells ?? [])
@@ -25,9 +33,13 @@ const admission = computed(() => sealed.value?.manifest.populationAdmission)
 const columns = computed(() => populationColumns(cells.value, admission.value))
 const audit = computed(() => legacyAudit(cells.value))
 const selectedMeasure = computed(() => selected.value ? grouped.value.measures.get(selected.value) ?? null : null)
-watch(selectedMeasure, (measure) => { if (selected.value && !measure) selected.value = null })
+watch(selectedMeasure, (measure) => { if (selected.value && !measure) session?.select(null) })
 const returnFocus = () => opener.value?.isConnected ? opener.value : heading.value
-const openable = computed(() => grouped.value.measures.size > 0)
+const openableIn = (population: PopulationKey) => !!sealed.value
+  && columns.value.find(column => column.population === population)?.kind === 'published'
+  && [...grouped.value.measures.values()].some(measure => measure.population === population)
+const openableDesktop = computed(() => columns.value.some(column => openableIn(column.population)))
+const openableMobile = computed(() => openableIn(tab.value))
 const showsGrid = computed(() => view.value.kind === 'sealed' || view.value.kind === 'placeholder')
 const showsRefreshNote = computed(() => !!sealed.value || ['failed', 'no_report', 'list_incomplete'].includes(placeholderView.value?.placeholder ?? ''))
 const listIncomplete = computed(() => placeholderView.value?.placeholder === 'list_incomplete' && !building.value)
@@ -57,7 +69,7 @@ const banners = computed<Banner[]>(() => {
     if (current.placeholder === 'failed') list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-failed', title: 'This report isn’t available',
       body: `Nothing from this run can be shown, and the server doesn’t give a reason.${refreshBlock.value ? '' : ' Refresh to build a new report.'}` })
     if (current.placeholder === 'no_report' && !building.value) {
-      const range = report.refreshRange()
+      const range = session?.refreshRange.value ?? null
       list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: 'No report yet',
         body: `Nothing has sealed for this cohort.${range && !refreshBlock.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
     }
@@ -85,32 +97,28 @@ const exportNote = computed(() => {
 
 function openMeasure(id: string, element: HTMLElement) {
   opener.value = element
-  selected.value = id
-}
-async function retryList() {
-  if (props.reloadDiscovery) await props.reloadDiscovery()
-  else await report.reload()
+  session?.select(id)
 }
 async function downloadJson() {
-  const result = await report.collectExport()
-  if (!result || !sealed.value || !result.deliverable()) return
+  const result = await session?.collectExport()
+  if (!result?.deliverable()) return
   const blob = new Blob([JSON.stringify(result.payload, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = `baseline-report-${sealed.value.manifest.reportRunId}.json`
+  link.download = result.filename
   link.click()
   URL.revokeObjectURL(url)
-  announcement.value = 'Aggregate report downloaded.'
+  result.delivered()
 }
 async function copyReference() {
-  if (!sealed.value) return
+  if (!sealed.value || !session) return
   const { reportRunId, query, provenance } = sealed.value.manifest
   try {
     await navigator.clipboard.writeText(`Report ${reportRunId} · cutoff ${new Date(query.cutoff).toISOString()} · input ${provenance.inputDigest}`)
-    announcement.value = `Copied report reference ${shortDigest(provenance.inputDigest)}.`
+    session.announce(`Copied report reference ${shortDigest(provenance.inputDigest)}.`)
   } catch {
-    announcement.value = 'Couldn’t copy the report reference.'
+    session.announce('Couldn’t copy the report reference.')
   }
 }
 </script>
@@ -157,7 +165,7 @@ async function copyReference() {
               </UiDropdownMenuItem>
             </UiDropdownMenuContent>
           </UiDropdownMenu>
-          <UiButton class="h-9 gap-2 rounded-xl" :disabled="!canRefresh" :aria-describedby="refreshBlock && showsRefreshNote ? 'baseline-refresh-note' : undefined" data-testid="baseline-refresh" @click="report.refresh()">
+          <UiButton class="h-9 gap-2 rounded-xl" :disabled="!canRefresh" :aria-describedby="refreshBlock && showsRefreshNote ? 'baseline-refresh-note' : undefined" data-testid="baseline-refresh" @click="session?.refresh()">
             <RefreshCw :class="['size-4', building || requesting ? 'animate-spin motion-reduce:animate-none' : '']" aria-hidden="true" />
             {{ building || requesting ? 'Building…' : 'Refresh' }}
           </UiButton>
@@ -176,21 +184,22 @@ async function copyReference() {
     <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" />
     <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
-      <UiButton variant="outline" class="h-9 rounded-xl" @click="report.reload()">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" @click="session?.load()">Try again</UiButton>
     </div>
     <div v-if="listIncomplete">
-      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-list-retry" @click="retryList()">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-list-retry" @click="session?.retryList()">Try again</UiButton>
     </div>
 
     <section v-if="showsGrid" class="space-y-3" aria-labelledby="baseline-matrix-heading">
       <div class="flex flex-col gap-2 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h2 id="baseline-matrix-heading" class="font-dm-sans text-lg font-semibold">Populations by horizon</h2>
-          <p class="text-sm text-muted-foreground" data-testid="baseline-matrix-intro">Each cell stands alone. Day 7 never stands in for day 30, and populations or scorers are never pooled.<template v-if="openable"> Open a cell for its denominators.</template></p>
+          <p class="text-sm text-muted-foreground" data-testid="baseline-matrix-intro">Each cell stands alone. Day 7 never stands in for day 30, and populations or scorers are never pooled.<span v-if="openableDesktop" class="hidden md:inline" data-testid="baseline-hint-desktop"> Open a cell for its denominators.</span><span v-if="openableMobile" class="md:hidden" data-testid="baseline-hint-mobile"> Open a cell for its denominators.</span></p>
         </div>
         <LearnMeasurementReportChartLegend v-if="sealed" />
       </div>
       <LearnMeasurementReportPopulationMatrix
+        v-model:tab="tab"
         :columns="columns"
         :measures="grouped.measures"
         :placeholder="placeholderView?.placeholder ?? null"

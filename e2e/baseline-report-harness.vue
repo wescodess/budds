@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
-import BaselineReport from '~/components/learn/measurement-report/BaselineReport.vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
+import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
 import type { ReportTransport } from '~/components/learn/measurement-report/model'
+import { useReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import type { LearnV2Report, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
 import {
   FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, failedReceipt, sealedManifest, unavailableManifest,
@@ -43,7 +44,6 @@ const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<
   'loading': { discovery: discovery(sealed), runs: {}, ready: '[data-view=loading]' },
 }
 const fixture = fixtures[state]
-useState('learn-report-discovery', () => fixture.discovery).value = fixture.discovery
 const read = (id: string) => {
   const run = fixture.runs[id]
   if (run instanceof Error) throw run
@@ -57,6 +57,12 @@ const transport: ReportTransport = {
   request: async () => ({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] }),
   download: async (id, cursor) => aggregatePage(read(id).manifest, pageAt(id, cursor)),
 }
+const authority = computed(() => ({ principal: 'fixture-viewer', expiresAt: Number.MAX_SAFE_INTEGER }))
+const reports = useReportSessions({
+  full: true, enabled: true, transport, now: () => FIXTURE_NOW,
+  viewer: { authority, current: () => authority.value },
+  discover: async () => fixture.discovery,
+})
 
 async function until(selector: string) {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -87,7 +93,7 @@ onMounted(async () => {
   <div data-testid="baseline-report-harness" :data-state="state" :data-ready="ready" :data-error="failed ?? undefined" class="min-h-full bg-background text-foreground">
     <ClientOnly>
       <div data-testid="baseline-report-frame">
-        <BaselineReport :discovery="fixture.discovery" :transport="transport" :now="() => FIXTURE_NOW" />
+        <ReportScreen :reports="reports" />
       </div>
     </ClientOnly>
   </div>

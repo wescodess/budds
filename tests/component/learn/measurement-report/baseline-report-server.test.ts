@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, ref } from 'vue'
+import { defineComponent, h, isRef, ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
 import { convexTest } from 'convex-test'
@@ -25,7 +25,6 @@ const OWNER = 'https://learner.example|learner-1'
 const server: { client: any, t: any } = { client: null, t: null }
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
-mockNuxtImport('reloadNuxtApp', () => vi.fn())
 mockNuxtImport('useUserSession', () => () => ({ user: ref({ id: VIEWER.subject }), loggedIn: ref(true), ready: ref(true) }))
 mockNuxtImport('useConvex', () => () => ({
   getAuth: () => ({ token: 'token', decoded: { sub: VIEWER.subject } }),
@@ -42,6 +41,11 @@ mockNuxtImport('useConvexMutation', () => (reference: FunctionReference<'mutatio
   }
 })
 const discover = () => server.client.mutation(api.learnV2MeasurementReports.discoverReports, { version })
+function authRef(key: string, value: unknown) {
+  const existing = (useNuxtApp() as unknown as Record<string, unknown>)[`$${key}`]
+  if (isRef(existing)) existing.value = value
+  else useNuxtApp().provide(key, ref(value))
+}
 
 async function seed(options: { learners?: number, grant?: boolean } = {}) {
   const learners = options.learners ?? 11
@@ -113,10 +117,9 @@ const mounted: { unmount: () => void }[] = []
 const Sidebar = defineComponent({ setup: () => () => h(SidebarProvider, null, { default: () => h(SidebarItem) }) })
 
 beforeEach(() => {
-  if (!(useNuxtApp() as unknown as Record<string, unknown>).$convexAuthReady) {
-    useNuxtApp().provide('convexAuthReady', ref(true))
-    useNuxtApp().provide('convexAuthenticated', ref(true))
-  }
+  authRef('convexAuthReady', true)
+  authRef('convexAuthenticated', true)
+  authRef('convexToken', { subject: VIEWER.subject, expiresAt: Number.MAX_SAFE_INTEGER })
   LEARN_REPORT_APPROVALS.splice(0)
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(REPORT_NOW)
@@ -315,5 +318,28 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).rejects.toThrow('Learn access denied')
     expect(await discover()).toMatchObject({ grants: [] })
+  }, 120_000)
+
+  it('ends the report session on an audited export denial and downloads nothing', async () => {
+    const f = await seed({ learners: 5 })
+    await f.sealed()
+    const page = await mountPage()
+    expect(page.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    const created: Blob[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const clicks = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    await f.t.run((ctx: any) => ctx.db.patch(f.grantId!, { status: 'revoked', revokedAt: REPORT_NOW }))
+    await page.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
+    await until(() => !!document.querySelector('[data-testid="baseline-export-json"]'))
+    ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+    await until(() => page.find('[data-testid="baseline-banner-denied"]').exists())
+    expect(page.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    expect(page.find('[data-testid="baseline-matrix"]').exists()).toBe(false)
+    expect(created).toHaveLength(0)
+    expect(clicks).not.toHaveBeenCalled()
+    const audits = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportAccessAudits').collect())
+    expect(audits.map((row: { action: string }) => row.action)).toEqual(expect.arrayContaining(['manifest', 'page']))
+    vi.restoreAllMocks()
   }, 120_000)
 })

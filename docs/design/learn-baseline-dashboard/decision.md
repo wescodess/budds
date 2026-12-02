@@ -118,3 +118,15 @@ Resolve these against the real report API before building:
 - Export is disabled while a new report builds, as in `approved.html`, with no extra note.
 - "Open a cell for its denominators." appears only when the matrix has at least one tile that can be opened.
 - Banner bodies and the provenance line use foreground text, because muted text is below AA on light cards.
+
+### 2026-12-01: report sessions and the neutral shell (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Reason:** review gate rounds 1 to 3 found repeated identity and report-state defects, so the dashboard moved to one report session per confirmed Convex principal and grant (#617).
+
+**Change:**
+- `/app/learn/internal/**` renders on the client only. Before the session decides, the page shows a neutral shell: the title "Budds" and the word "Loading", with no route-specific text.
+- An audited denial from any report command ends the session and shows the approved denied state until the signed-in account changes.
+- Export is disabled while a Refresh command is pending as well as while a new report builds.
+- The mobile "Open a cell for its denominators." hint follows the active population tab.

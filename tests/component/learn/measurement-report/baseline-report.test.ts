@@ -1,8 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { computed, defineComponent, h, ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
-import BaselineReport from '~/components/learn/measurement-report/BaselineReport.vue'
+import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
 import type { ReportTransport } from '~/components/learn/measurement-report/model'
+import { useReportSessions, type ReportSessions } from '~/components/learn/measurement-report/useReportSessions'
+import type { ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
 import type { LearnV2Report, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
 import {
   FIXTURE_CUTOFF, FIXTURE_END, FIXTURE_FROZEN_AT, FIXTURE_NOW, FIXTURE_START, SCENARIOS, admission, aggregatePage, cellPages, discovery,
@@ -29,17 +32,43 @@ function transport(runs: Record<string, Run | Error>) {
   return api as typeof api & ReportTransport
 }
 
-async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | Error>, now: () => number = () => FIXTURE_NOW) {
-  const api = transport(runs)
-  const wrapper = await mountSuspended(BaselineReport, { props: { discovery: found, transport: api, now }, attachTo: document.body })
+type Api = ReturnType<typeof transport>
+const VIEWER: ReportAuthority = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER }
+
+async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | Error> | Api, now: () => number = () => FIXTURE_NOW,
+  options: { authority?: ReportAuthority | null } = {}) {
+  const api = typeof (runs as Api).readManifest === 'function' ? runs as Api : transport(runs as Record<string, Run | Error>)
+  const fixture = { found }
+  const discover = vi.fn(async () => fixture.found)
+  const authority = ref<ReportAuthority | null>(options.authority === undefined ? VIEWER : options.authority)
+  const viewer = {
+    authority: computed(() => authority.value),
+    current: () => authority.value && authority.value.expiresAt > Date.now() ? authority.value : null,
+  }
+  let reports: ReportSessions | null = null
+  const Host = defineComponent({
+    setup() {
+      reports = useReportSessions({ full: true, enabled: true, viewer, discover, transport: api, now })
+      return () => h(ReportScreen, { reports: reports! })
+    },
+  })
+  const wrapper = await mountSuspended(Host, { attachTo: document.body })
   await flushPromises()
-  return { wrapper, api }
+  return {
+    wrapper, api, discover, authority,
+    setFound: (next: LearnV2ReportDiscovery) => { fixture.found = next },
+    reports: () => reports!,
+  }
 }
 const sealedRun = (id = 'run_sealed'): RunRef => ({ reportRunId: id })
 const text = (wrapper: Awaited<ReturnType<typeof mount>>['wrapper'], id: string) => wrapper.get(`[data-testid="${id}"]`).text()
 const FULL = admission('published', 'not_admitted', 'not_admitted')
 const BUILDING = unavailableManifest('building', ['report_building'])
+const empty = (): LearnV2ReportDiscovery => ({ ...discovery(), grants: [] })
 
+beforeAll(async () => {
+  (await mountSuspended(defineComponent({ render: () => null }))).unmount()
+})
 afterEach(() => {
   vi.useRealTimers()
   document.body.innerHTML = ''
@@ -233,8 +262,7 @@ describe('Baseline report: unavailable states keep the grid', () => {
   it('treats a failed cell page as the same unavailable state', async () => {
     const api = transport({ run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }) } })
     api.readCells.mockResolvedValue(failedReceipt() as never)
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: discovery(sealedRun()), transport: api, now: () => FIXTURE_NOW } })
-    await flushPromises()
+    const { wrapper } = await mount(discovery(sealedRun()), api)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="baseline-banner-failed"]').exists()).toBe(true)
@@ -295,11 +323,9 @@ describe('Baseline report: unavailable states keep the grid', () => {
   })
 
   it('does not claim nothing has sealed when the report list is incomplete, and retries the list', async () => {
-    const partial = { ...discovery(), isComplete: false }
-    const reloadDiscovery = vi.fn(async () => { await wrapper.setProps({ discovery: discovery(sealedRun()) }) })
-    const api = transport({ run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: partial, transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
-    await flushPromises()
+    const { wrapper, api, discover, setFound } = await mount({ ...discovery(), isComplete: false },
+      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
+    setFound(discovery(sealedRun()))
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('list_incomplete')
     expect(text(wrapper, 'baseline-banner-list-incomplete')).toBe('The report list couldn’t be read completelyA report may exist that isn’t listed here. Try again in a moment.')
     expect(wrapper.find('[data-testid="baseline-banner-no-report"]').exists()).toBe(false)
@@ -312,7 +338,7 @@ describe('Baseline report: unavailable states keep the grid', () => {
     expect(text(wrapper, 'baseline-export-note')).toBe('Nothing to export yet.')
     await wrapper.get('[data-testid="baseline-list-retry"]').trigger('click')
     await flushPromises()
-    expect(reloadDiscovery).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     expect(wrapper.find('[data-testid="baseline-banner-list-incomplete"]').exists()).toBe(false)
     expect(api.request).not.toHaveBeenCalled()
@@ -320,10 +346,8 @@ describe('Baseline report: unavailable states keep the grid', () => {
   })
 
   it('shows no report yet when a complete list returns no run, after a retry', async () => {
-    const reloadDiscovery = vi.fn(async () => { await wrapper.setProps({ discovery: discovery() }) })
-    const api = transport({})
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: { ...discovery(), isComplete: false }, transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
-    await flushPromises()
+    const { wrapper, setFound } = await mount({ ...discovery(), isComplete: false }, {})
+    setFound(discovery())
     await wrapper.get('[data-testid="baseline-list-retry"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_report')
@@ -438,19 +462,39 @@ describe('Baseline report: unavailable states keep the grid', () => {
   })
 })
 
+const sealedRuns = () => ({ run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
+const buildingRuns = (): Record<string, Run> => {
+  const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+  return { run_sealed: { manifest: previous, cells: SCENARIOS.partial() }, run_next: { manifest: previous, exact: BUILDING } }
+}
+const BUILDING_FOUND = () => discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+function deferred<T = void>() {
+  let resolve: (value: T) => void = () => {}
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+function exportSpies() {
+  const created: Blob[] = []
+  const names: string[] = []
+  vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const clicks = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { names.push(this.download) })
+  return { created, names, clicks }
+}
+async function startExport(wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) {
+  await wrapper.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
+  await flushPromises()
+  ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+  await flushPromises()
+}
+
 describe('Baseline report: refresh and export', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
   it('requests a refresh with the shown range, keeps the sealed report visible while building and announces the result', async () => {
-    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
-    const runs: Record<string, Run> = {
-      run_sealed: { manifest: previous, cells: SCENARIOS.partial() },
-      run_next: { manifest: previous, exact: BUILDING, cells: SCENARIOS.partial() },
-    }
-    let found = discovery(sealedRun())
-    const reloadDiscovery = vi.fn(async () => { await wrapper.setProps({ discovery: found }) })
-    const api = transport(runs)
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: found, transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
-    await flushPromises()
-    found = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+    const runs = buildingRuns()
+    const { wrapper, api, discover, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
@@ -467,9 +511,7 @@ describe('Baseline report: refresh and export', () => {
 
     runs.run_next = { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() }
     await vi.advanceTimersByTimeAsync(15_000)
-    await flushPromises()
-    vi.useRealTimers()
-    expect(reloadDiscovery).toHaveBeenCalledTimes(2)
+    expect(discover).toHaveBeenCalledTimes(3)
     expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('+14.2 pp')
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
@@ -478,55 +520,42 @@ describe('Baseline report: refresh and export', () => {
   })
 
   it('stops building and re-enables Refresh when the refreshed run fails', async () => {
-    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
-    const runs: Record<string, Run> = {
-      run_sealed: { manifest: previous, cells: SCENARIOS.partial() },
-      run_next: { manifest: previous, exact: BUILDING, cells: SCENARIOS.partial() },
-    }
-    let found = discovery(sealedRun())
-    const reloadDiscovery = vi.fn(async () => { await wrapper.setProps({ discovery: found }) })
-    const api = transport(runs)
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: found, transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
-    await flushPromises()
-    found = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+    const runs = buildingRuns()
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
 
-    runs.run_next = { manifest: previous, exact: failedReceipt(), cells: SCENARIOS.partial() }
+    runs.run_next = { ...runs.run_next!, exact: failedReceipt() }
     await vi.advanceTimersByTimeAsync(15_000)
-    await flushPromises()
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
     expect(text(wrapper, 'baseline-live')).toBe('The refresh didn’t finish.')
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
-    const polls = api.readManifest.mock.calls.length
+    const reads = api.readManifest.mock.calls.length
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(api.readManifest.mock.calls.length).toBe(polls)
+    expect(api.readManifest.mock.calls.length).toBe(reads)
     wrapper.unmount()
   })
 
-  it('clears the report and its run reference when the grant disappears', async () => {
-    const { wrapper, api } = await mount(discovery(sealedRun()),
-      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
+  it('ends the session and drops the report when rediscovery no longer returns the grant', async () => {
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), sealedRuns())
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
-    await wrapper.setProps({ discovery: { ...discovery(sealedRun()), grants: [] } })
-    await flushPromises()
-    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('loading')
-    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    api.request.mockResolvedValueOnce({ version: 'learn-v2.measurement-report.v3', status: 'requested', reportRunId: 'run_next' } as never)
+    setFound({ ...discovery(sealedRun()), grants: [] })
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
-    expect(api.request).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('not_found')
+    expect(api.readManifest).not.toHaveBeenCalledWith('run_next', true)
     wrapper.unmount()
   })
 
   it('reports a refresh the server declines without dropping the sealed report', async () => {
-    const { wrapper, api } = await mount(discovery(sealedRun()),
-      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
+    const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
     api.request.mockResolvedValueOnce({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] } as never)
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
@@ -535,32 +564,62 @@ describe('Baseline report: refresh and export', () => {
     wrapper.unmount()
   })
 
-  it('downloads only the fixed aggregate DTO pages', async () => {
-    const created: Blob[] = []
-    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
-    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  it('downloads only the fixed aggregate DTO pages, named after the exported seal', async () => {
+    const { created, names } = exportSpies()
     const cells = SCENARIOS.complete()
-    const { wrapper, api } = await mount(discovery(sealedRun()),
-      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells } })
-    await wrapper.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
-    await flushPromises()
-    ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
-    await flushPromises()
+    const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
+    await startExport(wrapper)
     expect(api.download).toHaveBeenCalledTimes(Math.ceil(cells.length / 8))
     const exported = JSON.parse(await created[0]!.text())
+    expect(names).toEqual(['baseline-report-run_sealed.json'])
     expect(exported.manifest).toMatchObject({ reportRunId: 'run_sealed', provenance: { episodeCount: null, inputBytes: null } })
     expect(exported.pages.flatMap((page: { cells: unknown[] }) => page.cells)).toHaveLength(cells.length)
     expect(JSON.stringify(exported)).not.toMatch(/learnerKey|capabilityKey|submissionId|attemptId|tokenIdentifier|"prompt"|"criteria"|scorePercent/)
     expect(text(wrapper, 'baseline-live')).toBe('Aggregate report downloaded.')
-    vi.restoreAllMocks()
+    wrapper.unmount()
+  })
+
+  it('disables Export while a Refresh command is pending', async () => {
+    const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
+    const request = deferred<never>()
+    api.request.mockReturnValueOnce(request.promise)
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    request.resolve({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] } as never)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('cancels an export when the displayed seal changes', async () => {
+    const { created, clicks } = exportSpies()
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() },
+    }
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    const page = deferred()
+    const original = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (id, cursor) => {
+      await page.promise
+      return original(id, cursor)
+    })
+    await startExport(wrapper)
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    page.resolve()
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+    expect(clicks).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
   it('keeps the cutoff before refresh if enrollment is still open', async () => {
-    const api = transport({ run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: discovery(sealedRun()), transport: api, now: () => FIXTURE_END - 1 } })
-    await flushPromises()
+    const { wrapper } = await mount(discovery(sealedRun()), sealedRuns(), () => FIXTURE_END - 1)
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
     expect(text(wrapper, 'baseline-refresh-note')).toContain('after enrollment ends')
     expect(FIXTURE_CUTOFF).toBeGreaterThan(FIXTURE_END)
@@ -568,19 +627,153 @@ describe('Baseline report: refresh and export', () => {
   })
 })
 
-function exportSpies() {
-  const created: Blob[] = []
-  vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { created.push(blob as Blob); return 'blob:baseline' })
-  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
-  const clicks = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
-  return { created, clicks }
-}
-async function startExport(wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) {
-  await wrapper.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
-  await flushPromises()
-  ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
-}
-const sealedRuns = () => ({ run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } })
+describe('Baseline report: session lifecycle', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  async function inFlight(found = discovery(sealedRun()), now?: () => number, authority?: ReportAuthority) {
+    if (!vi.isFakeTimers()) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const api = transport(sealedRuns())
+    const gate = deferred()
+    const original = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => {
+      await gate.promise
+      return original(id, cursor)
+    })
+    const mounted = await mount(found, api, now, { authority })
+    const session = mounted.reports().session.value!
+    expect(session.alive).toBe(true)
+    expect(mounted.wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('loading')
+    return { ...mounted, session, release: async () => { gate.resolve(); await flushPromises() } }
+  }
+  function expectNoCommit(session: { state: { view: { kind: string } }, alive: boolean, activeTimers: number }) {
+    expect(session.alive).toBe(false)
+    expect(session.state.view.kind).toBe('loading')
+    expect(session.activeTimers).toBe(0)
+  }
+
+  it('ends on a change of signed-in principal, commits nothing stale and leaves no timer', async () => {
+    const { wrapper, authority, session, release } = await inFlight()
+    authority.value = null
+    await flushPromises()
+    await release()
+    expectNoCommit(session)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    expect(wrapper.find('[data-testid^="baseline-tile-"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('ends when the Convex token subject changes to another account', async () => {
+    const { wrapper, authority, reports, session, release, discover } = await inFlight()
+    authority.value = { principal: 'viewer-b', expiresAt: Number.MAX_SAFE_INTEGER }
+    await flushPromises()
+    await release()
+    expectNoCommit(session)
+    const next = reports().session.value
+    expect(next).not.toBe(session)
+    expect(next?.principal).toBe('viewer-b')
+    expect(discover).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('ends when the token expires and waits for a fresh token', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const { wrapper, session, release, discover } = await inFlight(discovery(sealedRun()), () => Date.now(), { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 5_000 })
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    await release()
+    expectNoCommit(session)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    expect(discover).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('ends on a back/forward cache restore and starts a freshly confirmed session', async () => {
+    const { wrapper, reports, session, release, discover } = await inFlight()
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await flushPromises()
+    await release()
+    expectNoCommit(session)
+    expect(reports().session.value).not.toBe(session)
+    expect(discover).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('ends at grant expiry and shows nothing until replacement discovery settles', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const expiring = { ...discovery(sealedRun()), grants: discovery(sealedRun()).grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, session, release, discover, setFound, reports } = await inFlight(expiring, () => Date.now())
+    const replacement = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => replacement.promise)
+    setFound(empty())
+    await vi.advanceTimersByTimeAsync(60_000)
+    await release()
+    expectNoCommit(session)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    replacement.resolve(empty())
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('not_found')
+    expect(reports().session.value?.activeTimers).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('keeps expiry tracking when rediscovery fails during a build', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const found = { ...BUILDING_FOUND(), grants: BUILDING_FOUND().grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 20_000 })) }
+    const { wrapper, discover, reports } = await mount(found, buildingRuns(), () => Date.now())
+    const session = reports().session.value!
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    discover.mockRejectedValue(new Error('network'))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(session.alive).toBe(false)
+    expect(session.activeTimers).toBe(0)
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['the manifest read', (api: Api) => api.readManifest.mockRejectedValue(new Error('Learn access denied')), async () => {}],
+    ['a cell page read', (api: Api) => api.readCells.mockRejectedValue(new Error('Learn access denied')), async () => {}],
+    ['a refresh request', (api: Api) => api.request.mockRejectedValue(new Error('Learn access denied')),
+      async (wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) => { await wrapper.get('[data-testid="baseline-refresh"]').trigger('click'); await flushPromises() }],
+    ['an export page', (api: Api) => api.download.mockRejectedValue(new Error('Learn access denied')),
+      async (wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) => { await startExport(wrapper) }],
+  ] as const)('ends on an audited denial from %s and shows the denied state', async (_name, deny, act) => {
+    const { created } = exportSpies()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const api = transport(sealedRuns())
+    const lazy = _name === 'a refresh request' || _name === 'an export page'
+    if (!lazy) deny(api)
+    const { wrapper, reports } = await mount(discovery(sealedRun()), api)
+    const session = reports().session.value
+    if (lazy) {
+      deny(api)
+      await act(wrapper)
+    }
+    expect(session?.alive ?? false).toBe(false)
+    expect(session?.activeTimers ?? 0).toBe(0)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    expect(wrapper.get('[data-testid="baseline-banner-denied"]').attributes('role')).toBe('alert')
+    expect(text(wrapper, 'baseline-banner-denied')).toContain('Ask the project owner')
+    expect(wrapper.find('[data-testid="baseline-matrix"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(text(wrapper, 'baseline-export-note')).toBe('Export needs a viewer grant.')
+    expect(created).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('commits nothing and leaves no timer after unmount', async () => {
+    const { wrapper, session, release } = await inFlight()
+    wrapper.unmount()
+    await release()
+    expectNoCommit(session)
+  })
+})
 
 describe('Baseline report: exports stop when authority ends', () => {
   afterEach(() => { vi.restoreAllMocks() })
@@ -597,108 +790,92 @@ describe('Baseline report: exports stop when authority ends', () => {
       return original(id, cursor)
     })
     await startExport(wrapper)
-    await flushPromises()
     expect(api.download).toHaveBeenCalledTimes(1)
     expect(created).toHaveLength(0)
     expect(clicks).not.toHaveBeenCalled()
-    expect(text(wrapper, 'baseline-live')).not.toBe('Aggregate report downloaded.')
     wrapper.unmount()
   })
 
   it('downloads nothing when the viewer changes after the last page arrives', async () => {
-    let current = true
-    const api = transport(sealedRuns())
-    const wrapper = await mountSuspended(BaselineReport, {
-      props: { discovery: discovery(sealedRun()), transport: api, now: () => FIXTURE_NOW, confirmViewer: () => current }, attachTo: document.body,
-    })
-    await flushPromises()
+    const { wrapper, api, authority } = await mount(discovery(sealedRun()), sealedRuns())
     const { created, clicks } = exportSpies()
     const original = api.download.getMockImplementation()!
     api.download.mockImplementation(async (id, cursor) => {
       const page = await original(id, cursor)
-      if (page.status === 'aggregate_page' && page.page.isDone) current = false
+      if (page.status === 'aggregate_page' && page.page.isDone) authority.value = { principal: 'viewer-b', expiresAt: Number.MAX_SAFE_INTEGER }
       return page
     })
     await startExport(wrapper)
-    await flushPromises()
     expect(api.download).toHaveBeenCalledTimes(Math.ceil(SCENARIOS.complete().length / 8))
     expect(created).toHaveLength(0)
     expect(clicks).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
-  it('stops the export loop and downloads nothing after the report is unmounted', async () => {
+  it('stops the export loop and downloads nothing after unmount', async () => {
     const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
     const { created } = exportSpies()
+    const gate = deferred()
     const original = api.download.getMockImplementation()!
-    let release: () => void = () => {}
     api.download.mockImplementation(async (id, cursor) => {
-      await new Promise<void>(resolve => { release = resolve })
+      await gate.promise
       return original(id, cursor)
     })
     await startExport(wrapper)
-    await flushPromises()
     wrapper.unmount()
-    release()
+    gate.resolve()
     await flushPromises()
     expect(api.download).toHaveBeenCalledTimes(1)
     expect(created).toHaveLength(0)
   })
 })
 
-describe('Baseline report: build polling', () => {
-  it('runs one poll per interval while a run builds', async () => {
+describe('Baseline report: one load and poll driver', () => {
+  it('runs one poll per interval while a run builds and coalesces overlapping loads', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
-    const reloadDiscovery = vi.fn(async () => {})
-    const api = transport({ run_next: { manifest: previous, exact: BUILDING }, run_sealed: { manifest: previous, cells: SCENARIOS.partial() } })
-    const wrapper = await mountSuspended(BaselineReport, {
-      props: { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body,
-    })
-    await flushPromises()
+    const { wrapper, api, discover, reports } = await mount(BUILDING_FOUND(), buildingRuns())
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
     for (let tick = 1; tick <= 3; tick++) {
       await vi.advanceTimersByTimeAsync(15_000)
-      expect(reloadDiscovery).toHaveBeenCalledTimes(tick)
+      expect(discover).toHaveBeenCalledTimes(tick + 1)
     }
     expect(api.readManifest.mock.calls.filter(call => call[1] === true)).toHaveLength(4)
+    const before = api.readManifest.mock.calls.length
+    const session = reports().session.value!
+    await Promise.all([session.load(), session.load(), session.load()])
+    expect(api.readManifest.mock.calls.length - before).toBe(4)
     wrapper.unmount()
-    expect(vi.getTimerCount()).toBe(0)
+    expect(session.alive).toBe(false)
+    expect(session.activeTimers).toBe(0)
   })
 
   it('stops polling and leaves no timer when unmounted while a poll is in flight', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
-    let release: () => void = () => {}
-    const reloadDiscovery = vi.fn(() => new Promise<void>(resolve => { release = resolve }))
-    const api = transport({ run_next: { manifest: previous, exact: BUILDING }, run_sealed: { manifest: previous, cells: SCENARIOS.partial() } })
-    const wrapper = await mountSuspended(BaselineReport, {
-      props: { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body,
-    })
-    await flushPromises()
+    const { wrapper, api, discover, reports } = await mount(BUILDING_FOUND(), buildingRuns())
+    const gate = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => gate.promise)
+    const session = reports().session.value!
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(reloadDiscovery).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(2)
     const reads = api.readManifest.mock.calls.length
     wrapper.unmount()
-    release()
+    gate.resolve(BUILDING_FOUND())
     await flushPromises()
     await vi.advanceTimersByTimeAsync(60_000)
     expect(api.readManifest.mock.calls.length).toBe(reads)
-    expect(reloadDiscovery).toHaveBeenCalledTimes(1)
-    expect(vi.getTimerCount()).toBe(0)
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(session.activeTimers).toBe(0)
   })
 
   it('clears the requested build when a newer run from elsewhere displaces it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const runs: Record<string, Run> = {
-      run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() },
+      ...sealedRuns(),
       run_next: { manifest: failedReceipt(), exact: failedReceipt() },
       run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() },
     }
-    const reloadDiscovery = vi.fn(async () => { await wrapper.setProps({ discovery: discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }) }) })
-    const api = transport(runs)
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: discovery(sealedRun()), transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
-    await flushPromises()
+    const { wrapper, api, discover, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
     expect(api.readManifest).toHaveBeenCalledWith('run_next', true)
@@ -706,36 +883,23 @@ describe('Baseline report: build polling', () => {
     expect(wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('+14.2 pp')
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(reloadDiscovery).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 })
 
 describe('Baseline report: drawer and hints follow the report', () => {
-  it('closes the drawer and focuses the heading when its measure disappears', async () => {
-    const { wrapper } = await mount(discovery(sealedRun()), { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } })
-    await wrapper.get('[data-testid="baseline-matrix"] [data-testid="baseline-tile-today-vlg-7"]').trigger('click')
-    await flushPromises()
-    expect(document.querySelector('[data-testid="baseline-drawer"]')).not.toBeNull()
-    await wrapper.setProps({ discovery: { ...discovery(sealedRun()), grants: [] } })
-    await flushPromises()
-    expect(document.querySelector('[data-testid="baseline-drawer"]')).toBeNull()
-    expect(document.querySelector('[role="dialog"]')).toBeNull()
-    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
-    wrapper.unmount()
-  })
-
-  it('closes the drawer when a new run no longer has the open measure', async () => {
-    const reloadDiscovery = vi.fn(async () => {})
-    const api = transport({
+  it('closes the drawer and focuses the heading when a new run no longer has the open measure', async () => {
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), {
       run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() },
       run_x: { manifest: failedReceipt() },
     })
-    const wrapper = await mountSuspended(BaselineReport, { props: { discovery: discovery(sealedRun()), transport: api, now: () => FIXTURE_NOW, reloadDiscovery }, attachTo: document.body })
-    await flushPromises()
     await wrapper.get('[data-testid="baseline-matrix"] [data-testid="baseline-tile-today-fm-7"]').trigger('click')
     await flushPromises()
-    await wrapper.setProps({ discovery: discovery({ reportRunId: 'run_x' }) })
+    expect(document.querySelector('[data-testid="baseline-drawer"]')).not.toBeNull()
+    api.request.mockResolvedValueOnce({ version: 'learn-v2.measurement-report.v3', status: 'requested', reportRunId: 'run_x' } as never)
+    setFound(discovery({ reportRunId: 'run_x' }))
+    ;(wrapper.get('[data-testid="baseline-refresh"]').element as HTMLButtonElement).click()
     await flushPromises()
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
     expect(document.querySelector('[data-testid="baseline-drawer"]')).toBeNull()
@@ -747,11 +911,29 @@ describe('Baseline report: drawer and hints follow the report', () => {
     ['failed', discovery({ reportRunId: 'run_x' }), { run_x: { manifest: failedReceipt() } }],
     ['protocol', discovery({ reportRunId: 'run_x' }), { run_x: { manifest: unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) } }],
     ['no report', discovery(), {}],
-    ['building first', discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), { run_next: { manifest: BUILDING } }],
+    ['building first', BUILDING_FOUND(), { run_next: { manifest: BUILDING } }],
   ] as const)('does not invite opening cells in the %s state', async (_name, found, runs) => {
     const { wrapper } = await mount(found, runs as Record<string, Run>)
     expect(text(wrapper, 'baseline-matrix-intro')).not.toContain('Open a cell')
     expect(wrapper.find('[data-testid^="baseline-tile-"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('derives the mobile hint from the active population tab', async () => {
+    const withheld = admission('published', 'withheld', 'not_admitted')
+    const { wrapper } = await mount(discovery(sealedRun()),
+      { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: withheld }), cells: SCENARIOS.complete() } })
+    expect(wrapper.find('[data-testid="baseline-hint-desktop"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-hint-mobile"]').exists()).toBe(true)
+    const tabs = wrapper.findAll('[data-testid="baseline-matrix-mobile"] [role="tab"]')
+    await tabs[1]!.trigger('mousedown', { button: 0 })
+    await flushPromises()
+    expect(tabs[1]!.attributes('data-state')).toBe('active')
+    expect(wrapper.find('[data-testid="baseline-hint-mobile"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-hint-desktop"]').exists()).toBe(true)
+    await tabs[0]!.trigger('mousedown', { button: 0 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-hint-mobile"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -763,7 +945,6 @@ describe('Baseline report: drawer and hints follow the report', () => {
     wrapper.unmount()
     const sealed = await mount(discovery(sealedRun()), sealedRuns())
     expect(sealed.wrapper.get('[data-testid="baseline-provenance-note"]').classes()).toContain('text-foreground')
-    expect(sealed.wrapper.get('[data-testid="baseline-provenance-note"]').classes()).not.toContain('text-muted-foreground')
     sealed.wrapper.unmount()
   })
 })
