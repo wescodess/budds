@@ -169,3 +169,13 @@ Resolve these against the real report API before building:
 - When the signed-in user and the installed Convex token name different accounts, the page shows a neutral recovery state with no route-specific text: "Your sign-in changed", "Reload the page to continue." and a "Reload" button. No report reads run while the mismatch lasts.
 - A refresh whose run finishes while discovery cannot list any run settles to the incomplete-list state with the live announcement "The refresh finished, but the report list couldn’t be read completely."
 - When an export page finds the shown seal unavailable, the seal is cleared and the report reloads through the ordinary manifest read; Export and Copy report reference stay off until it finishes.
+
+### 2026-12-02: one decision table for report states (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Change:** the shown state, polling, settling of a requested run, Export and Copy enablement and the live announcement now come from one pure decision table (`reportDecision.ts`). It uses no new visual states. Effects a viewer can notice:
+- A requested run whose own seal is readable is shown as soon as it seals, even when the report list can’t be read, and is announced as "The new report sealed and is now shown."
+- While a requested run builds, the last readable seal stays shown under the building banner, even when the list is incomplete or its read fails.
+- A requested run that ends without a readable seal shows the readable fallback with its note, the unavailable state or, when the list can’t be read, the incomplete-list retry state, and is announced as "The refresh didn’t finish." The "The refresh finished, but the report list couldn’t be read completely." announcement is withdrawn.
+- When the signed-in user and the installed token disagree, the "Your sign-in changed" recovery state shows even if this account was denied earlier; the denial returns once the accounts agree.

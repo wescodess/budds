@@ -3,6 +3,7 @@ import { api } from '#convex/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import type { ReportDiscovery, ReportTransport } from './model'
+import { screenFor } from './reportDecision'
 import { createReportSession, type ReportSession, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
@@ -116,10 +117,9 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
 
   const status = computed<ReportStatus>(() => {
     if (!enabled) return 'off'
-    if (denied.value) return 'denied'
     const current = session.value
-    if (!current) return mismatch.value ? 'mismatch' : 'waiting'
-    return ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase]
+    const phase = current ? ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase] : 'waiting'
+    return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus
   })
   return { status, session, retry, reload }
 }
