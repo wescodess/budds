@@ -31,6 +31,7 @@ import {
 } from './learnV2SeparationEvidence'
 import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, pilotMarkerForOwner } from './learnV2PilotBoundary'
+import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Lineage = Doc<'learnArtifactLineages'>
@@ -1826,6 +1827,17 @@ export async function readPilotSessionProofs(ctx: ReadCtx, userId: string, conte
     })
   } catch (error) {
     if (error instanceof Unavailable || error instanceof LearnInputValidationError || error instanceof MeasurementReadBudgetExceeded) return null
+    throw error
+  }
+}
+
+export async function isPilotLessonEvidenceReady(ctx: ReadCtx, userId: string, content: Doc<'sessionContent'>, learningVoidId: Id<'learningVoids'>) {
+  if (content.pilotSpaceId !== learningVoidId) return false
+  ctx = withReadBudget(ctx)
+  try {
+    return await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoidId) && !!await readPilotSessionProofs(ctx, userId, content)
+  } catch (error) {
+    if (isArtifactLineageReadBudgetExceeded(error)) return false
     throw error
   }
 }

@@ -4,7 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, type PilotTarget } from './learnV2PilotReferences'
+import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, retirementReferences, type PilotTarget } from './learnV2PilotReferences'
 
 export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
@@ -79,8 +79,12 @@ function normalizeTarget(ctx: ReadCtx, { table, id }: PilotTarget) {
 }
 
 export async function registerPilotMember(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, table: TableNames, id: string) {
-  if (await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
-    q.eq('markerId', markerId).eq('rowId', id)).first()) return
+  const prior = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+    q.eq('markerId', markerId).eq('rowId', id)).unique()
+  if (prior) {
+    if (prior.table !== table || prior.deleted) throw new Error('Pilot membership conflicts')
+    return
+  }
   await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
 }
 
@@ -92,7 +96,10 @@ export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFold
     get(target, key) {
       if (key === 'insert') return async (table: TableNames, row: never) => {
         const id = await target.insert(table, row)
-        if (isPilotScopedTable(table)) await target.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
+        if (table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
+          && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))) {
+          await target.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
+        }
         return id
       }
       return Reflect.get(target, key)
@@ -106,8 +113,8 @@ export async function withPilotMembership(ctx: MutationCtx, userId: string, lear
   return marker && !marker.retirement ? pilotWriteContext(ctx, marker._id) : ctx
 }
 
-export async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>,
-  options: { stopAtFirst?: boolean, hasReadRoom?: () => Promise<boolean> } = {}) {
+async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>,
+  options: { stopAtFirst?: boolean } = {}) {
   const members = new Set<string>()
   const groups = new Map<string, Set<string>>()
   for (const target of targets) {
@@ -127,7 +134,7 @@ export async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, tar
     const sorted = [...wanted].sort()
     let next = 0
     while (next < sorted.length) {
-      if (remaining-- <= 0 || options.hasReadRoom && !await options.hasReadRoom()) return { members, complete: false, groups }
+      if (remaining-- <= 0) return { members, complete: false, groups }
       const hit = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
         q.eq('markerId', marker._id).eq('table', table).gte('rowId', sorted[next]!).lte('rowId', sorted.at(-1)!)).first()
       if (!hit) break

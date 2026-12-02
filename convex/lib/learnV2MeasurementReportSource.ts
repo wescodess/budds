@@ -1,5 +1,5 @@
 import { hasWithdrawnPilotProof } from './learnV2SeparationEvidence'
-import { isRetiringPilot, pilotMarkerForOwner } from './learnV2PilotBoundary'
+import { pilotMarkerForOwner } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import {
@@ -171,10 +171,20 @@ function slotDisposition(facts: Fact[], accepted: Awaited<ReturnType<typeof outc
 }
 async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoidId: Id<'learningVoids'>, blueprintRevisionId: Id<'learnBlueprintRevisions'>, objectiveId: Id<'learnObjectives'> }) {
   const [voidRow, blueprint, objective] = await Promise.all([ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId)])
-  if (!voidRow || !blueprint || !objective || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId) || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+  if (!voidRow || !blueprint || !objective || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || blueprint.learningVoidId !== voidRow._id || objective.blueprintRevisionId !== blueprint._id) incomplete('source_invalidated')
   const folder = await ctx.db.get(voidRow.folderId)
   if (folder?.userId !== userId) incomplete('source_invalidated')
+  const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: row.learningVoidId })
+  if (marker?.retirement) incomplete('source_invalidated')
+  return { pilot: !!marker, withdrawn: !!marker && await hasWithdrawnPilotProof(ctx, userId, row.learningVoidId) }
+}
+
+function separationReason(scope: { pilot: boolean, withdrawn: boolean }, facts?: Fact[]) {
+  if (!scope.pilot || !facts) return null
+  const latest = facts.at(-1)?.fact
+  return scope.withdrawn || latest?.kind === 'opportunity' && latest.reasonCode === 'evidence_unavailable'
+    && ['cancelled', 'invalid'].includes(latest.status) ? 'evidence_unavailable' as const : null
 }
 
 export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMeasurementReportRuns'>, approval: LearnReportApproval,
@@ -192,7 +202,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     if (!assignment || assignment.userId !== userId || assignment.epoch !== run.epoch || assignment.cohortVersion !== run.cohortVersion) incomplete('source_invalidated')
     const enrollmentAt = fact.snapshot.enrollmentAt ?? assignment.createdAt
     if (enrollmentAt < run.enrollmentStartAt || enrollmentAt >= run.enrollmentEndAt) return []
-    await scopeAvailable(ctx, userId, assignment)
+    const scope = await scopeAvailable(ctx, userId, assignment)
     const keys = await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...assignment })
     const common = { kind: 'episode' as const, ...keys, assignmentId: assignment._id, learningVoidId: assignment.learningVoidId,
       blueprintRevisionId: assignment.blueprintRevisionId, objectiveId: assignment.objectiveId, assignment: { ...fact.snapshot, sourceCoverage: coverage },
@@ -207,7 +217,8 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     if (opportunities.length === 8) incomplete('opportunity_inventory_overflow')
     const slots = []
     for (const opportunity of opportunities) {
-      if (opportunity.blueprintRevisionId !== assignment.blueprintRevisionId || opportunity.objectiveId !== assignment.objectiveId) incomplete('conflicting_capability')
+      if (opportunity.learningVoidId !== assignment.learningVoidId || opportunity.blueprintRevisionId !== assignment.blueprintRevisionId
+        || opportunity.objectiveId !== assignment.objectiveId) incomplete('conflicting_capability')
       const facts = await opportunityFacts(ctx, userId, opportunity._id, through)
       if (facts.length) slots.push({ opportunity, facts })
     }
@@ -216,17 +227,10 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     const coldReplacement = coldSlots.find(row => !row.opportunity.originalSlot)
     if (coldSlots.length > (cold ? 1 : 0) + (coldReplacement ? 1 : 0)) incomplete('conflicting_cold_slot')
     if (coldReplacement && coldReplacement.opportunity.replacesOpportunityId !== cold?.opportunity._id) incomplete('invalid_replacement_link')
-    const marker = await pilotMarkerForOwner(ctx, assignment.userId, { learningVoidId: assignment.learningVoidId })
-    const withdrawn = marker?.userId === userId && await hasWithdrawnPilotProof(ctx, userId, assignment.learningVoidId)
-    const separationReason = (slot: typeof cold) => {
-      if (withdrawn && slot?.opportunity.assessmentPins.kind === 'measurement') return 'evidence_unavailable' as const
-      const latest = slot?.facts.at(-1)?.fact
-      return marker?.userId === userId && latest?.kind === 'opportunity' && latest.reasonCode === 'evidence_unavailable'
-        && ['cancelled', 'invalid'].includes(latest.status) ? latest.reasonCode : null
-    }
-    const coldReason = separationReason(cold)
+    const coldReason = separationReason(scope, cold?.facts)
+    const coldReplacementReason = separationReason(scope, coldReplacement?.facts)
     const coldOutcome = await outcome(ctx, userId, cold?.opportunity ?? null, through, run.cutoff, run.epoch, !!coldReason)
-    const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch, !!separationReason(coldReplacement))
+    const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch, !!coldReplacementReason)
     const rows: LearnReportInputSnapshot[] = []
     for (const horizon of [7, 30] as const) {
       if (!(horizon === 7 ? fact.snapshot.assignedDay7 : fact.snapshot.assignedDay30)) continue
@@ -235,9 +239,10 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
       const replacement = delayedSlots.find(row => !row.opportunity.originalSlot)
       if (delayedSlots.length > (delayed ? 1 : 0) + (replacement ? 1 : 0)
         || (replacement && replacement.opportunity.replacesOpportunityId !== delayed?.opportunity._id)) incomplete('invalid_replacement_link')
-      const delayedReason = separationReason(delayed)
+      const delayedReason = separationReason(scope, delayed?.facts)
+      const replacementReason = separationReason(scope, replacement?.facts)
       const delayedOutcome = await outcome(ctx, userId, delayed?.opportunity ?? null, through, run.cutoff, run.epoch, !!delayedReason)
-      const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch, !!separationReason(replacement))
+      const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch, !!replacementReason)
       const delayedFact = delayed?.facts.at(-1)?.fact
       rows.push(learnReportEpisodeSnapshotSchema.parse({ ...common, horizonDays: horizon,
         clock: delayed ? savedClock(delayed.facts) : null,
@@ -247,11 +252,14 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
         coldAcceptance: coldOutcome.acceptance, delayedAcceptance: delayedOutcome.acceptance, cold: coldOutcome.result, delayed: delayedOutcome.result,
         replacementAcceptance: replacedOutcome.acceptance, replacement: replacedOutcome.result, replacementPolicy: approval.replacementPolicy,
         operationalEligibility: delayed ? operational(delayed.facts) : 'pending',
-        disposition: coldReason ? 'evidence_unavailable' : coldOutcome.assistanceState && coldOutcome.assistanceState !== 'unassisted' ? 'assisted_contaminated' : slotDisposition(delayed?.facts ?? [], delayedOutcome),
+        disposition: coldReason || delayedReason ? 'evidence_unavailable'
+          : coldOutcome.assistanceState && coldOutcome.assistanceState !== 'unassisted' ? 'assisted_contaminated' : slotDisposition(delayed?.facts ?? [], delayedOutcome),
         reasonCodes: [...new Set([
           ...(coldReason ? [coldReason] : []),
           ...(delayedReason ? [delayedReason]
             : delayedFact?.kind === 'opportunity' && isLearnSystemMissingReason(delayedFact.reasonCode) ? [delayedFact.reasonCode!] : []),
+          ...(coldReplacementReason ? [coldReplacementReason] : []),
+          ...(replacementReason ? [replacementReason] : []),
         ])],
         mixedFlow: [coldOutcome, delayedOutcome].some(outcome => outcome.acceptance !== null && outcome.flow !== fact.snapshot.flow),
         treatmentEpochChanged: [coldOutcome, delayedOutcome].some(outcome => outcome.acceptance !== null && outcome.epoch !== fact.snapshot.epoch),
@@ -281,9 +289,10 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     || basisExecution.committedAt === undefined || basisExecution.committedAt > run.cutoff
     || (fact.kind === 'independent_claim' && basisExecution.committedAt > fact.firstIndependentAt)) incomplete('invalid_claim_basis')
   let resolved = fact.kind === 'independent_claim_v2' ? resolveLearnReportFirstSlotV2(factValue(stored)) : null
+  let claimScope: Awaited<ReturnType<typeof scopeAvailable>> | undefined
   if (resolved) {
     if (!stored.learningVoidId || basis.blueprintRevisionId !== resolved.blueprintRevisionId || basis.objectiveId !== resolved.objectiveId) incomplete('invalid_claim_basis')
-    await scopeAvailable(ctx, userId, { learningVoidId: stored.learningVoidId, ...resolved })
+    claimScope = await scopeAvailable(ctx, userId, { learningVoidId: stored.learningVoidId, ...resolved })
     const history = await ctx.db.query('learnMeasurementReportFacts')
       .withIndex('by_userId_and_fact_claimKey_and_fact_claimSequence', q => q.eq('userId', userId).eq('fact.claimKey', fact.claimKey).eq('fact.claimSequence', fact.claimSequence)).take(3)
     if (history.length === 3) incomplete('claim_history_overflow')
@@ -296,28 +305,31 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     if (resolved.firstSlot.kind === 'unresolved') return [learnReportFirstClaimV2SnapshotSchema.parse({
       kind: 'first_check_claim_v2', version: resolved.version,
       ...await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...resolved }),
-      claim: learnFirstCheckClaimSchema.strip().parse(resolved), stratum: resolved.stratum, policyPins: resolved.policyPins, firstSlot: resolved.firstSlot,
+      claim: learnFirstCheckClaimSchema.strip().parse(resolved), stratum: resolved.stratum, policyPins: resolved.policyPins,
+      firstSlot: claimScope.withdrawn ? { kind: 'unresolved', reason: 'evidence_unavailable' } : resolved.firstSlot,
     })]
   }
   const slot = resolved?.firstSlot.kind === 'linked' ? resolved.firstSlot : fact.kind === 'independent_claim' ? fact : null
   if (!slot) incomplete('conflicting_first_slot')
   const opportunity = await ctx.db.get(slot.firstCheckOpportunityId)
   if (!opportunity || opportunity.userId !== userId || basis.objectiveId !== opportunity.objectiveId || basis.blueprintRevisionId !== opportunity.blueprintRevisionId
+    || stored.learningVoidId !== undefined && opportunity.learningVoidId !== stored.learningVoidId
     || !opportunity.originalSlot || opportunity.replacesOpportunityId !== undefined
     || opportunity.firstCheckClaim && opportunity.checkSequence !== slot.checkSequence) incomplete('conflicting_first_slot')
-  await scopeAvailable(ctx, userId, opportunity)
+  const scope = claimScope ?? await scopeAvailable(ctx, userId, opportunity)
   const claim = learnFirstCheckClaimSchema.strip().parse(fact)
   if (!opportunity.firstCheckClaim && resolved) return [learnReportFirstClaimV2SnapshotSchema.parse({
     kind: 'first_check_claim_v2', version: resolved.version,
     ...await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...resolved }),
     claim, stratum: resolved.stratum, policyPins: resolved.policyPins,
-    firstSlot: { kind: 'unresolved', reason: 'first_slot_claim_missing' },
+    firstSlot: { kind: 'unresolved', reason: scope.withdrawn ? 'evidence_unavailable' : 'first_slot_claim_missing' },
   })]
   if (JSON.stringify(learnFirstCheckClaimSchema.parse(opportunity.firstCheckClaim)) !== JSON.stringify(learnFirstCheckClaimSchema.parse(claim))) incomplete('conflicting_first_slot')
   const facts = await opportunityFacts(ctx, userId, opportunity._id, through)
   const clock = savedClock(facts)
   if (!clock) incomplete('missing_first_slot_clock')
-  const accepted = await outcome(ctx, userId, opportunity, through, run.cutoff, run.epoch)
+  const unavailable = separationReason(scope, facts)
+  const accepted = await outcome(ctx, userId, opportunity, through, run.cutoff, run.epoch, !!unavailable)
   const eligibility = facts.find(row => row.fact.kind === 'opportunity' && row.fact.stateAtEligibility !== undefined)?.fact
   const disposition = slotDisposition(facts, accepted)
   const latest = facts.at(-1)?.fact
@@ -325,8 +337,8 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     firstCheckOpportunityId: opportunity._id, checkSequence: slot.checkSequence, clock,
     stateAtEligibility: eligibility?.kind === 'opportunity' ? eligibility.stateAtEligibility ?? 'unknown' : 'unknown',
     stateAtAcceptance: accepted.stateAtAcceptance, acceptance: accepted.acceptance, result: accepted.result,
-    unresolvedReason: latest?.kind === 'opportunity' && isLearnSystemMissingReason(latest.reasonCode) ? latest.reasonCode!
-      : ['valid_scored', 'missing_delayed'].includes(disposition) ? null : disposition }
+    unresolvedReason: unavailable ?? (latest?.kind === 'opportunity' && isLearnSystemMissingReason(latest.reasonCode) ? latest.reasonCode!
+      : ['valid_scored', 'missing_delayed'].includes(disposition) ? null : disposition) }
   const keys = await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...opportunity })
   if (resolved?.firstSlot.kind === 'linked') {
     if (await privacyDigest(clock) !== await privacyDigest(resolved.firstSlot.clock)) incomplete('conflicting_first_slot')

@@ -10,6 +10,7 @@ import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
+import { withPilotMembership } from './learnV2PilotBoundary'
 
 export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.enrollment || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return
@@ -40,6 +41,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const supports = []
   for (const claim of claims) supports.push(...await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))
   const now = Date.now()
+  ctx = await withPilotMembership(ctx, userId, scope.learningVoidId)
   const id = await ctx.db.insert('learnAssessmentOpportunities', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     contextPins: { kind: 'session', studyPlanId: plan.studyPlanId, studyPlanRevisionId: plan._id, planRevision: plan.revision,

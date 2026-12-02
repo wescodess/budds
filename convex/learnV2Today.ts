@@ -1,8 +1,9 @@
 import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
-import { pilotCheckSeparationUnavailable } from './lib/learnV2ArtifactLineage'
+import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, pilotCheckSeparationUnavailable } from './lib/learnV2ArtifactLineage'
 import { PILOT_SPACE_TITLE, ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
-import type { Doc, Id } from './_generated/dataModel'
+import type { DataModel, Doc, Id } from './_generated/dataModel'
+import type { NamedTableInfo, Query } from 'convex/server'
 import { v } from 'convex/values'
 import { query } from './lib/pilotSpaceFunctions'
 import type { MutationCtx, QueryCtx } from './_generated/server'
@@ -56,7 +57,8 @@ function rank(session: { assessmentPurpose?: string, placementKind?: string, sch
   return 3
 }
 
-type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null, pilot: boolean }
+type PilotDelivery = { content: Doc<'sessionContent'>, assessment: Exclude<TodayAssessment, { kind: 'blocked' }> }
+type Candidate = { session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>, objective: Doc<'learnObjectives'>, record: Doc<'masteryRecords'> | null, pilot: PilotDelivery | null }
 
 export type TodayAssessment =
   | { kind: 'ordinary' }
@@ -307,6 +309,13 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
   const continuation = pointerCursorReference(cursor)
   if (continuation.startedAt < Date.now() - 3_600_000) return { status: 'restart_required' as const, reasonCode: 'cursor_expired',
     checks: [], isDone: false, continueCursor: null }
+  const pilot = await ownerPilotMarker(ctx, userId)
+  const retiringVoidId = pilot?.retirement ? pilot.learningVoidId : undefined
+  const visibleChecks = (rows: Query<NamedTableInfo<DataModel, 'learnAssessmentOpportunities'>>) =>
+    retiringVoidId ? rows.filter(q => q.neq(q.field('learningVoidId'), retiringVoidId)) : rows
+  const nextPlanVersion = (after: string | null) => visibleChecks(
+    ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
+      q.eq('userId', userId).gt('contextPins.canvas.planVersion', after ?? undefined))).first()
   let reference = continuation.position
   let versions = continuation.versions
   let versionAfter = continuation.versionAfter
@@ -317,20 +326,17 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     reference = null
     batchDone = false
     while (!versionsDone && versions.length < POINTER_VERSION_PAGE) {
-      const next = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
-        q.eq('userId', userId).gt('contextPins.canvas.planVersion', versionAfter ?? undefined)).first()
+      const next = await nextPlanVersion(versionAfter)
       const version = next?.contextPins.kind === 'session' ? next.contextPins.canvas?.planVersion : undefined
       if (version === undefined) { versionsDone = true; break }
       versionAfter = version
       if (version !== ADAPTIVE_ACTIVITY_PLAN_VERSION) versions.push(version)
     }
     if (!versionsDone) {
-      let next = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
-        q.eq('userId', userId).gt('contextPins.canvas.planVersion', versionAfter ?? undefined)).first()
+      let next = await nextPlanVersion(versionAfter)
       if (next?.contextPins.kind === 'session' && next.contextPins.canvas?.planVersion === ADAPTIVE_ACTIVITY_PLAN_VERSION) {
         versionAfter = ADAPTIVE_ACTIVITY_PLAN_VERSION
-        next = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
-          q.eq('userId', userId).gt('contextPins.canvas.planVersion', versionAfter ?? undefined)).first()
+        next = await nextPlanVersion(versionAfter)
       }
       versionsDone = !next
     }
@@ -340,9 +346,9 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
   const buckets = batchDone ? [] : await Promise.all(versions.flatMap(version => POINTER_PURPOSES.map(async purpose => {
     if (version === ADAPTIVE_ACTIVITY_PLAN_VERSION) return { version, purpose }
     // This indexed range contains the six saved phases.
-    const saved = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
+    const saved = await visibleChecks(ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
       q.eq('userId', userId).eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose)
-        .gte('phase', 'reconciliation_required').lte('phase', 'submitted_sealed')).first()
+        .gte('phase', 'reconciliation_required').lte('phase', 'submitted_sealed'))).first()
     return saved ? { version, purpose } : null
   })))
   const sources = await Promise.all(buckets.flatMap(bucket => bucket === null ? [] : POINTER_PHASES.flatMap(phase => {
@@ -351,12 +357,13 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     const segments = reference === null ? [false] : [false, true]
     return segments.map(async sameTime => {
       if (live && version !== ADAPTIVE_ACTIVITY_PLAN_VERSION || live && reference !== null && reference.closeAt <= now) return []
-      return await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q => {
+      const rows = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', q => {
         const range = q.eq('userId', userId).eq('contextPins.canvas.planVersion', version).eq('purpose.kind', purpose).eq('phase', phase)
         if (sameTime && reference !== null) return range.eq('closeAt', reference.closeAt).lt('delayedCheckId', reference.delayedCheckId)
         if (reference !== null) return live ? range.gt('closeAt', now).lt('closeAt', reference.closeAt) : range.lt('closeAt', reference.closeAt)
         return live ? range.gt('closeAt', now) : range
-      }).order('desc').take(POINTER_CANDIDATE_LIMIT + 1)
+      })
+      return await visibleChecks(rows).order('desc').take(POINTER_CANDIDATE_LIMIT + 1)
     })
   })))
 
@@ -372,7 +379,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       || visited > 0 && remainingPrivacyReadBudget(ctx) < POINTER_READ_RESERVE) break
     const pointer = await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
     if (pointer) checks.push(pointer)
-    last = row
+    last = pilot?.learningVoidId === row.learningVoidId ? { closeAt: row.closeAt, delayedCheckId: row.delayedCheckId } : row
     visited++
   }
   const mainDone = batchDone || visited === candidates.length && full.length === 0
@@ -442,18 +449,59 @@ export const getCheckPointers = query({
 async function todaySessionsOutsidePilot(ctx: QueryCtx, userId: string, status: Doc<'studySessions'>['status'],
   objective: Id<'learnObjectives'>, limit: number, dedicated = false) {
   const sessions: Doc<'studySessions'>[] = []
+  if (dedicated || !LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    for (const before of [true, false]) {
+      const rows = dedicated ? ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', q => {
+        const range = q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
+        return before ? range.lt('primaryObjectiveId', objective) : range.gt('primaryObjectiveId', objective)
+      }) : ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q => {
+        const range = q.eq('userId', userId).eq('status', status)
+        return before ? range.lt('primaryObjectiveId', objective) : range.gt('primaryObjectiveId', objective)
+      })
+      sessions.push(...await rows.take(limit - sessions.length + 1))
+      if (sessions.length > limit) break
+    }
+    return sessions
+  }
+  // Skip each pilot objective range while keeping historical scheduler versions readable.
   for (const before of [true, false]) {
-    const bounded = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q => {
-      const range = q.eq('userId', userId).eq('status', status)
-      return before ? range.lt('primaryObjectiveId', objective) : range.gt('primaryObjectiveId', objective)
-    })
-    const sessionsOfKind = LEARN_MEASUREMENT_CAPABILITIES.responses ? bounded.filter(q => dedicated
-      ? q.eq(q.field('schedulerVersion'), LEARN_DELAYED_DELIVERY_VERSION)
-      : q.neq(q.field('schedulerVersion'), LEARN_DELAYED_DELIVERY_VERSION)) : bounded
-    sessions.push(...await sessionsOfKind.take(limit - sessions.length + 1))
-    if (sessions.length > limit) break
+    let skipped: { version: string | undefined } | null = null
+    for (let ranges = 0; ; ranges++) {
+      if (ranges === 16) throw new Error('Today pilot scheduler versions exceed their bounded contract')
+      const rows = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', q => {
+        const prefix = q.eq('userId', userId).eq('status', status)
+        if (before) return skipped ? prefix.gt('schedulerVersion', skipped.version).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
+          : prefix.lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
+        return prefix.gt('schedulerVersion', skipped ? skipped.version : LEARN_DELAYED_DELIVERY_VERSION)
+      })
+      let pilot: Doc<'studySessions'> | undefined
+      for await (const row of rows) {
+        if (row.primaryObjectiveId === objective) { pilot = row; break }
+        sessions.push(row)
+        if (sessions.length > limit) return sessions
+      }
+      if (!pilot) break
+      const version = pilot.schedulerVersion
+      skipped = { version }
+      const rest = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', q =>
+        q.eq('userId', userId).eq('status', status).eq('schedulerVersion', version).gt('primaryObjectiveId', objective))
+        .take(limit - sessions.length + 1)
+      sessions.push(...rest)
+      if (sessions.length > limit) return sessions
+    }
   }
   return sessions
+}
+
+async function currentTodayContent(ctx: QueryCtx, userId: string, session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>) {
+  if (session.status !== 'ready' && session.status !== 'in_progress') return null
+  const content = session.status === 'in_progress'
+    ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', session.startedSessionContentRevision!)).unique()
+    : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
+  if (!content || content.status !== 'published'
+    || session.status === 'in_progress' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision)
+    || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== session.primaryObjectiveId) return null
+  return content
 }
 
 // The projection intentionally verifies current pins again. A stale shell is not a
@@ -484,7 +532,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
     if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
     if (pilotObjective && !pilotHidden) {
       const pilotSessions: Doc<'studySessions'>[] = []
-      for (const status of ACTIVE_SESSION_STATUSES) {
+      for (const status of ['in_progress', 'ready'] as const) {
         pilotSessions.push(...await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
           q.eq('userId', userId).eq('status', status).eq('primaryObjectiveId', pilotObjective)).take(MAX_SESSIONS + 1 - pilotSessions.length))
         if (pilotSessions.length > MAX_SESSIONS) break
@@ -493,6 +541,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
         session.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION || isDedicatedLearnCheck(session)))
     }
     const now = Date.now()
+    const pilotEvidenceCtx = marker && !pilotHidden ? createArtifactLineageReadContext(ctx).ctx : ctx
     const candidates: Candidate[] = []
     for (const session of sessions) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
@@ -512,12 +561,21 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       const currentPlan = plan && root && (root.activeRevisionId === plan._id && plan.status === 'accepted'
         || await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
-      const pilot = marker?.folderId === voidRow.folderId
-      if (pilot && pilotHidden) continue
+      const inPilot = marker?.folderId === voidRow.folderId
+      if (inPilot && pilotHidden) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }
       catch (error) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnBlueprintAuthorityError)) throw error
         continue
+      }
+      let pilot: PilotDelivery | null = null
+      if (inPilot) {
+        const content = await currentTodayContent(ctx, userId, session, plan, blueprint)
+        const testOnly = isTestOnlyMeasurementSession(session)
+        if (!content || !testOnly && !await isPilotLessonEvidenceReady(pilotEvidenceCtx, userId, content, voidRow._id)) continue
+        const { assessment } = await resolveTodayLesson(ctx, userId, session)
+        if (assessment.kind === 'blocked' || testOnly && assessment.kind !== 'check') continue
+        pilot = { content, assessment }
       }
       const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
       candidates.push({ session, plan, blueprint, objective, record, pilot })
@@ -543,13 +601,9 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       nextScheduledAt,
     }
     if (candidate.session.status === 'planned') return { status: 'pending' as const, sessionId: candidate.session._id, scheduledStartAt: candidate.session.scheduledStartAt, nextScheduledAt }
-    const content = candidate.session.status === 'in_progress'
-      ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', candidate.session._id).eq('revision', candidate.session.startedSessionContentRevision!)).unique()
-      : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', candidate.session._id)).order('desc').first()
-    if (!content || content.status !== 'published'
-      || (candidate.session.status === 'in_progress' && (candidate.session.startedSessionContentId !== content._id || candidate.session.startedSessionContentRevision !== content.revision))
-      || content.studyPlanRevisionId !== candidate.plan._id || content.blueprintRevisionId !== candidate.blueprint._id || content.objectiveId !== candidate.objective._id) return { status: 'blocked' as const, reason: 'started_content_unavailable', nextScheduledAt }
-    const assessment = (await resolveTodayLesson(ctx, userId, candidate.session)).assessment
+    const content = candidate.pilot?.content ?? await currentTodayContent(ctx, userId, candidate.session, candidate.plan, candidate.blueprint)
+    if (!content) return { status: 'blocked' as const, reason: 'started_content_unavailable', nextScheduledAt }
+    const assessment = candidate.pilot?.assessment ?? (await resolveTodayLesson(ctx, userId, candidate.session)).assessment
     if (assessment.kind === 'blocked') return { status: 'blocked' as const, reason: assessment.reasonCode,
       sessionId: candidate.session._id, sessionRevision: candidate.session.revision, canRetryGeneration: false, nextScheduledAt }
     if (assessment.kind === 'check') return { status: 'ready' as const, sessionId: candidate.session._id, sessionRevision: candidate.session.revision,
@@ -560,23 +614,25 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       content: { id: content._id, revision: content.revision, assessmentRubricVersion: null },
       plan: { revisionId: candidate.plan._id, recordRevision: candidate.plan.recordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision },
       assessment: todayAssessmentSummary(assessment), nextScheduledAt }
-    const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(MAX_CLAIMS + 1)
-    if (!claims.length || claims.length > MAX_CLAIMS) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
-    for (const claim of claims) {
-      const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9)
-      if (!supports.length || supports.length > 8) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
-      for (const support of supports) {
-        const excerpt = await ctx.db.get(support.sourceExcerptId)
-        const sourceId = support.sourceSnapshotId ?? excerpt?.sourceSnapshotId
-        const source = sourceId && await ctx.db.get(sourceId)
-        if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
-          || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
-          || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
-        const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && !!excerpt.excerpt?.trim()
-        const identity = storedEvidence ? null : await ctx.db.get(source.sourceIdentityId)
-        const folderLocator = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
-          && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
-        if (!storedEvidence && !folderLocator) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+    if (!candidate.pilot) {
+      const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(MAX_CLAIMS + 1)
+      if (!claims.length || claims.length > MAX_CLAIMS) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+      for (const claim of claims) {
+        const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9)
+        if (!supports.length || supports.length > 8) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+        for (const support of supports) {
+          const excerpt = await ctx.db.get(support.sourceExcerptId)
+          const sourceId = support.sourceSnapshotId ?? excerpt?.sourceSnapshotId
+          const source = sourceId && await ctx.db.get(sourceId)
+          if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
+            || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
+            || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+          const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && !!excerpt.excerpt?.trim()
+          const identity = storedEvidence ? null : await ctx.db.get(source.sourceIdentityId)
+          const folderLocator = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
+            && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
+          if (!storedEvidence && !folderLocator) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+        }
       }
     }
     if (!Number.isSafeInteger(candidate.plan.recordRevision)) return { status: 'blocked' as const, reason: 'plan_revision_unavailable', nextScheduledAt }

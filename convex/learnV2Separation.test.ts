@@ -1,7 +1,7 @@
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
 import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
-import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
+import { anyApi, makeFunctionReference, type ApiFromModules, type GenericDatabaseReader, type GenericDataModel } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
@@ -20,13 +20,15 @@ import {
 } from './lib/learnV2EqualGroupsPack'
 import { compareLearnSeparation, SEPARATION_POLICY, type SeparationCheck, type SeparationSource } from './lib/learnV2SeparationPolicy'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { retirementTablePolicy } from './learnV2PilotRetirement'
+import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2FixedChecks'
 
-const policy = vi.hoisted(() => ({ enabled: true, protocol: null as unknown, scorer: null as unknown }))
+const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const actual = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES,
     get responses() { return policy.enabled }, get delivery() { return policy.enabled },
-    get scoring() { return policy.enabled }, get enrollment() { return policy.enabled } } }
+    get scoring() { return policy.enabled }, get enrollment() { return policy.enabled }, get todayCanvasChecks() { return policy.pointers } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => ({
   ...await original<typeof import('./lib/learnV2MeasurementAssignment')>(),
@@ -45,6 +47,7 @@ const numericBinding = { kind: 'deterministic', engineVersion: 'equal-groups.exa
 
 beforeEach(() => {
   policy.enabled = true
+  policy.pointers = false
   policy.protocol = null
   policy.scorer = null
   vi.useFakeTimers()
@@ -223,10 +226,37 @@ test('Canvas refuses a grant after withdrawal from a prepared lesson', async () 
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
 })
 
+test('Today pointer continuations omit the pilot check record and skip retiring candidates', async () => {
+  const { f, prepared } = await preparePilotCanvas()
+  policy.pointers = true
+  const check = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  await f.t.run(async ctx => {
+    const { _id, _creationTime, ...fields } = check
+    for (let i = 0; i < 7; i++) await ctx.db.insert('learnAssessmentOpportunities', { ...fields, delayedCheckId: `z-${i}` })
+    await ctx.db.insert('learnAssessmentOpportunities', { ...fields, delayedCheckId: 'a-final' })
+  })
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first).toMatchObject({ status: 'available', isDone: false, checks: [expect.objectContaining({ reference: check.delayedCheckId })] })
+  const cursor = first.continueCursor!
+  const contents = JSON.parse(decodeURIComponent(cursor.slice('today-checks-v2:'.length)))
+  expect(contents.position).toEqual({ closeAt: check.closeAt, delayedCheckId: check.delayedCheckId })
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })).toMatchObject({ isDone: true, checks: [] })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ isDone: true, continueCursor: null, checks: [] })
+})
+
 test('Canvas withholds a granted prompt and rejects an answer after proof withdrawal', async () => {
   const { f, attached } = await attachPilotCanvas()
   const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first())
   if (cold?.contextPins.kind !== 'session') throw new Error('Expected Canvas-bound check')
+  await f.t.run(async ctx => {
+    const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique())!
+    const receipts = await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId_and_threadId', q =>
+      q.eq('userId', userId).eq('threadId', attached.threadId)).take(4)
+    expect(receipts.map(row => row.commandName)).toEqual(['prepareCanvasSession', 'prepareCanvasSession', 'attachReadySession'])
+    for (const row of receipts) expect(await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+      q.eq('markerId', marker._id).eq('rowId', row._id)).unique()).toMatchObject({ table: 'learnActivityCommandReceipts', deleted: false })
+  })
   expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
     .toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
   await withdrawPilotPair(f)
@@ -458,11 +488,14 @@ test('check key drift takes precedence over an apparent collision at family vali
 test('direct lesson delivery requires the current publication and all pairs, including hidden blocks', async () => {
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'test-only-lesson-delivery-signing')
   const f = await pilot(false, 'ABCD')
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'today-other-lesson', adapters: false })
   await f.reserve()
   const contentId = await f.publish()
   await openTodayCold(f)
   const args = { studySessionId: f.graph.studySessionId }
   const delivery = { ...args, idempotencyKey: 'pilot_lesson_delivery_123456' }
+  const today = () => f.owner.query(api.learnV2Today.getToday, {})
+  expect(await today()).toMatchObject({ status: 'ready', sessionId: f.graph.studySessionId })
   const lesson = (await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, delivery)).value
   expect(lesson).toMatchObject({ blocks: expect.arrayContaining([expect.objectContaining({ content: f.candidate.blocks[1]!.content })]) })
   await expect(f.owner.query(api.learnV2SessionContent.getSessionContent, args)).rejects.toThrow('help_delivery_required')
@@ -473,10 +506,84 @@ test('direct lesson delivery requires the current publication and all pairs, inc
   })
   const proof = (await f.proofs()).find(row => row.teaching.artifactId === hidden)!
   await f.t.run(ctx => ctx.db.delete(proof._id))
+  expect(await today()).toMatchObject({ status: 'pending', sessionId: ordinary.graph.studySessionId })
   expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, args)).toMatchObject({ blocks: [] })
   expect(await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, delivery)).toMatchObject({ value: { blocks: [] } })
   expect(fetch).not.toHaveBeenCalled()
 })
+
+test('the registered pilot journey indexes its scoped writes through delayed scoring and retirement', async () => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'test-only-lesson-delivery-signing')
+  const f = await pilot(false, 'ABCD')
+  await f.reserve()
+  await f.publish()
+  const cold = await openTodayCold(f)
+  const score = async (assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, idempotencyKey: string) => {
+    const row = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+    expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: LEARN_V2_PUBLIC_API_VERSION, submissionId: row.submissionId!, idempotencyKey,
+    })).toMatchObject({ status: 'scored' })
+    return row
+  }
+  const { assignmentId } = await score(cold.assessmentOpportunityId, 'pilot_journey_cold_score')
+  expect(await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+    studySessionId: f.graph.studySessionId, idempotencyKey: 'pilot_journey_teach_fixture',
+  })).toMatchObject({ value: { blocks: expect.arrayContaining([expect.objectContaining({ kind: 'explanation' })]) } })
+  expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, cold)).toMatchObject({ status: 'available' })
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  const delayed = () => f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', assignmentId).eq('horizonDays', 7)).unique())
+  await materialize()
+  vi.setSystemTime((await delayed())!.openAt + 1)
+  await materialize()
+  const check = await delayed()
+  if (check?.contextPins.kind !== 'session') throw new Error('Expected a bound delayed check')
+  const opened = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+    studySessionId: check.contextPins.studySessionId, expectedSessionRevision: check.contextPins.sessionRevision,
+    expectedContentRevision: check.contextPins.contentRevision, entryPoint: 'today', idempotencyKey: 'pilot_journey_delayed_start',
+  })
+  if (opened.status !== 'assessment' || opened.deliveryGrant?.status !== 'granted') throw new Error('Expected delayed delivery')
+  expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'pilot_journey_delayed_answer',
+    response: { target: { assessmentOpportunityId: check._id }, expectedRevision: opened.deliveryGrant.revision, payload: { kind: 'numeric', value: 26, unit: 'items' } },
+  } })).toMatchObject({ kind: 'accepted' })
+  const scored = await score(check._id, 'pilot_journey_delayed_score')
+  await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId: scored.submissionId! })
+
+  const marker = (await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique()))!
+  const expectedTables = ['folders', 'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives', 'studyPlans', 'studyPlanRevisions',
+    'studySessions', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnSourceExcerpts', 'learnObjectiveSources', 'sessionContent', 'sessionContentClaims',
+    'sessionContentBlocks', 'learnClaimSupports', 'learnJobs', 'learnSeparationProofs', 'learnArtifactLineages', 'learnMeasurementAssignments', 'learnAssessmentOpportunities',
+    'learnAssessmentExposures', 'learnScoringExecutions', 'learnResponses', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseCommandReceipts', 'learnResponseIntegrityEvents',
+    'learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnMeasurementReportFacts', 'learnMeasurementDueWork', 'masteryAttempts']
+  const seen = await f.t.run(async ctx => {
+    const db: GenericDatabaseReader<GenericDataModel> = ctx.db
+    const counts: Record<string, number> = {}
+    const missing: string[] = []
+    for (const [table, policy] of Object.entries(retirementTablePolicy)) {
+      if (policy.kind !== 'owner') continue
+      const rows = await db.query(table).withIndex(policy.index, q => q.eq('userId', userId)).take(257)
+      expect(rows.length, table).toBeLessThan(257)
+      for (const row of rows) {
+        if (table === 'learnMeasurementDueWork' && row.kind === 'owner') continue
+        const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+          q.eq('markerId', marker._id).eq('rowId', String(row._id))).unique()
+        if (member?.table !== table || member.deleted) missing.push(table)
+        counts[table] = (counts[table] ?? 0) + 1
+      }
+    }
+    expect(missing).toEqual([])
+    return counts
+  })
+  expect(Object.keys(seen)).toEqual(expect.arrayContaining(expectedTables))
+  expect(seen.learnAssessmentOpportunities).toBe(3)
+  expect(seen.learnScoringExecutions).toBe(2)
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await f.t.run(ctx => ctx.db.get(marker._id))).toBeNull()
+  expect(await f.t.run(ctx => ctx.db.get(check._id))).toBeNull()
+  expect(await f.t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).first())).toBeNull()
+}, 30_000)
 
 test('post-seal teaching, citation, practice and help recheck an unused form', async () => {
   const f = await pilot(false, 'ABCD')
@@ -767,6 +874,18 @@ test.each(['retired', 'withdrawn', 'disabled'] as const)('Today keeps 128 ordina
     await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId: (await f.proofs())[0]!._id })
   }
   if (hidden === 'disabled') policy.enabled = false
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: ordinary.graph.studySessionId })
+})
+
+test('Today reads large dedicated rows only in their scheduler range', async () => {
+  const f = await pilot()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'today-large-dedicated', adapters: false })
+  for (let page = 0; page < 3; page++) await f.t.run(async ctx => {
+    for (let i = 0; i < 6; i++) await ctx.db.insert('studySessions', { userId,
+      studyPlanRevisionId: ordinary.graph.studyPlanRevisionId, primaryObjectiveId: ordinary.graph.objectiveId,
+      status: 'planned', scheduledStartAt: now, revision: 1, schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION,
+      auditReasonCode: 'x'.repeat(560 * 1024) })
+  })
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: ordinary.graph.studySessionId })
 })
 

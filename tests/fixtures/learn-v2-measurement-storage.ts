@@ -138,17 +138,10 @@ export async function seedMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userI
   return { rows, folderId, documentId, learningVoidId, sourceIdentityId, sourceSnapshotId, sourceExcerptId, threadId, activityId, studySessionId, scope, itemPins, scoringBinding, assistanceSnapshot, validitySnapshot, base, reportKeys }
 }
 
-export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userId: string) {
-  const f = await seedMeasurementStorage(ctx, userId)
-  const postSeal = await seedPostSealStorage(ctx, { base: f.base, learningVoidId: f.learningVoidId,
-    assessmentOpportunityId: f.rows.learnAssessmentOpportunities, submissionId: f.rows.learnResponses,
-    sourceSnapshotId: f.sourceSnapshotId, checkCaseId: f.itemPins.caseId, slotId: f.rows.learnResponseSlots })
-  const dueWorkId = await ctx.db.insert('learnMeasurementDueWork', { ...f.base, learningVoidId: f.learningVoidId,
-    assignmentId: f.rows.learnMeasurementAssignments, key: 'fixture', kind: 'assignment', state: 'pending',
-    dueAt: f.base.createdAt, nextAttemptAt: f.base.createdAt, attempts: 0, generation: 0, updatedAt: f.base.createdAt })
+export async function seedSeparationProof(ctx: Pick<MutationCtx, 'db'>, f: Awaited<ReturnType<typeof seedMeasurementStorage>>) {
   const { learnArtifactLineages: lineageId, learnAssessmentCases: caseId, learnMeasurementFamilies: familyId,
     learnMeasurementItems: itemId, learnMeasurementScoringSpecs: scoringSpecId } = f.rows
-  const proofId = await ctx.db.insert('learnSeparationProofs', { ...f.base, pilotSpaceId: f.learningVoidId, decision: 'pass', coverage: 'complete',
+  return await ctx.db.insert('learnSeparationProofs', { ...f.base, pilotSpaceId: f.learningVoidId, decision: 'pass', coverage: 'complete',
     policy: { policyVersion: 'policy.v1', extractorVersion: 'extractor.v1', thresholdVersion: 'threshold.v1',
       packVersion: 'pack.v1', teachingRendererVersion: 'renderer.v1' },
     teaching: { lineageId, artifactId: 'private-proof-artifact', artifactRevision: '1', payloadDigest: 'private-payload-pin',
@@ -158,6 +151,17 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
       sourceDigest: 'private-source-pin', rendererVersion: 'renderer.v1' },
     inventory: { digest: 'private-inventory-pin', lineages: [lineageId], items: [itemId] },
     catalogRevision: 1, instrumentationEpoch: 'fixture-epoch', historyBasisVersion: 'history.v1', coverageWatermark: 'coverage' })
+}
+
+export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userId: string) {
+  const f = await seedMeasurementStorage(ctx, userId)
+  const postSeal = await seedPostSealStorage(ctx, { base: f.base, learningVoidId: f.learningVoidId,
+    assessmentOpportunityId: f.rows.learnAssessmentOpportunities, submissionId: f.rows.learnResponses,
+    sourceSnapshotId: f.sourceSnapshotId, checkCaseId: f.itemPins.caseId, slotId: f.rows.learnResponseSlots })
+  const dueWorkId = await ctx.db.insert('learnMeasurementDueWork', { ...f.base, learningVoidId: f.learningVoidId,
+    assignmentId: f.rows.learnMeasurementAssignments, key: 'fixture', kind: 'assignment', state: 'pending',
+    dueAt: f.base.createdAt, nextAttemptAt: f.base.createdAt, attempts: 0, generation: 0, updatedAt: f.base.createdAt })
+  const proofId = await seedSeparationProof(ctx, f)
   const rows = { ...f.rows, learnSeparationProofs: proofId, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
     learnPostSealHelpReceipts: postSeal.helpReceiptId, learnPostSealSourceLinks: postSeal.sourceLinkIds[0]!,
   } satisfies { [Table in LearnMeasurementCollection]: Id<Table> }

@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { getDocumentSize, v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
@@ -282,7 +282,9 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
       if (!basis || !blueprint || basis.userId !== row.userId || blueprint.userId !== row.userId) throw new Error('source_invalidated')
       learningVoidId = blueprint.learningVoidId
     }
-    await ctx.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
+    const scope = snapshot.kind === 'episode' ? snapshot.learningVoidId : learningVoidId
+    const writer = scope ? await withPilotMembership(ctx, row.userId, scope) : ctx
+    await writer.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
       reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot,
       ...(snapshot.kind === 'episode' ? { learningVoidId: snapshot.learningVoidId, assignmentId: snapshot.assignmentId, horizonDays: snapshot.horizonDays }
         : learningVoidId ? { learningVoidId } : {}),

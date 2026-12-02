@@ -501,6 +501,7 @@ async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key:
     const recent = await ctx.db.query('learnResponseCommandReceipts')
       .withIndex('by_userId', q => q.eq('userId', userId).gte('_creationTime', now - 60_000)).take(8)
     if (recent.length < 8) {
+      if (row.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
       await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
         ...anchors(row), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, target: targetReference(row),
         result: { kind: 'rejected', reasonCode: reason }, expiresAt: now + REJECTION_RETENTION_MS })
@@ -696,6 +697,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if ('stage' in row ? row.status !== 'open' : !['preparing', 'ready', 'test_open'].includes(row.phase)) return unavailable('unavailable')
   const result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
     revision: row.revision + 1, reasonCode: request.reason, terminalizedAt: Date.now() })
+  if (row.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: result.terminalizedAt, ...anchors(row), idempotencyKeyHash, requestDigest: await digest(request),
     commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION, target: result.target, result })
@@ -744,6 +746,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
       .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
     if (existing) return denied ? deny('test_open') : { version: LEARN_V2_PUBLIC_API_VERSION, status: 'authorized', authorizationId: existing._id, assessmentOpportunityId: row._id }
     const now = Date.now()
+    ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
     const id = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       ...anchors(row), blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
       ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId } : {}),
@@ -789,6 +792,7 @@ export async function recordLearnResponseIntegrityForOwner(ctx: MutationCtx, use
   const sequence = (previous?.sequence ?? 0) + 1
   if (!Number.isSafeInteger(sequence) || value.effectiveAt > Date.now()
     || (value.kind === 'pre_seal_contamination' && value.effectiveAt > response.acceptedAt)) throw new Error('Invalid Learn integrity fact')
+  if (response.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, response.learningVoidId)
   const id = await ctx.db.insert('learnResponseIntegrityEvents', { ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: Date.now(), ...anchors(response), sequence, sourceFactSequence })
   const patch = { currentEligibility: 'excluded' as const,

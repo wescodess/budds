@@ -30,7 +30,7 @@ import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { isPilotTarget, isRetiringPilot, pilotMarkerForOwner, pilotWriteContext, readPilotSpace } from './learnV2PilotBoundary'
+import { isPilotTarget, isRetiringPilot, pilotMarkerForOwner, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { hasWithdrawnPilotProof, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -489,6 +489,7 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
     await ctx.db.patch(cold._id, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
     await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(cold._id))!)
   }
+  ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)
   return await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
     learningVoidId: assignment.learningVoidId, blueprintRevisionId: assignment.blueprintRevisionId, objectiveId: assignment.objectiveId,
     studySessionId: input.studySessionId, assignmentId: assignment._id, purpose: 'teaching', status: 'granted',

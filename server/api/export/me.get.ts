@@ -3,7 +3,7 @@ import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
 import { PERSONAL_EXPORT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
-import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { requireRateLimit } from '../../utils/rate-limit'
@@ -193,22 +193,29 @@ export default definePilotRoute(async (event) => {
     }
   }
 
-  const addJsonStream = async (name: string, rows: AsyncIterable<unknown>) => {
-    const entry = new ZipDeflate(name, { level: 6 })
-    zip.add(entry)
-    entry.push(new TextEncoder().encode('[\n'), false)
-    await flushZipOutput()
+  const addJsonStream = async (name: string, rows: AsyncIterable<unknown>, omitEmpty = false) => {
+    const open = async () => {
+      const entry = new ZipDeflate(name, { level: 6 })
+      zip.add(entry)
+      entry.push(new TextEncoder().encode('[\n'), false)
+      await flushZipOutput()
+      return entry
+    }
 
+    let entry = omitEmpty ? undefined : await open()
     let count = 0
     for await (const row of rows) {
+      entry ??= await open()
       if (count > 0) entry.push(new TextEncoder().encode(',\n'), false)
       entry.push(encodeJson(row), false)
       await flushZipOutput()
       count++
     }
 
-    entry.push(new TextEncoder().encode('\n]\n'), true)
-    await flushZipOutput()
+    if (entry) {
+      entry.push(new TextEncoder().encode('\n]\n'), true)
+      await flushZipOutput()
+    }
     return count
   }
 
@@ -270,7 +277,10 @@ export default definePilotRoute(async (event) => {
   ;(async () => {
     try {
       for (const collection of EXPORT_COLLECTIONS) {
-        counts[collection] = await addJsonStream(`${collection}.json`, readCollection(collection))
+        const proofCollection = collection === 'learnSeparationProofs'
+        if (proofCollection && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
+        const count = await addJsonStream(`${collection}.json`, readCollection(collection), proofCollection)
+        if (!proofCollection || count > 0) counts[collection] = count
       }
 
       counts.attemptAnswers = await addJsonStream('attemptAnswers.json', readAttemptAnswers())
@@ -288,7 +298,8 @@ export default definePilotRoute(async (event) => {
         },
         measurementStorage: {
           version: LEARN_MEASUREMENT_STORAGE_VERSION,
-          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.map(entry => ({ collection: entry.table, projection: entry.export })),
+          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.table !== 'learnSeparationProofs' || Object.hasOwn(counts, 'learnSeparationProofs'))
+            .map(entry => ({ collection: entry.table, projection: entry.export })),
           omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
         },
         exportedAt: new Date().toISOString(),

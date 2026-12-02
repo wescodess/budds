@@ -1,4 +1,4 @@
-import { isRetiringPilot } from './learnV2PilotBoundary'
+import { isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
@@ -117,6 +117,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     await closePilotCheckForSeparation(ctx, assignment, row)
     return
   }
+  ctx = await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId)
   if (row.submissionId || ['cancelled', 'abandoned', 'invalid', 'scored_pass', 'scored_fail'].includes(row.phase)) {
     if (learnDueWorkEnabled()) await writeMeasurementOpportunityFact(ctx, assignment, row)
     return
@@ -181,6 +182,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
   if (await pilotCheckSeparationUnavailable(ctx, userId, original)) return { status: 'replacement_not_allowed' as const }
   const scopeReason = await measurementScopeReason(ctx, userId, original) ?? await measurementFlowReason(ctx, userId, assignment.flow, original, protocol)
   if (scopeReason) return { status: 'blocked' as const, reasonCode: scopeReason }
+  ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', assignment.familyId).eq('familyRevision', assignment.familyRevision)).take(7)
   if (items.length > 6) return { status: 'novel_item_unavailable' as const }
   for (const item of items.filter(row => row.reserve)) {
@@ -223,6 +225,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
     await closePilotCheckForSeparation(ctx, assignment, cold)
     return 'processed'
   }
+  ctx = await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId)
   if (assignment.anchorKind === 'enrollment' && Date.now() >= cold.closeAt && !cold.submissionId) {
     await updateOpportunity(ctx, assignment, cold, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'missing_cold' })
   }

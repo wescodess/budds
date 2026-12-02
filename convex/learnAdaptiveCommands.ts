@@ -1,4 +1,4 @@
-import { isRetiringPilot } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -301,6 +301,10 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
     return { jobId: existing._id, status: existing.status }
   }
   const now = Date.now()
+  if (thread.learningVoidId) {
+    if (await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId)) throw new Error('Thread not found')
+    ctx = await withPilotMembership(ctx, userId, thread.learningVoidId)
+  }
   const jobId = await ctx.db.insert('learnAdaptiveThreadDeletionJobs', {
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { expect, test, vi } from 'vitest'
 import { api, internal } from '../../convex/_generated/api'
-import type { TableNames } from '../../convex/_generated/dataModel'
+import type { Id, TableNames } from '../../convex/_generated/dataModel'
 import { isPilotScopedTable, pilotStringTargets, retirementReferences, scopeFields } from '../../convex/lib/learnV2PilotReferences'
 import { retirementTablePolicy } from '../../convex/learnV2PilotRetirement'
 import schema from '../../convex/schema'
@@ -353,7 +353,7 @@ test('activation inventory covers every table and detects stored links across ow
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const userId = 'https://inventory.example|pilot'
   const foreign = 'https://inventory.example|foreign'
-  const { folderId, markerId, ordinaryFolderId } = await t.run(async ctx => {
+  const { folderId, markerId, ordinaryFolderId, rootMembers } = await t.run(async ctx => {
     const now = Date.now()
     const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
     const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
@@ -362,10 +362,15 @@ test('activation inventory covers every table and detects stored links across ow
       revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
     const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working' })
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: 'activation-inventory' })
+    const rootMembers = []
+    for (const [table, rowId] of [['folders', folderId], ['learningVoids', learningVoidId], ['learnBlueprints', blueprintId],
+      ['learnBlueprintRevisions', blueprintRevisionId], ['learnObjectives', objectiveId]] as const) {
+      rootMembers.push(await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
+    }
     const ordinaryFolderId = await ctx.db.insert('folders', { userId: foreign, name: 'Ordinary', documentCount: 0 })
     for (let i = 0; i < 12; i++) await ctx.db.insert('tasks', { userId: foreign, folderId: ordinaryFolderId, type: 'quiz-generation',
       title: `Ordinary task ${i}`, status: 'pending', metadata: { payload: 'x'.repeat(600 * 1024) }, createdAt: now, updatedAt: now })
-    return { folderId, markerId, ordinaryFolderId }
+    return { folderId, markerId, ordinaryFolderId, rootMembers }
   })
   const scan = async () => {
     let next: { tableIndex: number, cursor: string | null } | null = { tableIndex: 0, cursor: null }
@@ -376,6 +381,7 @@ test('activation inventory covers every table and detects stored links across ow
       const page = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
       expect(page.next).not.toEqual(next)
       expect(page.rowsChecked).toBeLessThanOrEqual(8)
+      expect(page.unresolvedRows).toBe(0)
       rows.set(page.table, (rows.get(page.table) ?? 0) + page.rowsChecked)
       for (const key of Object.keys(matches) as (keyof typeof matches)[]) matches[key] += page.matches[key]
       next = page.next
@@ -390,22 +396,50 @@ test('activation inventory covers every table and detects stored links across ow
 
   await t.run(async ctx => {
     const conversationId = await ctx.db.insert('conversations', { userId: foreign, folderId: ordinaryFolderId, title: 'Legacy chat' })
+    const documentId = await ctx.db.insert('documents', { userId: foreign, folderId, filename: 'Foreign attachment', status: 'failed', fileSize: 1 })
     const messageId = await ctx.db.insert('messages', { userId: foreign, conversationId, role: 'assistant', content: 'Legacy answer',
-      helpScope: { version: 'learn-v2.message-provenance.v1', references: [{ kind: 'folder', id: folderId }] } })
-    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'messages', rowId: messageId, deleted: false })
+      helpScope: { version: 'learn-v2.message-provenance.v1', references: [{ kind: 'document', id: documentId }] } })
     const threadId = await ctx.db.insert('learningThreads', { userId: foreign, authorityKind: 'standalone', originalNeed: 'Example',
       outcome: 'Example', outcomeProvenance: 'explicit', intent: 'understand', availableTime: '15', sourceScope: { kind: 'none' }, evidenceState: 'ready',
       lifecycle: 'active', revision: 1, createdAt: Date.now(), updatedAt: Date.now() })
     await ctx.db.insert('learningThreadContributions', { userId: foreign, threadId, sourceFeature: 'chat', sourceIdentity: messageId,
       sourceRevision: 'legacy', contributionKind: 'context', provenanceVersion: 'learn-adaptive.contribution.v1', provenanceKey: 'legacy',
       classification: 'non_factual', idempotencyKeyHash: 'legacy', requestFingerprint: 'legacy', metadata: {}, sourceStatus: 'available', createdAt: Date.now() })
-    const cleanupTarget = ctx.db.normalizeId('audioOverviewInterjectionsV2', fixtureId('audioOverviewInterjectionsV2', true))!
-    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'audioOverviewInterjectionsV2', rowId: cleanupTarget, deleted: false })
+    const legacyAudio = async (table: 'audioOverviews' | 'audioOverviewInterjectionsV2', field: Input & { id: string }) => {
+      const row = testArguments(schema.tables[table].validator.json as ArgValidator, field, new Set(), '', true) as Record<string, Value>
+      return await ctx.db.insert(table, { ...row, userId: foreign } as never)
+    }
+    const overviewId = await legacyAudio('audioOverviews', { path: 'folderId', target: 'folders', id: folderId })
+    const cleanupTarget = await legacyAudio('audioOverviewInterjectionsV2', { path: 'audioOverviewId', target: 'audioOverviews', id: overviewId })
+    for (const [table, rowId] of [['messages', messageId], ['audioOverviewInterjectionsV2', cleanupTarget]]) {
+      const membership = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: table!, rowId: rowId!, deleted: false })
+      await ctx.db.delete(membership)
+    }
     await ctx.db.insert('pendingCleanup', { userId: foreign, kind: 'r2', documentId: `audio-interjection:${cleanupTarget}`, attempts: 0 })
-    await ctx.db.insert('documents', { userId: foreign, folderId, filename: 'Foreign attachment', status: 'failed', fileSize: 1 })
     await ctx.db.patch(ordinaryFolderId, { referenceScope: { folderIds: [folderId] } })
   })
-  expect((await scan()).matches).toEqual({ classicOrForeignRows: 1, chatSources: 1, contributionSources: 1, cleanupReferences: 1, savedScopes: 1 })
+  const dirty = await scan()
+  expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 1, savedScopes: 1 })
+  await t.run(async ctx => {
+    const fileIds: Id<'documents'>[] = []
+    for (let i = 0; i < 513; i++) fileIds.push(await ctx.db.insert('documents', {
+      userId: foreign, folderId: ordinaryFolderId, filename: `Ordinary attachment ${i}`, status: 'failed', fileSize: 1,
+    }))
+    await ctx.db.insert('folders', { userId: foreign, name: 'Large saved scope', documentCount: 0, referenceScope: { fileIds } })
+  })
+  const partial = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+    markerId, tableIndex: [...dirty.rows.keys()].indexOf('folders'), cursor: null,
+  })
+  expect(partial).toMatchObject({ table: 'folders', unresolvedRows: 1, matches: { savedScopes: 1 } })
+  expect(partial.next).not.toBeNull()
+  const checkRoots = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
+  for (const id of rootMembers) {
+    await t.run(ctx => ctx.db.patch(id, { deleted: true }))
+    await expect(checkRoots()).rejects.toThrow('Pilot inventory root membership incomplete')
+    await t.run(ctx => ctx.db.patch(id, { deleted: false }))
+  }
+  await t.run(ctx => ctx.db.delete(rootMembers[0]!))
+  await expect(checkRoots()).rejects.toThrow('Pilot inventory root membership incomplete')
 })
 
 test('registered retirement handles every scoped table and independent secondary references', { timeout: 45_000 }, async () => {

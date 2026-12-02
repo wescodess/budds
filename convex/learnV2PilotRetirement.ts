@@ -3,10 +3,10 @@ import type { GenericDatabaseReader, GenericDataModel } from 'convex/server'
 import { internalMutation, internalQuery, mutation } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
-import type { MutationCtx } from './_generated/server'
+import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
-import { assertPilotCleanupAuthority, indexedPilotMembers, pilotMarkerForOwner, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
-import { isPilotScopedTable, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
+import { assertPilotCleanupAuthority, pilotMarkerForOwner, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
+import { isPilotScopedTable, retirementReferences, referenceTargets, scopeFields, type PilotTarget } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
 import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from './lib/learnV2MeasurementRetention'
@@ -41,6 +41,53 @@ const tables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =
 const inventoryTables = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table as TableNames)
 const inventoryPageRows = 8
 const inventoryPageBytes = 512 * 1024
+const inventoryLinkReads = 512
+const inventoryLinksPerRow = 4096
+const inventoryReadBytes = 10 * 1024 * 1024
+
+function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false) {
+  const references = [...retirementReferences(table, row)]
+  if (includeSavedScope && table === 'folders') {
+    const scope = (row as Doc<'folders'>).referenceScope
+    references.push(...(scope?.folderIds ?? []).map(id => ({ table: 'folders', id })),
+      ...(scope?.fileIds ?? []).map(id => ({ table: 'documents', id })))
+  }
+  return references
+}
+
+function inventoryResolver(ctx: QueryCtx, roots: ReadonlySet<string>, table: TableNames, rows: Doc<TableNames>[]) {
+  const cached = new Map<string, PilotTarget[]>(rows.map(row => [row._id, inventoryReferences(table, row)]))
+  let remaining = inventoryLinkReads
+  return async (targets: PilotTarget[]) => {
+    const visited = new Set<string>()
+    const queued = new Map<Id<TableNames>, TableNames>()
+    const enqueue = (references: PilotTarget[]) => {
+      for (const target of references) {
+        if (!isPilotScopedTable(target.table)) continue
+        const table = target.table as TableNames
+        const id = ctx.db.normalizeId(table, target.id)
+        if (!id || visited.has(id)) continue
+        if (roots.has(id)) return true
+        visited.add(id)
+        if (visited.size <= inventoryLinksPerRow) queued.set(id, table)
+      }
+      return false
+    }
+    if (enqueue(targets)) return true
+    for (const [id, table] of queued) {
+      if (visited.size > inventoryLinksPerRow) return null
+      let references = cached.get(id)
+      if (!references) {
+        if (remaining-- <= 0 || (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) return null
+        const row = await ctx.db.get(id)
+        references = row ? inventoryReferences(table, row) : []
+        cached.set(id, references)
+      }
+      if (enqueue(references)) return true
+    }
+    return false
+  }
+}
 
 export const readActivationInventoryPage = internalQuery({
   args: { markerId: v.id('learnPilotFolderTombstones'), tableIndex: v.number(), cursor: v.union(v.string(), v.null()) },
@@ -60,39 +107,41 @@ export const readActivationInventoryPage = internalQuery({
       || blueprint?.userId !== marker.userId || blueprint.learningVoidId !== space._id)
       throw new Error('Pilot inventory roots conflict')
 
+    const roots = new Map<string, TableNames>([[folder._id, 'folders'], [space._id, 'learningVoids'], [objective._id, 'learnObjectives'],
+      [revision._id, 'learnBlueprintRevisions'], [blueprint._id, 'learnBlueprints']])
+    const membership = (id: string) => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId).eq('rowId', id))
+    for (const [id, table] of roots) {
+      if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) throw new Error('Pilot inventory roots exceed read budget')
+      const rows = await membership(id).take(2)
+      if (rows.length !== 1 || rows[0]!.table !== table || rows[0]!.deleted) throw new Error('Pilot inventory root membership incomplete')
+    }
+
     const page = await ctx.db.query(table).paginate({ cursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes })
-    const roots = new Set<string>([folder._id, space._id, objective._id, revision._id, blueprint._id])
-    const scopes = page.page.map(row => {
-      const references = [...retirementReferences(table, row)]
-      if (table === 'folders') {
-        const scope = (row as Doc<'folders'>).referenceScope
-        references.push(...(scope?.folderIds ?? []).map(id => ({ table: 'folders', id })),
-          ...(scope?.fileIds ?? []).map(id => ({ table: 'documents', id })))
-      }
-      return { row, references }
-    })
-    const { members, complete } = await indexedPilotMembers(ctx, marker, scopes.flatMap(({ row, references }) => [{ table, id: row._id }, ...references]),
-      { hasReadRoom: async () => (await ctx.meta.getTransactionMetrics()).bytesRead.used < 10 * 1024 * 1024 })
-    if (!complete) throw new Error('Pilot inventory membership limit reached')
+    const resolve = inventoryResolver(ctx, new Set(roots.keys()), table, page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
-    for (const { row, references } of scopes) {
-      const linked = references.some(({ table: targetTable, id }) => isPilotScopedTable(targetTable)
-        && ctx.db.normalizeId(targetTable as TableNames, id) && (roots.has(id) || members.has(id)))
+    let unresolvedRows = 0
+    for (const row of page.page) {
+      const root = roots.has(row._id)
+      if (root && table !== 'folders') continue
+      if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) { unresolvedRows++; continue }
+      const entries = root ? [] : await membership(row._id).take(2)
+      const member = root || entries.length > 0
+      const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
-      if (roots.has(row._id) && table !== 'folders') continue
-      if (!linked && !members.has(row._id) && !roots.has(row._id)) continue
+      if (owned && allowedPilotTable && verified) continue
+      const linked = member || await resolve(inventoryReferences(table, row, true))
+      if (linked === null) { unresolvedRows++; continue }
+      if (!linked) continue
       if (table === 'messages') matches.chatSources++
       else if (table === 'learningThreadContributions') matches.contributionSources++
       else if (table === 'pendingCleanup') matches.cleanupReferences++
       else if (table === 'folders' && !(row as Doc<'folders'>).parentId && (row as Doc<'folders'>).referenceScope) matches.savedScopes++
-      else if (!owned || !allowedPilotTable || !members.has(row._id)) {
-        if (!roots.has(row._id)) matches.classicOrForeignRows++
-      }
+      else if (!root) matches.classicOrForeignRows++
     }
     const next = !page.isDone ? { tableIndex, cursor: page.continueCursor }
       : tableIndex + 1 < inventoryTables.length ? { tableIndex: tableIndex + 1, cursor: null } : null
-    return { markerId, table, tableIndex, tableCount: inventoryTables.length, rowsChecked: page.page.length, matches, next }
+    return { markerId, table, tableIndex, tableCount: inventoryTables.length, rowsChecked: page.page.length - unresolvedRows, unresolvedRows, matches, next }
   },
 })
 
@@ -183,7 +232,8 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
 }
 
 async function queueCleanup(ctx: MutationCtx, marker: OwnedMarker, fields: Pick<Doc<'pendingCleanup'>, 'documentId' | 'kind' | 'r2Key'>) {
-  await ctx.db.insert('pendingCleanup', { ...fields, pilotRetirementId: marker._id, userId: marker.userId, attempts: 0 })
+  const id = await ctx.db.insert('pendingCleanup', { ...fields, pilotRetirementId: marker._id, userId: marker.userId, attempts: 0 })
+  await stage(ctx, marker, 'pendingCleanup', id)
 }
 
 async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPilotRetirementRows'>) {
@@ -232,6 +282,9 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
         await queueCleanup(ctx, marker, { kind: 'r2', documentId: id, r2Key: artifact.r2ObjectKey })
       break
     }
+    case 'learnMeasurementReportRows':
+      await invalidateMeasurementReportRun(ctx, (row as Doc<'learnMeasurementReportRows'>).reportRunId)
+      break
     case 'learnMeasurementReportFacts':
       await ctx.db.patch(row._id as Id<'learnMeasurementReportFacts'>, { learningVoidId: undefined, fact: { kind: 'scope_retired' } })
       return true

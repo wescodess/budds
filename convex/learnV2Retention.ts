@@ -1,4 +1,4 @@
-import { pilotMarker } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, pilotMarker, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -62,6 +62,7 @@ export const purgeResponseCopies = internalMutation({
   handler: async (ctx, args) => {
     const response = await ctx.db.get(args.submissionId)
     if (!response || response.userId !== args.userId) return
+    if (response.scopeKind === 'v2' && await isRetiringPilot(ctx, { learningVoidId: response.learningVoidId }, args.userId)) return
     const now = Date.now()
     if (!args.phase) {
       const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.userId).eq('submissionId', response._id)).take(BATCH_SIZE)
@@ -72,7 +73,8 @@ export const purgeResponseCopies = internalMutation({
         const sourceFactSequence = epoch ? (await nextLearnMeasurementSourceSequence(ctx, args.userId)).sequence : 0
         const sequence = (previous?.sequence ?? 0) + 1
         if (!Number.isSafeInteger(sequence)) throw new Error('Learn integrity sequence exhausted')
-        const integrityEventId = await ctx.db.insert('learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        const writer = response.scopeKind === 'v2' ? await withPilotMembership(ctx, args.userId, response.learningVoidId) : ctx
+        const integrityEventId = await writer.db.insert('learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
           createdAt: now, submissionId: response._id, ...(response.scopeKind === 'v2' ? { learningVoidId: response.learningVoidId } : { threadId: response.threadId }),
           sequence, kind: 'body_purged', reasonCode: 'evidence_unavailable', effectiveAt: now, policyVersion: 'learn-v2.response-purge.v1', sourceFactSequence })
         if (epoch) await appendLearnMeasurementFact(ctx, args.userId, { epoch, learningVoidId: response.scopeKind === 'v2' ? response.learningVoidId : undefined,

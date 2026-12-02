@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
@@ -1371,6 +1371,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       masteryRecordRevision, result: outcome?.state ?? previousState,
       ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, studyPlanRevisionId: pins.studyPlanRevisionId } : {}),
     }
+    ctx = await withPilotMembership(ctx, args.tokenIdentifier, response.learningVoidId)
     let attemptId: Id<'masteryAttempts'>
     if (measured && response.assessmentPins.kind === 'measurement') {
       attemptId = await ctx.db.insert('masteryAttempts', { ...common, ...(kind === 'measurement_delayed' ? { kind, horizonDays: opportunity.horizonDays! } : { kind }),

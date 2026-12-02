@@ -1,33 +1,53 @@
 /// <reference types="vite/client" />
+import { createHash } from 'node:crypto'
 import { convexTest, type TestConvex } from 'convex-test'
 import { getFunctionName, type FunctionReference } from 'convex/server'
+import { unzipSync } from 'fflate'
 import { afterEach, expect, test, vi } from 'vitest'
 import { api, internal } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
 import type { MutationCtx } from '../../convex/_generated/server'
 import schema from '../../convex/schema'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
-import { prepareMeasurementFamilyFixture } from '../../tests/fixtures/learn-v2-measurement/family'
+import { canvasFamilyFixture, canvasIdentity } from '../../tests/fixtures/learn-v2-canvas'
+import { publishDeliveryTeaching, syntheticDeliveryProtocol } from '../../tests/fixtures/learn-v2-assessment-delivery'
+import { createLearnScorerRegistry, sealLearnScorerConfiguration } from '../../convex/lib/learnV2ScorerConfig'
+import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
+import { LEARN_TODAY_CHECK_POINTER_VERSION } from '../../shared/learn-v2-today-check'
+import devGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-fd9e49f9.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 
-const policy = vi.hoisted(() => ({ responses: false }))
+const policy = vi.hoisted(() => ({ responses: false, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async original => {
   const actual = await original<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES, get responses() { return policy.responses } } }
+  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return policy.responses }, get enrollment() { return policy.pointers },
+    get delivery() { return policy.pointers }, get scoring() { return policy.pointers }, get todayCanvasChecks() { return policy.pointers } } }
 })
+vi.mock('../../convex/lib/learnV2MeasurementAssignment', async original => ({
+  ...await original<typeof import('../../convex/lib/learnV2MeasurementAssignment')>(),
+  getFrozenLearnMeasurementProtocol: () => policy.protocol,
+}))
+vi.mock('../../convex/lib/learnV2MeasurementScorerInventory', () => ({ getLearnMeasurementScorer: async () => policy.scorer }))
 const query = vi.fn()
-vi.mock('convex/browser', () => ({ ConvexHttpClient: class { setAuth() {}; query = query } }))
+const mutation = vi.fn()
+vi.mock('convex/browser', () => ({ ConvexHttpClient: class { setAuth() {}; query = query; mutation = mutation } }))
 
 const identity = { subject: 'parity-owner', issuer: 'https://parity.example', tokenIdentifier: 'https://parity.example|parity-owner' }
 const userId = identity.tokenIdentifier
 const other = 'https://parity.example|parity-other'
 const now = 1_800_000_000_001
+const adaptiveManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
 const modules = import.meta.glob('../../convex/**/*.ts')
 type Test = TestConvex<typeof schema>
 type Owner = ReturnType<Test['withIdentity']>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
 
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers() })
+afterEach(() => {
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, adaptiveManifest)
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers()
+})
 
 const ordinaryFolder = (ctx: MutationCtx, name: string) => ctx.db.insert('folders', { userId, name, documentCount: 0 })
 
@@ -39,21 +59,31 @@ async function folders(t: Test, count: number) {
   })
 }
 
-async function pilotFixture(t: Test, ownerId: string) {
+async function studySpaceFixture(t: Test, ownerId: string, count = 1, ordinary = false) {
   return await t.run(async ctx => {
-    const folderId = await ctx.db.insert('folders', { userId: ownerId, name: 'Equal Groups pilot', documentCount: 0 })
-    const learningVoidId = await ctx.db.insert('learningVoids', { userId: ownerId, folderId, title: 'Equal Groups pilot',
-      status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    const title = ordinary ? 'Ordinary study space' : 'Equal Groups pilot'
+    const folderId = await ctx.db.insert('folders', { userId: ownerId, name: title, documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId: ownerId, folderId, title,
+      status: ordinary ? 'scheduled' : 'draft', revision: 1, createdAt: now, updatedAt: now })
     const blueprintId = await ctx.db.insert('learnBlueprints', { userId: ownerId, learningVoidId, revision: 1, createdAt: now })
     const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId: ownerId, learningVoidId, blueprintId,
-      revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
-    const objectiveId = await ctx.db.insert('learnObjectives', { userId: ownerId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working' })
+      revision: 1, recordRevision: 1, status: ordinary ? 'accepted' : 'draft', createdAt: now, updatedAt: now })
+    const objectiveId = await ctx.db.insert('learnObjectives', { userId: ownerId, blueprintRevisionId, order: 0, title, depth: 'working' })
     const studyPlanId = await ctx.db.insert('studyPlans', { userId: ownerId, learningVoidId, revision: 1, createdAt: now })
     const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: ownerId, learningVoidId, studyPlanId, revision: 1,
-      status: 'draft', createdAt: now, updatedAt: now })
-    await ctx.db.insert('studySessions', { userId: ownerId, studyPlanRevisionId, primaryObjectiveId: objectiveId,
-      status: 'planned', revision: 1, scheduledStartAt: now })
-    return { userId: ownerId, folderId, learningVoidId, objectiveId, creationKey: 'pilot-cost-parity' }
+      blueprintRevisionId, blueprintRecordRevision: 1, status: ordinary ? 'accepted' : 'draft', createdAt: now, updatedAt: now })
+    if (ordinary) {
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+    }
+    const members = [['folders', folderId], ['learningVoids', learningVoidId], ['learnBlueprints', blueprintId],
+      ['learnBlueprintRevisions', blueprintRevisionId], ['learnObjectives', objectiveId], ['studyPlans', studyPlanId], ['studyPlanRevisions', studyPlanRevisionId]] as const
+    const sessionIds = []
+    for (let i = 0; i < count; i++) sessionIds.push(await ctx.db.insert('studySessions', { userId: ownerId, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+      status: ordinary || i === 0 ? 'planned' : 'completed', revision: 1, scheduledStartAt: now + i - 1,
+      schedulerVersion: ordinary && i % 2 ? 'ordinary-scheduler.v1' : undefined }))
+    return { marker: { userId: ownerId, folderId, learningVoidId, objectiveId, creationKey: 'pilot-cost-parity' },
+      members: [...members, ...sessionIds.map(id => ['studySessions', id] as const)], sessionIds }
   })
 }
 
@@ -78,6 +108,12 @@ async function journeyFixtures(t: Test, count: number) {
   })
 }
 
+async function createCourse(ctx: MutationCtx, folderId: Id<'folders'>, index: number) {
+  return await ctx.db.insert('courses', { userId, folderId, title: `Ordinary course ${index}`, status: 'ready', sourceType: 'folder',
+    sourceConfidence: { docCount: 0, webPercent: 0 }, pace: 'steady', outlineSections: [], completedSectionCount: 0,
+    totalSectionCount: 0, webSearchEnabled: false, createdAt: now, updatedAt: now })
+}
+
 async function loadScopedChat(owner: Owner, folderIds: Id<'folders'>[]) {
   query.mockReset().mockImplementation((reference: FunctionReference<'query'>, args: never) => owner.query(reference, args))
   vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
@@ -98,11 +134,73 @@ async function loadScopedChat(owner: Owner, folderIds: Id<'folders'>[]) {
   return result
 }
 
+async function loadExportZip(owner: Owner) {
+  query.mockReset().mockImplementation((reference: FunctionReference<'query'>, args: never) => owner.query(reference, args))
+  mutation.mockReset().mockImplementation((reference: FunctionReference<'mutation'>, args: never) => owner.mutation(reference, args))
+  vi.stubEnv('CONVEX_URL', 'https://parity.example')
+  vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
+  vi.stubGlobal('setResponseHeader', vi.fn())
+  vi.stubGlobal('sendStream', (_event: unknown, stream: ReadableStream) => new Response(stream).arrayBuffer())
+  const exportZip = (await import('./export/me.get')).default
+  const buffer = await exportZip({ context: { convexToken: 'fixture-token' } } as never)
+  const entries = unzipSync(new Uint8Array(buffer))
+  const manifest = JSON.parse(Buffer.from(entries['manifest.json']!).toString('utf8'))
+  expect(entries).not.toHaveProperty('learnSeparationProofs.json')
+  expect(manifest.counts).not.toHaveProperty('learnSeparationProofs')
+  expect(manifest.measurementStorage.policies.map((entry: { collection: string }) => entry.collection)).not.toContain('learnSeparationProofs')
+  return Object.entries(entries).map(([file, bytes]) => [file, Buffer.from(bytes).toString('base64')])
+}
+
+async function pointerWorkload(t: Test, owner: Owner) {
+  vi.spyOn(Math, 'random').mockReturnValue(0.25)
+  const definition = { configurationId: 'parity.measurement.v1', configurationVersion: 'parity.measurement.v1', kind: 'measurement_rubric' as const,
+    requestedModel: 'synthetic/model', endpoint: null, identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model',
+      family: 'synthetic', snapshotAssurance: 'unknown' as const, verifiedReturnedModels: [] } }
+  const saved = await sealLearnScorerConfiguration(definition)
+  const baseline = { ...definition, configurationId: 'parity.baseline.v1', kind: 'legacy_baseline' as const }
+  const baselineSaved = await sealLearnScorerConfiguration(baseline)
+  const registry = await createLearnScorerRegistry({ epoch: 'synthetic.epoch.v1', configurations: [{ definition, expectedDigest: saved.binding.configurationDigest },
+    { definition: baseline, expectedDigest: baselineSaved.binding.configurationDigest }], legacyAllowlist: [baseline.configurationId], prospectiveConfigurationId: null })
+  policy.scorer = { registry, saved }
+  policy.protocol = { ...syntheticDeliveryProtocol(now), scoringBinding: saved.binding }
+  vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', adaptiveManifest.version)
+  for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { pilotApproved: true, startsAt: new Date(now - 86_400_000).toISOString(),
+    endsAt: new Date(now + 40 * 86_400_000).toISOString(),
+    cohort: { ...adaptiveManifest.cohort, subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', canvasIdentity.tokenIdentifier])] },
+    modelPolicies: [{ model: 'synthetic/model', inputUsdPerMillionTokens: 0.1, outputUsdPerMillionTokens: 0.1 }],
+    productControls: { ...adaptiveManifest.productControls, maxDispatchesPerHour: 4, maxDispatchesPerDay: 8, maxConcurrent: 2, maxReservedMicroUsdPerDay: 100_000 },
+    rollback: { ...adaptiveManifest.rollback, ownerSubjectHash: await privacyDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', canvasIdentity.tokenIdentifier]) } })
+  for (let i = 0; i < 5; i++) {
+    const f = await canvasFamilyFixture(saved.binding, { test: t, rubric: true, fixtureKey: `parity-pointer-${i}` })
+    await t.run(async ctx => {
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', canvasIdentity.tokenIdentifier)).unique())!
+      await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
+    })
+    await publishDeliveryTeaching(f)
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: f.graph.studySessionId,
+      expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: `parity_pointer_start_${i}`, entryPoint: 'today' })).toMatchObject({ status: 'assessment' })
+  }
+  return async () => {
+    const pointerVersion = LEARN_TODAY_CHECK_POINTER_VERSION
+    const first = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion })
+    expect(first).toMatchObject({ status: 'available', isDone: false })
+    expect(first.checks).toHaveLength(4)
+    const second = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: first.continueCursor! })
+    expect(second).toMatchObject({ status: 'available', isDone: true, continueCursor: null })
+    expect(first.checks.length + second.checks.length).toBe(5)
+    return [first, second]
+  }
+}
+
 type Case = {
   endpoint: string
   pilotFirst?: boolean
   responses?: boolean
-  setup: (t: Test, owner: Owner) => Promise<() => Promise<unknown>>
+  pointers?: boolean
+  branchOnly?: boolean
+  pilotSessions?: number
+  setup: (t: Test, owner: Owner) => Promise<(pilot: Awaited<ReturnType<typeof studySpaceFixture>>, condition: Setup) => Promise<unknown>>
 }
 
 const cases: Case[] = [
@@ -179,13 +277,76 @@ const cases: Case[] = [
       }
     },
   })),
+  ...[false, true].map((responses): Case => ({
+    endpoint: `ordinary ZIP, responses ${responses ? 'on' : 'off'}`,
+    responses,
+    setup: async (t, owner) => {
+      await largeTasks(t, owner, 1, 1)
+      return async () => await loadExportZip(owner)
+    },
+  })),
   {
     endpoint: 'route guard with 18 × 960 KiB tasks',
+    branchOnly: true,
     setup: async (t, owner) => {
       const targets = (await largeTasks(t, owner, 18, 960)).map(id => ({ table: 'tasks', id }))
       return async () => {
         const result = await owner.query(api.learnV2PilotSpaces.assertRouteTarget, { references: [], targets })
         expect(result).toBeNull()
+        return result
+      }
+    },
+  },
+  {
+    endpoint: 'route guard with 512 sessions and populated pilot membership',
+    branchOnly: true,
+    pilotSessions: 128,
+    setup: async (t, owner) => {
+      const { sessionIds } = await studySpaceFixture(t, userId, 512, true)
+      const targets = sessionIds.map(id => ({ table: 'studySessions', id }))
+      return async (pilot, condition) => {
+        const check = (targets: { table: string, id: string }[]) => owner.query(api.learnV2PilotSpaces.assertRouteTarget, { references: [], targets })
+        const result = await check(targets)
+        const mixed = check([...targets.slice(1), { table: 'studySessions', id: pilot.sessionIds[127]! }])
+        if (condition === 'same owner') await expect(mixed).rejects.toThrow('pilot_space_generation_off')
+        else await expect(mixed).resolves.toBeNull()
+        expect(result).toBeNull()
+        return result
+      }
+    },
+  },
+  {
+    endpoint: 'courses at 100',
+    setup: async (t, owner) => {
+      const ids = await t.run(async ctx => {
+        const folderId = await ordinaryFolder(ctx, 'Course folder')
+        const ids: Id<'courses'>[] = []
+        for (let i = 0; i < 100; i++) ids.push(await createCourse(ctx, folderId, i))
+        return ids
+      })
+      return async () => {
+        const result = await owner.query(api.courses.listByUser, {})
+        expect(result.map(row => row._id)).toEqual([...ids].reverse())
+        return result
+      }
+    },
+  },
+  {
+    endpoint: 'due review items at 200',
+    setup: async (t, owner) => {
+      const ids = await t.run(async ctx => {
+        const folderId = await ordinaryFolder(ctx, 'Review folder')
+        const courseId = await createCourse(ctx, folderId, 0)
+        const sectionId = await ctx.db.insert('courseSections', { userId, courseId, order: 0, title: 'Ordinary review section',
+          knowledgeType: 'factual', status: 'ready', masteryLevel: 'new', contentBlocks: [] })
+        const ids: Id<'reviewItems'>[] = []
+        for (let i = 0; i < 200; i++) ids.push(await ctx.db.insert('reviewItems', { userId, courseId, sectionId,
+          prompt: `Ordinary review ${i}`, answer: 'Answer', easeFactor: 2.5, interval: 1, repetitions: 1, nextReviewDate: '2000-01-01', flagged: false, createdAt: now }))
+        return ids
+      })
+      return async () => {
+        const result = await owner.query(api.reviewItems.listDueForUser, {})
+        expect(result.map(row => row._id)).toEqual(ids)
         return result
       }
     },
@@ -216,41 +377,45 @@ const cases: Case[] = [
     endpoint: 'Today at 128 sessions',
     responses: true,
     setup: async (t, owner) => {
-      const binding = { kind: 'deterministic', engineVersion: 'fixture.numeric.v1', thresholdVersion: 'threshold.v1',
-        thresholdPercent: 80, transitionVersion: 'learn-v2.mastery-transition.v1' } as const
-      const { graph } = await prepareMeasurementFamilyFixture(binding, { identity, test: t, adapters: false })
-      await t.run(async ctx => {
-        await ctx.db.patch(graph.studySessionId, { scheduledStartAt: now - 1 })
-        for (let i = 1; i < 128; i++) await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: graph.studyPlanRevisionId,
-          primaryObjectiveId: graph.objectiveId, status: 'planned', revision: 1, scheduledStartAt: now + i })
-      })
+      const { sessionIds } = await studySpaceFixture(t, userId, 128, true)
       return async () => {
         const result = await owner.query(api.learnV2Today.getToday, {})
-        expect(result).toMatchObject({ status: 'pending', sessionId: graph.studySessionId })
+        expect(result).toMatchObject({ status: 'pending', sessionId: sessionIds[0] })
         return result
       }
     },
   },
+  { endpoint: 'Today check pointers across two pages', responses: true, pointers: true, setup: pointerWorkload },
 ]
 
-test.each(cases)('$endpoint has identical ordinary results across pilot setups', async ({ pilotFirst, responses, setup }) => {
+test.each(cases)('$endpoint has identical ordinary results across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, branchOnly, pilotSessions, setup }) => {
   policy.responses = responses ?? false
+  policy.pointers = pointers ?? false
+  policy.protocol = null
+  policy.scorer = null
   vi.useFakeTimers()
   vi.setSystemTime(now)
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   const setups: Setup[] = ['no pilot', 'another owner', 'same owner']
   const results = new Map<Setup, unknown>()
+  const requestingIdentity = pointers ? canvasIdentity : identity
   for (const condition of setups) {
     const t = convexTest({ schema, modules, transactionLimits: true })
-    const owner = t.withIdentity(identity)
+    const owner = t.withIdentity(requestingIdentity)
     await owner.mutation(api.users.upsertUser, {})
-    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
-    const pilotOwner = condition === 'same owner' ? userId : other
-    const earlyPilot = pilotFirst ? await pilotFixture(t, pilotOwner) : null
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: requestingIdentity.tokenIdentifier, enabled: true })
+    const pilotOwner = condition === 'same owner' ? requestingIdentity.tokenIdentifier : other
+    const earlyPilot = pilotFirst ? await studySpaceFixture(t, pilotOwner, pilotSessions) : null
     const workload = await setup(t, owner)
-    const marker = earlyPilot ?? await pilotFixture(t, pilotOwner)
-    if (condition !== 'no pilot') await t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', marker))
-    results.set(condition, await workload())
-    if (condition !== 'no pilot') expect(results.get(condition), condition).toEqual(results.get('no pilot'))
+    const pilot = earlyPilot ?? await studySpaceFixture(t, pilotOwner, pilotSessions)
+    if (condition !== 'no pilot') await t.run(async ctx => {
+      const markerId = await ctx.db.insert('learnPilotFolderTombstones', pilot.marker)
+      for (const [table, rowId] of pilot.members) await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
+    })
+    const result = await workload(pilot, condition)
+    if (condition !== 'no pilot') expect(result, condition).toEqual(results.get('no pilot'))
+    if (!branchOnly) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex'), `${condition} and pinned dev`)
+      .toBe((devGolden.sha256 as Record<string, string>)[endpoint])
+    results.set(condition, result)
   }
 }, 45_000)

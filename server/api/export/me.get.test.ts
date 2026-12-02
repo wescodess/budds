@@ -23,10 +23,11 @@ import { privacyHistoryFixture, tracePrivacyReads, invokePrivacyQuery, addDistin
 import { getUserDataPage as publicExportPage } from '../../../convex/dataExport'
 import * as privacyReads from '../../../convex/lib/learnV2PrivacyReadContext'
 
-const capabilities = vi.hoisted(() => ({ reports: false }))
+const capabilities = vi.hoisted(() => ({ reports: false, responses: true }))
 vi.mock('../../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, responses: true, get reports() { return capabilities.reports } } }
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return capabilities.responses }, get reports() { return capabilities.reports } } }
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
@@ -118,6 +119,7 @@ function makeEvent(token: string | undefined) {
 describe('GET /api/export/me', () => {
   beforeEach(() => {
     capabilities.reports = false
+    capabilities.responses = true
     authorizeExportMock.mockReset().mockResolvedValue({ authorizationId: 'fixture-export-authorization', done: true, cursor: null })
     getExportMetadataMock.mockReset()
     getUserDataPageMock.mockReset()
@@ -128,6 +130,17 @@ describe('GET /api/export/me', () => {
     fetchMock.mockReset()
     for (const key of Object.keys(recordedHeaders)) Reflect.deleteProperty(recordedHeaders, key)
     process.env.CONVEX_URL = 'https://test.convex.cloud'
+  })
+
+  test('the responses-off ZIP skips a populated proof collection and its manifest entries', async () => {
+    capabilities.responses = false
+    mockExportData({ userId: 'fixture-owner', user: null, learnSeparationProofs: [{ _id: 'fixture-proof' }] })
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    expect(entries).not.toHaveProperty('learnSeparationProofs.json')
+    expect(getUserDataPageMock.mock.calls.map(([args]) => args.collection)).not.toContain('learnSeparationProofs')
+    const manifest = JSON.parse(strFromU8(entries['manifest.json']!))
+    expect(manifest.counts).not.toHaveProperty('learnSeparationProofs')
+    expect(manifest.measurementStorage.policies).not.toContainEqual(expect.objectContaining({ collection: 'learnSeparationProofs' }))
   })
 
   test('the ZIP omits legacy course content scoped to a pilot folder', async () => {
@@ -801,7 +814,7 @@ describe('GET /api/export/me', () => {
     expect(Object.keys(entries).sort()).toEqual(
       [
         ...ADAPTIVE_LEARN_EXPORT_COLLECTIONS.map(table => `${table}.json`),
-        ...LEARN_MEASUREMENT_COLLECTIONS.map(table => `${table}.json`),
+        ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => table !== 'learnSeparationProofs').map(table => `${table}.json`),
         'calendarReconciliationProposals.json', 'calendarWebhookReceipts.json', 'calendarWatchChannels.json', 'learnMasteryScoringRateEvents.json',
         'attemptAnswers.json',
         'audioOverviewAlignmentSegments.json',

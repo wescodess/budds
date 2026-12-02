@@ -2,6 +2,7 @@ import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { withPilotMembership } from './learnV2PilotBoundary'
 
 export const LEARN_DUE_WORK_MAX_ATTEMPTS = 8
 export const LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS = 3
@@ -42,6 +43,7 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
     q.eq('userId', input.userId).eq('key', input.key)).unique()
   if (previous) return
   const now = Date.now()
+  if (input.learningVoidId) ctx = await withPilotMembership(ctx, input.userId, input.learningVoidId)
   await ctx.db.insert('learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
 }

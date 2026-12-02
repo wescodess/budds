@@ -1,5 +1,5 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
-import { isPilotTarget, ownerPilotMarker, pilotTargets } from './learnV2PilotBoundary'
+import { isPilotTarget, ownerPilotMarker, pilotTargets, withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -174,6 +174,7 @@ async function recordDenial(ctx: MutationCtx, userId: string, row: Doc<'learnAss
   const existing = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
   if (existing) return
   const now = Date.now()
+  ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
     ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId,
@@ -195,7 +196,8 @@ async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows:
     const prior = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', hash)).unique()
     if (prior) continue
     // Help before a check opens is prior learning for its assignment, never assistance on that opportunity.
-    await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
+    const writer = await withPilotMembership(ctx, userId, row.learningVoidId)
+    await writer.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       ...(row.assignmentId ? { assignmentId: row.assignmentId } : {}), purpose: 'practice', status: 'known',
       projectionDigest: scopeDigest, deliveryReceiptHash: hash, serverTime: now, policyVersion: LEARN_V2_ASSISTANCE_POLICY_VERSION,

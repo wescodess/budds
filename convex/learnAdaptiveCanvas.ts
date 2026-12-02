@@ -98,6 +98,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   if (!frozen) return canvasUnavailable('protocol_not_frozen')
   const protocol = learnMeasurementProtocolSchema.parse(frozen)
   const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
+  ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   if (session.assessmentOpportunityId) {
     const opportunity = await ctx.db.get(session.assessmentOpportunityId)
     const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
@@ -183,7 +184,6 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       entryPoint, exclusionReason: 'system_check_capacity' })
     return canvasUnavailable('system_check_capacity')
   }
-  if (pilotTeaching) ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   const checkSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: revision._id,
     primaryObjectiveId: objective._id, status: 'ready', revision: session.revision, scheduledStartAt: now,
     scheduledEndAt: now + protocol.coldWindowMs, timezone, assistanceRevision: session.assistanceRevision ?? 0,
@@ -206,7 +206,6 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       sourceSnapshotRevision: source.revision, sourceRecordRevision: source.recordRevision ?? 1, sourceEffectiveStatus: 'user_accepted',
       verifierVersion: support.verifierVersion, integrityState: 'accepted' })
   }
-  ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   const threadId = await ctx.db.insert('learningThreads', { userId, originalNeed: 'Complete the assigned check.', outcome: 'Assigned check',
     outcomeProvenance: 'explicit', intent: 'master', availableTime: '15', authorityKind: 'v2_mission', learningVoidId: learningVoid._id,
     sourceScope: { kind: 'none' }, evidenceState: 'ready', lifecycle: 'active', revision: 1, createdAt: now, updatedAt: now })
@@ -440,6 +439,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
     }
     return unavailable('evidence_unavailable')
   }
+  ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)
   if (linked) {
     const scope = await canvasAssessmentScope(ctx, userId, linked.thread._id)
@@ -1366,6 +1366,7 @@ export const submitCanvasResponse = pilotMutation({
   args: { threadId: v.id('learningThreads'), activityId: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedRevision: v.number(), response: v.string(), confidence: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await acceptCanvasSubmission(ctx, args)
+    await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }, { table: 'studySessions', id: args.studySessionId }])
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')
     const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`

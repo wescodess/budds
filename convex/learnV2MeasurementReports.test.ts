@@ -20,7 +20,7 @@ import { REPORT_NOW, REPORT_START, REPORT_END, seedReportSource, seedOrdinaryRep
 import { sealedMeasurementReportInput } from '../tests/fixtures/learn-v2-measurement-report-run'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
-import { STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
+import { seedSeparationProof, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_V2_PUBLIC_API_VERSION, reportPopulationAdmissionValidator, type LearnV2ReportCells } from './lib/learnV2PublicContract'
 import type { Id } from './_generated/dataModel'
 
@@ -821,6 +821,64 @@ describe('viewer grants and current revocation', () => {
       q.eq('userId', OWNER).eq('reportRunId', reportRunId)).first())).toMatchObject({ invalidatedAt: REPORT_NOW + 1 })
     expect(await f.t.run(ctx => ctx.db.get(markerId))).toBeNull()
     expect(await f.t.run(ctx => ctx.db.get(owner.learningVoidId))).not.toBeNull()
+  })
+
+  test.each(['legacy', 'v2'] as const)('rebuild excludes withdrawn pilot scores from %s first checks and gain before check closure', async kind => {
+    const f = await fixture(6, 'scored', {}, true)
+    const pilot = f.sources[0]!
+    const { proofId, markerId } = await f.t.run(async ctx => {
+      const { claim, slot } = await seedOrdinaryReportClaim(ctx, pilot)
+      const claimFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_claimKey_and_fact_claimSequence', q =>
+        q.eq('userId', OWNER).eq('fact.claimKey', claim.claimKey).eq('fact.claimSequence', 1)).unique()
+      if (claimFact?.fact.kind !== 'independent_claim_v2') throw new Error('Expected first-check claim')
+      await ctx.db.patch(claimFact._id, { fact: kind === 'v2' ? { ...claimFact.fact, firstSlot: { ...slot,
+        clock: pilot.clock, firstCheckOpportunityId: pilot.delayedId } } : { kind: 'independent_claim', ...claim,
+        firstCheckOpportunityId: pilot.delayedId, stratum: slot.stratum, checkSequence: 1 } })
+      const score = (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_submissionId', q =>
+        q.eq('userId', OWNER).eq('fact.submissionId', pilot.outcomes[1]!.submissionId)).take(8)).find(row => row.fact.kind === 'score')
+      if (score?.fact.kind !== 'score') throw new Error('Expected a scored delayed check')
+      await ctx.db.patch(score._id, { fact: { ...score.fact, snapshot: { ...score.fact.snapshot, masteryEligible: true } } })
+      await ctx.db.patch(pilot.delayedId, { phase: 'scored_fail', firstCheckClaim: claim, checkSequence: 1 })
+      const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: pilot.folderId,
+        learningVoidId: pilot.learningVoidId, objectiveId: pilot.scope.objectiveId, creationKey: 'report-withdrawal' })
+      return { markerId, proofId: await seedSeparationProof(ctx, pilot) }
+    })
+    const metrics = async (reportRunId: Id<'learnMeasurementReportRuns'>) => {
+      const input = await sealedMeasurementReportInput(f.t, reportRunId)
+      const cells = (await buildLearningMeasurementReport(input)).pages.flatMap(page => page.cells)
+      const claim = input.rows.find(row => row.kind === 'first_check_claim' || row.kind === 'first_check_claim_v2')
+      const episode = input.rows.find(row => row.kind === 'episode' && row.learningVoidId === pilot.learningVoidId)
+      return { firstSlot: claim?.kind === 'first_check_claim_v2' ? claim.firstSlot : claim, episode,
+        falseMastery: cells.find(cell => cell.metric === 'false_mastery_next_delayed.v1' && cell.stratum.startingBand === 'all' && cell.weighting === 'capability_episode'),
+        gain: cells.find(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === 7 && cell.stratum.startingBand === 'all' && cell.weighting === 'capability_episode') }
+    }
+    const original = await f.begin()
+    expect(await f.complete(original)).toMatchObject({ status: 'sealed' })
+    expect(await metrics(original)).toMatchObject({ firstSlot: { unresolvedReason: null, result: { evidenceAvailable: true } },
+      falseMastery: { counts: { checkedClaims: 1, failedClaims: 1 } }, gain: { counts: { comparablePairs: 6 } } })
+
+    capabilities.responses = true
+    vi.setSystemTime(REPORT_NOW + 1)
+    await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
+    expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawnAt: REPORT_NOW + 1, withdrawal: { cursor: null } })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: original })).toEqual(failedReceipt)
+    const rebuilt = await f.begin({ idempotencyKey: 'report-after-proof-withdrawal', cutoff: REPORT_NOW + 1 })
+    expect(await f.complete(rebuilt)).toMatchObject({ status: 'sealed' })
+    expect(await metrics(rebuilt)).toMatchObject({
+      firstSlot: { unresolvedReason: 'evidence_unavailable', result: { evidenceAvailable: false } },
+      episode: { reasonCodes: ['evidence_unavailable'], cold: { evidenceAvailable: false }, delayed: { evidenceAvailable: false } },
+      falseMastery: { counts: { checkedClaims: 0, failedClaims: 0 } }, gain: { counts: { comparablePairs: 5 } },
+    })
+    expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
+    expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
+    await f.t.run(async ctx => {
+      const rows = await ctx.db.query('learnMeasurementReportRows').withIndex('by_userId_and_reportRunId_and_sequence', q =>
+        q.eq('userId', OWNER).eq('reportRunId', rebuilt)).take(8)
+      const scoped = rows.filter(row => row.learningVoidId === pilot.learningVoidId)
+      expect(scoped).toHaveLength(2)
+      for (const row of scoped) expect(await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+        q.eq('markerId', markerId).eq('rowId', row._id)).unique()).toMatchObject({ table: 'learnMeasurementReportRows', deleted: false })
+    })
   })
 
   test.each([false, true])('deletes a 332-subfolder tree at the scheduler limit with reports enabled=%s', async reports => {
