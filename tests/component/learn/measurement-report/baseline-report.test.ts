@@ -4,11 +4,10 @@ import { flushPromises } from '@vue/test-utils'
 import { ConvexError } from 'convex/values'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
-import { ANNOUNCEMENTS, resolveReportView } from '~/components/learn/measurement-report/reportDecision'
 import type { ReportTransport } from '~/components/learn/measurement-report/model'
 import { useReportSessions, type ReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import { REPORT_PAGE_LIMIT } from '~/components/learn/measurement-report/reportPages'
-import { READ_DEADLINE_MS, STALL_AFTER } from '~/components/learn/measurement-report/reportSession'
+import { POLL_MS, READ_DEADLINE_MS, STALL_AFTER } from '~/components/learn/measurement-report/reportSession'
 import type { ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
 import type { LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS } from '~~/shared/learn-v2-measurement-storage-manifest'
@@ -43,10 +42,11 @@ const hosts: { unmount: () => void }[] = []
 const VIEWER: ReportAuthority = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER }
 
 async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | Error> | Api, now: () => number = () => FIXTURE_NOW,
-  options: { authority?: ReportAuthority | null } = {}) {
+  options: { authority?: ReportAuthority | null, failFirstDiscovery?: boolean } = {}) {
   const api = typeof (runs as Api).readManifest === 'function' ? runs as Api : transport(runs as Record<string, Run | Error>)
   const fixture = { found }
   const discover = vi.fn(async () => fixture.found)
+  if (options.failFirstDiscovery) discover.mockRejectedValueOnce(new Error('network'))
   const authority = ref<ReportAuthority | null>(options.authority === undefined ? VIEWER : options.authority)
   const mismatch = ref(false)
   const live = ref(true)
@@ -1567,8 +1567,10 @@ describe('Baseline report: round 9 driver seams', () => {
     expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
     api.download.mockResolvedValueOnce(failedReceipt() as never)
     runs.run_next = { manifest: failedReceipt(), exact: failedReceipt() }
+    const reads = api.readManifest.mock.calls.length
     await startExport(wrapper)
-    expect(api.readManifest).toHaveBeenLastCalledWith('run_next')
+    await flushPromises()
+    expect(api.readManifest.mock.calls.slice(reads).some(([id]) => id === 'run_next')).toBe(true)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
     expect(created).toHaveLength(0)
@@ -2077,7 +2079,7 @@ describe('Baseline report: round 14 stalls, pages, cutoffs and focus', () => {
     await vi.advanceTimersByTimeAsync(15_000)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('error')
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
     const polls = discover.mock.calls.length
     await vi.advanceTimersByTimeAsync(25 * 15_000)
     expect(discover.mock.calls.length).toBe(polls)
@@ -2590,7 +2592,7 @@ describe('Baseline report: round 17 page refusals, carried builds, hung commands
     api.readCells.mockImplementation(async (id, cursor) => id === 'run_sealed' || id === 'run_next' ? failedReceipt() as never : cells(id, cursor))
     await reports().session.value!.retryList()
     await flushPromises()
-    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('error')
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
     expect(await reports().session.value!.copyReference(async () => {})).toBe(false)
@@ -2844,7 +2846,7 @@ describe('Baseline report: round 18 regressions', () => {
     api.readCells.mockImplementation(async (id, cursor) => id === 'run_sealed' ? failedReceipt() as never : cells(id, cursor))
     await reports().session.value!.retryList()
     await flushPromises()
-    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('error')
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
     expect(await reports().session.value!.copyReference(async () => {})).toBe(false)
@@ -2869,369 +2871,460 @@ function mulberry32(seed: number) {
   }
 }
 
-const SEEDS = 64
-const STEPS = 28
-const MUTATIONS = [
-  'listing', 'discovery_error', 'run_state', 'refresh', 'poll', 'list_retry', 'export',
-  'hold_discover', 'hold_exact', 'hold_manifest', 'hold_cells', 'hold_download', 'release',
-  'fail_exact', 'fail_manifest', 'fail_cells', 'relist_failing', 'outage',
-  'hang_discover', 'hang_exact', 'hang_manifest', 'hang_cells', 'hang_download', 'hang_request', 'fail_request',
-  'refuse_page', 'refresh_storm', 'deadline',
-] as const
-type Mutation = typeof MUTATIONS[number]
-const effective = new Set<Mutation>()
-const TRANSITIONS = [
-  'target_change_during_build', 'target_change_with_read_error', 'read_error_during_build', 'exact_seal_with_failing_ordinary',
-  'sealed_replacement_while_building', 'stalled_build', 'range_mismatch', 'refused_seal_cleared', 'reconciled_target_read',
-  'confirmed_build_kept_through_failure',
-] as const
-const observed = new Set<typeof TRANSITIONS[number]>()
+describe('Baseline report: round 19 fact regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const previous = () => sealedManifest('run_sealed', { populationAdmission: FULL })
+  const ownSeal = (id: string) => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
 
-function expectedAnnouncement(session: NonNullable<ReturnType<ReportSessions['session']['value'] extends infer T ? () => T : never>>): string | null {
-  const s = session()!
-  const view = s.view.value
-  const request = s.state.request
-  const shows = (id: string | null) => view.kind === 'sealed' && view.manifest.reportRunId === id && s.state.read.target === id && !view.latestUnavailable
-  const manifest = s.inputs.value.manifest
-  const buildConfirmed = (!!request && (request.exact === 'building' || request.exact === 'unknown')) || s.inputs.value.watching
-  const unresolved = view.kind === 'loading' || view.kind === 'error'
-    || manifest === 'building' || manifest === 'fallback_building' || (manifest === 'fallback_unknown' && buildConfirmed)
-  const outcome = (id: string | null) => shows(id) ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
-  if (s.inputs.value.stalled && view.kind === 'error') return null
-  if (request?.replacedBy && shows(request.replacedBy)) return 'A newer report replaced this refresh.'
-  const replacementEnded = !!request?.replacedBy && s.state.read.target === request.replacedBy
-    && ((view.kind === 'placeholder' && view.placeholder === 'failed') || (view.kind === 'sealed' && view.latestUnavailable))
-  if (replacementEnded) return 'The refresh didn’t finish.'
-  if (request && (request.exact === 'building' || request.exact === 'unknown')) {
-    if (view.kind === 'placeholder' && view.placeholder === 'protocol_not_frozen') return 'The refresh didn’t finish.'
-    if (!request.replacedBy && shows(request.id)) return 'The new report sealed and is now shown.'
-    return view.kind === 'sealed'
-      ? 'Building a new report. The sealed report stays visible until it finishes.'
-      : 'Building a new report. Results appear here when it seals.'
-  }
-  if (unresolved) return null
-  if (request) return request.replacedBy ? 'The refresh didn’t finish.' : outcome(request.id)
-  const target = s.target.value
-  return s.state.watched && s.state.watched === target ? outcome(target) : null
-}
+  it('regression: reads a target that changed while an older Try-again discovery was still in flight', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: ownSeal('run_other'), cells: SCENARIOS.complete() } }
+    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    const held = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => held.promise)
+    const retry = reports().session.value!.retryList()
+    await flushPromises()
+    api.request.mockResolvedValueOnce({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] } as never)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.readManifest).toHaveBeenCalledWith('run_other')
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    held.resolve(discovery(sealedRun()))
+    await retry
+    wrapper.unmount()
+  })
 
-describe('Baseline report: outputs are a pure function of stored inputs', () => {
+  it('regression: pages the target’s own seal when an exact read confirms it during page-refusal recovery', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING, cells: SCENARIOS.complete() },
+      run_other: { manifest: ownSeal('run_other'), cells: SCENARIOS.partial() } }
+    const { wrapper, api } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    const manifest = api.readManifest.getMockImplementation()!
+    let ordinary = 0
+    let exact = 0
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && exactRun) return ++exact === 1 ? BUILDING : ownSeal('run_next')
+      if (id === 'run_next') return ++ordinary === 1 ? previous() : ownSeal('run_other')
+      return manifest(id, exactRun)
+    })
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => id === 'run_sealed' ? failedReceipt() as never : cells(id, cursor))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('Complete coverage')
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: ends Building on a terminal exact status even when paging the fallback throws', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound, discover } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    runs.run_next = { manifest: previous(), exact: failedReceipt() }
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => {
+      if (id === 'run_sealed') throw refused('report_operational_failure')
+      return cells(id, cursor)
+    })
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-live')).toBe('The refresh didn’t finish.')
+    const polls = discover.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(discover.mock.calls.length).toBe(polls)
+    wrapper.unmount()
+  })
+
+  it('regression: applies an export receipt to the displayed seal even after the export stopped being deliverable', async () => {
+    exportSpies()
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    const download = deferred<Awaited<ReturnType<Api['download']>>>()
+    api.download.mockImplementationOnce(() => download.promise)
+    await startExport(wrapper)
+    api.request.mockImplementationOnce(() => new Promise(() => {}))
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    api.readCells.mockResolvedValue(failedReceipt() as never)
+    download.resolve(failedReceipt() as never)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('regression: never announces a fallback’s late export failure over the target’s own seal', async () => {
+    exportSpies()
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: failedReceipt() } }
+    const { wrapper, api, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
+    let fail: (error: unknown) => void = () => {}
+    api.download.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    await startExport(wrapper)
+    runs.run_next = { manifest: ownSeal('run_next'), cells: SCENARIOS.complete() }
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    fail(refused('report_operational_failure'))
+    await flushPromises()
+    expect(text(wrapper, 'baseline-live')).not.toContain('Export failed')
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: clears a stale export notice from the live region when a build starts', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    exportSpies()
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    api.download.mockRejectedValueOnce(refused('report_operational_failure'))
+    await startExport(wrapper)
+    expect(text(wrapper, 'baseline-live')).toBe('Export failed')
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('')
+    expect(wrapper.get('[data-testid="baseline-banner-building"]').attributes('role')).toBe('status')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 19a regressions', () => {
   afterEach(() => { vi.restoreAllMocks() })
 
-  it.each(Array.from({ length: SEEDS }, (_, seed) => [seed + 1]))('keeps every rendered output equal to the table for seed %i', async (seed) => {
+  it('regression: ends the report at grant expiry by server time when the browser clock runs two minutes slow', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const expiring = { ...discovery(sealedRun()), grants: discovery(sealedRun()).grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, reports, setFound } = await mount(expiring, sealedRuns(), () => FIXTURE_NOW - 120_000,
+      { authority: { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER, issuedAt: FIXTURE_NOW - 1_000 } })
+    const session = reports().session.value!
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    setFound(empty())
+    await vi.advanceTimersByTimeAsync(62_000)
+    session.verify()
+    await flushPromises()
+    expect(session.alive).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(await session.copyReference(async () => {})).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps Refresh disabled when a confirmed build stalls, with Try again to resume', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: BUILDING, exact: BUILDING } }
+    const { wrapper, api } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    const original = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async () => { throw refused('report_operational_failure') })
+    for (let poll = 0; poll < STALL_AFTER; poll++) await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('error')
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    api.readManifest.mockImplementation(original)
+    await wrapper.get('[data-testid="baseline-error-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: drops an old Refresh announcement when a later load error changes the view', async () => {
+    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    api.request.mockRejectedValueOnce(new Error('network'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(wrapper, 'baseline-live')).toBe('Refresh didn’t start')
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => id === 'run_sealed' ? failedReceipt() as never : cells(id, cursor))
+    const manifest = api.readManifest.getMockImplementation()!
+    let ordinary = 0
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_sealed' && !exactRun && ++ordinary === 2) throw refused('report_operational_failure')
+      return manifest(id, exactRun)
+    })
+    await reports().session.value!.load()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('error')
+    expect(text(wrapper, 'baseline-live')).toBe('')
+    expect(wrapper.get('[data-testid="baseline-banner-error"]').attributes('role')).toBe('alert')
+    wrapper.unmount()
+  })
+
+  it('regression: moves focus to the report heading after the discovery Try again', async () => {
+    const { wrapper } = await mount(discovery(sealedRun()), sealedRuns(), undefined, { failFirstDiscovery: true })
+    const retry = wrapper.get('[data-testid="baseline-discovery-retry"]')
+    ;(retry.element as HTMLElement).focus()
+    await retry.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    wrapper.unmount()
+  })
+})
+
+const SEEDS = 256
+const STEPS = 24
+const ACTIONS = ['listing', 'server', 'refuse_seal', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline'] as const
+type Action = typeof ACTIONS[number]
+const effectiveActions = new Set<Action>()
+const LEDGER_TRANSITIONS = [
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered',
+  'build_gates_refresh',
+] as const
+const reached = new Set<typeof LEDGER_TRANSITIONS[number]>()
+
+describe('Baseline report: model-based ledger harness', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it.each(Array.from({ length: SEEDS }, (_, seed) => [seed + 1]))('keeps what the operator receives justified by the ledger for seed %i', async (seed) => {
     const random = mulberry32(seed * 2_654_435_761)
     const pick = (count: number) => Math.floor(random() * count)
-    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
-    type Fuzzed = Run & { ordinaryFails?: boolean }
-    const states = (id: string): Fuzzed[] => [
-      { manifest: sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() },
-      { manifest: previous, exact: BUILDING },
-      { manifest: previous, exact: failedReceipt() },
-      { manifest: failedReceipt(), exact: failedReceipt() },
-      { manifest: BUILDING, exact: BUILDING },
-      { manifest: previous, exact: sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial(), ordinaryFails: true },
-    ]
-    const runs: Record<string, Fuzzed> = { ...sealedRuns(), run_next: states('run_next')[1]!, run_other: states('run_other')[1]! }
-    const listings = () => [
-      discovery(sealedRun()), discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }),
-      discovery(), { ...discovery(), isComplete: false }, shiftedListing('run_other'),
-    ]
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    exportSpies()
-    const held: (() => void)[] = []
-    const holding = new Set<string>()
-    const failing = new Set<string>()
-    const hanging = new Set<string>()
-    const refusedSeals = new Set<string>()
-    const confirmedBuilds = new Set<string>()
-    let refusePage = false
-    let followup: 'throw' | 'hang' | 'ok' | 'earlier' | null = null
-    const latestManifest = new Map<string, string>()
-    const pendingRuns = new Set<string>()
-    let pendingListing = false
-    const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms)
-    const later = async <T>(kind: string, result: Promise<T>) => {
-      if (hanging.delete(kind)) {
-        effective.add(`hang_${kind}` as Mutation)
-        return new Promise<T>(() => {})
-      }
-      if (failing.delete(kind)) {
-        effective.add(kind === 'discover' ? 'discovery_error' : `fail_${kind}` as Mutation)
-        if (kind === 'request') throw refused('report_operational_failure')
-        throw new Error('network')
-      }
-      if (!holding.delete(kind)) return result
-      effective.add(`hold_${kind}` as Mutation)
-      const gate = deferred()
-      held.push(gate.resolve)
-      const value = await result.catch(error => Promise.reject(error))
-      await gate.promise
-      return value
+    const { created } = exportSpies()
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const own = (id: string) => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    type ServerRun = 'own' | 'building_over' | 'failed_over' | 'failed' | 'building'
+    const SERVER: ServerRun[] = ['own', 'building_over', 'failed_over', 'failed', 'building']
+    const server: Record<string, ServerRun> = { run_next: SERVER[pick(5)]!, run_other: SERVER[pick(5)]! }
+    const withdrawn = new Set<string>()
+    const sealedNow = (id: string) => !withdrawn.has(id) && (id === 'run_sealed' || server[id] === 'own')
+    const ordinaryOf = (id: string): LearnV2Report => {
+      if (id === 'run_sealed') return sealedNow(id) ? previous : failedReceipt()
+      return { own: sealedNow(id) ? own(id) : failedReceipt(), building_over: previous, failed_over: previous, failed: failedReceipt(), building: BUILDING }[server[id]!]
     }
-    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), runs)
-    const discoverOriginal = discover.getMockImplementation()!
-    discover.mockImplementation(() => {
-      if (pendingListing) {
-        pendingListing = false
-        effective.add('listing')
-      }
-      return later('discover', discoverOriginal())
-    })
-    const manifestOriginal = api.readManifest.getMockImplementation()!
-    let down = false
-    api.readManifest.mockImplementation(async (id, exactRun) => {
-      if (down) {
-        effective.add('outage')
-        throw new Error('Report audit unavailable')
-      }
-      if (pendingRuns.delete(id)) effective.add('run_state')
-      if (!exactRun && followup) {
-        const mode = followup
-        followup = null
-        effective.add('refuse_page')
-        if (mode === 'throw') throw new Error('network')
-        if (mode === 'hang') return new Promise(() => {})
-        if (mode === 'earlier') {
-          latestManifest.set(id, 'run_sealed')
-          return previous
-        }
-      }
-      if (!exactRun && runs[id]?.ordinaryFails) throw new Error('network')
-      const startedAt = Date.now()
-      const startedIn = reports().session.value?.generation
-      const result = await later(exactRun ? 'exact' : 'manifest', manifestOriginal(id, exactRun))
-      if (reports().session.value?.generation !== startedIn || Date.now() - startedAt >= READ_DEADLINE_MS) return result
-      latestManifest.set(id, result.status === 'sealed' ? result.reportRunId : result.status)
-      if (result.status === 'building' && reports().session.value?.target.value === id) confirmedBuilds.add(id)
-      else if (result.status !== 'sealed' || result.reportRunId === id) {
-        confirmedBuilds.delete(id)
-        if (!exactRun && result.status !== 'sealed') refusedSeals.add(id)
-      }
-      const requested = reports().session.value?.state.request?.id === id
-      if (exactRun && requested && result.status === 'sealed' && result.reportRunId === id && (failing.has('manifest') || runs[id]?.ordinaryFails)) {
-        observed.add('exact_seal_with_failing_ordinary')
-      }
-      return result
-    })
-    const cellsOriginal = api.readCells.getMockImplementation()!
-    api.readCells.mockImplementation(async (id, cursor) => {
-      if (refusePage) {
-        refusePage = false
-        refusedSeals.add(id)
-        followup = (['throw', 'hang', 'ok', 'earlier'] as const)[pick(4)]!
-        return failedReceipt() as never
-      }
-      const page = await later('cells', cellsOriginal(id, cursor))
-      if ('status' in page) refusedSeals.add(id)
-      else if (page.isDone) refusedSeals.delete(id)
-      return page
-    })
-    const requestOriginal = api.request.getMockImplementation()!
-    api.request.mockImplementation(args => later('request', requestOriginal(args)))
-    const downloadOriginal = api.download.getMockImplementation()!
-    api.download.mockImplementation((id, cursor) => later('download', downloadOriginal(id, cursor)))
+    const exactOf = (id: string): LearnV2Report => {
+      if (id === 'run_sealed') return ordinaryOf(id)
+      return { own: sealedNow(id) ? own(id) : failedReceipt(), building_over: BUILDING, failed_over: failedReceipt(), failed: failedReceipt(), building: BUILDING }[server[id]!]
+    }
+    const pagesOf = (id: string) => cellPages(id, id === 'run_sealed' ? SCENARIOS.complete() : SCENARIOS.partial())
+    const pageOf = (id: string, cursor: string | null) => sealedNow(id) ? pagesOf(id)[cursor === null ? 0 : Number(cursor) / 8]! : failedReceipt()
+    const listings = [discovery(sealedRun()), discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }), discovery()]
+    let listing = listings[pick(3)]!
+    let accepts = true
 
-    let trace: { session: unknown, poll: boolean, target: string | null, confirmed: string | null, notice: unknown, sealed: string | null } | null = null
+    type Entry = { tick: number, kind: 'discover' | 'ordinary' | 'exact' | 'cells' | 'request' | 'download', run: string | null, cursor: string | null,
+      issuedAt: number, value: unknown, done: boolean, ok: boolean, deliveredAt: number, deliveredTick: number, settle: (ok: boolean) => void }
+    const ledger: Entry[] = []
+    const held: Entry[] = []
+    let tick = 0
+    let plan: 'hold' | 'fail' | null = null
+    function call<T>(kind: Entry['kind'], run: string | null, cursor: string | null, value: T): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        const entry: Entry = { tick: ++tick, kind, run, cursor, issuedAt: Date.now(), value, done: false, ok: false, deliveredAt: 0, deliveredTick: 0, settle: (ok) => {
+          if (entry.done) return
+          Object.assign(entry, { done: true, ok, deliveredAt: Date.now(), deliveredTick: ++tick })
+          if (ok) resolve(value)
+          else reject(refused('report_operational_failure'))
+        } }
+        ledger.push(entry)
+        const mode = plan
+        plan = null
+        if (mode === 'hold') held.push(entry)
+        else queueMicrotask(() => entry.settle(mode !== 'fail'))
+      })
+    }
+    const api = {
+      readManifest: vi.fn((id: string, exactRun?: boolean) => call(exactRun ? 'exact' : 'ordinary', id, null, exactRun ? exactOf(id) : ordinaryOf(id))),
+      readCells: vi.fn((id: string, cursor: string | null) => call('cells', id, cursor, pageOf(id, cursor))),
+      request: vi.fn(() => call('request', null, null, accepts
+        ? { version: 'learn-v2.measurement-report.v3', status: 'requested', reportRunId: 'run_next' }
+        : { version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })),
+      download: vi.fn((id: string, cursor: string | null) => {
+        const page = pageOf(id, cursor)
+        return call('download', id, cursor, 'status' in page ? page : aggregatePage(id === 'run_sealed' ? previous : own(id), page))
+      }),
+    } as unknown as Api
+    const initial = listing
+    const { wrapper, discover, setFound, reports } = await mount(listing, api)
+    discover.mockImplementation(() => call('discover', null, null, listing))
+
+    const inTime = (entry: Entry) => entry.ok && entry.deliveredAt - entry.issuedAt < READ_DEADLINE_MS
+    const isReceipt = (value: unknown) => typeof value === 'object' && value !== null && 'status' in value && (value as { status: string }).status !== 'aggregate_page'
+      && (value as { status: string }).status !== 'sealed'
+    function refusedTick(seal: string) {
+      return Math.max(0, ...ledger.filter(entry => entry.ok && (entry.kind === 'cells' || entry.kind === 'download') && entry.run === seal && isReceipt(entry.value)).map(entry => entry.tick))
+    }
+    function verifiedTick(seal: string) {
+      const cursors = pagesOf(seal).map((_, index) => index === 0 ? null : String(index * 8))
+      let best = 0
+      for (const start of ledger.filter(entry => entry.kind === 'cells' && entry.run === seal && entry.cursor === null && inTime(entry) && !isReceipt(entry.value))) {
+        const complete = cursors.every(cursor => ledger.some(entry => entry.kind === 'cells' && entry.run === seal && entry.cursor === cursor && entry.tick >= start.tick
+          && inTime(entry) && !isReceipt(entry.value)))
+        if (complete) best = Math.max(best, start.tick)
+      }
+      return best
+    }
+    const usable = (seal: string) => verifiedTick(seal) > refusedTick(seal)
+    function statusFacts(run: string) {
+      return ledger.filter(entry => entry.ok && entry.run === run && (entry.kind === 'ordinary' || entry.kind === 'exact'))
+        .map(entry => ({ tick: entry.tick, value: entry.value as LearnV2Report, kind: entry.kind }))
+    }
+    function ownSealed(run: string) {
+      const named = ledger.some(entry => entry.ok && (entry.kind === 'ordinary' || entry.kind === 'exact')
+        && (entry.value as LearnV2Report).status === 'sealed' && (entry.value as { reportRunId: string }).reportRunId === run)
+      const withdrawnAt = Math.max(0, ...statusFacts(run).filter(fact => fact.value.status !== 'sealed' && fact.value.status !== 'building').map(fact => fact.tick))
+      return named && withdrawnAt < verifiedTick(run)
+    }
+    function newestStatusTerminal(run: string) {
+      const facts = statusFacts(run).filter(fact => fact.value.status !== 'sealed')
+      const newest = facts.sort((a, b) => b.tick - a.tick)[0]
+      return !!newest && newest.value.status !== 'building'
+    }
+    function modelTarget() {
+      const commits = ledger.filter(entry => entry.kind === 'request' && inTime(entry) && (entry.value as { status: string }).status === 'requested')
+      const request = commits.at(-1)
+      const discoveries = ledger.filter(entry => entry.kind === 'discover' && inTime(entry)).filter(entry =>
+        !ledger.some(other => other.kind === 'discover' && other.tick > entry.tick && other.tick < entry.deliveredTick)
+        && !commits.some(commit => commit.deliveredTick > entry.tick && commit.deliveredTick < entry.deliveredTick))
+        .sort((a, b) => a.deliveredTick - b.deliveredTick)
+      const latestOf = (entry: Entry | undefined) => entry ? firstGrantLatest(entry.value as LearnV2ReportDiscovery) : firstGrantLatest(initial)
+      if (!request) return latestOf(discoveries.at(-1)) ?? null
+      const after = discoveries.filter(entry => entry.tick > request.deliveredTick).at(-1)
+      const replaced = after ? latestOf(after) : null
+      return replaced && replaced !== 'run_next' ? replaced : 'run_next'
+    }
+
+    let exportedSeal: string | null = null
+    let deliveries = 0
+    let shownBefore: string | null = null
+    let buildingBefore = false
     const check = () => {
       const session = reports().session.value
-      if (!session) {
-        trace = null
-        return
-      }
-      expect(session.decision.value).toEqual(resolveReportView(session.inputs.value))
+      const root = wrapper.find('[data-testid="baseline-report"]')
+      if (!session || !root.exists()) return
       const current = session.view.value
-      const same = trace?.session === session
-      const wasPolling = same && trace!.poll
-      if (wasPolling && session.target.value !== trace!.target) observed.add('target_change_during_build')
-      if (wasPolling && session.state.readFailed) observed.add('read_error_during_build')
-      if (same && session.target.value !== trace!.target && session.state.readFailed) observed.add('target_change_with_read_error')
-      const request = session.state.request
-      if (request && (request.exact === 'building' || request.exact === 'unknown') && session.decision.value.announcement === ANNOUNCEMENTS.displaced) {
-        observed.add('sealed_replacement_while_building')
+      const target = modelTarget()
+      const shown = current.kind === 'sealed' ? current.manifest.reportRunId : null
+      const building = wrapper.find('[data-testid="baseline-banner-building"]').exists()
+      if (shown) {
+        expect(usable(shown)).toBe(true)
+        reached.add(shown === target ? 'own_seal_shown' : 'fallback_shown')
+        if (shown === target) expect(ownSealed(shown)).toBe(true)
       }
-      const stalled = session.inputs.value.stalled
-      expect(stalled).toBe(session.state.failures >= STALL_AFTER)
-      if (stalled) expect(session.decision.value.poll).toBe(false)
-      if (wasPolling && stalled) {
-        observed.add('stalled_build')
-        expect(current.kind).toBe('error')
-        expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+      if (target && usable(target) && ownSealed(target)) expect(shown).toBe(target)
+      if (shownBefore && !shown && refusedTick(shownBefore) > verifiedTick(shownBefore)) reached.add('refused_seal_hidden')
+      if (target && newestStatusTerminal(target) && !(target && usable(target)) && session.state.request?.id !== target) {
+        expect(building).toBe(false)
+        if (buildingBefore) reached.add('terminal_ended_build')
       }
-      if (wasPolling && !session.decision.value.poll && !stalled && !(current.kind === 'loading' && session.reading)) {
-        expect(['loading', 'error']).not.toContain(current.kind)
-        expect(session.state.read.target).toBe(session.target.value)
-      }
-      let confirmed = same ? trace!.confirmed : null
-      if (same && session.state.notice !== trace!.notice && session.state.notice?.title === 'Export stopped') confirmed = null
-      if (same && trace!.sealed && refusedSeals.has(trace!.sealed)) confirmed = null
-      if (current.kind === 'sealed') confirmed = `${current.manifest.query.enrollmentStartAt}:${current.manifest.query.enrollmentEndAt}`
-      if (current.kind === 'placeholder') confirmed = null
-      const range = session.targetRange.value
-      if (current.kind === 'error' && !stalled && range) expect(confirmed).not.toBe(`${range.start}:${range.end}`)
-      const carried = session.state.read
-      if (carried.target !== session.target.value && carried.seal && range && carried.seal.query.enrollmentStartAt !== range.start) {
-        observed.add('range_mismatch')
-        expect(current.kind).not.toBe('sealed')
-        expect(session.canExport.value).toBe(false)
-      }
-      if (current.kind === 'sealed' && range && carried.target !== session.target.value) {
-        expect([current.manifest.query.enrollmentStartAt, current.manifest.query.enrollmentEndAt]).toEqual([range.start, range.end])
+      if (current.kind !== 'sealed') expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+      const newestStatus = target ? statusFacts(target).filter(fact => fact.value.status !== 'sealed').sort((a, b) => b.tick - a.tick)[0] : undefined
+      if (target && newestStatus?.value.status === 'building' && !usable(target)) {
+        expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+        reached.add('build_gates_refresh')
       }
       const recovery = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry'].some(id => wrapper.find(`[data-testid="${id}"]`).exists())
-        || wrapper.find('[data-testid="baseline-refresh"]').attributes('disabled') === undefined
-      if (current.kind === 'loading' || session.building.value) expect(session.busy || session.polling || recovery).toBe(true)
-      if (current.kind === 'sealed') expect(refusedSeals.has(current.manifest.reportRunId)).toBe(false)
-      const ownTarget = session.target.value
-      if (!session.busy && current.kind === 'sealed' && session.state.read.target === ownTarget && session.state.read.state === 'seal' && ownTarget) {
-        const latest = latestManifest.get(ownTarget)
-        if (latest) {
-          expect(latest).toBe(ownTarget)
-        }
+      if (recovery) reached.add('retry_offered')
+      if (current.kind === 'loading' || building) {
+        expect(session.busy || session.polling || recovery || wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled') === undefined).toBe(true)
       }
-      if (current.kind !== 'sealed') {
-        expect(session.settledSeal.value).toBe(false)
-        expect(session.canExport.value).toBe(false)
+      const notice = wrapper.find('[data-testid="baseline-banner-notice"]')
+      if (notice.exists() && /Export (failed|stopped)/.test(notice.text())) expect(shown === null || shown === exportedSeal).toBe(true)
+      const liveText = text(wrapper, 'baseline-live')
+      if (liveText) expect(wrapper.findAll('[data-testid^="baseline-banner-"]').filter(banner => banner.attributes('role')).length).toBe(0)
+      while (deliveries < created.length) {
+        const payload = created[deliveries++]!
+        reached.add('export_delivered')
+        void payload.text().then((body) => {
+          const sealId = (JSON.parse(body) as { manifest: { reportRunId: string } }).manifest.reportRunId
+          expect(sealId).toBe(exportedSeal)
+        })
       }
-      if (same && trace!.sealed && refusedSeals.has(trace!.sealed) && current.kind !== 'sealed') observed.add('refused_seal_cleared')
-      const watchedTarget = session.target.value
-      if (!same || trace!.target !== watchedTarget) for (const id of [...confirmedBuilds]) if (id !== watchedTarget) confirmedBuilds.delete(id)
-      if (watchedTarget && confirmedBuilds.has(watchedTarget) && !stalled) {
-        expect(session.building.value).not.toBeNull()
-        if (session.state.readFailed) observed.add('confirmed_build_kept_through_failure')
-      }
-      if (current.kind === 'placeholder') {
-        expect(session.decision.value.announcement).not.toBe(ANNOUNCEMENTS.building)
-        expect(text(wrapper, 'baseline-live')).not.toContain('stays visible')
-      }
-      trace = { session, poll: session.decision.value.poll, target: session.target.value, confirmed, notice: session.state.notice,
-        sealed: current.kind === 'sealed' ? current.manifest.reportRunId : null }
-      const decision = session.decision.value
-      const root = wrapper.find('[data-testid="baseline-report"]')
-      if (!root.exists()) return
-      expect(root.attributes('data-view')).toBe(session.view.value.kind)
-      expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled') === undefined).toBe(session.canExport.value)
-      if (session.canExport.value) expect(decision.exportable).toBe(true)
-      expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(session.building.value !== null)
-      expect(session.building.value !== null).toBe(decision.poll)
-      if (decision.poll) expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
-      if (session.view.value.kind === 'sealed') expect(session.state.read.state).not.toBe('reading')
-      const derived = expectedAnnouncement(() => reports().session.value)
-      expect(decision.announcement).toBe(derived)
-      const event = session.state.event
-      expect(text(wrapper, 'baseline-live')).toBe(event && event.after === derived ? event.text : derived ?? '')
+      if (ledger.some(entry => entry.kind === 'download' && entry.ok && isReceipt(entry.value))) reached.add('export_refused')
+      shownBefore = shown
+      buildingBefore = building
     }
+    const operatorView = () => [wrapper.find('[data-testid="baseline-report"]').attributes('data-view'), wrapper.find('[data-testid="baseline-report"]').attributes('data-placeholder'),
+      wrapper.find('[data-testid="baseline-meta"]').exists() ? text(wrapper, 'baseline-meta') : '', wrapper.find('[data-testid="baseline-live"]').exists() ? text(wrapper, 'baseline-live') : '',
+      ledger.length, held.length, created.length].join('|')
+
     check()
-    const snapshot = () => {
-      const session = reports().session.value
-      return session ? JSON.stringify([session.id, session.inputs.value, session.target.value]) : null
-    }
     for (let step = 0; step < STEPS; step++) {
-      const mutation = MUTATIONS[pick(MUTATIONS.length)]!
-      const before = snapshot()
-      switch (mutation) {
-        case 'listing': {
-          const next = listings()[pick(6)]!
-          const current = reports().session.value?.grant.value?.latestRun?.reportRunId ?? null
-          if (JSON.stringify(next.grants[0]?.latestRun?.reportRunId ?? null) !== JSON.stringify(current)) pendingListing = true
-          setFound(next)
+      const action = ACTIONS[pick(ACTIONS.length)]!
+      const before = operatorView()
+      switch (action) {
+        case 'listing': listing = listings[pick(listings.length)]!; setFound(listing); break
+        case 'server': {
+          const id = pick(2) ? 'run_next' : 'run_other'
+          server[id] = SERVER[pick(SERVER.length)]!
           break
         }
-        case 'discovery_error': failing.add('discover'); break
-        case 'run_state': {
-          const id = pick(2) ? 'run_next' : 'run_other'
-          const next = states(id)[pick(6)]!
-          if (JSON.stringify(next) !== JSON.stringify(runs[id])) pendingRuns.add(id)
-          runs[id] = next
+        case 'refuse_seal': {
+          const id = ['run_sealed', 'run_next', 'run_other'][pick(3)]!
+          if (withdrawn.has(id)) withdrawn.delete(id)
+          else withdrawn.add(id)
           break
         }
         case 'refresh': {
+          accepts = pick(4) > 0
           const refresh = wrapper.find('[data-testid="baseline-refresh"]')
           if (refresh.exists() && refresh.attributes('disabled') === undefined) await refresh.trigger('click')
           break
         }
-        case 'poll': await advance(15_000); break
-        case 'list_retry': void reports().session.value?.retryList(); break
+        case 'poll': await vi.advanceTimersByTimeAsync(POLL_MS); break
+        case 'retry': {
+          const button = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry'].map(id => wrapper.find(`[data-testid="${id}"]`)).find(found => found.exists())
+          if (button) await button.trigger('click')
+          break
+        }
         case 'export': {
           const exportButton = wrapper.find('[data-testid="baseline-export"]')
           if (!exportButton.exists() || exportButton.attributes('disabled') !== undefined) break
           const shown = reports().session.value?.view.value
-          if (shown?.kind === 'sealed' && pick(2)) runs[shown.manifest.reportRunId] = { manifest: failedReceipt(), exact: failedReceipt() }
+          exportedSeal = shown?.kind === 'sealed' ? shown.manifest.reportRunId : null
           await startExport(wrapper)
           break
         }
-        case 'release': if (held.length) held.splice(pick(held.length), 1)[0]!(); break
-        case 'fail_exact': case 'fail_manifest': case 'fail_cells': case 'fail_request': failing.add(mutation.slice('fail_'.length)); break
-        case 'hang_discover': case 'hang_exact': case 'hang_manifest': case 'hang_cells': case 'hang_download': case 'hang_request':
-          hanging.add(mutation.slice('hang_'.length))
-          break
-        case 'refuse_page': {
-          refusePage = true
-          void reports().session.value?.retryList()
-          break
-        }
-        case 'deadline': await advance(READ_DEADLINE_MS); break
-        case 'refresh_storm': {
-          const refresh = wrapper.find('[data-testid="baseline-refresh"]')
-          if (!refresh.exists() || refresh.attributes('disabled') !== undefined) break
-          hanging.add('request')
-          const before = reports().session.value?.target.value
-          await refresh.trigger('click')
+        case 'release': if (held.length) held.splice(pick(held.length), 1)[0]!.settle(pick(5) > 0); break
+        case 'release_late': {
+          if (!held.length) break
+          await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS)
+          const before2 = operatorView()
+          held.splice(pick(held.length), 1)[0]!.settle(true)
           await flushPromises()
-          hanging.add('request')
-          const id = before === 'run_next' ? 'run_other' : 'run_next'
-          runs[id] = states(id)[pick(6)]!
-          setFound(discovery({ reportRunId: id, cutoff: FIXTURE_NOW }))
-          await advance(2 * READ_DEADLINE_MS)
-          effective.add('refresh_storm')
-          const after = reports().session.value
-          if (after && after.target.value !== before && after.view.value.kind !== 'loading') observed.add('reconciled_target_read')
+          if (operatorView() !== before2) reached.add('late_fact_applied')
           break
         }
-        case 'outage': {
-          down = true
-          for (let poll = 0; poll < STALL_AFTER; poll++) await advance(15_000)
-          down = false
-          break
-        }
-        case 'relist_failing': {
-          const id = reports().session.value?.target.value === 'run_next' ? 'run_other' : 'run_next'
-          failing.add('manifest')
-          setFound(discovery({ reportRunId: id, cutoff: FIXTURE_NOW }))
-          if (reports().session.value?.decision.value.poll) await advance(15_000)
-          else void reports().session.value?.retryList()
-          break
-        }
-        default: holding.add(mutation.slice('hold_'.length))
+        case 'fail_next': plan = 'fail'; break
+        case 'hold_next': plan = 'hold'; break
+        case 'deadline': await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS); break
       }
       await flushPromises()
       check()
-      if (['refresh', 'poll', 'list_retry', 'export', 'release', 'relist_failing', 'deadline'].includes(mutation) && snapshot() !== before) effective.add(mutation)
+      if (operatorView() !== before || (['listing', 'server', 'refuse_seal', 'fail_next', 'hold_next'].includes(action) && ledger.length > 0)) effectiveActions.add(action)
     }
-    holding.clear()
-    failing.clear()
-    hanging.clear()
-    refusePage = false
-    followup = null
+    plan = null
     while (held.length) {
-      held.splice(pick(held.length), 1)[0]!()
+      held.splice(pick(held.length), 1)[0]!.settle(true)
       await flushPromises()
       check()
     }
-    await advance(15_000)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
     await flushPromises()
     check()
-    const session = reports().session.value
-    const request = session?.state.request
-    const confirmed = request && runs[request.id]?.exact
-    if (session && request && !request.replacedBy && confirmed?.status === 'sealed' && confirmed.reportRunId === request.id) {
-      const view = session.view.value
-      expect(view.kind === 'sealed' && view.manifest.reportRunId).toBe(request.id)
+    const offered = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry'].map(id => wrapper.find(`[data-testid="${id}"]`)).find(found => found.exists())
+    if (offered) {
+      const issued = ledger.length
+      await offered.trigger('click')
+      await flushPromises()
+      check()
+      if (ledger.length > issued) effectiveActions.add('retry')
     }
     wrapper.unmount()
   })
 
-  it('takes effect with every mutation kind and reaches every round 12 transition across the seeds', () => {
-    expect([...effective].sort()).toEqual([...MUTATIONS].sort())
-    expect([...observed].sort()).toEqual([...TRANSITIONS].sort())
+  it('takes effect with every action and reaches every ledger transition across the seeds', () => {
+    expect([...effectiveActions].sort()).toEqual([...ACTIONS].sort())
+    expect([...reached].sort()).toEqual([...LEDGER_TRANSITIONS].sort())
   })
 })
+
+function firstGrantLatest(found: LearnV2ReportDiscovery) {
+  return found.status === 'available' ? found.grants[0]?.latestRun?.reportRunId ?? null : null
+}

@@ -254,3 +254,18 @@ Resolve these against the real report API before building:
 **Status:** provisional, on the same basis as the entries above. The visible banners are unchanged.
 
 **Change:** while the page’s hidden live region has text, banners on the report page are not live regions, so the Building banner and the Refresh notice are announced once, through the live region. When the live region is empty, banners keep their status or alert role, for example the denied and load-error banners. After a refused page resolves to an earlier seal, it is shown as a fallback with its note, never as the run’s own new seal.
+
+### 2026-12-02: report session driven by read facts (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No visual or copy change.
+
+**Change:** the report session now keeps per-run and per-seal facts in a pure reducer (`reportFacts.ts`), and the page is a pure function of them. The facts are each run’s latest exact status and ordinary manifest in issue order, verified seal pages, refused seals, and the open Refresh request. Every read, page and export result is applied as a fact whatever happens to the request that issued it: success, failure, a late arrival after its deadline, or supersession. Effects follow from state: the session reads a target whenever its shown state is pending without a failed read, or a seal it shows was refused after its last read. Notices and announcements belong to the seal and build state they were raised in. Visible rules that follow:
+- A run’s own verified seal is shown in preference to any fallback, unless a newer status withdraws it.
+- A terminal status ends Building.
+- A refused seal is never shown until its pages verify again.
+- An export receipt applies to its seal even after the export is no longer deliverable.
+- An export notice never shows over a different seal and clears when a build starts.
+- Grant and token expiry are measured against server time, estimated from the signed token’s issue time plus elapsed time, so a slow browser clock cannot keep a report visible past expiry. Reaching expiry is a fact that hides the report and disables every action.
+- Refresh stays disabled while a build is known and unresolved for the target, including after the five-failure stall; "Try again" resumes checking.
+- Notices and announcements also belong to the view they were raised in, and a retry clears them.
+- The initial "Try again" after a failed discovery hands focus to the report heading once the report renders.

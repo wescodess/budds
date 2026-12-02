@@ -1664,6 +1664,24 @@ describe('report access audits', () => {
       .toEqual({ code: 'report_account_deletion', message: 'Account deletion is in progress' })
   })
 
+  test('regression: a cell-page digest exception is an operational failure, not an unavailable report', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    const original = responsePrivacy.privacyDigest
+    vi.spyOn(responsePrivacy, 'privacyDigest').mockImplementation(async (value: unknown) => {
+      if (Array.isArray(value)) throw new Error('private-hash-canary')
+      return original(value)
+    })
+    const outcome = await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null })
+      .then(result => ({ result }), (error: { data?: { code?: string } }) => ({ code: error.data?.code }))
+    expect(outcome).toEqual({ code: 'report_operational_failure' })
+    vi.restoreAllMocks()
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null })).toMatchObject({ isDone: expect.any(Boolean) })
+  })
+
   test('a digest failure during the grant check is an operational failure, not a denial', async () => {
     const f = await fixture()
     const reportRunId = await f.begin()

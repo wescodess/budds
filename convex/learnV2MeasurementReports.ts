@@ -15,6 +15,7 @@ import {
   LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION as queryVersion, LEARN_REPORT_POPULATIONS, deriveLearnReportLearnerKey,
   buildPublishedLearningMeasurementReport, fingerprintLearnReportInput, reconcileLearnReportSourceRows,
   learnReportInputSnapshotSchema, learnPublishedReportMetricSchema, validateLearnPublishedMeasurementReportCells, publishLearnReportProvenance, type LearnReportInputSnapshot,
+  type LearnPublishedReportMetric,
 } from '../shared/learn-v2-measurement-report'
 import { learnSerializedBytes } from '../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as limits, LEARN_MEASUREMENT_STORAGE_VERSION as storageVersion } from '../shared/learn-v2-measurement-storage-manifest'
@@ -690,9 +691,12 @@ async function cellsFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasu
   const stored = await ctx.db.query('learnMeasurementReportCells')
     .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', after)).take(next.count)
   if (stored.length !== next.count || stored.some((row, index) => row.sequence !== after + index + 1)) return failedReceipt
+  let cells: LearnPublishedReportMetric[]
   try {
-    const cells = stored.map(row => learnPublishedReportMetricSchema.parse(Object.fromEntries(Object.keys(learnPublishedReportMetricSchema.shape).map(key => [key, row[key as keyof typeof row]]))))
-    if (await privacyDigest(cells) !== next.digest) return failedReceipt
+    cells = stored.map(row => learnPublishedReportMetricSchema.parse(Object.fromEntries(Object.keys(learnPublishedReportMetricSchema.shape).map(key => [key, row[key as keyof typeof row]]))))
+  } catch { return failedReceipt }
+  if (await privacyDigest(cells) !== next.digest) return failedReceipt
+  try {
     return validateLearnPublishedMeasurementReportCells({ version, reportRunId: run._id, cells, cursor: after + cells.length < total ? String(after + cells.length) : null, isDone: after + cells.length === total })
   } catch { return failedReceipt }
 }

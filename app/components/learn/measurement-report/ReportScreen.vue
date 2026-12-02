@@ -4,15 +4,28 @@ import type { ReportSessions } from './useReportSessions'
 
 const { reports } = defineProps<{ reports: ReportSessions }>()
 const { status, session, retry, reload } = reports
+const root = useTemplateRef<HTMLElement>('root')
+let handoff = false
+function retryFrom() {
+  handoff = true
+  retry()
+}
+watch(status, async (next) => {
+  if (!handoff || next === 'waiting') return
+  handoff = false
+  await nextTick()
+  if (document.activeElement && document.activeElement !== document.body) return
+  root.value?.querySelector<HTMLElement>('[data-testid="baseline-heading"], [data-testid="baseline-discovery-retry"]')?.focus()
+})
 </script>
 
 <template>
-  <div class="min-h-full" data-testid="baseline-report-page" :data-report-status="status">
+  <div ref="root" class="min-h-full" data-testid="baseline-report-page" :data-report-status="status">
     <LearnMeasurementReportBaselineReport v-if="status === 'active' && session" :key="session.id" :session="session" />
     <LearnMeasurementReportBaselineReport v-else-if="status === 'denied'" key="denied" :session="null" />
     <div v-else-if="status === 'failed'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-discovery-failed">
       <LearnMeasurementReportBanner tone="destructive" :icon="TriangleAlert" title="The report didn’t load" body="Nothing is shown in its place. Try again in a moment." testid="baseline-banner-error" />
-      <UiButton variant="outline" class="h-9 rounded-xl" @click="retry()">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-discovery-retry" @click="retryFrom">Try again</UiButton>
     </div>
     <div v-else-if="status === 'mismatch'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-mismatch">
       <LearnMeasurementReportBanner tone="muted" :icon="Info" title="Your sign-in changed" body="Reload the page to continue." testid="baseline-banner-mismatch" />
