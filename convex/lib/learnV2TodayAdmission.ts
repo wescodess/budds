@@ -6,8 +6,9 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { LEARN_TODAY_SYSTEM_MISSING } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
-import { learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
+import { learnAssessmentBoundSurface, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { isFrozenTodayCanvasAssignment } from '../../shared/learn-v2-today-check'
+import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-activity-plan'
 import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
@@ -16,6 +17,10 @@ import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
+import { measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
+import { LearnAuthorityReadLimit, readLearnAuthorityDocument, requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
+
+export { hasTodayReadRoom, readTodayPreparationRows, TODAY_WRITE_HEADROOM } from './learnV2AuthorityReads'
 
 type ReadCtx = MutationCtx | QueryCtx
 type Opportunity = Doc<'learnAssessmentOpportunities'>
@@ -29,8 +34,8 @@ type Availability = Doc<'learnMeasurementTodayAvailability'>
 export const MAX_TODAY_ADMISSIONS = 8
 export const MAX_TODAY_DEPENDENCIES = 512
 export const TODAY_QUEUE_PAGE_SIZE = 16
-export const TODAY_WRITE_HEADROOM = 2 * 1024 * 1024
 export const TODAY_ADMISSION_BYTES = { ledger: 16 * 1024, authority: 144 * 1024, opportunity: 12 * 1024, grant: 4 * 1024 } as const
+export const TODAY_PLAYABILITY_READ_LIMIT = 'today_preparation_budget'
 export const todayAdmissionEnabled = () => LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery
   && LEARN_MEASUREMENT_CAPABILITIES.enrollment
 
@@ -61,7 +66,7 @@ export async function observeTodayShutdown(ctx: MutationCtx) {
 }
 
 async function todayAvailabilityCovers(ctx: ReadCtx, entry: Entry, through: number) {
-  const generation = entry.availabilityGenerationId && await ctx.db.get(entry.availabilityGenerationId)
+  const generation = entry.availabilityGenerationId && await readLearnAuthorityDocument(ctx, entry.availabilityGenerationId)
   return !!generation && generation.startedAt <= entry.admittedAt && (generation.endedAt ?? Infinity) >= through
 }
 
@@ -96,27 +101,6 @@ export async function readTodayTeachingScope(ctx: ReadCtx, userId: string, row: 
   if (!entry) return null
   const authority = await ctx.db.get(entry.authorityId)
   return authority?.teachingScope ?? null
-}
-
-export async function hasTodayReadRoom(ctx: ReadCtx, maximumDocuments: number, reserve = TODAY_WRITE_HEADROOM) {
-  const { bytesRead } = await ctx.meta.getTransactionMetrics()
-  return bytesRead.remaining >= maximumDocuments * 1024 * 1024 + reserve
-}
-
-export async function readTodayPreparationRows<T>(ctx: ReadCtx, query: AsyncIterable<T>, limit: number): Promise<T[] | null> {
-  const rows: T[] = []
-  const iterator = query[Symbol.asyncIterator]()
-  try {
-    while (rows.length < limit) {
-      if (!await hasTodayReadRoom(ctx, 1)) return null
-      const item = await iterator.next()
-      if (item.done) break
-      rows.push(item.value)
-    }
-    return rows
-  } finally {
-    await iterator.return?.()
-  }
 }
 
 export function todayAdmissionOrder(left: Pick<Opportunity, 'closeAt' | 'delayedCheckId' | '_id'>,
@@ -155,6 +139,7 @@ function matchingGrant(entry: Entry, row: Opportunity, grant: Grant | null, now:
 function sameAuthority(row: Opportunity, entry: Entry, authority: Authority | null): authority is Authority {
   return !!authority && authority.userId === row.userId && authority.learningVoidId === entry.learningVoidId
     && authority.opportunityId === row._id && authority.dependencyKeys.length <= MAX_TODAY_DEPENDENCIES
+    && getDocumentSize(authority) <= TODAY_ADMISSION_BYTES.authority
 }
 
 async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number) {
@@ -167,15 +152,19 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   if (row.openAt !== entry.openAt || row.closeAt !== entry.closeAt
     || pins.studySessionId !== entry.studySessionId || pins.sessionContentId !== entry.sessionContentId
     || await bindingDigest(row) !== entry.bindingDigest) return 'pins_mismatch'
+  const item = learnMeasurementItemPinsSchema.safeParse(row.assessmentPins.itemPins)
+  if (!item.success) return 'pins_mismatch'
+  const itemPins = item.data
+  await requireLearnAuthorityReadRoom(ctx, 5)
   const [assignment, root, session, content, family] = await Promise.all([
     ctx.db.get(entry.assignmentId), ctx.db.get(authority.studyPlanId), ctx.db.get(entry.studySessionId),
-    ctx.db.get(entry.sessionContentId), ctx.db.get(row.assessmentPins.itemPins.familyId),
+    ctx.db.get(entry.sessionContentId), ctx.db.get(itemPins.familyId),
   ])
   if (!assignment || assignment.userId !== row.userId || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
     || assignment.evidenceStatus !== 'available' || assignment.windowPolicyDigest !== entry.protocolDigest
     || learnAssessmentBoundSurface(assignment, pins) !== entry.surface
     || !root || root.userId !== row.userId || root.activeRevisionId !== authority.activePlanRevisionId
-    || !family || family.userId !== row.userId || family.revision !== row.assessmentPins.itemPins.familyRevision
+    || !family || family.userId !== row.userId || family.revision !== itemPins.familyRevision
     || family.evidenceStatus !== 'available' || family.invalidatedAt !== undefined
     || !['provisional_equivalent', 'empirically_supported'].includes(family.status)
     || !session || session.userId !== row.userId || session.assessmentOpportunityId !== row._id || session.revision !== pins.sessionRevision
@@ -190,10 +179,12 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   if (row.replacesOpportunityId && !await measurementAllocationMatches(ctx, row.userId, row, assignment)) return 'pins_mismatch'
   if (row.phase === 'ready') {
     if (row.deliveryGrantId !== undefined || entry.grantId !== undefined || session.status !== 'ready') return 'disclosure_unknown'
-  } else if (!entry.grantId || !matchingGrant(entry, row, await ctx.db.get(entry.grantId), now)) return 'disclosure_unknown'
+  } else if (!entry.grantId || !matchingGrant(entry, row, await readLearnAuthorityDocument(ctx, entry.grantId), now)) return 'disclosure_unknown'
+  let canvasReference: AdaptiveAssessmentReference | undefined
   if (entry.surface === 'canvas') {
     const canvas = pins.canvas
     if (!canvas) return 'canvas_not_admitted'
+    await requireLearnAuthorityReadRoom(ctx, 2)
     const [thread, activity] = await Promise.all([ctx.db.get(canvas.threadId), ctx.db.get(canvas.activityId)])
     if (!thread || thread.userId !== row.userId || thread.currentActivityId !== canvas.activityId || thread.revision !== canvas.threadRevision
       || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== row.learningVoidId
@@ -211,47 +202,74 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
         learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', row.userId]),
       }).allowed) return 'canvas_not_admitted'
     const reference = await readVerifiedCanvasAssessmentReference(activity, entry.grantId ?? null)
-    const item = row.assessmentPins.itemPins
     if (!reference || reference.assessmentOpportunityId !== row._id
       || activity.generationInputs.sessionContentRevision !== content.revision
       || activity.generationInputs.sessionContentInputDigest !== content.inputDigest || activity.generationInputs.generatorVersion !== content.generatorVersion
-      || reference.item.itemId !== item.itemId || reference.item.itemRevision !== item.itemRevision || reference.item.promptDigest !== item.promptDigest)
+      || reference.item.itemId !== itemPins.itemId || reference.item.itemRevision !== itemPins.itemRevision || reference.item.promptDigest !== itemPins.promptDigest)
       return 'disclosure_unknown'
+    canvasReference = reference
   }
-  return null
+  await requireLearnAuthorityReadRoom(ctx, 6)
+  return await measurementScopeReason(ctx, row.userId, row, new Set())
+    ?? await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, { checkContents: true, canvasReference })
+    ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : null)
+}
+
+async function checkPlayability(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number) {
+  const protocol = getFrozenLearnMeasurementProtocol()
+  if (!protocol || entry.protocolDigest !== await measurementWindowPolicyDigest(protocol)
+    || !await hasLearnV2Access(ctx, row.userId) || entry.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, row.userId)) return 'not_admitted'
+  return await checkBinding(ctx, row, entry, authority, now)
 }
 
 export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Opportunity, supplied?: Entry) {
   return await privacyRead(ctx, userId, ['today-admission', row._id, row.revision], { reason: 'assessment_unavailable', entry: null }, async ctx => {
     if (!todayAdmissionEnabled() || row.userId !== userId) return { reason: 'assessment_unavailable', entry: null }
-    const entry = supplied ?? (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
-    if (!entry) return { reason: 'assessment_unavailable', entry: null }
-    const now = Date.now()
-    if (now < entry.openAt || now >= entry.closeAt) return { reason: 'outside_window', entry: null }
-    const authority = await ctx.db.get(entry.authorityId)
-    if (!sameAuthority(row, entry, authority) || authority.revision !== entry.authorityRevision || authority.invalidatedAt !== undefined
-      || now >= entry.playableUntil || !await todayAvailabilityCovers(ctx, entry, now + 1)) return { reason: 'assessment_unavailable', entry: null }
-    const protocol = getFrozenLearnMeasurementProtocol()
-    if (!protocol || entry.protocolDigest !== await measurementWindowPolicyDigest(protocol)
-      || !await hasLearnV2Access(ctx, userId) || entry.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, userId)) {
-      return { reason: 'not_admitted', entry: null }
+    try {
+      if (!supplied) await requireLearnAuthorityReadRoom(ctx, 2)
+      const entry = supplied ?? (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
+      if (!entry) return { reason: 'assessment_unavailable', entry: null }
+      const now = Date.now()
+      if (now < entry.openAt || now >= entry.closeAt) return { reason: 'outside_window', entry: null }
+      const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
+      if (!sameAuthority(row, entry, authority) || authority.revision !== entry.authorityRevision || authority.invalidatedAt !== undefined
+        || now >= entry.playableUntil || !await todayAvailabilityCovers(ctx, entry, now + 1)) return { reason: 'assessment_unavailable', entry: null }
+      const reason = await checkPlayability(ctx, row, entry, authority, now)
+      return reason ? { reason, entry: null } : { reason: null, entry }
+    } catch (error) {
+      if (!(error instanceof LearnAuthorityReadLimit)) throw error
+      return { reason: TODAY_PLAYABILITY_READ_LIMIT, entry: null }
     }
-    const reason = await checkBinding(ctx, row, entry, authority, now)
-    return reason ? { reason, entry: null } : { reason: null, entry }
   })
 }
 
-export async function readLiveTodayAdmissions(ctx: ReadCtx, userId: string) {
-  if (!todayAdmissionEnabled()) return []
+export async function readTodayAdmissionInventory(ctx: ReadCtx, userId: string) {
+  const live: Array<{ entry: Entry, row: Opportunity }> = []
+  if (!todayAdmissionEnabled()) return { live, limited: false }
   const ledger = await readTodayAdmissionLedger(ctx, userId)
-  if (!ledger || ledger.entries.length > MAX_TODAY_ADMISSIONS) return []
+  if (!ledger || ledger.entries.length > MAX_TODAY_ADMISSIONS) return { live, limited: false }
   const now = Date.now()
-  const rows = await Promise.all(ledger.entries.filter(entry => entry.openAt <= now && now < entry.closeAt).map(async entry => {
-    const row = await ctx.db.get(entry.opportunityId)
-    if (!row || !(await readTodayAdmission(ctx, userId, row, entry)).entry) return null
-    return { entry, row }
-  }))
-  return rows.filter(row => row !== null).sort((left, right) => todayAdmissionOrder(left.row, right.row))
+  let limited = false
+  for (const entry of ledger.entries) {
+    if (now < entry.openAt || now >= entry.closeAt) continue
+    try {
+      const row = await readLearnAuthorityDocument(ctx, entry.opportunityId)
+      if (!row) continue
+      const decision = await readTodayAdmission(ctx, userId, row, entry)
+      if (decision.entry) live.push({ entry: decision.entry, row })
+      else if (decision.reason === TODAY_PLAYABILITY_READ_LIMIT) { limited = true; break }
+    } catch (error) {
+      if (!(error instanceof LearnAuthorityReadLimit)) throw error
+      limited = true
+      break
+    }
+  }
+  live.sort((left, right) => todayAdmissionOrder(left.row, right.row))
+  return { live, limited }
+}
+
+export async function readLiveTodayAdmissions(ctx: ReadCtx, userId: string) {
+  return (await readTodayAdmissionInventory(ctx, userId)).live
 }
 
 type Transition =
@@ -355,16 +373,15 @@ export async function carryTodayAuthority(ctx: MutationCtx, userId: string, prev
 export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: Entry) {
   if (!entry) return row.todayCapacityWaited || row.todayAdmission === 'waiting' ? LEARN_TODAY_SYSTEM_MISSING.capacity
     : row.eligibleAt !== undefined || row.todayAdmission === 'open' ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented
-  const authority = await ctx.db.get(entry.authorityId)
-  if (!sameAuthority(row, entry, authority) || entry.playableUntil < entry.closeAt || (authority.invalidatedAt ?? Infinity) < entry.closeAt
-    || !await todayAvailabilityCovers(ctx, entry, entry.closeAt))
+  try {
+    const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
+    if (!sameAuthority(row, entry, authority) || entry.playableUntil < entry.closeAt || (authority.invalidatedAt ?? Infinity) < entry.closeAt
+      || !await todayAvailabilityCovers(ctx, entry, entry.closeAt)
+      || authority.invalidatedAt === undefined && authority.revision !== entry.authorityRevision
+      || await checkPlayability(ctx, row, entry, authority, entry.closeAt - 1)) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
+  } catch (error) {
+    if (!(error instanceof LearnAuthorityReadLimit)) throw error
     return LEARN_TODAY_SYSTEM_MISSING.authorityLost
-  if (authority.invalidatedAt === undefined) {
-    const protocol = getFrozenLearnMeasurementProtocol()
-    if (authority.revision !== entry.authorityRevision || !protocol || entry.protocolDigest !== await measurementWindowPolicyDigest(protocol)
-      || !await hasLearnV2Access(ctx, row.userId) || entry.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, row.userId)
-      || await checkBinding(ctx, row, entry, authority, Math.min(entry.closeAt - 1, entry.playableUntil - 1)))
-      return LEARN_TODAY_SYSTEM_MISSING.authorityLost
   }
   if (entry.presentedAt === undefined) return LEARN_TODAY_SYSTEM_MISSING.neverPresented
   if (entry.closeAt - Math.max(entry.presentedAt, entry.admittedAt) < entry.minimumPlayableMs) return LEARN_TODAY_SYSTEM_MISSING.presentedTooLate

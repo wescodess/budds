@@ -8,7 +8,7 @@ import { LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest } from './learnV2P
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
-import { hasTodayReadRoom, readLiveTodayAdmissions, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
+import { hasTodayReadRoom, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference } from './learnV2HelpContract'
@@ -314,9 +314,9 @@ export async function collectNonLedgerOpenChecks(ctx: ReadCtx, userId: string, n
 async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null,
   includeInWindowPending = false): Promise<OpenChecks> {
   const other = await collectNonLedgerOpenChecks(ctx, userId, now, baselineSessionContent)
-  const live = await readLiveTodayAdmissions(ctx, userId)
+  const { live, limited } = await readTodayAdmissionInventory(ctx, userId)
   const open = [...live.map(({ row }) => row), ...other.open]
-  if (other.kind === 'limit' || open.length > LEARN_HELP_LIMITS.openOpportunities) return { ...other, open, kind: 'limit' }
+  if (limited || other.kind === 'limit' || open.length > LEARN_HELP_LIMITS.openOpportunities) return { ...other, open, kind: 'limit' }
   const future = other.future
   if (todayAdmissionEnabled()) {
     const rows = await readTodayPreparationRows(ctx, ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>

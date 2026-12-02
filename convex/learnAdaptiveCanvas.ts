@@ -372,6 +372,13 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
   if (!session || session.userId !== userId) return denied('unavailable')
   const opportunity = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
   if (!opportunity || opportunity.userId !== userId || opportunity.contextPins.kind === 'calibration') return denied('assessment_unavailable')
+  let admittedThreadId: Id<'learningThreads'> | undefined
+  if (!opportunity.submissionId && await usesTodayAdmission(ctx, opportunity)) {
+    const { entry, reason } = await readTodayAdmission(ctx, userId, opportunity)
+    if (!entry) return denied(reason ?? 'assessment_unavailable')
+    if (entry.surface !== 'canvas' || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas) return denied('flow_mismatch')
+    admittedThreadId = opportunity.contextPins.canvas.threadId
+  }
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   const content = session.startedSessionContentId ? await ctx.db.get(session.startedSessionContentId)
     : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
@@ -381,16 +388,16 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
     || content.status !== 'published' || session.primaryObjectiveId !== opportunity.objectiveId
     || !assessmentContentBound(content, opportunity) || content.objectiveId !== opportunity.objectiveId
     || content.blueprintRevisionId !== opportunity.blueprintRevisionId || plan.learningVoidId !== opportunity.learningVoidId
-    || !content.inputDigest || !content.generatorVersion || await measurementScopeReason(ctx, userId, opportunity)) return denied('pins_mismatch')
+    || !content.inputDigest || !content.generatorVersion || !admittedThreadId && await measurementScopeReason(ctx, userId, opportunity)) return denied('pins_mismatch')
   const itemPins = opportunity.assessmentPins.kind === 'measurement' ? learnMeasurementItemPinsSchema.parse(opportunity.assessmentPins.itemPins) : null
   const item = itemPins ? await ctx.db.get(itemPins.itemId) : null
   if (itemPins && (!item || item.userId !== userId || item.responseSpec.kind !== 'bounded_rubric')) return denied('response_format_unavailable')
   if (item && !assessmentPrimitive(item.prompt).ok) return denied('response_format_unavailable')
   const responseSpec = item?.responseSpec.kind === 'bounded_rubric' ? item.responseSpec : null
-  const claims = item ? await ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id)).take(33) : []
+  const claims = item ? await readMeasurementClaims(ctx, userId, item._id, 32) : []
   const evidenceReferences: Doc<'learningThreadActivities'>['evidenceReferences'] = []
   if (itemPins) {
-    const reason = await measurementItemReason(ctx, userId, itemPins, opportunity, opportunity.scoringBinding)
+    const reason = admittedThreadId ? null : await measurementItemReason(ctx, userId, itemPins, opportunity, opportunity.scoringBinding)
     if (reason) return denied(reason)
     if (!claims.length || claims.length > 32) return denied('evidence_unavailable')
   } else {
@@ -411,7 +418,7 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
   }
   return { ok: true as const, session, opportunity: { ...opportunity, contextPins: opportunity.contextPins },
     content: { ...content, inputDigest: content.inputDigest, generatorVersion: content.generatorVersion },
-    learningVoid, item, responseSpec, claims, evidenceReferences }
+    learningVoid, item, responseSpec, claims, evidenceReferences, admittedThreadId }
 }
 
 async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRequest) {
@@ -424,16 +431,16 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return unavailable('disabled')
   const attachment = await canvasAssessmentAttachmentScope(ctx, userId, args.studySessionId)
   if (!attachment.ok) return unavailable(attachment.reasonCode)
-  const { session, opportunity, content, learningVoid, item, responseSpec, claims, evidenceReferences } = attachment
-  const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)
-  if (linked) {
-    const scope = await canvasAssessmentScope(ctx, userId, linked.thread._id)
+  const { session, opportunity, content, learningVoid, item, responseSpec, claims, evidenceReferences, admittedThreadId } = attachment
+  const linkedThreadId = admittedThreadId ?? (await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id))?.thread._id
+  if (linkedThreadId) {
+    const scope = await canvasAssessmentScope(ctx, userId, linkedThreadId)
     if (!scope) return unavailable('canvas_not_admitted')
     const ungranted = canvasAssessmentUngranted(opportunity)
     if (ungranted) {
       const reason = await canvasAssessmentStartReason(ctx, userId, scope, args.expectedSessionRevision, attachment)
       if (reason) return unavailable(reason)
-    } else {
+    } else if (!admittedThreadId) {
       if (!await canvasPilotAllowed(userId, scope)) return unavailable('canvas_not_admitted')
       if (!await canvasAssessmentReplayAllowed(scope)) return unavailable('disclosure_unknown')
     }
@@ -869,6 +876,10 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
     || pins.contentRevision !== content.revision || pins.contentInputDigest !== content.inputDigest
     || pins.generatorVersion !== content.generatorVersion || pins.studyPlanRevisionId !== session.studyPlanRevisionId
     || pins.studyPlanRevisionId !== content.studyPlanRevisionId) return null
+  if (!opportunity.submissionId && await usesTodayAdmission(ctx, opportunity)) {
+    const { entry } = await readTodayAdmission(ctx, userId, opportunity)
+    return entry?.surface === 'canvas' ? { thread, activity, content, session, opportunity } : null
+  }
   if (opportunity.assessmentPins.kind === 'measurement') {
     const reference = readAdaptiveAssessmentReference(activity)
     const itemPins = opportunity.assessmentPins.itemPins
@@ -912,10 +923,14 @@ async function canvasAssessmentStartReason(ctx: QueryCtx | MutationCtx, userId: 
   if (!canvasAssessmentUngranted(scope.opportunity)) return 'assessment_unavailable'
   const ready = attachment ?? await canvasAssessmentAttachmentScope(ctx, userId, scope.session._id)
   if (!ready.ok) return ready.reasonCode
-  const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, ready.content._id)
-  if (linked?.thread._id !== scope.thread._id || linked.activity._id !== scope.activity._id) return 'canvas_not_admitted'
-  if (!await canvasPilotAllowed(userId, scope)) return 'canvas_not_admitted'
-  if (!await canvasAssessmentReplayAllowed(scope)) return 'disclosure_unknown'
+  if (ready.admittedThreadId) {
+    if (ready.admittedThreadId !== scope.thread._id) return 'canvas_not_admitted'
+  } else {
+    const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, ready.content._id)
+    if (linked?.thread._id !== scope.thread._id || linked.activity._id !== scope.activity._id) return 'canvas_not_admitted'
+    if (!await canvasPilotAllowed(userId, scope)) return 'canvas_not_admitted'
+    if (!await canvasAssessmentReplayAllowed(scope)) return 'disclosure_unknown'
+  }
   if (scope.session.revision !== expectedSessionRevision || scope.session.status !== 'ready') return 'session_unavailable'
   return await readLearnAssessmentGrantReason(ctx, userId, scope.opportunity._id, 'canvas', scope.opportunity.revision)
 }

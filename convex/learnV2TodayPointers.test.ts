@@ -2551,6 +2551,86 @@ test('Today admission hides a corrupt Canvas activity from every live path and d
   expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toMatchObject({ status: 'cancelled' })
 }, 30_000)
 
+test.each(['prompt', 'scoring', 'source', 'support', 'wide_claims'] as const)('Today withholds a check that loses %s integrity after presentation', async failure => {
+  const { f, checks: [check] } = await todayAdmissionFixture(1)
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
+  const row = (await f.t.run(ctx => ctx.db.get(check!._id)))!
+  if (!shown || row.contextPins.kind !== 'session' || row.assessmentPins.kind !== 'measurement') throw new Error('Expected a live delayed check')
+  const { studySessionId, sessionRevision } = row.contextPins
+  const pins = row.assessmentPins.itemPins
+  const proof = { assessmentOpportunityId: row._id, ledgerRevision: shown.ledgerRevision }
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'recorded' })
+  const lesson = await anotherTodayLesson(f)
+  const wideClaim = await f.t.run(async ctx => {
+    await ctx.db.patch(lesson, { scheduledStartAt: Date.now() })
+    if (failure === 'prompt') await ctx.db.patch(pins.itemId, { prompt: 'Changed prompt with an unchanged digest.' })
+    else if (failure === 'scoring') await ctx.db.patch(pins.scoringSpecId, { referenceSolution: 'Changed solution with an unchanged digest.' })
+    else {
+      const claim = (await ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_itemId_and_order', q =>
+        q.eq('userId', userId).eq('itemId', pins.itemId)).first())!
+      if (failure === 'wide_claims') return claim
+      const support = (await ctx.db.query('learnMeasurementSupports').withIndex('by_userId_and_claimId', q =>
+        q.eq('userId', userId).eq('claimId', claim._id)).first())!
+      if (failure === 'source') await ctx.db.delete(support.sourceSnapshotId)
+      else await ctx.db.patch(support._id, { verifierModel: 'changed-support-with-an-unchanged-digest' })
+    }
+    return null
+  })
+  if (wideClaim) {
+    const { _id, _creationTime, ...fields } = wideClaim
+    const text = 'x'.repeat(990 * 1024)
+    for (let start = 0; start < 17; start += 4) await f.t.run(async ctx => {
+      for (let order = start; order < Math.min(start + 4, 17); order++)
+        await ctx.db.insert('learnMeasurementClaims', { ...fields, order: order - 17, claim: text })
+    })
+  }
+  const after = await f.owner.query(api.learnV2Today.getToday, {})
+  expect.soft('admittedChecks' in after ? after.admittedChecks ?? [] : []).toEqual([])
+  expect.soft('assessment' in after && after.assessment?.kind).not.toBe('check')
+  expect.soft((await f.owner.query(api.learnV2Today.getCheckPointers, {})).checks.map(pointer => pointer.reference)).not.toContain(row.delayedCheckId)
+  expect.soft(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'unavailable' })
+  expect.soft(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId, expectedSessionRevision: sessionRevision,
+    idempotencyKey: `withhold_${failure}_check_1234567890` })).toMatchObject({ kind: 'not_admitted' })
+  vi.setSystemTime(row.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  expect(await f.t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_authority_lost_v1' })
+  expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toMatchObject({ status: 'cancelled' })
+  const facts = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+    q.eq('userId', userId).eq('fact.assessmentOpportunityId', row._id)).order('desc').take(1))
+  expect(facts[0]?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_today_authority_lost_v1' })
+}, 120_000)
+
+test.each(['foreign_owner', 'wrong_assignment'] as const)('Today reconciliation skips an opportunity with %s', async failure => {
+  const { f, checks: [check] } = await todayAdmissionFixture(1)
+  const foreignUser = 'https://auth.example.com|other-reconciliation-learner'
+  const target = await f.t.run(async ctx => {
+    const ledger = (await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+    const entry = ledger.entries[0]!
+    const { _id, _creationTime, ...row } = (await ctx.db.get(check!._id))!
+    if (failure === 'foreign_owner') {
+      const opportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...row, userId: foreignUser })
+      await ctx.db.patch(ledger._id, { entries: [{ ...entry, opportunityId }] })
+      return opportunityId
+    }
+    const assignment = (await ctx.db.get(entry.assignmentId))!
+    const { _id: _assignmentId, _creationTime: _assignmentTime, ...fields } = assignment
+    const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...fields, assignmentKey: 'wrong-reconciliation-assignment' })
+    await ctx.db.patch(ledger._id, { entries: [{ ...entry, assignmentId }] })
+    return _id
+  })
+  const read = () => f.t.run(async ctx => ({ opportunity: await ctx.db.get(target),
+    facts: (await Promise.all([userId, foreignUser].map(owner => ctx.db.query('learnMeasurementReportFacts')
+      .withIndex('by_userId_and_fact_assessmentOpportunityId', q => q.eq('userId', owner).eq('fact.assessmentOpportunityId', target)).take(16)))).flat(),
+  }))
+  const before = await read()
+  const lesson = await anotherTodayLesson(f)
+  await f.t.run(ctx => ctx.db.patch(lesson, { scheduledStartAt: Date.now() }))
+  expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: lesson, expectedSessionRevision: 2,
+    expectedContentRevision: 1, idempotencyKey: `reconcile_${failure}_1234567890` })).toMatchObject({ status: 'in_progress' })
+  expect(await read()).toEqual(before)
+}, 120_000)
+
 test.each([false, true])('Today admission cannot count playability across a Learn shutdown observed after close=%s', async observedAfterClose => {
   const { f, checks: [check] } = await todayAdmissionFixture(1)
   const today = await f.owner.query(api.learnV2Today.getToday, {})

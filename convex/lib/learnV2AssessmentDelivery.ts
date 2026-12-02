@@ -11,8 +11,8 @@ import {
   type LearnV2AssessmentDelivery, type LearnV2AssessmentState, type LearnV2DeliveryGrant,
 } from './learnV2PublicContract'
 import { resolveAssessmentDisclosureContext } from './learnV2AssessmentDisclosure'
-import { getValidatedMeasurementFamily, measurementCanonical, measurementDigest, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
-import { measurementCaseExposed, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed, writeMeasurementOpportunityFact } from './learnV2Measurement'
+import { getValidatedMeasurementFamily, measurementCanonical, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
+import { measurementCaseExposed, measurementItemReason, measurementPromptMatches, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
@@ -44,8 +44,6 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
       if (!entry) return deny(reason ?? 'assessment_unavailable')
       if (entry.surface !== flow) return deny('flow_mismatch')
-      const scopeReason = await measurementScopeReason(ctx, userId, row, new Set())
-      if (scopeReason) return deny(scopeReason)
       const purpose = learnAssessmentPurposeSchema.parse(row.purpose)
       if (row.assessmentPins.kind !== 'measurement') return deny('pins_mismatch')
       const pins = row.assessmentPins.itemPins
@@ -147,7 +145,7 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   const pins = row.assessmentPins
   if (pins.kind === 'measurement') {
     const item = await ctx.db.get(pins.itemPins.itemId)
-    if (!item?.prompt || await measurementDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec: item.responseSpec }) !== pins.itemPins.promptDigest) return null
+    if (!item?.prompt || !await measurementPromptMatches(item, pins.itemPins.promptDigest)) return null
     return { identity: { kind: 'measurement' as const, itemId: item._id, itemRevision: item.revision, promptDigest: item.promptDigest },
       prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, instructions: 'Respond using the declared test material.',
       responseSpec: item.responseSpec, projectionDigest: item.promptDigest }
@@ -182,7 +180,7 @@ async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'lea
   if (row.revision !== expectedRevision) return 'revision_conflict'
   if (row.assessmentPins.kind === 'measurement') {
     const pins = learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins)
-    if (await usesTodayAdmission(ctx, row)) return await todayMeasurementCaseExposed(ctx, userId, pins.caseId, row._id) ? 'novel_item_unavailable' : null
+    if (await usesTodayAdmission(ctx, row)) return null
     const reason = await measurementItemReason(ctx, userId, pins, row, row.scoringBinding)
     if (reason) return reason
   }

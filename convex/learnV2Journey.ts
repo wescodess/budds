@@ -161,8 +161,8 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
   const activeId = lineage?.activeId ?? accepted?._id
   const sessions = activeId ? await readLearnOrdinaryPlanSessions(ctx, userId, activeId, MAX_SESSIONS) : []
   if (sessions.length > MAX_SESSIONS) throw new Error('Learn V2 sessions exceed their bounded contract')
-  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length) : { sessions: [], skipped: false }
   const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage) : []
+  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length) : { sessions: [], skipped: false }
   return { root: projectFields(planRootSummary.fields, root), preview: preview ? projectPlan(preview, true) : null,
     accepted: accepted ? projectPlan(accepted, true) : null, sessions: [...sessions, ...carried.sessions].map(row => projectFields(sessionSummary.fields, row)),
     brokenCarries: carried.skipped, ...(enabled ? { fixedChecks: fixed.map(row => ({ ...projectFields(sessionSummary.fields, row),

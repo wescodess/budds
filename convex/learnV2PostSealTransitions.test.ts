@@ -1558,10 +1558,11 @@ async function startedCarry() {
   return { ...f, session, application, planned, planId }
 }
 
-test.each(['plan_pin', 'deleted_source', 'rubric_digest'] as const)('Hub and reflow reject a carried application with %s', async failure => {
+test.each(['plan_pin', 'deleted_source', 'rubric_digest', 'deleted_plan'] as const)('Hub and reflow reject a carried application with %s', async failure => {
   const f = await startedCarry()
   await f.t.run(async ctx => {
     if (failure === 'deleted_source') await ctx.db.delete(f.graph.sourceSnapshotId)
+    else if (failure === 'deleted_plan') await ctx.db.delete(f.session.studyPlanRevisionId)
     else if (failure === 'rubric_digest') {
       if (f.application.assessmentPins.kind !== 'session_application') throw new Error('Expected application assessment pins')
       await ctx.db.patch(f.application._id, { assessmentPins: { ...f.application.assessmentPins, rubricDigest: 'stale-rubric' } })
@@ -1570,12 +1571,48 @@ test.each(['plan_pin', 'deleted_source', 'rubric_digest'] as const)('Hub and ref
       await ctx.db.patch(f.application._id, { contextPins: { ...f.application.contextPins, planRecordRevision: 2 } })
     }
   })
+  if (failure === 'deleted_plan') {
+    await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: f.session._id,
+      expectedSessionRevision: f.session.revision, expectedContentRevision: 1, idempotencyKey: 'deleted_carry_plan_start_12345' }))
+      .rejects.toThrow('Study session is not ready')
+  }
   expect.soft(await f.owner.query(api.learnV2Journey.listHub, {})).toMatchObject({ items: [
     { _id: f.graph.learningVoidId, nextAction: 'study_session', nextScheduledAt: f.planned.scheduledStartAt },
   ] })
   const next = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'reject_stale_carry_reflow_12345' })
   expect(next.preservedSessionIds).not.toContain(f.session._id)
+  expect(await f.t.run(ctx => ctx.db.get(f.session._id))).toEqual(f.session)
+})
+
+test('reflow preserves an in-progress carry when the history reaches its pin limit', async () => {
+  const f = await startedCarry()
+  let head = f.planId
+  const reflow = (pass: number) => f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+    expectedPlanRecordRevision: 1, idempotencyKey: `reflow_live_carry_pin_limit_${pass}_12345` })
+  for (let pass = 2; pass <= 32; pass++) {
+    const result = await reflow(pass)
+    expect(result.preservedSessionIds).toContain(f.session._id)
+    head = result.successorPlanRevisionId!
+  }
+  const before = (await f.t.run(ctx => ctx.db.get(f.session._id)))!
+  expect(await reflow(33)).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await reflow(34)).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(f.session._id))).toEqual(before)
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: head })
+  expect(await f.owner.query(api.learnV2Journey.listHub, {})).toMatchObject({ items: [expect.objectContaining({ nextAction: 'mastery' })] })
+  expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: f.session._id }))
+    .toMatchObject({ status: 'in_progress', studySessionId: f.session._id })
+}, 120_000)
+
+test.each([undefined, 'not json', '{}'] as const)('reflow returns unavailable for a missing or invalid scheduling snapshot (%s)', async inputSnapshot => {
+  const f = await startedCarry()
+  await f.t.run(ctx => ctx.db.patch(f.planId, { inputSnapshot }))
+  const plan = (await f.t.run(ctx => ctx.db.get(f.planId)))!
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_invalid_scheduling_snapshot_12345' }))
+    .toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(plan.studyPlanId))).toMatchObject({ activeRevisionId: f.planId })
   expect(await f.t.run(ctx => ctx.db.get(f.session._id))).toEqual(f.session)
 })
 
@@ -1671,7 +1708,7 @@ test.each(['hub', 'mission', 'reflow'] as const)('%s resolves wide plan historie
         const assessmentOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...application,
           delayedCheckId: `wide-carry-${ordinal}-${index}`, learningVoidId, blueprintRevisionId, objectiveId,
           contextPins: { ...pins, studySessionId, studyPlanId, studyPlanRevisionId: ancestor.id,
-            planRevision: ancestor.revision, planRecordRevision: ancestor.acceptedRecordRevision + 1 } })
+            planRevision: ancestor.revision, planRecordRevision: ancestor.acceptedRecordRevision } })
         await ctx.db.patch(studySessionId, { assessmentOpportunityId })
       }
       const { _id: _planned, _creationTime: _plannedTime, ...upcoming } = f.planned
@@ -1714,3 +1751,38 @@ test.each(['hub', 'mission', 'reflow'] as const)('%s resolves wide plan historie
   expect(databaseQueries.used).toBeLessThan(2500)
   console.info('wide-carry-budget', { surface, bytes: bytesRead.used, documents: documentsRead.used, ranges: databaseQueries.used })
 }, 60_000)
+
+test.each(['blocks', 'claims'] as const)('large carried %s stay within native limits after the frozen pins match', async kind => {
+  const f = await startedCarry()
+  const userId = deliveryIdentity.tokenIdentifier
+  const sessionContentId = f.session.startedSessionContentId!
+  const text = 'x'.repeat(990 * 1024)
+  for (let start = 0; start < 17; start += 4) await f.t.run(async ctx => {
+    for (let order = start; order < Math.min(start + 4, 17); order++) {
+      if (kind === 'blocks') await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId,
+        order: order - 17, kind: 'explanation', content: text })
+      else await ctx.db.insert('sessionContentClaims', { userId, sessionContentId, order: order - 17, claim: text })
+    }
+  })
+  const hub = await f.owner.query(async ctx => ({ result: await ctx.runQuery(api.learnV2Journey.listHub, {}),
+    metrics: await ctx.meta.getTransactionMetrics() }))
+  expect(hub.result).toMatchObject({ items: [{ _id: f.graph.learningVoidId, nextAction: 'study_session', nextScheduledAt: f.planned.scheduledStartAt }] })
+  const mission = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnV2Journey.getMissionDelivery, { learningVoidId: f.graph.learningVoidId, idempotencyKey: `large_carried_${kind}_mission_12345` }),
+    metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(mission.result).toMatchObject({ admission: { status: 'ordinary' }, value: { plan: { sessions: [expect.objectContaining({ _id: f.planned._id })] } } })
+  const reflow = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId, expectedPlanRecordRevision: 1,
+      idempotencyKey: `large_carried_${kind}_reflow_12345` }),
+    metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(reflow.result).toMatchObject({ changedSessionIds: [f.planned._id] })
+  expect(reflow.result.preservedSessionIds).not.toContain(f.session._id)
+  expect(await f.t.run(ctx => ctx.db.get(f.session._id))).toEqual(f.session)
+  for (const [surface, { metrics }] of Object.entries({ hub, mission, reflow })) {
+    expect(metrics.bytesRead.used).toBeLessThan(4 * 1024 * 1024)
+    console.info('large-carry-budget', { kind, surface, bytes: metrics.bytesRead.used, documents: metrics.documentsRead.used,
+      ranges: metrics.databaseQueries.used })
+  }
+}, 120_000)

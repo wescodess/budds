@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { StudyPlanSchedulingInput, StudyPlanScheduleResult, StudyPlacement, StudySessionReflowResult } from '../../shared/learn-v2-scheduling'
+import { learnLocalDateSchema, learnTimezoneSchema } from '../../shared/learn-v2-responses'
 
 // Writers validate scheduling policy. Readers allowlist its data without adding policy limits.
 export const schedulingPreferences = z.object({
@@ -10,12 +11,38 @@ export const schedulingPreferences = z.object({
   blackoutDates: z.array(z.string()), reviewIntervalsDays: z.array(z.number()),
 }) satisfies z.ZodType<Omit<StudyPlanSchedulingInput, 'nowUtcMs' | 'objectives' | 'retainedReviews'>>
 
-const schedulingInput = schedulingPreferences.extend({
-  nowUtcMs: z.number().optional().catch(undefined),
+const completeSchedulingInput = schedulingPreferences.extend({
+  nowUtcMs: z.number(),
   objectives: z.array(z.object({ id: z.string(), order: z.number(), estimatedMinutes: z.number(), prerequisiteIds: z.array(z.string()),
-    priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']) })).optional().catch(undefined),
-  retainedReviews: z.array(z.object({ objectiveId: z.string(), independentLocalDate: z.string(), durationMinutes: z.number().optional() })).optional().catch(undefined),
-}) satisfies z.ZodType<Omit<StudyPlanSchedulingInput, 'nowUtcMs' | 'objectives' | 'retainedReviews'> & Partial<StudyPlanSchedulingInput>>
+    priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']) })),
+  retainedReviews: z.array(z.object({ objectiveId: z.string(), independentLocalDate: z.string(), durationMinutes: z.number().optional() })),
+}) satisfies z.ZodType<StudyPlanSchedulingInput>
+
+const schedulingInput = completeSchedulingInput.extend({
+  nowUtcMs: completeSchedulingInput.shape.nowUtcMs.optional().catch(undefined),
+  objectives: completeSchedulingInput.shape.objectives.optional().catch(undefined),
+  retainedReviews: completeSchedulingInput.shape.retainedReviews.optional().catch(undefined),
+})
+
+const clockTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
+const reflowSchedulingInput = completeSchedulingInput.extend({
+  timezone: learnTimezoneSchema, startLocalDate: learnLocalDateSchema, targetLocalDate: z.union([learnLocalDateSchema, z.literal(''), z.null()]),
+  availability: z.array(z.object({ weekday: z.number().int().min(1).max(7), start: clockTime, end: clockTime })
+    .refine(window => window.start < window.end)).min(1),
+  blackoutDates: z.array(learnLocalDateSchema), sessionMinutes: z.number().int().min(15).max(60),
+  minRestMinutes: z.number().int().min(0).max(24 * 60), reviewIntervalsDays: z.array(z.number().int().positive()),
+}).refine(input => !input.targetLocalDate || input.startLocalDate <= input.targetLocalDate)
+
+export function readReflowSchedulingSnapshot(value: string | undefined) {
+  if (!value) return null
+  try {
+    const input: unknown = JSON.parse(value)
+    return reflowSchedulingInput.safeParse(input).success ? input as StudyPlanSchedulingInput : null
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    return null
+  }
+}
 
 const placement = z.object({
   id: z.string(), kind: z.enum(['learning', 'review', 'retained_review']), objectiveId: z.string(),

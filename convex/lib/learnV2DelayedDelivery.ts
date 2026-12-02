@@ -1,4 +1,4 @@
-import { MeasurementValidationError, measurementDigest, requireMeasurementCapability } from './learnV2MeasurementItems'
+import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -9,7 +9,8 @@ import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
-import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
+import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementPromptMatches, measurementScopeReason,
+  todayMeasurementCaseExposed, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
 import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -105,7 +106,7 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   }
   const reason = await measurementScopeReason(ctx, userId, row, dependencies)
     ?? await measurementFlowReason(ctx, userId, assignment.flow, row, protocol)
-    ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding, dependencies)
+    ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding, { dependencies })
     ?? (await (dependencies ? todayMeasurementCaseExposed : measurementCaseExposed)(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
   if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
@@ -119,8 +120,7 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   }
   if (row.deliveryGrantId) return 'disclosure_unknown'
   const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
-  if (dependencies && (!item.prompt?.trim() || await measurementDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null,
-    responseSpec: item.responseSpec }) !== row.assessmentPins.itemPins.promptDigest)) return 'evidence_unavailable'
+  if (dependencies && !await measurementPromptMatches(item, row.assessmentPins.itemPins.promptDigest)) return 'evidence_unavailable'
   if (dependencies && canvasSurface && !validateAdaptiveActivityPrimitive({ type: 'independent_application', action: 'submit_response',
     props: { prompt: item.prompt, responseFormat: 'short_text', draftPersistence: false } }).ok) return 'response_format_unavailable'
   if (canvasSurface && (item.responseSpec.kind !== 'bounded_rubric' || !canvasPreparation && (row.contextPins.kind !== 'session' || !row.contextPins.canvas))) return 'response_format_unavailable'

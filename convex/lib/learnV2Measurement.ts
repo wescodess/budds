@@ -1,5 +1,3 @@
-import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
-import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits } from '../../shared/learn-v2-measurement-item-limits'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -9,9 +7,8 @@ import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment } 
 import { enqueueLearnOpportunityEdges, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
-import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
-import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
-import { documentMatchesSnapshot } from './learnV2BackingSource'
+import { privacyDigest } from './learnV2ResponsePrivacy'
+import { hasLearnDedicatedCheckCapacity, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
 import { getScopedMasteryRecord, masteryScopeKey } from './learnV2MasteryScope'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readEarliestLearnFirstSlot, readLearnFirstSlotInventory, writeLearnMeasurementEnrollmentFact } from './learnV2MeasurementFacts'
 import {
@@ -22,14 +19,17 @@ import {
   evaluateLearnMeasurementAdmission, learnMeasurementItemPinsSchema, learnCheckSurfaceBindingSchema,
   type LearnMeasurementItemPins, type LearnCheckSurfaceBinding,
 } from '../../shared/learn-v2-measurement'
-import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION, LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION, learnTimezoneSchema, parseLearnContract } from '../../shared/learn-v2-responses'
 import { learnFirstCheckClaimSchema, isLearnSystemMissingReason, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2Schema, resolveLearnReportFirstSlotV2, type LearnReportIndependentClaimV2 } from '../../shared/learn-v2-measurement-report'
 import { localDateAt } from '../../shared/learn-v2-mastery'
-import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
+import { adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
-import { hasTodayReadRoom, readTodayPreparationRows, usesTodayAdmission } from './learnV2TodayAdmission'
+import { usesTodayAdmission } from './learnV2TodayAdmission'
+import { measurementItemReason, measurementScopeReason } from './learnV2MeasurementChecks'
+
+export { measurementItemReason, measurementPromptMatches, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -56,39 +56,6 @@ export async function requireMeasurementSession(ctx: ReadCtx, userId: string, re
     || [session, revision, plan, learningVoid, objective, blueprint, folder].some(row => row.userId !== userId)
     || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) throw new Error('Learn measurement scope unavailable')
   return { session, revision, plan, learningVoid, objective, blueprint }
-}
-
-export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>) {
-  if (dependencies && !await hasTodayReadRoom(ctx, 6)) return 'today_preparation_budget'
-  const [learningVoid, blueprint, objective] = await Promise.all([
-    ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
-  ])
-  const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
-  if (!learningVoid || !blueprint || !objective || !folder
-    || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
-    || learningVoid.status === 'archived' || blueprint.learningVoidId !== learningVoid._id
-    || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'
-  if (learningVoid.activeBlueprintRevisionId !== blueprint._id || !['accepted', 'active'].includes(blueprint.status)
-    || blueprint.acceptedAt === undefined || blueprint.recordRevision !== scope.blueprintRecordRevision
-    || objective.depth !== scope.depth || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
-    || objective.assessmentContract.version !== scope.assessmentContractVersion
-    || await privacyDigest(objective.assessmentContract) !== scope.assessmentContractDigest) return 'pins_mismatch'
-  const pins = scope.contextPins
-  if (pins.kind === 'calibration') return 'pins_mismatch'
-  const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
-  const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
-    ? await ctx.db.get(pins.studySessionId) : null
-  const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
-    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies)
-    || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
-  if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
-    || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id
-    || revision.studyPlanId !== plan._id || !frozenPlan && (plan.activeRevisionId !== revision._id
-      || !['accepted', 'active'].includes(revision.status) || revision.recordRevision !== pins.planRecordRevision) || revision.acceptedAt === undefined
-    || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
-    || revision.revision !== pins.planRevision) return 'pins_mismatch'
-  if (dependencies) for (const row of [learningVoid, blueprint, objective, folder, plan, revision]) dependencies.add(row._id)
-  return null
 }
 
 async function withMeasurementCanvasScope(ctx: ReadCtx, userId: string, scope: MeasurementScope, session: Doc<'studySessions'>, activityId?: Id<'learningThreadActivities'>) {
@@ -131,98 +98,6 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
     learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
   })
   return pilot.allowed ? null : 'canvas_not_admitted'
-}
-
-export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], dependencies?: Set<string>) {
-  ctx = measurementReadContext(ctx, userId)
-  if (dependencies && !await hasTodayReadRoom(ctx, 5)) return 'today_preparation_budget'
-  const [item, family, spec, caseRow, validation] = await Promise.all([
-    ctx.db.get(pins.itemId), ctx.db.get(pins.familyId), ctx.db.get(pins.scoringSpecId), ctx.db.get(pins.caseId), ctx.db.get(pins.publicationValidationId),
-  ])
-  if (!item || !family || !spec || !caseRow || !validation || [item, family, spec, caseRow, validation].some(row => row.userId !== userId)) return 'novel_item_unavailable'
-  if (family.status === 'quarantined' || family.status === 'retired') return 'family_quarantined'
-  if (item.status !== 'published' || caseRow.usageClass !== 'measurement_reserved' || !caseRow.identityValidationId
-    || validation.decision !== 'pass' || validation.check !== 'publication' || !validation.coverageWatermark
-    || validation.subject.kind !== 'item' || validation.subject.itemId !== item._id || validation.subjectRevision !== item.revision) return 'novel_item_unavailable'
-  if (item.evidenceStatus !== 'available' || family.evidenceStatus !== 'available' || spec.evidenceStatus !== 'available'
-    || validation.evidenceStatus !== 'available' || item.invalidatedAt !== undefined || family.invalidatedAt !== undefined
-    || spec.invalidatedAt !== undefined || validation.invalidatedAt !== undefined || !spec.payload || !spec.referenceSolution || !item.prompt) return 'evidence_unavailable'
-  if (item.learningVoidId !== scope.learningVoidId || item.blueprintRevisionId !== scope.blueprintRevisionId || item.objectiveId !== scope.objectiveId
-    || family.learningVoidId !== scope.learningVoidId || family.blueprintRevisionId !== scope.blueprintRevisionId || family.objectiveId !== scope.objectiveId
-    || item.assessmentContractDigest !== scope.assessmentContractDigest || family.assessmentContractDigest !== scope.assessmentContractDigest
-    || item.depth !== scope.depth || family.depth !== scope.depth || item.revision !== pins.itemRevision || item.caseId !== pins.caseId
-    || item.familyId !== pins.familyId || item.familyRevision !== pins.familyRevision || family.revision !== pins.familyRevision
-    || item.formLabel !== pins.formLabel || item.promptDigest !== pins.promptDigest || item.scoringSpecId !== spec._id
-    || spec.itemId !== item._id || spec.revision !== pins.scoringSpecRevision || item.scoringSpecRevision !== spec.revision
-    || spec.digest !== pins.scoringSpecDigest || item.scoringSpecDigest !== spec.digest || item.supportManifestDigest !== pins.supportManifestDigest
-    || item.publicationValidationId !== pins.publicationValidationId || family.equivalenceVersion !== pins.equivalenceVersion
-    || await privacyDigest(spec.scoringBinding) !== await privacyDigest(scoringBinding) || item.responseSpec.kind !== spec.payload.kind) return 'pins_mismatch'
-  if (dependencies) for (const row of [item, family, spec, caseRow, validation]) dependencies.add(row._id)
-  const claimLimit = scope.submissionId ? storageLimits.maxClaims : itemLimits.claims
-  const supportLimit = scope.submissionId ? storageLimits.maxSupportsPerClaim : itemLimits.supportsPerClaim
-  const claims = dependencies ? await readTodayPreparationRows(ctx, ctx.db.query('learnMeasurementClaims')
-    .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id)), claimLimit + 1)
-    : await readMeasurementClaims(ctx, userId, item._id, claimLimit)
-  if (!claims) return 'today_preparation_budget'
-  if (!claims.length || claims.length > claimLimit) return 'unmeasurable_no_t0'
-  let evidenceRows = 0
-  const sources = new Set<string>()
-  for (const claim of claims) {
-    if (claim.evidenceStatus !== 'available' || claim.invalidatedAt !== undefined || claim.scoringSpecId !== spec._id) return 'evidence_unavailable'
-    const supports = dependencies ? await readTodayPreparationRows(ctx, ctx.db.query('learnMeasurementSupports')
-      .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id)), supportLimit + 1)
-      : await readMeasurementSupports(ctx, userId, claim._id, supportLimit)
-    if (!supports) return 'today_preparation_budget'
-    evidenceRows += supports.length
-    if (!scope.submissionId && evidenceRows > itemLimits.evidenceRows) return 'item_evidence_limit'
-    if (!supports.length || supports.length > supportLimit) return 'unmeasurable_no_t0'
-    for (const support of supports) {
-      if (dependencies && !await hasTodayReadRoom(ctx, 8)) return 'today_preparation_budget'
-      const [source, excerpt] = await Promise.all([ctx.db.get(support.sourceSnapshotId), ctx.db.get(support.sourceExcerptId)])
-      if (!source || !excerpt || source.userId !== userId || excerpt.userId !== userId || source.learningVoidId !== scope.learningVoidId
-        || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
-        || source.evidencePurgedAt !== undefined || excerpt.evidencePurgedAt !== undefined || support.evidenceStatus !== 'available'
-        || support.invalidatedAt !== undefined || support.itemId !== item._id || support.scoringSpecId !== spec._id
-        || source.revision !== support.sourceSnapshotRevision || (source.recordRevision ?? 1) !== support.sourceRecordRevision
-        || source.contentHash !== support.sourceContentHash || source.sourceRevision !== support.sourceRevision
-        || excerpt.sourceSnapshotId !== source._id || support.entailment !== 'entailed' || !support.verifierVersion || !support.verifierModel
-        || !await sourceBodyAvailable(ctx, userId, source._id)) return 'evidence_unavailable'
-      const identity = await ctx.db.get(source.sourceIdentityId)
-      if (!identity || identity.userId !== userId || identity.learningVoidId !== scope.learningVoidId || identity.tombstonedAt !== undefined) return 'evidence_unavailable'
-      if (identity.folderDocumentId) {
-        const document = await ctx.db.get(identity.folderDocumentId)
-        if (!document || document.userId !== userId || document.status !== 'success' || !documentMatchesSnapshot(document, source)) return 'evidence_unavailable'
-        dependencies?.add(document._id)
-        dependencies?.add(document.folderId)
-      }
-      if (!(source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && excerpt.excerpt?.trim())
-        && !(identity.origin === 'folder_document' && identity.folderDocumentId && source.contentHash && source.sourceRevision)) return 'unmeasurable_no_t0'
-      sources.add(source._id)
-      if (dependencies) for (const row of [claim, support, source, excerpt, identity]) dependencies.add(row._id)
-      if (sources.size > 64) return 'evidence_unavailable'
-    }
-  }
-  if (scope.contextPins.kind === 'session' && scope.contextPins.canvas) {
-    const sourceRows = await Promise.all([...sources].map(id => ctx.db.get(id as Id<'learnSourceSnapshots'>)))
-    if (sourceRows.some(source => source?.rightsStatus !== 'permitted')) return 'provider_blocked'
-    if (!validateAdaptiveProviderPayload({ learnerResponse: 'pending', challenge: item.prompt, evidence: claims.map(claim => claim.claim ?? ''),
-      rubric: spec.payload.kind === 'bounded_rubric' ? spec.payload.criteria.map(criterion => criterion.description) : [] }).allowed) return 'provider_blocked'
-  }
-  if (scoringBinding.kind === 'model' && (!process.env.OPENROUTER_API_KEY?.trim() || !process.env.CF_ACCOUNT_ID?.trim()
-    || !process.env.CLOUDFLARE_AI_GATEWAY_ID?.trim())) return 'provider_blocked'
-  return null
-}
-
-export async function todayMeasurementCaseExposed(ctx: ReadCtx, userId: string, caseId: Id<'learnAssessmentCases'>, opportunityId: Id<'learnAssessmentOpportunities'>) {
-  for (const status of ['granted', 'acknowledged', 'known', 'possible', 'unknown'] as const) {
-    const range = ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
-      q.eq('userId', userId).eq('caseId', caseId).eq('status', status).lt('assessmentOpportunityId', opportunityId))
-    if (await range.first()) return true
-    if (await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
-      q.eq('userId', userId).eq('caseId', caseId).eq('status', status).gt('assessmentOpportunityId', opportunityId)).first()) return true
-  }
-  return false
 }
 
 export async function measurementCaseExposed(ctx: ReadCtx, userId: string, caseId: Id<'learnAssessmentCases'>, opportunityId?: Id<'learnAssessmentOpportunities'>) {

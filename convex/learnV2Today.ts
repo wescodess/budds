@@ -28,7 +28,7 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
-import { hasTodayReadRoom, readLiveTodayAdmissions, readTodayAdmission, readTodayPreparationRows,
+import { hasTodayReadRoom, readLiveTodayAdmissions, readTodayAdmission, readTodayAdmissionInventory, readTodayPreparationRows,
   todayAdmissionEnabled, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 
 const MAX_SESSIONS = 128
@@ -150,10 +150,13 @@ function gatedLesson(own: TodayAssessment, gate: LessonGate | null): TodayLesson
 }
 
 async function lessonGate(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>, assessment: TodayAssessment) {
-  return !LEARN_MEASUREMENT_CAPABILITIES.responses || isTestOnlyMeasurementSession(session)
-    || assessment.kind === 'check' || assessment.kind === 'blocked'
-    || !await todayCanvasCohort(ctx, userId) && !(await readLiveTodayAdmissions(ctx, userId)).length ? null
-    : await gateTodayLesson(ctx, userId, session)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || isTestOnlyMeasurementSession(session)
+    || assessment.kind === 'check' || assessment.kind === 'blocked') return null
+  if (!await todayCanvasCohort(ctx, userId)) {
+    const { live, limited } = await readTodayAdmissionInventory(ctx, userId)
+    if (!live.length && !limited) return null
+  }
+  return await gateTodayLesson(ctx, userId, session)
 }
 
 export async function resolveTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>): Promise<TodayLesson> {

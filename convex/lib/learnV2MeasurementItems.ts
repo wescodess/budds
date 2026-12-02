@@ -1,5 +1,5 @@
 import { invalidateTodayAuthority } from './learnV2TodayAdmission'
-import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
+import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits, assertMeasurementEvidenceRows, MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
@@ -278,11 +278,7 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
       const supports: Support[] = []
       for (const row of rows) {
         if (row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined || row.itemId !== item._id || row.scoringSpecId !== spec._id) fail('evidence_unavailable')
-        const pin = learnMeasurementSupportSchema.parse({ sourceSnapshotId: row.sourceSnapshotId, sourceSnapshotRevision: row.sourceSnapshotRevision,
-          sourceRecordRevision: row.sourceRecordRevision, sourceContentHash: row.sourceContentHash, sourceRevision: row.sourceRevision,
-          sourceExcerptId: row.sourceExcerptId, excerptDigest: row.excerptDigest, locatorDigest: row.locatorDigest, supportRevision: row.supportRevision,
-          supportDigest: row.supportDigest, rightsStatus: row.rightsStatus, accessStatus: row.accessStatus, conflictStatus: row.conflictStatus,
-          entailment: row.entailment, verifierVersion: row.verifierVersion, verifierModel: row.verifierModel })
+        const pin = learnMeasurementSupportSchema.parse(measurementSupportPins(row))
         const { supportDigest, supportRevision: _revision, verifierVersion: _version, verifierModel: _model, ...evidencePins } = pin
         const { supportDigest: _digest, ...supportFields } = pin
         if (await measurementDigest(supportFields) !== supportDigest) fail('support_pins_mismatch')
