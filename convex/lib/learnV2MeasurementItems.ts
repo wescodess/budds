@@ -453,7 +453,9 @@ async function compareMeasurementFamily(ctx: MutationCtx, catalog: Doc<'learnAss
         q.eq('userId', catalog.userId).eq('caseId', caseRow._id)).first()
       if (prior) fail('case_collision')
     }
-    teaching = await readPublishedSeparationTeaching(ctx, catalog, compared.cases, pilotSpaceId)
+    const inventory = await readPublishedSeparationTeaching(ctx, catalog, compared.cases, pilotSpaceId)
+    if (inventory === 'incomplete') fail('comparison_coverage_unknown')
+    teaching = inventory
   }
   const semantic = await measurementItemAdapters.compare({ purpose: 'measurement', content: loaded.members.map(row => row.member), corpus: compared.cases,
     sources: loaded.excerpts, corpusDigest: compared.digest, separation: checks && teaching ? {

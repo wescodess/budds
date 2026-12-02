@@ -405,34 +405,86 @@ test('activation validates the active revision against every pilot root and its 
   await expect(read()).rejects.toThrow('Pilot inventory root membership incomplete')
 })
 
-test('activation resolves sealed-cold anchors using the expected response reference', async () => {
+test('activation validates sealed responses and enrollment keys on assignments and delayed clocks', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const table = 'learnMeasurementAssignments'
   const { path, target, values } = secondaryRetirementFixtures[table][0]!
-  const { markerId, assignmentId, responseId } = await t.run(async ctx => {
+  const { markerId, assignmentId, assignmentKey, opportunityId, factId, responseId, anchorAt } = await t.run(async ctx => {
     const userId = 'https://inventory.example|sealed-anchor'
     const fixture = await seedMeasurementStorage(ctx, userId)
     const { learningVoidId, objectiveId, blueprintRevisionId } = fixture.scope
     const { blueprintId } = (await ctx.db.get(blueprintRevisionId))!
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId: fixture.folderId, learningVoidId, objectiveId, creationKey: 'inventory-anchor' })
     const assignmentId = fixture.rows[table]
+    const assignment = (await ctx.db.get(assignmentId))!
+    const opportunityId = fixture.rows.learnAssessmentOpportunities
+    const factId = fixture.rows.learnMeasurementReportFacts
     const responseId = fixture.rows[target]
     for (const [kind, rowId] of [['folders', fixture.folderId], ['learningVoids', learningVoidId], ['learnObjectives', objectiveId],
-      ['learnBlueprintRevisions', blueprintRevisionId], ['learnBlueprints', blueprintId], [table, assignmentId], [target, responseId]]) {
+      ['learnBlueprintRevisions', blueprintRevisionId], ['learnBlueprints', blueprintId], [table, assignmentId], [target, responseId],
+      ['learnAssessmentOpportunities', opportunityId], ['learnMeasurementReportFacts', factId]]) {
       await ctx.db.insert('learnPilotRetirementRows', { markerId, table: kind!, rowId: rowId!, deleted: false })
     }
     await ctx.db.patch(assignmentId, { ...values, [path]: responseId, anchorAt: fixture.base.createdAt })
-    return { markerId, assignmentId, responseId }
+    return { markerId, assignmentId, assignmentKey: assignment.assignmentKey, opportunityId, factId, responseId, anchorAt: fixture.base.createdAt }
   })
-  const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
-  const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+  const read = (kind: TableNames = table) => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+    markerId, tableIndex: Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === kind), cursor: null,
+  })
   expect(await read()).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
   await t.run(ctx => ctx.db.delete(responseId))
   expect(await read()).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
   await t.run(ctx => ctx.db.patch(assignmentId, { anchorEventId: 'malformed-response-id' }))
   expect(await read()).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
   await t.run(ctx => ctx.db.patch(assignmentId, { anchorKind: 'enrollment', anchorEventId: responseId }))
+  expect(await read()).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
+  await t.run(ctx => ctx.db.patch(assignmentId, { anchorEventId: assignmentKey }))
   expect(await read()).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+
+  const clock = (anchorEventId: string) => ({ protocolVersion: 'protocol.fixture', schedulingPolicyVersion: 'schedule.fixture', anchorKind: 'enrollment',
+    anchorEventId, anchorAt, horizonDays: 7 as const, timezone: 'America/Toronto', dueLocalDate: '2026-12-09', dueAt: anchorAt, openAt: anchorAt, closeAt: anchorAt + 1000 })
+  const delay = (anchorEventId: string) => t.run(ctx => ctx.db.patch(opportunityId, { phase: 'ready', submissionId: undefined, deliveryGrantId: undefined,
+    purpose: { kind: 'measurement_delayed', assignmentId, horizonDays: 7, clock: clock(anchorEventId) } }))
+  await delay('other-assignment-key')
+  expect(await read('learnAssessmentOpportunities')).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
+  await delay(assignmentKey)
+  expect(await read('learnAssessmentOpportunities')).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+
+  const fact = (anchorEventId: string) => t.run(ctx => ctx.db.patch(factId, { fact: { kind: 'opportunity', assessmentOpportunityId: opportunityId,
+    recordRevision: 1, status: 'eligible', dueAt: anchorAt, closeAt: anchorAt + 1000, clock: clock(anchorEventId), originalSlot: true } }))
+  await fact('other-assignment-key')
+  expect(await read('learnMeasurementReportFacts')).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
+  await fact(assignmentKey)
+  expect(await read('learnMeasurementReportFacts')).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+})
+
+test('ordinary saved scopes and document ingestion links remain ordinary after deletion and expiry', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|pilot-with-stale-ordinary-scope', Date.now()))
+    const owner = t.withIdentity({ tokenIdentifier: 'https://inventory.example|ordinary-stale-scope' })
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary folder' })
+    const id = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Ordinary reference.md', text: 'Ordinary reference' })
+    expect(await owner.mutation(api.folders.setReferenceScope, { folderId, scope: { fileIds: [id] } })).toEqual({ cleared: false })
+    await owner.mutation(api.documents.deleteDocument, { id })
+    const read = (table: TableNames) => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
+      tableIndex: Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table),
+    })
+    expect(await t.run(ctx => ctx.db.get(folderId))).toMatchObject({ referenceScope: { fileIds: [id] } })
+    expect(await t.run(ctx => ctx.db.get(id))).toBeNull()
+    expect(await read('folders')).toMatchObject({ rowsChecked: 2, unresolvedRows: 0, matches: { savedScopes: 0 } })
+
+    const retained = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Ordinary note.md', text: 'Ordinary note' })
+    const taskId = (await t.run(ctx => ctx.db.get(retained)))!.taskId!
+    await t.mutation(internal.tasks.complete, { taskId })
+    vi.setSystemTime(Date.now() + 2 * 86_400_000)
+    await t.mutation(internal.tasks.cleanupTerminalTasks, {})
+    expect(await t.run(ctx => ctx.db.get(taskId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(retained))).toMatchObject({ taskId })
+    expect(await read('documents')).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+  }
+  finally { vi.useRealTimers() }
 })
 
 test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as const)(
@@ -502,7 +554,8 @@ test('activation inventory covers every table and detects stored links across ow
     return { rows, matches }
   }
   const clean = await scan()
-  expect([...clean.rows.keys()]).toEqual(Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table))
+  expect([...clean.rows.keys()]).toEqual([...Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table),
+    'learnPilotRetirementRows'])
   expect(clean.rows.get('tasks')).toBe(12)
   expect(Object.values(clean.matches).every(count => count === 0)).toBe(true)
 
@@ -714,7 +767,7 @@ test('registered retirement handles every scoped table and independent secondary
         await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
         const retry = await t.run(ctx => ctx.db.get(interjectionCleanup))
         expect(retry).toMatchObject({ attempts: 1, pilotRetirementId: markerId, r2Key: retryKey })
-        expect(send).toHaveBeenCalledTimes(2)
+        expect(send.mock.calls.map(([command]) => (command as DeleteObjectCommand).input.Key).sort()).toEqual([retryKey, rendering.r2Key].sort())
         expect(await renderCleanup()).toBeNull()
         await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
         expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
@@ -782,6 +835,33 @@ test('retirement clears expired membership during deletion and verifies live mem
     expect(await marker()).toBeNull()
     expect(await t.run(ctx => ctx.db.get(liveId))).toBeNull()
     expect(await t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).first())).toBeNull()
+  }
+  finally { vi.useRealTimers() }
+})
+
+test('malformed membership holds activation and retirement clears it without following its row ID', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const userId = 'https://inventory.example|malformed-membership'
+    const { markerId, learningVoidId, ordinaryFolder, ordinaryDoc } = await t.run(async ctx => {
+      const { markerId, learningVoidId } = await seedInventoryRoots(ctx, userId, Date.now())
+      const ordinaryFolder = await ctx.db.insert('folders', { userId, name: 'Ordinary folder', documentCount: 1 })
+      const ordinaryDoc = await ctx.db.insert('documents', { userId, folderId: ordinaryFolder, filename: 'Ordinary document', status: 'failed', fileSize: 1 })
+      await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'documents', rowId: ordinaryFolder, deleted: false })
+      await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'unknown_table', rowId: ordinaryDoc, deleted: false })
+      return { markerId, learningVoidId, ordinaryFolder, ordinaryDoc }
+    })
+    const tableIndex = Object.values(retirementTablePolicy).filter(policy => policy.kind !== 'authority').length
+    expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
+      .toMatchObject({ table: 'learnPilotRetirementRows', rowsChecked: 5, unresolvedRows: 2, next: null })
+
+    await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    await t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+    expect(await t.run(ctx => ctx.db.get(markerId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).first())).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(ordinaryFolder))).not.toBeNull()
+    expect(await t.run(ctx => ctx.db.get(ordinaryDoc))).not.toBeNull()
   }
   finally { vi.useRealTimers() }
 })

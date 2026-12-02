@@ -204,7 +204,7 @@ export const learnFinalResponseBundleSchema = z.strictObject({
 export const LEARN_V2_RESPONSE_REJECTION_CODES = [
   'disabled', 'unavailable', 'invalid_payload', 'empty_response', 'payload_too_large',
   'stale_revision', 'idempotency_conflict', 'already_accepted', 'not_delivered',
-  'evidence_unavailable', 'outside_window', 'pins_mismatch', 'unauthorized',
+  'evidence_unavailable', 'verification_incomplete', 'outside_window', 'pins_mismatch', 'unauthorized',
   'confidence_required', 'confidence_not_requested', 'source_scope_too_large',
   'item_evidence_limit', 'item_payload_limit', 'item_scoring_request_limit', 'provider_payload_unavailable',
 ] as const

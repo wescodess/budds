@@ -42,48 +42,64 @@ const tables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =
   policy.kind === 'owner' ? [{ table: table as TableNames, index: policy.index }] : [])
 
 const inventoryTables = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table as TableNames)
+inventoryTables.push('learnPilotRetirementRows')
 const inventoryPageRows = 8
 const inventoryPageBytes = 512 * 1024
 const inventoryLinkReads = 512
 const inventoryLinksPerRow = 4096
 const inventoryReadBytes = 10 * 1024 * 1024
 
-type InventoryTarget = PilotTarget & { requiredId?: true }
+type InventoryTarget = PilotTarget & { requiredId?: true, owner?: string }
+type InventoryScope = { userId: string, learningVoidId?: Id<'learningVoids'> }
+type InventoryClock = { anchorKind: string, anchorEventId: string } | null
 
 function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
-  const references = [...retirementReferences(table, row)]
+  const references: InventoryTarget[] = [...retirementReferences(table, row)]
   if (includeSavedScope && table === 'folders') {
-    const scope = (row as Doc<'folders'>).referenceScope
-    references.push(...(scope?.folderIds ?? []).map(id => ({ table: 'folders', id })),
-      ...(scope?.fileIds ?? []).map(id => ({ table: 'documents', id })))
+    const { referenceScope, userId } = row as Doc<'folders'>
+    references.push(...(referenceScope?.folderIds ?? []).map(id => ({ table: 'folders', id, owner: userId })),
+      ...(referenceScope?.fileIds ?? []).map(id => ({ table: 'documents', id, owner: userId })))
+  }
+  if (table === 'documents') {
+    const { taskId, userId } = row as Doc<'documents'>
+    const ingestionTask = references.find(target => target.table === 'tasks' && target.id === taskId)
+    if (ingestionTask) ingestionTask.owner = userId
   }
   const encoded = table === 'pendingCleanup' ? pendingCleanupReference(row) : null
   return encoded ? references.map(target => target.table === encoded.table && target.id === encoded.id ? { ...target, requiredId: true } : target) : references
 }
 
-function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, table: TableNames, rows: Doc<TableNames>[]) {
-  const stored = new Map<string, InventoryTarget[] | null>(rows.map(row => [row._id, inventoryReferences(table, row)]))
+function membershipTarget(ctx: QueryCtx | MutationCtx, { table, rowId }: Doc<'learnPilotRetirementRows'>) {
+  return Object.hasOwn(retirementTablePolicy, table) && retirementTablePolicy[table]?.kind !== 'authority'
+    ? ctx.db.normalizeId(table as TableNames, rowId) : null
+}
+
+function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, rows: Doc<TableNames>[]) {
+  const stored = new Map<string, Doc<TableNames> | null>(rows.map(row => [row._id, row]))
   const scope = new Map<string, true | InventoryTarget[] | null>()
+  const ownerMarkers = new Map<string, boolean>()
   let remaining = inventoryLinkReads
   const canRead = async () => remaining-- > 0 && (await ctx.meta.getTransactionMetrics()).bytesRead.used < inventoryReadBytes
   const readStoredTarget = async (id: Id<TableNames>, table: TableNames) => {
     const prior = stored.get(id)
     if (prior !== undefined) return prior
-    if (!await canRead()) return null
+    if (!await canRead()) return undefined
     const row = await ctx.db.get(table, id)
-    const references = row ? inventoryReferences(table, row) : null
-    stored.set(id, references)
-    return references
+    stored.set(id, row)
+    return row
   }
   const readScopeTarget = async (id: Id<TableNames>, table: TableNames) => {
     const prior = scope.get(id)
     if (prior !== undefined) return prior
-    if (!await canRead()) return null
+    if (!await canRead()) return undefined
     const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
       q.eq('markerId', markerId).eq('table', table).eq('rowId', id)).first()
     if (member) { scope.set(id, true); return true as const }
-    let result = await readStoredTarget(id, table)
-    if (result === null && await canRead()) {
+    const row = await readStoredTarget(id, table)
+    if (row === undefined) return undefined
+    let result = row ? inventoryReferences(table, row) : null
+    if (result === null) {
+      if (!await canRead()) return undefined
       const otherMember = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
       if (otherMember?.table === table) result = []
     }
@@ -98,14 +114,21 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
       const id = ctx.db.normalizeId(table, target.id)
       if (!id) { if (target.requiredId) return false; continue }
       if (roots.has(id) || visited.has(id)) continue
-      if (visited.size >= inventoryLinksPerRow || await readStoredTarget(id, table) === null) return false
+      if (visited.size >= inventoryLinksPerRow || !await readStoredTarget(id, table)) return false
       visited.add(id)
     }
     return true
   }
+  const ordinaryOwner = async (owner: string) => {
+    const prior = ownerMarkers.get(owner)
+    if (prior !== undefined) return !prior
+    if (!await canRead()) return false
+    const marker = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', owner)).first()
+    ownerMarkers.set(owner, marker !== null)
+    return marker === null
+  }
   const resolve = async (targets: InventoryTarget[]) => {
-    const visited = new Set<string>()
-    const queued = new Map<Id<TableNames>, TableNames>()
+    const queued = new Map<Id<TableNames>, { table: TableNames, owner?: string }>()
     let linked = false
     let complete = true
     const enqueue = (references: InventoryTarget[]) => {
@@ -115,22 +138,82 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
         const id = ctx.db.normalizeId(table, target.id)
         if (!id) { if (target.requiredId) complete = false; continue }
         if (roots.has(id)) { linked = true; continue }
-        if (visited.has(id)) continue
-        if (visited.size >= inventoryLinksPerRow) { complete = false; continue }
-        visited.add(id)
-        queued.set(id, table)
+        const pending = queued.get(id)
+        if (pending) {
+          if (pending.owner !== target.owner) pending.owner = undefined
+          continue
+        }
+        if (queued.size >= inventoryLinksPerRow) { complete = false; continue }
+        queued.set(id, { table, owner: target.owner })
       }
     }
     enqueue(targets)
-    for (const [id, table] of queued) {
+    const missing: Id<TableNames>[] = []
+    for (const [id, { table }] of queued) {
       const references = await readScopeTarget(id, table)
       if (references === true) linked = true
-      else if (references === null) complete = false
+      else if (references === undefined) complete = false
+      else if (references === null) missing.push(id)
       else enqueue(references)
+    }
+    for (const id of missing) {
+      const owner = queued.get(id)?.owner
+      if (linked || !owner || !await ordinaryOwner(owner)) { complete = false; break }
     }
     return { linked, complete }
   }
-  return { referencesExist, resolve }
+  const readAssignment = async (id: Id<'learnMeasurementAssignments'>) =>
+    await readStoredTarget(id, 'learnMeasurementAssignments') as Doc<'learnMeasurementAssignments'> | null | undefined
+  const clockKeyMatches = async (scope: InventoryScope, clock: InventoryClock, assignmentId: Id<'learnMeasurementAssignments'>) => {
+    if (clock?.anchorKind !== 'enrollment') return true
+    const assignment = await readAssignment(assignmentId)
+    return assignment?.status === 'admitted' && assignment.userId === scope.userId
+      && (scope.learningVoidId === undefined || assignment.learningVoidId === scope.learningVoidId)
+      && assignment.anchorKind === 'enrollment' && assignment.anchorEventId === assignment.assignmentKey && clock.anchorEventId === assignment.assignmentKey
+  }
+  const opportunityClockMatches = async (scope: InventoryScope, clock: InventoryClock, id: Id<'learnAssessmentOpportunities'>) => {
+    if (clock?.anchorKind !== 'enrollment') return true
+    const opportunity = await readStoredTarget(id, 'learnAssessmentOpportunities') as Doc<'learnAssessmentOpportunities'> | null | undefined
+    return opportunity?.userId === scope.userId && opportunity.purpose.kind === 'measurement_delayed'
+      && (scope.learningVoidId === undefined || opportunity.learningVoidId === scope.learningVoidId)
+      && opportunity.purpose.assignmentId === opportunity.assignmentId && opportunity.purpose.clock.anchorKind === 'enrollment'
+      && opportunity.purpose.clock.anchorEventId === clock.anchorEventId && await clockKeyMatches(scope, clock, opportunity.assignmentId)
+  }
+  const enrollmentAnchorsMatch = async (table: TableNames, row: Doc<TableNames>) => {
+    if (table === 'learnMeasurementAssignments') {
+      const assignment = row as Doc<'learnMeasurementAssignments'>
+      return assignment.status !== 'admitted' || assignment.anchorKind !== 'enrollment' || assignment.anchorEventId === assignment.assignmentKey
+    }
+    if (table === 'learnAssessmentOpportunities') {
+      const opportunity = row as Doc<'learnAssessmentOpportunities'>
+      const { purpose } = opportunity
+      if (purpose.kind !== 'measurement_delayed') return true
+      const assignment = await readAssignment(purpose.assignmentId)
+      if (assignment?.status !== 'admitted' || assignment.userId !== opportunity.userId || assignment.learningVoidId !== opportunity.learningVoidId
+        || purpose.assignmentId !== opportunity.assignmentId || purpose.clock.anchorKind !== assignment.anchorKind) return false
+      return assignment.anchorKind !== 'enrollment'
+        || assignment.anchorEventId === assignment.assignmentKey && purpose.clock.anchorEventId === assignment.assignmentKey
+    }
+    if (table === 'learnMeasurementReportFacts') {
+      const report = row as Doc<'learnMeasurementReportFacts'>
+      const { fact } = report
+      if (fact.kind === 'opportunity') return opportunityClockMatches(report, fact.clock, fact.assessmentOpportunityId)
+      if (fact.kind === 'first_slot_link') return opportunityClockMatches(report, fact.slot.clock, fact.slot.firstCheckOpportunityId)
+      if (fact.kind === 'independent_claim_v2' && fact.firstSlot.kind === 'linked')
+        return opportunityClockMatches(report, fact.firstSlot.clock, fact.firstSlot.firstCheckOpportunityId)
+    }
+    if (table === 'learnMeasurementReportRows') {
+      const report = row as Doc<'learnMeasurementReportRows'>
+      const { snapshot } = report
+      if (snapshot.kind === 'episode') return await clockKeyMatches(report, snapshot.clock, snapshot.assignmentId)
+        && await clockKeyMatches(report, snapshot.replacementClock, snapshot.assignmentId)
+      if (snapshot.kind === 'first_check_claim') return opportunityClockMatches(report, snapshot.clock, snapshot.firstCheckOpportunityId)
+      if (snapshot.kind === 'first_check_claim_v2' && snapshot.firstSlot.kind === 'linked')
+        return opportunityClockMatches(report, snapshot.firstSlot.clock, snapshot.firstSlot.firstCheckOpportunityId)
+    }
+    return true
+  }
+  return { referencesExist, enrollmentAnchorsMatch, resolve }
 }
 
 export const readActivationInventoryPage = internalQuery({
@@ -166,12 +249,15 @@ export const readActivationInventoryPage = internalQuery({
       if (rows.length !== 1 || rows[0]!.table !== table || rows[0]!.deleted) throw new Error('Pilot inventory root membership incomplete')
     }
 
-    const page = await ctx.db.query(table).paginate({ cursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes })
-    const { referencesExist, resolve } = inventoryResolver(ctx, markerId, new Set(roots.keys()), table, page.page)
+    const bounds = { cursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes }
+    const membershipPage = table === 'learnPilotRetirementRows'
+      ? await ctx.db.query(table).withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).paginate(bounds) : null
+    const page = membershipPage ?? await ctx.db.query(table).paginate(bounds)
+    const { referencesExist, enrollmentAnchorsMatch, resolve } = inventoryResolver(ctx, markerId, new Set(roots.keys()), page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
-    let unresolvedRows = 0
-    for (const row of page.page) {
+    let unresolvedRows = membershipPage?.page.filter(entry => !membershipTarget(ctx, entry)).length ?? 0
+    for (const row of membershipPage ? [] : page.page) {
       const root = roots.has(row._id)
       const references = inventoryReferences(table, row, true)
       const extraObjective = references.some(target => target.table === 'learnObjectives' && target.id !== marker.objectiveId
@@ -182,7 +268,7 @@ export const readActivationInventoryPage = internalQuery({
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
       if (root || table !== 'learnObjectives' && owned && allowedPilotTable && verified) {
-        if (!await referencesExist(references)) unresolvedRows++
+        if (!await referencesExist(references) || !await enrollmentAnchorsMatch(table, row)) unresolvedRows++
         if (extraObjective) matches.extraObjectives++
         if (table === 'folders' && (row as Doc<'folders'>).referenceScope) matches.savedScopes++
         continue
@@ -226,8 +312,8 @@ export async function startNextAccountPilotRetirement(ctx: MutationCtx, userId: 
 }
 
 async function stage(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, rowId: string) {
-  const prior = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
-    q.eq('markerId', marker._id).eq('rowId', rowId)).first()
+  const prior = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
+    q.eq('markerId', marker._id).eq('table', table).eq('rowId', rowId)).first()
   if (prior) return false
   await ctx.db.insert('learnPilotRetirementRows', { markerId: marker._id, table, rowId, deleted: false })
   return true
@@ -248,7 +334,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     return state.memberAfter === undefined ? range : range.gt('rowId', state.memberAfter)
   }).take(membershipBatchSize + 1)
   const members = new Set([marker.folderId, marker.learningVoidId, marker.objectiveId,
-    ...membership.slice(0, membershipBatchSize).map(row => row.rowId)])
+    ...membership.slice(0, membershipBatchSize).flatMap(entry => membershipTarget(ctx, entry) ?? [])])
   let paginated = false
   const db = ctx.db as GenericDatabaseReader<GenericDataModel>
   for (let checked = 0; checked < 24 && table < tables.length; checked++) {
@@ -298,8 +384,8 @@ async function queueCleanup(ctx: MutationCtx, marker: OwnedMarker, fields: Pick<
 
 async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPilotRetirementRows'>): Promise<'orphan' | 'pending' | 'removed'> {
   const table = entry.table as TableNames
-  const id = ctx.db.normalizeId(table, entry.rowId)
-  if (!id) throw new Error('Pilot cleanup target unavailable')
+  const id = membershipTarget(ctx, entry)
+  if (!id) return 'orphan'
   const row = await ctx.db.get(id)
   if (!row) return 'orphan'
   if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
@@ -376,7 +462,7 @@ async function finishMembership(ctx: MutationCtx, marker: OwnedMarker) {
   for (const entry of entries) {
     if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= finishReadBytes) return 'more'
     const table = entry.table as TableNames
-    const id = Object.hasOwn(schema.tables, table) ? ctx.db.normalizeId(table, entry.rowId) : null
+    const id = membershipTarget(ctx, entry)
     const row = id ? await ctx.db.get(table, id) : null
     if (row && (!('userId' in row) || row.userId !== marker.userId)) throw new Error('Pilot cleanup ownership mismatch')
     const retiredFact = table === 'learnMeasurementReportFacts' && row as Doc<'learnMeasurementReportFacts'> | null

@@ -169,6 +169,97 @@ test('reserve first publishes exact proofs for the whole pack lesson and opens i
   expect(fetch).not.toHaveBeenCalled()
 })
 
+test('publication refuses a fourth pilot lesson before it can strand a granted check', async () => {
+  const f = await pilot(false, 'ABCD')
+  await f.reserve()
+  await f.publish()
+  const { assessmentOpportunityId } = await openTodayCold(f, f.graph.studySessionId, false)
+  const sessions = await f.t.run(async ctx => {
+    const first = (await ctx.db.get(f.graph.studySessionId))!
+    const { studyPlanRevisionId, primaryObjectiveId, scheduledStartAt } = first
+    const later = []
+    for (let day = 1; day <= 3; day++) later.push(await ctx.db.insert('studySessions', {
+      userId, studyPlanRevisionId, primaryObjectiveId, status: 'planned', revision: 1, scheduledStartAt: scheduledStartAt + day * 86_400_000,
+    }))
+    return later
+  })
+  await f.publish(undefined, sessions[0]!)
+  await f.publish(undefined, sessions[1]!)
+  await expect(f.publish(undefined, sessions[2]!)).rejects.toThrow('pilot_publication_inventory_limit')
+  const cold = await f.t.run(async ctx => {
+    expect(await ctx.db.get(sessions[2]!)).toMatchObject({ status: 'planned', revision: 1 })
+    expect(await ctx.db.query('sessionContent').withIndex('by_userId_and_pilotSpaceId', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', f.graph.learningVoidId)).take(4)).toHaveLength(3)
+    expect(await ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', f.graph.learningVoidId).eq('classification', 'teaching')).take(33)).toHaveLength(30)
+    return (await ctx.db.get(assessmentOpportunityId))!
+  })
+  expect(await f.proofs()).toHaveLength(120)
+  const receipt = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'pilot_answer_after_third_publication',
+    response: { target: { assessmentOpportunityId }, expectedRevision: cold.revision, payload: { kind: 'numeric', value: 26, unit: 'items' } },
+  } })
+  expect(receipt.kind).toBe('accepted')
+  if (receipt.kind !== 'accepted') throw new Error('Expected answer acceptance at the publication ceiling')
+  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: receipt.submissionId, idempotencyKey: 'pilot_score_after_third_publication',
+  })).toMatchObject({ status: 'scored' })
+  expect(await f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId }))
+    .toMatchObject({ status: 'processed', complete: true })
+})
+
+test('an incomplete pilot lineage read leaves the granted check and answer retry available', async () => {
+  const f = await pilot(false, 'ABCD')
+  await f.reserve()
+  await f.publish()
+  const { assessmentOpportunityId } = await openTodayCold(f, f.graph.studySessionId, false)
+  const cold = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  const overfill = () => f.t.run(async ctx => {
+    const first = (await ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', f.graph.learningVoidId).eq('classification', 'teaching')).first())!
+    const { _id, _creationTime, ...lineage } = first
+    const ids = []
+    for (let i = 0; i < 23; i++) ids.push(await ctx.db.insert('learnArtifactLineages', lineage))
+    return ids
+  })
+  const clear = (ids: Id<'learnArtifactLineages'>[]) => f.t.run(async ctx => {
+    for (const id of ids) await ctx.db.delete(id)
+  })
+  const overflow = await overfill()
+  const answer = () => f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'pilot_incomplete_then_retry_answer',
+    response: { target: { assessmentOpportunityId }, expectedRevision: cold.revision, payload: { kind: 'numeric', value: 26, unit: 'items' } },
+  } })
+  expect(await answer()).toMatchObject({ kind: 'rejected', reasonCode: 'verification_incomplete' })
+  expect(await f.owner.query(api.learnV2Assessments.getAssessment, { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId }))
+    .toMatchObject({ status: 'unavailable', reasonCodes: ['verification_incomplete'] })
+  expect(await f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId }))
+    .toMatchObject({ status: 'verification_incomplete', cursor: null, processed: 0, complete: false })
+  const cron = learnDueCron()
+  await f.t.mutation(cron.reference, cron.args)
+  const work = (await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+    q.eq('userId', userId).eq('key', `${assessmentOpportunityId}:open`)).unique()))!
+  expect(work.inFlight).toBe(true)
+  await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:applyDelayedCheckWork'), { userId, workId: work._id, generation: work.generation })
+  const pending = await f.t.run(ctx => ctx.db.get(work._id))
+  expect(pending).toMatchObject({ state: 'pending', inFlight: false, attempts: 0, domainChecks: 1 })
+  expect(pending?.lastProcessedAt).toBeUndefined()
+  expect(pending?.nextAttemptAt).toBeGreaterThan(Date.now())
+  expect(await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))).toEqual(cold)
+  await clear(overflow)
+  const accepted = await answer()
+  if (accepted.kind !== 'accepted') throw new Error('Expected the original answer command to be retryable')
+  const score = () => f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: accepted.submissionId, idempotencyKey: 'pilot_incomplete_then_retry_scoring',
+  })
+  const scoringOverflow = await overfill()
+  const sealed = await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))
+  expect(await score()).toMatchObject({ status: 'retryable_failure', reasonCodes: ['verification_incomplete'] })
+  expect(await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))).toEqual(sealed)
+  await clear(scoringOverflow)
+  expect(await score()).toMatchObject({ status: 'scored' })
+})
+
 test('teach first receives exact proof at the reservation commit and can open practice', async () => {
   const f = await pilot(false, 'ABC', true)
   expect(await f.proofs()).toEqual([])

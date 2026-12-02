@@ -1,4 +1,5 @@
 import type { Doc } from '../_generated/dataModel'
+import { ConvexError } from 'convex/values'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import type { BaselineMasteryScoringInput } from '../../server/utils/learn-v2-mastery-scorer'
 import { assertMeasurementScoringContract, assertMeasurementScoringTransportContract } from '../../server/utils/learn-v2-measurement-item-contract'
@@ -10,7 +11,8 @@ import { calibrationEvidence } from '../learnV2MapCalibration'
 import { learnCalibrationScoringProtocol } from './learnV2MeasurementCalibrationScorer'
 import { measurementItemReason, measurementScopeReason } from './learnV2Measurement'
 import { readMeasurementScoringInput } from './learnV2MeasurementItemContract'
-import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
@@ -28,7 +30,10 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
     if (mode === 'recovery') {
       const reason = await measurementScopeReason(ctx, userId, opportunity)
         ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(pins), opportunity, opportunity.scoringBinding)
-      if (reason || await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      if (reason) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      const separation = await pilotCheckSeparationStatus(ctx, userId, opportunity)
+      if (separation === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
+      if (separation === 'unavailable') throw new LearnScoringInputError('Learn scoring evidence unavailable')
     }
     const measured = await readMeasurementScoringInput(ctx, userId, pins.itemId,
       { version: contract.version, criteria: contract.criteria }, learnerResponse, mode)

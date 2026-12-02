@@ -1,6 +1,7 @@
 import { withPilotMembership } from './learnV2PilotBoundary'
-import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -404,13 +405,16 @@ async function practiceHelpTimestamps(ctx: ReadCtx, userId: string, row: Doc<'le
 
 async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, row: Target, now: number) {
   if (row.submissionId) reject('already_accepted')
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && 'assessmentPins' in row
-    && await pilotCheckSeparationUnavailable(ctx, userId, row)) {
-    const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
-    if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId) {
-      await closePilotCheckForSeparation(ctx, assignment, row)
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && 'assessmentPins' in row) {
+    const separation = await pilotCheckSeparationStatus(ctx, userId, row)
+    if (separation === 'incomplete') reject(SEPARATION_VERIFICATION_INCOMPLETE)
+    if (separation === 'unavailable') {
+      const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+      if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === row.learningVoidId) {
+        await closePilotCheckForSeparation(ctx, assignment, row)
+      }
+      reject('evidence_unavailable')
     }
-    reject('evidence_unavailable')
   }
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
   if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
@@ -560,6 +564,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
     for (let index = 0; index < entries.length; index++) prepared.push(await prepareResponse(ctx, userId, entries[index]!, rows[index]!, now))
   } catch (error) {
     const payloadError = error instanceof LearnInputValidationError
+    if (error instanceof ResponseRejection && error.code === SEPARATION_VERIFICATION_INCOMPLETE) return rejected(error.code)
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof ResponseRejection) && !(error instanceof z.ZodError) && !payloadError) throw error
     return await saveRejection(ctx, userId, main, request.idempotencyKey, requestDigest, error instanceof ResponseRejection ? error.code : 'invalid_payload')
   }
@@ -680,10 +685,14 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')
-  if ('assessmentPins' in row && await pilotCheckSeparationUnavailable(ctx, userId, row)) {
-    const assignment = await matchingAssignment(ctx, userId, row)
-    if (assignment?.status === 'admitted') await closePilotCheckForSeparation(ctx, assignment, row)
-    return unavailable('evidence_unavailable')
+  if ('assessmentPins' in row) {
+    const separation = await pilotCheckSeparationStatus(ctx, userId, row)
+    if (separation === 'incomplete') return unavailable(SEPARATION_VERIFICATION_INCOMPLETE)
+    if (separation === 'unavailable') {
+      const assignment = await matchingAssignment(ctx, userId, row)
+      if (assignment?.status === 'admitted') await closePilotCheckForSeparation(ctx, assignment, row)
+      return unavailable('evidence_unavailable')
+    }
   }
   const { receipt, idempotencyKeyHash } = await findLiveCommandReceipt(ctx, userId, request.idempotencyKey)
   if (receipt) {

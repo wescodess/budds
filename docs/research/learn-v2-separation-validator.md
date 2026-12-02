@@ -43,13 +43,15 @@ Direct lesson delivery and post-seal feedback, practice, hints and citation read
 | Comparison or projection | Bound |
 | --- | --- |
 | Pack inventory | Ten lesson blocks and up to four reserved forms. A complete lesson has 30 or 40 pairs. |
-| Reservation comparison | Up to 256 scoped cases, 32 teaching lineages and 16 content revisions, with overflow probes. |
+| Publication and verification inventory | Up to 256 instructional cases, 32 teaching lineages and 16 content revisions. The publication transaction refuses additions beyond these ceilings with `pilot_publication_inventory_limit`. The ten-block pack fits three published lessons. |
 | Direct or post-seal read | The current publication for each block, exact pairs across the full reserved family and live source and scoring evidence. The existing lineage read budgets apply. |
 | Payload | 32 KiB per typed comparison and 4 KiB per text field. Staging caps item and scoring-spec rows at 32 KiB and 64 KiB. |
 
 ## Proof withdrawal
 
 An internal command records withdrawal on the exact proof and schedules bounded, resumable closure. Each check in the pilot relies on the complete pair inventory, including the optional reserve. The worker closes pending, open and sealed checks that depend on that inventory as `evidence_unavailable`. Expiry checks separation before classifying a missed window. A sealed check keeps the learner's saved receipt and withholds its prompt and score projection when separation is unavailable.
+
+A verification cutoff returns `verification_incomplete`. Answer submission keeps the check open and leaves the command key available for retry. Due work keeps its pending state and resumes from the unfinished opportunity or assignment.
 
 Report normalization records `evidence_unavailable` on withdrawn episode and first-check outcomes before the closure worker runs. Reports pinned before evidence withdrawal or retirement become stale. Today selects ordinary candidates through scheduler and objective ranges. It verifies current proof coverage before ranking a pilot lesson. During retirement, Today selects pointers through the ordinary index partition, checks untagged historical candidates within a shared budget, and revalidates saved references before returning a continuation. When the legacy scan reaches its budget, Today returns verified pointers and pages through the unfinished discovery from the prior position.
 

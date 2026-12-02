@@ -32,6 +32,7 @@ import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { isPilotTarget, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { hasWithdrawnPilotProof, readPilotSeparationChecks } from './learnV2SeparationEvidence'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -375,6 +376,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     const prior = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_learningVoidId', q =>
       q.eq('userId', userId).eq('learningVoidId', pilotSpaceId)).first()
     const checks = await readPilotSeparationChecks(ctx, userId, pilotSpaceId)
+    if (checks === 'incomplete') return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
     if (prior || !family || checks?.length !== items.length || !checks?.length || checks.some(check => check.pins.familyId !== family._id))
       return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
   } else if (items.some(item => isEqualGroupsRenderer(item.generatorVersion))) {

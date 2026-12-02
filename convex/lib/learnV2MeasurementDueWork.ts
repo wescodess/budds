@@ -1,5 +1,6 @@
 import { isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
-import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -115,7 +116,9 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   ctx = measurementReadContext(ctx, assignment.userId)
   const observedAt = Date.now()
   if (await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return
-  if (await pilotCheckSeparationUnavailable(ctx, assignment.userId, row)) {
+  const separation = await pilotCheckSeparationStatus(ctx, assignment.userId, row)
+  if (separation === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
+  if (separation === 'unavailable') {
     await closePilotCheckForSeparation(ctx, assignment, row)
     return
   }
@@ -181,7 +184,9 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     || original.purpose.kind !== 'measurement_delayed' || original.assessmentPins.kind !== 'measurement'
     || !protocol.replacementReasons.includes(input.reason) || original.reasonCode !== input.reason
     || Date.now() < original.openAt || Date.now() >= original.closeAt) return { status: 'replacement_not_allowed' as const }
-  if (await pilotCheckSeparationUnavailable(ctx, userId, original)) return { status: 'replacement_not_allowed' as const }
+  const separation = await pilotCheckSeparationStatus(ctx, userId, original)
+  if (separation === 'incomplete') return { status: 'blocked' as const, reasonCode: SEPARATION_VERIFICATION_INCOMPLETE }
+  if (separation === 'unavailable') return { status: 'replacement_not_allowed' as const }
   const scopeReason = await measurementScopeReason(ctx, userId, original) ?? await measurementFlowReason(ctx, userId, assignment.flow, original, protocol)
   if (scopeReason) return { status: 'blocked' as const, reasonCode: scopeReason }
   ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)
@@ -224,7 +229,9 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
     || assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion
     || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) return 'protocol_pins_mismatch'
-  if (await pilotCheckSeparationUnavailable(ctx, assignment.userId, cold)) {
+  const separation = await pilotCheckSeparationStatus(ctx, assignment.userId, cold)
+  if (separation === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
+  if (separation === 'unavailable') {
     await closePilotCheckForSeparation(ctx, assignment, cold)
     return 'processed'
   }
@@ -272,10 +279,12 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
     if (row.assignmentId !== assignment._id || row.assessmentPins.kind !== 'measurement'
       || row.assessmentPins.itemPins.itemId !== slot.pins.itemId || row.horizonDays !== slot.horizonDays || !row.originalSlot) throw new Error('Learn original opportunity identity conflicts')
     await registerLearnFirstSlotForOwner(ctx, row, assignment.epoch, false)
-    await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, row, through)
+    if (await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, row, through) === SEPARATION_VERIFICATION_INCOMPLETE)
+      return SEPARATION_VERIFICATION_INCOMPLETE
     const replacementKey = await privacyDigest([row._id, 'reserve'])
     const replacement = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q => q.eq('userId', assignment.userId).eq('delayedCheckId', replacementKey)).unique()
-    if (replacement) await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, replacement, through)
+    if (replacement && await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, replacement, through) === SEPARATION_VERIFICATION_INCOMPLETE)
+      return SEPARATION_VERIFICATION_INCOMPLETE
   }
   await linkFirstIndependentClaimForOwner(ctx, assignment.userId, assignment.blueprintRevisionId, assignment.objectiveId, assignment.epoch)
   await retireLearnAssignmentFault(ctx, assignment)
@@ -300,6 +309,10 @@ export async function materializeLearnMeasurementDueBatch(ctx: MutationCtx, user
   for (const assignment of page.page) {
     if (assignment.status !== 'admitted') continue
     const result = await materializeLearnMeasurementAssignment(ctx, assignment, protocol, input.through)
+    if (result === SEPARATION_VERIFICATION_INCOMPLETE) {
+      const { sequence } = await nextLearnMeasurementSourceSequence(ctx, userId)
+      return { status: SEPARATION_VERIFICATION_INCOMPLETE, cursor, processed: 0, sequence: sequence - 1, complete: false, coverageComplete: complete }
+    }
     if (!learnDueWorkEnabled() && LEARN_DUE_WORK_SETTLED_ASSIGNMENT_RESULTS.includes(result)) complete = false
   }
   const { watermark, sequence } = await nextLearnMeasurementSourceSequence(ctx, userId)

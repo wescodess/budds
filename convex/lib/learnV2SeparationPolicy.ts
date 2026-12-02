@@ -15,7 +15,8 @@ export const SEPARATION_POLICY = Object.freeze({
   teachingRendererVersion: EQUAL_GROUPS_RENDERER,
 })
 
-export const SEPARATION_LIMITS = Object.freeze({ checks: 4, lineages: 32, sessions: 16, projectionBytes: 32_768, textBytes: 4_096 })
+export const SEPARATION_LIMITS = Object.freeze({ checks: 4, lineages: 32, sessions: 16, instructionalCases: 256, projectionBytes: 32_768, textBytes: 4_096 })
+export const SEPARATION_VERIFICATION_INCOMPLETE = 'verification_incomplete'
 export type SeparationDecision = { decision: 'pass' | 'reject' | 'unknown', coverage: 'complete' | 'unknown' }
 
 export type SeparationSource = {

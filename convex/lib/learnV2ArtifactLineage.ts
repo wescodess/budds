@@ -1,6 +1,6 @@
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
+import { PrivacyReadBudgetExceeded, propagatesResponseReadBudget } from './learnV2PrivacyReadContext'
 import { normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { LearnBlueprintAuthorityError, LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { ConvexError, getDocumentSize, type Infer, type Value } from 'convex/values'
@@ -49,6 +49,9 @@ export class ArtifactProjectionBudgetError extends ConvexError<Extract<LearnArti
   constructor() { super({ version: LEARN_ARTIFACT_INPUT_ADMISSION_VERSION, status: 'rejected', reasonCode: 'projection_exceeds_budget' }) }
 }
 function unavailable(): never { throw new Unavailable('Artifact lineage unavailable') }
+function separationReadIncomplete(error: unknown) {
+  return isArtifactLineageReadBudgetExceeded(error) || error instanceof PrivacyReadBudgetExceeded
+}
 function caseLimit(kind: LearnArtifactReference['artifact']['kind']) { return LEARN_ARTIFACT_CASE_LIMITS[kind] }
 function available(row: { evidenceStatus: string, invalidatedAt?: number } | null) {
   return row?.evidenceStatus === 'available' && row.invalidatedAt === undefined
@@ -887,6 +890,7 @@ async function inspectNode(scope: Invocation, userId: string, row: Lineage, stal
       if (await computeArtifactManifestDigest(scope, row, origins, bindings, sources, indexingDocument) !== row.manifestDigest) unavailable()
     }
     catch (error) {
+      if (row.pilotSpaceId && separationReadIncomplete(error)) throw error
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError || error instanceof Unavailable)) throw error
       unavailable()
     }
@@ -1802,7 +1806,7 @@ export async function readPilotSessionProofs(ctx: ReadCtx, userId: string, conte
       const session = await separationSession(scope, userId, content)
       if (!session || !isPackTeaching(session.projection)) return null
       const checks = await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
-      if (!checks?.length) return null
+      if (checks === 'incomplete' || !checks?.length) return null
       const itemIds = checks.map(check => check.pins.itemId).sort()
       const proofIds: Id<'learnSeparationProofs'>[] = []
       const commitments = new Set<string>()
@@ -1826,7 +1830,7 @@ export async function readPilotSessionProofs(ctx: ReadCtx, userId: string, conte
       return commitments.size === 1 ? { session, checks, proofIds, inventoryDigest: [...commitments][0]! } : null
     })
   } catch (error) {
-    if (error instanceof Unavailable || error instanceof LearnInputValidationError || error instanceof MeasurementReadBudgetExceeded) return null
+    if (separationReadIncomplete(error) || error instanceof Unavailable || error instanceof LearnInputValidationError) return null
     throw error
   }
 }
@@ -1842,15 +1846,27 @@ export async function isPilotLessonEvidenceReady(ctx: ReadCtx, userId: string, c
   }
 }
 
+async function readPilotTeachingInventory(scope: Invocation, userId: string, pilotSpaceId: Id<'learningVoids'>, pendingLineages = 0) {
+  const rows = await scope.read(() => scope.ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('classification', 'teaching')).take(SEPARATION_LIMITS.lineages + 1))
+  if (rows.length + pendingLineages > SEPARATION_LIMITS.lineages) return 'incomplete' as const
+  const contents = await scope.read(() => scope.ctx.db.query('sessionContent').withIndex('by_userId_and_pilotSpaceId', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(SEPARATION_LIMITS.sessions + 1))
+  return contents.length > SEPARATION_LIMITS.sessions ? 'incomplete' as const : { rows, contents }
+}
+
+async function readPilotInstructionalCases(scope: Invocation, userId: string, pilotSpaceId: Id<'learningVoids'>) {
+  return scope.read(() => scope.ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('usageClass', 'instructional')).take(SEPARATION_LIMITS.instructionalCases + 1))
+}
+
 export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc<'learnAssessmentCatalogs'>, cases: Doc<'learnAssessmentCases'>[], pilotSpaceId: Id<'learningVoids'>) {
   try {
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
       const { userId } = catalog
-      const rows = await scope.read(() => scope.ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
-        q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('classification', 'teaching')).take(SEPARATION_LIMITS.lineages + 1))
-      const contents = await scope.read(() => scope.ctx.db.query('sessionContent').withIndex('by_userId_and_pilotSpaceId', q =>
-        q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(SEPARATION_LIMITS.sessions + 1))
-      if (rows.length > SEPARATION_LIMITS.lineages || contents.length > SEPARATION_LIMITS.sessions) return null
+      const inventory = await readPilotTeachingInventory(scope, userId, pilotSpaceId)
+      if (inventory === 'incomplete') return inventory
+      const { rows, contents } = inventory
       const teaching: SeparationTeachingEvidence[] = []
       const covered = new Set<string>()
       const blocks = new Set<string>()
@@ -1888,30 +1904,32 @@ export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc
       return cases.every(row => row.usageClass === 'instructional' && row.reservedAt === undefined && covered.has(row._id)) ? teaching : null
     })
   } catch (error) {
-    if (error instanceof Unavailable || error instanceof LearnInputValidationError || error instanceof MeasurementReadBudgetExceeded) return null
+    if (separationReadIncomplete(error)) return 'incomplete' as const
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError) return null
     throw error
   }
 }
 
-export async function pilotCheckSeparationUnavailable(ctx: ReadCtx, userId: string,
-  row: Doc<'learnAssessmentOpportunities'>) {
-  if (row.assessmentPins.kind !== 'measurement') return false
+export async function pilotCheckSeparationStatus(ctx: ReadCtx, userId: string,
+  row: Doc<'learnAssessmentOpportunities'>): Promise<'available' | 'unavailable' | 'incomplete'> {
+  if (row.assessmentPins.kind !== 'measurement') return 'available'
   const pilotSpaceId = row.learningVoidId
-  const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
-  if (!marker) return false
-  if (marker.userId !== userId || marker.retirement || await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId)) return true
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
   const { itemId } = row.assessmentPins.itemPins
   try {
+    const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
+    if (!marker) return 'available'
+    if (marker.userId !== userId || marker.retirement || await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId)) return 'unavailable'
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'available'
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
       const catalog = await readCatalog(scope, userId)
-      const cases = await scope.read(() => scope.ctx.db.query('learnAssessmentCases')
-        .withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
-          q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('usageClass', 'instructional')).take(257))
-      if (cases.length > 256) return true
+      const cases = await readPilotInstructionalCases(scope, userId, pilotSpaceId)
+      if (cases.length > SEPARATION_LIMITS.instructionalCases) return 'incomplete'
       const teaching = await readPublishedSeparationTeaching(scope.ctx, catalog, cases, pilotSpaceId)
-      const checks = teaching && await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
-      if (!teaching || !checks?.some(check => check.pins.itemId === itemId)) return true
+      if (teaching === 'incomplete') return 'incomplete'
+      if (!teaching) return 'unavailable'
+      const checks = await readPilotSeparationChecks(scope.ctx, userId, pilotSpaceId)
+      if (checks === 'incomplete') return 'incomplete'
+      if (!checks?.some(check => check.pins.itemId === itemId)) return 'unavailable'
       const items = checks.map(check => check.pins.itemId).sort()
       for (const { pins: lesson } of teaching) {
         for (const { pins: check } of checks) {
@@ -1920,13 +1938,14 @@ export async function pilotCheckSeparationUnavailable(ctx: ReadCtx, userId: stri
               q.eq('userId', userId).eq('teaching.lineageId', lesson.lineageId).eq('check.itemId', check.itemId)).take(2))
           const proof = proofs[0]
           if (proofs.length !== 1 || !proof || !separationProofMatches(proof, catalog, pilotSpaceId, lesson, check)
-            || canonicalJson([...proof.inventory.items].sort()) !== canonicalJson(items)) return true
+            || canonicalJson([...proof.inventory.items].sort()) !== canonicalJson(items)) return 'unavailable'
         }
       }
-      return false
+      return 'available'
     })
   } catch (error) {
-    if (error instanceof Unavailable || error instanceof LearnInputValidationError || error instanceof MeasurementReadBudgetExceeded) return true
+    if (separationReadIncomplete(error)) return 'incomplete'
+    if (error instanceof Unavailable || error instanceof LearnInputValidationError) return 'unavailable'
     throw error
   }
 }
@@ -2124,6 +2143,13 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   if (!pending.length) {
     return parseLearnContract(learnArtifactPreparationResultSchema, { version: LEARN_ARTIFACT_LINEAGE_VERSION, lineageIds: members.map(member => member.lineageId),
       references: members.map(member => member.reference), catalogRevision: catalog.catalogRevision, readUsage: createArtifactLineageReadContext(ctx).readUsage })
+  }
+  if (pilotSpaceId) {
+    const inventory = await readPilotTeachingInventory(scope, userId, pilotSpaceId, pending.length)
+    if (inventory === 'incomplete') throw new ConvexError({ code: 'pilot_publication_inventory_limit' })
+    const cases = await readPilotInstructionalCases(scope, userId, pilotSpaceId)
+    const newCases = [...plannedCases.values()].filter(plan => !plan.existing).length
+    if (cases.length + newCases > SEPARATION_LIMITS.instructionalCases) throw new ConvexError({ code: 'pilot_publication_inventory_limit' })
   }
   const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: Date.now() }
   const harnessArtifactDigest = await artifactPayloadDigest({ version: LEARN_ARTIFACT_PREPARATION_VERSION, identity: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,

@@ -5,11 +5,12 @@ import { ZodError } from 'zod'
 import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib/learnV2MeasurementItems'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
-import { pilotCheckSeparationUnavailable, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
+import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, ownerHasPilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { v } from 'convex/values'
+import { ConvexError, v } from 'convex/values'
 import { mutation, query, pilotInternalMutation, pilotInternalQuery, pilotMutation, pilotQuery, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAdaptiveExperienceAccess, requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
@@ -432,7 +433,9 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   const attachment = await canvasAssessmentAttachmentScope(ctx, userId, args.studySessionId)
   if (!attachment.ok) return unavailable(attachment.reasonCode)
   const { session, opportunity, content, learningVoid, item, responseSpec, claims, evidenceReferences } = attachment
-  if (opportunity.assignmentId && await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) {
+  const separation = opportunity.assignmentId ? await pilotCheckSeparationStatus(ctx, userId, opportunity) : 'available'
+  if (separation === 'incomplete') return unavailable(SEPARATION_VERIFICATION_INCOMPLETE)
+  if (separation === 'unavailable' && opportunity.assignmentId) {
     const assignment = await ctx.db.get(opportunity.assignmentId)
     if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === opportunity.learningVoidId) {
       await closeUnplayableLearnCheck(ctx, assignment, opportunity, 'evidence_unavailable')
@@ -977,8 +980,10 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
     } catch (error) {
       if (!(error instanceof LearnAccessError)) throw error
     }
-    const revoked = ['invalid', 'cancelled', 'abandoned'].includes(opportunity.phase)
-      || await pilotCheckSeparationUnavailable(ctx, userId, opportunity)
+    const terminal = ['invalid', 'cancelled', 'abandoned'].includes(opportunity.phase)
+    const separation = terminal ? 'unavailable' : await pilotCheckSeparationStatus(ctx, userId, opportunity)
+    if (separation === 'incomplete') return null
+    const revoked = separation === 'unavailable'
       || !assignment || assignment.userId !== userId || assignment.status !== 'admitted'
       || learnAssessmentBoundSurface(assignment.status === 'admitted' ? assignment : null, opportunity.contextPins) !== 'canvas'
       || assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined
@@ -1003,6 +1008,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
       if (!claimedResult || committed) {
         try { saved = await readSavedLearnScoringState(ctx, userId, response._id) }
         catch (error) {
+          if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) return null
           if (!(error instanceof LearnScoringInputError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof LearnAccessError)) throw error
         }
       }
@@ -1456,7 +1462,11 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
   const { opportunity, activity } = scope
   const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
   if (delivery.status !== 'delivered') {
-    if (opportunity.assignmentId && await pilotCheckSeparationUnavailable(ctx, userId, opportunity)) {
+    const retry = { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: SEPARATION_VERIFICATION_INCOMPLETE }
+    if ('reasonCodes' in delivery && delivery.reasonCodes.includes(SEPARATION_VERIFICATION_INCOMPLETE)) return retry
+    const separation = opportunity.assignmentId ? await pilotCheckSeparationStatus(ctx, userId, opportunity) : 'available'
+    if (separation === 'incomplete') return retry
+    if (separation === 'unavailable' && opportunity.assignmentId) {
       const assignment = await ctx.db.get(opportunity.assignmentId)
       if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === opportunity.learningVoidId) {
         await closeUnplayableLearnCheck(ctx, assignment, opportunity, 'evidence_unavailable')

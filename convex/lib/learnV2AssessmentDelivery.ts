@@ -1,4 +1,5 @@
-import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { withPilotMembership } from './learnV2PilotBoundary'
 import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
@@ -56,8 +57,11 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     const reason = await measurementScopeReason(ctx, userId, row)
     if (reason) return deny(reason)
   }
-  if (assignment?.status === 'admitted' && await pilotCheckSeparationUnavailable(ctx, userId, row))
-    return { ...deny('evidence_unavailable'), separationLost: assignment }
+  if (assignment?.status === 'admitted') {
+    const separation = await pilotCheckSeparationStatus(ctx, userId, row)
+    if (separation === 'incomplete') return deny(SEPARATION_VERIFICATION_INCOMPLETE)
+    if (separation === 'unavailable') return { ...deny('evidence_unavailable'), separationLost: assignment }
+  }
   const context = await resolveAssessmentDisclosureContext(ctx, id)
   if (!context?.owned || !context.accessAvailable) return deny('unavailable')
   if (!context.evidenceAvailable) return deny('evidence_unavailable')

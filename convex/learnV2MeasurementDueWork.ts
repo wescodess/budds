@@ -7,6 +7,7 @@ import { isRetiringLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDis
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -82,7 +83,7 @@ export const continueDelayedCheckSweep = internalMutation({
   },
 })
 
-async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, closeAt: number) {
+async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, closeAt = Infinity) {
   const domainChecks = Math.min((work.domainChecks ?? 0) + 1, 7)
   await ctx.db.patch(work._id, { state: 'pending', inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
     domainChecks, nextAttemptAt: Math.min(Date.now() + learnDueWorkBackoff(domainChecks), closeAt), updatedAt: Date.now() })
@@ -148,6 +149,11 @@ export const applyDelayedCheckWork = internalMutation({
       const through = work.through ?? Date.now()
       const result = await materializeLearnMeasurementDueBatch(ctx, work.userId, { cursor: work.cursor ?? null, through,
         expectedSequence: work.expectedSequence, coverageComplete: work.coverageComplete })
+      if (result.status === SEPARATION_VERIFICATION_INCOMPLETE) {
+        await ctx.db.patch(work._id, { cursor: result.cursor ?? undefined, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete })
+        await waitForDomain(ctx, work)
+        return null
+      }
       if (result.cursor) {
         const generation = work.generation + 1
         const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, { userId: work.userId, workId: work._id, generation, recovering: input.recovering })
@@ -162,9 +168,15 @@ export const applyDelayedCheckWork = internalMutation({
       if (assignment?.status === 'admitted') {
         const opportunity = work.assessmentOpportunityId ? await ctx.db.get(work.assessmentOpportunityId) : null
         if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
-        if (opportunity?.purpose.kind === 'measurement_delayed') {
-          await processLearnMeasurementDueOpportunity(ctx, assignment, getFrozenLearnMeasurementProtocol()!, opportunity, Date.now())
-        } else await materializeLearnMeasurementAssignment(ctx, assignment, getFrozenLearnMeasurementProtocol()!, Date.now())
+        const protocol = getFrozenLearnMeasurementProtocol()!
+        const result = opportunity?.purpose.kind === 'measurement_delayed'
+          ? await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, opportunity, Date.now())
+          : await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
+        if (result === SEPARATION_VERIFICATION_INCOMPLETE) {
+          if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: work.lastProcessedGeneration, lastProcessedAt: work.lastProcessedAt })
+          await waitForDomain(ctx, work)
+          return null
+        }
         const current = opportunity ? await ctx.db.get(opportunity._id) : null
         if (current && !current.submissionId && ['preparing', 'ready', 'test_open'].includes(current.phase)
           && current.operationalEligibility === 'blocked' && Date.now() < current.closeAt) { await waitForDomain(ctx, work, current.closeAt); return null }
@@ -188,7 +200,7 @@ export const materializeDelayedCheckEligibility = internalMutation({
     }
     const through = input.through ?? Date.now()
     const result = await materializeLearnMeasurementDueBatch(ctx, input.userId, { cursor: input.cursor ?? null, through, expectedSequence: input.expectedSequence, coverageComplete: input.coverageComplete })
-    if (result.cursor) await ctx.scheduler.runAfter(0, continuation, { userId: input.userId, cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete, ...(input.fromCron ? { fromCron: true } : {}) })
+    if (result.status !== SEPARATION_VERIFICATION_INCOMPLETE && result.cursor) await ctx.scheduler.runAfter(0, continuation, { userId: input.userId, cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete, ...(input.fromCron ? { fromCron: true } : {}) })
     return result
   },
 })

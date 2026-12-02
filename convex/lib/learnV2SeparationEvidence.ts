@@ -215,6 +215,7 @@ export async function readPilotSeparationChecks(ctx: ReadCtx, userId: string, pi
       q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).gt('reservedAt', undefined)).take(SEPARATION_LIMITS.checks + 1),
   ])
   const rows = [...new Map([...marked, ...timestamped].map(row => [row._id, row])).values()]
+  if (rows.length > SEPARATION_LIMITS.checks) return 'incomplete' as const
   return readSeparationChecks(ctx, userId, rows)
 }
 

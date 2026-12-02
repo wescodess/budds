@@ -1,4 +1,5 @@
 import { isRetiringPilot, outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
@@ -6,7 +7,7 @@ import { LearnInputValidationError, LearnScoringProtocolError, LearnScoringInput
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
-import { v, type Infer } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { action, internalMutation, internalQuery, pilotInternalMutation, pilotInternalQuery, pilotMutation, type ActionCtx, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
@@ -1152,34 +1153,41 @@ export async function scoreMasterySubmissionForOwner(
 ): Promise<LearnV2SubmissionScore> {
   if (await requireAuth(ctx) !== tokenIdentifier) throw new Error('Learn access denied')
   const request = parsePublicLearnRequest(scoreMasterySubmissionSchema, args)
-  const reservation = await ctx.runMutation(internal.learnV2Mastery.beginSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId })
-  if (reservation.kind === 'receipt') {
-    await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId: reservation.executionId })
-  } else if (reservation.kind === 'acquired') {
-    try {
-      const input = await ctx.runQuery(internal.learnV2Mastery.getSealedMasteryScoringInput, { tokenIdentifier, submissionId: request.submissionId })
-      const context = { dispatchedAt: Date.now(), dispatchOrdinal: (input.job.attempts ?? 0) + 1, leaseIdentityHash: await privacyDigest(reservation.leaseToken) }
-      if (input.response.scoringBinding.kind === 'deterministic') {
-        const receipt = await deterministicLearnScoringReceipt(input, context)
-        const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(receipt) })
-        await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
-      } else {
-        const { service, prepared } = await prepareSavedLearnModelScoring(input, context)
-        const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(prepared.receipt) })
-        const result = await service.dispatch(prepared)
-        const verified = await ctx.runMutation(internal.learnV2Mastery.recordMasteryScoringReceipt, { tokenIdentifier, executionId, resultJson: JSON.stringify(result) })
-        if (verified) await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
+  try {
+    const reservation = await ctx.runMutation(internal.learnV2Mastery.beginSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId })
+    if (reservation.kind === 'receipt') {
+      await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId: reservation.executionId })
+    } else if (reservation.kind === 'acquired') {
+      try {
+        const input = await ctx.runQuery(internal.learnV2Mastery.getSealedMasteryScoringInput, { tokenIdentifier, submissionId: request.submissionId })
+        const context = { dispatchedAt: Date.now(), dispatchOrdinal: (input.job.attempts ?? 0) + 1, leaseIdentityHash: await privacyDigest(reservation.leaseToken) }
+        if (input.response.scoringBinding.kind === 'deterministic') {
+          const receipt = await deterministicLearnScoringReceipt(input, context)
+          const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(receipt) })
+          await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
+        } else {
+          const { service, prepared } = await prepareSavedLearnModelScoring(input, context)
+          const executionId = await ctx.runMutation(internal.learnV2Mastery.registerSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, receiptJson: JSON.stringify(prepared.receipt) })
+          const result = await service.dispatch(prepared)
+          const verified = await ctx.runMutation(internal.learnV2Mastery.recordMasteryScoringReceipt, { tokenIdentifier, executionId, resultJson: JSON.stringify(result) })
+          if (verified) await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId })
+        }
+      } catch (error) {
+        if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) throw error
+        if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnScoringInputError || error instanceof LearnScoringProtocolError || error instanceof LearnInputValidationError || isKnownAiGatewayFailure(error) || error instanceof MeasurementItemBoundsError)) throw error
+        await ctx.runMutation(internal.learnV2Mastery.failSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, leaseToken: reservation.leaseToken })
       }
-    } catch (error) {
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnScoringInputError || error instanceof LearnScoringProtocolError || error instanceof LearnInputValidationError || isKnownAiGatewayFailure(error) || error instanceof MeasurementItemBoundsError)) throw error
-      await ctx.runMutation(internal.learnV2Mastery.failSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId, leaseToken: reservation.leaseToken })
     }
+    const result = await ctx.runQuery(internal.learnV2Mastery.getMasterySubmissionScoringState, request)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && result.status === 'scored') {
+      await ctx.runMutation(internal.learnV2PostSealTeaching.publishTeaching, { submissionId: request.submissionId })
+    }
+    return result
+  } catch (error) {
+    if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) return { version: LEARN_V2_PUBLIC_API_VERSION,
+      status: 'retryable_failure', submissionId: request.submissionId, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
+    throw error
   }
-  const result = await ctx.runQuery(internal.learnV2Mastery.getMasterySubmissionScoringState, request)
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && result.status === 'scored') {
-    await ctx.runMutation(internal.learnV2PostSealTeaching.publishTeaching, { submissionId: request.submissionId })
-  }
-  return result
 }
 
 export const scoreMasterySubmission = pilotAction({

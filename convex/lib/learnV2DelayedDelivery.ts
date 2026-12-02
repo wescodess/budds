@@ -1,4 +1,5 @@
 import { isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
+import { ConvexError } from 'convex/values'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -12,6 +13,7 @@ import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-r
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
 import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
+import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
@@ -223,7 +225,8 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
     if (assignment?.status === 'admitted') {
       if (assignment.protocolVersion !== protocol.version || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) reasonCode = 'protocol_not_frozen'
       else {
-        await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
+        if (await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now()) === SEPARATION_VERIFICATION_INCOMPLETE)
+          throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
         const originals = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id)).take(9)
         const first = originals.length > 8 ? null : originals.filter(row => row.originalSlot && !row.replacesOpportunityId && row.purpose.kind === 'measurement_delayed'
           && row.openAt >= basis.acceptedAt! && isLearnRetainedPromotionTimeEligible({ previousState: 'independent', acceptedAt: row.openAt,
