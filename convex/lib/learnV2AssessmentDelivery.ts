@@ -34,12 +34,13 @@ const command = 'grantAssessmentDelivery'
 const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
-async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow) {
+async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow, onOpenAdmission?: () => void) {
   ctx = measurementReadContext(ctx, userId)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const row = await ctx.db.get(id)
     if (row?.userId === userId && !row.submissionId && await usesTodayAdmission(ctx, row)) {
       if (await requireAuth(ctx) !== userId) throw new Error('Assessment is unavailable')
+      if (row.todayAdmission === 'open') onOpenAdmission?.()
       const { entry, reason } = await readTodayAdmission(ctx, userId, row)
       const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
       if (!entry) return deny(reason ?? 'assessment_unavailable')
@@ -61,7 +62,9 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       } }
     }
   }
-  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
+  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id }, row => {
+    if ('todayAdmission' in row && row.todayAdmission === 'open') onOpenAdmission?.()
+  })
   if (!('assessmentPins' in target)) throw new Error('Assessment is unavailable')
   const row = target
   const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
@@ -255,18 +258,20 @@ export async function grantLearnAssessmentDeliveryForOwner(
   return result
 }
 
-export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow): Promise<LearnV2AssessmentDelivery> {
+export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
+  onOpenAdmission?: () => void): Promise<LearnV2AssessmentDelivery> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, onOpenAdmission)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const projection = await assessmentProjection(ctx, userId, authority.row)
   if (!projection || !authority.context) return unavailable('evidence_unavailable')
   return projectDeliveredAssessment(projection, authority.context)
 }
 
-export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow): Promise<LearnV2AssessmentState> {
+export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
+  onOpenAdmission?: () => void): Promise<LearnV2AssessmentState> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, onOpenAdmission)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   if (!authority.context) return unavailable('disclosure_unknown')
   const { row, context } = authority

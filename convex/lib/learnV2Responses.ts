@@ -769,6 +769,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
     if (epoch) await appendLearnMeasurementFact(ctx, userId, { epoch, learningVoidId: row.learningVoidId,
       occurredAt: result.terminalizedAt, fact: { kind: 'opportunity', assessmentOpportunityId: row._id, recordRevision: result.revision,
         status: result.reasonCode, dueAt: row.dueAt ?? null, closeAt: row.closeAt, clock: 'clock' in row.purpose ? row.purpose.clock : null, originalSlot: row.originalSlot,
+        ...(row.todayAdmission === undefined ? {} : { reasonCode: result.reasonCode }),
         stateAtEligibility: previous?.fact.kind === 'opportunity' ? previous.fact.stateAtEligibility ?? 'unknown' : 'unknown' } })
   }
   return terminal

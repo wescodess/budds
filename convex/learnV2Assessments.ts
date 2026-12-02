@@ -54,34 +54,41 @@ const assessmentReadRefused = (value: LearnV2AssessmentDelivery | LearnV2Assessm
 const unavailableDelivery = { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null }
 
 function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2AssessmentState>(
-  name: string, read: (ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: 'today') => Promise<Result>,
+  name: string, read: (ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: 'today', onOpenAdmission: () => void) => Promise<Result>,
 ) {
   const args = assessmentReferenceArgs
-  const readForOwner = async (ctx: QueryCtx | MutationCtx, input: { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }) => {
+  const readForOwner = async (ctx: QueryCtx | MutationCtx, input: { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }, onOpenAdmission: () => void) => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(assessmentReferenceSchema, input)
-    return await read(ctx, userId, request.assessmentOpportunityId, 'today')
+    return await read(ctx, userId, request.assessmentOpportunityId, 'today', onOpenAdmission)
   }
   const delivery = budgetLearnMutation(name, {
     args: { ...args, idempotencyKey: v.string() },
     handler: async (ctx, { idempotencyKey, ...input }) => {
       if (!idempotencyKey.trim() || idempotencyKey.length > 128) return unavailableDelivery
-      return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: await readForOwner(ctx, input) }
+      let hasOpenAdmission = false
+      const target = addressedReadTarget(input.assessmentOpportunityId)
+      let value: Result
+      try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }) }
+      catch (error) {
+        if (hasOpenAdmission && todayDeliveryAccessDenied(error) && await queueTodayDeliveryInterruption(ctx, target, error)) return unavailableDelivery
+        throw error
+      }
+      if (hasOpenAdmission && assessmentReadRefused(value)) await queueTodayDeliveryInterruption(ctx, target)
+      return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value }
     },
-  }, unavailableDelivery, async (ctx, input, result, error) => {
-    if (!todayDeliveryAccessDenied(error) && !(result?.value && assessmentReadRefused(result.value))) return false
-    return await queueTodayDeliveryInterruption(ctx, addressedReadTarget(input.assessmentOpportunityId), error)
-  })
+  }, unavailableDelivery)
   return { delivery, query: { args, handler: (ctx: QueryCtx, input: Parameters<typeof readForOwner>[1]): Promise<Result | typeof assessmentUnavailable> =>
     withLearnReadBudget(ctx, async ctx => {
       const target = addressedReadTarget(input.assessmentOpportunityId)
+      let hasOpenAdmission = false
       let value: Result
-      try { value = await readForOwner(ctx, input) }
+      try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }) }
       catch (error) {
-        if (todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target)
+        if (hasOpenAdmission && todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target)
         throw error
       }
-      if (assessmentReadRefused(value)) await requireTodayDeliveryMutation(ctx, target, true)
+      if (hasOpenAdmission && assessmentReadRefused(value)) await requireTodayDeliveryMutation(ctx, target, true)
       return value
     }, assessmentUnavailable) } }
 }

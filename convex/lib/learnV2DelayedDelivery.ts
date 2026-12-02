@@ -16,7 +16,7 @@ import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
-import { canvasPilotDecision, hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
+import { canvasPilotDecision, hasTodayReadRoom, isFrozenTodayMiss, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
 import { isLearnReadIncomplete, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { validateAdaptiveActivityPrimitive } from '../../shared/learn-adaptive-activity-registry'
 
@@ -60,15 +60,18 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   if (row.assignmentId && (await ctx.db.get(row.assignmentId))?.userId !== userId) return null
   const now = Date.now()
   const systemLate = isLearnSystemMissingReason(row.reasonCode)
-  if (row.userId === userId && row.todayAdmission === 'open' && (row.submissionId || ['invalid', 'cancelled', 'abandoned'].includes(row.phase))) {
+  const terminal = ['invalid', 'cancelled', 'abandoned'].includes(row.phase)
+  if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: row._id })
     await ctx.db.patch(row._id, { todayAdmission: 'closed' })
   }
-  if (!row.submissionId && !['invalid', 'cancelled', 'abandoned'].includes(row.phase) && await usesTodayAdmission(ctx, row)) return null
+  if (!row.submissionId && !terminal && await usesTodayAdmission(ctx, row)) return null
+  const storedToday = row.todayAdmission !== undefined
+  const missed = storedToday ? isFrozenTodayMiss(row, now) : row.phase === 'abandoned' || now >= row.closeAt
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
-    : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
+    : missed ? 'missed' : storedToday && row.phase === 'abandoned' ? 'cancelled' : null
   if (!status) return null
-  const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current, row.todayAdmission === 'open' || row.todayAdmission === 'closed')
+  const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current, storedToday)
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
@@ -195,8 +198,10 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   if (row.purpose.kind !== 'measurement_delayed' && !cold || row.assessmentPins.kind !== 'measurement') return blocked('pins_mismatch')
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
-  if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id)
+  if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
+    if (row.todayAdmission !== undefined) await promoteLearnSession(ctx, existing)
     return { kind: 'ready', sessionId: existing._id, scheduledStartAt: existing.scheduledStartAt }
+  }
   const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
   const canvasClaims = canvasSurface && item.responseSpec.kind === 'bounded_rubric'
     ? ctx.db.query('learnMeasurementClaims').withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id)) : null

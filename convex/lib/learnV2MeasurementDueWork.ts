@@ -26,7 +26,7 @@ import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
-  freezeTodayWindow, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
+  isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
@@ -54,7 +54,7 @@ export async function extendLearnDueWorkCoverage(ctx: MutationCtx, watermark: Do
 }
 
 async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
-  patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'todayAdmission' | 'todayCapacityWaited'>>) {
+  patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'todayAdmission' | 'todayCapacityWaited' | 'todayWindowOutcome'>>) {
   if (Object.entries(patch).every(([key, value]) => row[key as keyof typeof row] === value)) return
   await ctx.db.patch(row._id, { ...patch, revision: row.revision + 1 })
   if (patch.phase && ['invalid', 'cancelled', 'abandoned'].includes(patch.phase)) {
@@ -66,7 +66,7 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
 
 export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
   if (row.userId !== userId || !await usesTodayAdmission(ctx, row) || Date.now() < row.closeAt) return false
-  if (row.phase === 'abandoned' && row.reasonCode === 'missed_window' && row.todayAdmission === 'closed') return true
+  if (row.phase === 'abandoned' && row.todayAdmission === 'closed') return isFrozenTodayMiss(row)
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
@@ -79,10 +79,10 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
     const blocker = entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)
     reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? await todayExpiryReason(ctx, row, entry)
   }
-  await freezeTodayWindow(ctx, row, reasonCode)
-  await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode,
+  const todayWindowOutcome = row.todayWindowOutcome ?? { closedAt: row.closeAt, reasonCode }
+  await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode, todayWindowOutcome,
     ...(row.todayAdmission !== 'open' ? { todayAdmission: 'closed' as const } : {}) })
-  return reasonCode === 'missed_window'
+  return isFrozenTodayMiss({ closeAt: row.closeAt, todayWindowOutcome })
 }
 
 async function unadmittedTodayExpiryBlocker(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {

@@ -7,6 +7,8 @@ import schema from './schema'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 
 const rollout = vi.hoisted(() => ({ responses: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -146,6 +148,66 @@ test('responses-off ordinary unavailable delivery matches dev outputs and reads'
   expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used]).toEqual([489, 2, 3])
   expect(metrics.functionsScheduled.used).toBe(0)
 })
+
+async function legacyCheckFixture() {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity({ tokenIdentifier: userId })
+  const check = await t.run(async ctx => {
+    const now = Date.now()
+    await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Learner', learnV2Entitlement: { enabled: true, updatedAt: now },
+      learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
+    const f = await seedMeasurementStorage(ctx, userId)
+    const assessmentOpportunityId = f.rows.learnAssessmentOpportunities
+    const assignmentId = f.rows.learnMeasurementAssignments
+    const { studyPlanId, studyPlanRevisionId, sessionContentId } = f.scope.contextPins
+    const closeAt = now - 1
+    const openAt = closeAt - 60_000
+    await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+    await ctx.db.patch(f.studySessionId, { assessmentOpportunityId, assessmentPurpose: 'measurement_delayed',
+      schedulerVersion: 'learn-v2.delayed-delivery.v1', scheduledStartAt: openAt, scheduledEndAt: closeAt })
+    await ctx.db.patch(sessionContentId, { studyPlanRevisionId, blueprintRevisionId: f.scope.blueprintRevisionId,
+      objectiveId: f.scope.objectiveId, assessmentOpportunityId, assessmentPurpose: 'measurement_delayed' })
+    await ctx.db.patch(assessmentOpportunityId, { phase: 'ready', submissionId: undefined, deliveryGrantId: undefined,
+      horizonDays: 7, dueAt: openAt, openAt, closeAt, purpose: { kind: 'measurement_delayed', assignmentId, horizonDays: 7,
+        clock: { protocolVersion: 'protocol.fixture', schedulingPolicyVersion: 'schedule.fixture', anchorKind: 'sealed_cold', anchorEventId: 'fixture-cold',
+          anchorAt: openAt - 7 * 86_400_000, horizonDays: 7, timezone: 'UTC', dueLocalDate: new Date(openAt).toISOString().slice(0, 10), dueAt: openAt, openAt, closeAt } } })
+    return { assessmentOpportunityId, studySessionId: f.studySessionId, learningVoidId: f.learningVoidId, threadId: f.threadId }
+  })
+  return { owner, ...check }
+}
+
+test.each(['assessment', 'assessmentState', 'canvas', 'canvasDelivery', 'legacyAddressedExpiry', 'legacyBulkExpiry'] as const)(
+  'responses-off %s matches dev reads without a stored admission', async route => {
+    const f = await legacyCheckFixture()
+    const reference = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: f.assessmentOpportunityId } as const
+    const outcomes = {
+      assessment: () => f.owner.query(async ctx => ({ value: await ctx.runQuery(api.learnV2Assessments.getAssessment, reference), metrics: await ctx.meta.getTransactionMetrics() })),
+      assessmentState: () => f.owner.query(async ctx => ({ value: await ctx.runQuery(api.learnV2Assessments.getAssessmentState, reference), metrics: await ctx.meta.getTransactionMetrics() })),
+      canvas: () => f.owner.query(async ctx => ({ value: await ctx.runQuery(api.learnAdaptiveCanvas.getCanvas, { threadId: f.threadId }), metrics: await ctx.meta.getTransactionMetrics() })),
+      canvasDelivery: () => f.owner.mutation(async ctx => ({ value: await ctx.runMutation(api.learnAdaptiveCanvas.getCanvasDelivery, {
+        threadId: f.threadId, idempotencyKey: 'parity_legacy_canvas_delivery_12345',
+      }), metrics: await ctx.meta.getTransactionMetrics() })),
+      legacyAddressedExpiry: () => f.owner.mutation(async ctx => ({ value: await ctx.runMutation(api.learnV2Plans.markStudySessionMissed, {
+        studySessionId: f.studySessionId, expectedSessionRevision: 1, idempotencyKey: 'parity_legacy_addressed_expiry_12345',
+      }), metrics: await ctx.meta.getTransactionMetrics() })),
+      legacyBulkExpiry: () => f.owner.mutation(async ctx => ({ value: await ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, {
+        learningVoidId: f.learningVoidId, idempotencyKey: 'parity_legacy_bulk_expiry_12345',
+      }), metrics: await ctx.meta.getTransactionMetrics() })),
+    }
+    const { value, metrics } = await outcomes[route]()
+    const disabled = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] }
+    const expected = {
+      assessment: disabled, assessmentState: disabled, canvas: null,
+      canvasDelivery: { admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' }, value: null },
+      legacyAddressedExpiry: { _id: f.studySessionId, status: 'missed', revision: 2 }, legacyBulkExpiry: { missedSessionIds: [f.studySessionId] },
+    }
+    expect(value).toEqual(expected[route])
+    const reads = {
+      assessment: [4_977, 9, 12], assessmentState: [4_977, 9, 12], canvas: [1_073, 4, 5], canvasDelivery: [1_073, 4, 5],
+      legacyAddressedExpiry: [2_046, 7, 8], legacyBulkExpiry: [2_046, 7, 8],
+    }
+    expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used]).toEqual(reads[route])
+  })
 
 test.each([false, true])('ordinary deletion reads and scheduling match dev with responses enabled=%s', async enabled => {
   rollout.responses = enabled

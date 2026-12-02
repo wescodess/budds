@@ -46,11 +46,13 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
   }
 }
 
-export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget) {
+export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget,
+  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void) {
   if (await requireAuth(ctx) !== userId) deny()
   const row = 'assessmentOpportunityId' in target
     ? await ctx.db.get(target.assessmentOpportunityId) : await ctx.db.get(target.responseSlotId)
-  if (!row) deny()
+  if (!row || row.userId !== userId) deny()
+  onOwnedTarget?.(row)
   await requireResponseScope(ctx, userId, row)
   return row
 }

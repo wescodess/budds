@@ -650,9 +650,8 @@ export async function applyTodayDeliveryInterruption(ctx: MutationCtx, work: Doc
   await ctx.db.delete(work._id)
 }
 
-export async function freezeTodayWindow(ctx: MutationCtx, row: Opportunity, reasonCode: string) {
-  if (row.todayWindowOutcome || row.submissionId || Date.now() < row.closeAt) return
-  await ctx.db.patch(row._id, { todayWindowOutcome: { closedAt: row.closeAt, reasonCode } })
+export function isFrozenTodayMiss(row: Pick<Opportunity, 'closeAt' | 'todayWindowOutcome'>, now = Date.now()) {
+  return now >= row.closeAt && row.todayWindowOutcome?.closedAt === row.closeAt && row.todayWindowOutcome.reasonCode === 'missed_window'
 }
 
 async function queueTodayAuthorityInterruptions(ctx: MutationCtx, ledger: Ledger, changes: ReadonlySet<string>, at: number,
@@ -718,13 +717,13 @@ export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<
   await ctx.db.delete(work._id)
 }
 
-export async function carryTodayAuthority(ctx: MutationCtx, userId: string, previous: Doc<'studyPlanRevisions'>, nextId: Id<'studyPlanRevisions'>) {
-  if (!learnDueWorkEnabled()) return
-  const ledger = await readTodayAdmissionLedger(ctx, userId)
-  if (!ledger || ledger.entries.length > MAX_TODAY_ADMISSIONS) return
+export async function carryTodayAuthority(ctx: MutationCtx, ledger: Ledger, previous: Doc<'studyPlanRevisions'>, nextId: Id<'studyPlanRevisions'>) {
+  if (ledger.userId !== previous.userId || ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
   for (const entry of ledger.entries) {
-    const authority = await ctx.db.get(entry.authorityId)
-    if (!authority || authority.userId !== userId || authority.opportunityId !== entry.opportunityId
+    if (entry.learningVoidId !== previous.learningVoidId) continue
+    const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
+    if (!authority || authority.userId !== previous.userId || authority.opportunityId !== entry.opportunityId
+      || authority.learningVoidId !== previous.learningVoidId || authority.studyPlanId !== previous.studyPlanId
       || authority.invalidatedAt !== undefined || authority.activePlanRevisionId !== previous._id) continue
     if (authority.planDistance < 32)
       await ctx.db.patch(authority._id, { activePlanRevisionId: nextId, planDistance: authority.planDistance + 1 })
@@ -758,8 +757,7 @@ export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: 
         ? LEARN_TODAY_SYSTEM_MISSING.neverPresented : LEARN_TODAY_SYSTEM_MISSING.authorityLost
     }
     if (entry.closeAt - Math.max(entry.presentedAt, entry.admittedAt) < entry.minimumPlayableMs) return LEARN_TODAY_SYSTEM_MISSING.presentedTooLate
-    return await coverageIncludesWindow(ctx, entry) ? 'missed_window'
-      : invalidatedAt === undefined ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.unavailable
+    return await coverageIncludesWindow(ctx, entry) ? 'missed_window' : LEARN_TODAY_SYSTEM_MISSING.authorityLost
   } catch (error) {
     if (!isLearnReadIncomplete(error)) throw error
     throwLearnReadBudgetExceeded()

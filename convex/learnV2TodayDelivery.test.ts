@@ -265,7 +265,7 @@ test.each((['sealed', 'scored_pass', 'scored_fail', 'expired', 'missed', 'cancel
       await f.t.mutation(due, { userId, through: Date.now() })
     }
     const terminal = (await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId)))!
-    expect(terminal.status).toBe(['cancelled', 'expired', 'missed'].includes(transition) ? 'cancelled' : transition === 'abandoned' ? 'missed' : 'completed')
+    expect(terminal.status).toBe(['cancelled', 'abandoned', 'expired', 'missed'].includes(transition) ? 'cancelled' : 'completed')
     expect(terminal.revision).toBe(check.before.contextPins.kind === 'session' ? check.before.contextPins.sessionRevision : 0)
     expect((await f.opportunities()).find(row => row._id === check.before._id)!.contextPins).toEqual(check.before.contextPins)
     await f.t.run(async ctx => {
