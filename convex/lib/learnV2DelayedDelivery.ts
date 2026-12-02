@@ -76,7 +76,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
   // Operational closure keeps the accepted content and assistance revision pinned.
-  await patchLearnSession(ctx, session._id, { status, ...(status === 'missed' ? { missedAt: now, auditReasonCode: 'session_expired' }
+  await patchLearnSession(ctx, session._id, { status, ...(status === 'missed' ? { missedAt: storedToday ? row.closeAt : now, auditReasonCode: 'session_expired' }
     : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(systemLate ? { missedAt: undefined } : {}) } : {}) })
   return status
 }

@@ -1,4 +1,5 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import type { Doc } from '../_generated/dataModel'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
@@ -48,7 +49,7 @@ export async function hasLearnV2Access(
   return await currentLearnV2Access(ctx, tokenIdentifier)
 }
 
-async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier: string) {
+async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier: string, observeOwner?: (owner: Doc<'users'> | null) => void) {
   if (process.env.LEARN_V2_ENABLED !== 'true') return false
   if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) return false
 
@@ -56,6 +57,7 @@ async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
+  observeOwner?.(user)
   return user?.learnV2Entitlement?.enabled === true
 }
 
@@ -69,9 +71,10 @@ export async function getLearnV2PublicStatus(
   return await hasLearnV2Access(ctx, identity.tokenIdentifier) ? allowed() : denied()
 }
 
-async function requireLearnV2AuthenticatedAccess(ctx: AuthenticatedContext): Promise<string> {
+async function requireLearnV2AuthenticatedAccess(ctx: AuthenticatedContext, observeOwner?: (owner: Doc<'users'> | null) => void): Promise<string> {
   const identity = await ctx.auth.getUserIdentity()
-  if (!identity || !(await hasLearnV2Access(ctx, identity.tokenIdentifier))) {
+  if (!identity || !(observeOwner ? await currentLearnV2Access(ctx, identity.tokenIdentifier, observeOwner)
+    : await hasLearnV2Access(ctx, identity.tokenIdentifier))) {
     throw new Error('Learn V2 access denied')
   }
   return identity.tokenIdentifier
@@ -81,6 +84,6 @@ export async function requireLearnV2QueryAccess(ctx: QueryCtx): Promise<string> 
   return await requireLearnV2AuthenticatedAccess(ctx)
 }
 
-export async function requireLearnV2MutationAccess(ctx: MutationCtx): Promise<string> {
-  return await requireLearnV2AuthenticatedAccess(ctx)
+export async function requireLearnV2MutationAccess(ctx: MutationCtx, observeOwner?: (owner: Doc<'users'> | null) => void): Promise<string> {
+  return await requireLearnV2AuthenticatedAccess(ctx, observeOwner)
 }

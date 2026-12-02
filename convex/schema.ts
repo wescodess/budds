@@ -36,6 +36,7 @@ export default defineSchema({
       updatedAt: v.number(),
     })),
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
+    hasTodayAdmissions: v.optional(v.literal(true)),
   }).index('by_tokenIdentifier', ['tokenIdentifier']),
 
   folders: defineTable({
@@ -72,6 +73,8 @@ export default defineSchema({
     contentHash: v.optional(v.string()),
     sourceRevision: v.optional(v.string()),
     taskId: v.optional(v.id('tasks')),
+    hasTodayAuthorities: v.optional(v.literal(true)),
+    indexingStartedAt: v.optional(v.number()),
   })
     .index('by_userId', ['userId'])
     .index('by_folderId', ['folderId'])

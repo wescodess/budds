@@ -89,9 +89,10 @@ async function canvasInstructionMatches(ctx: QueryCtx | MutationCtx, userId: str
       'learn-v2.canvas-preparation.v1', publications[0]!._id, publications[0]!.inputDigest])
 }
 
-export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: CanvasAttachmentRequest, entryPoint: 'today' | 'session_deep_link' | 'canvas' = 'canvas') {
+export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: CanvasAttachmentRequest, entryPoint: 'today' | 'session_deep_link' | 'canvas' = 'canvas',
+  observeOwner?: (owner: Doc<'users'> | null) => void) {
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)
-  const userId = await requireAdaptiveMutationAccess(ctx)
+  const userId = await requireAdaptiveMutationAccess(ctx, observeOwner)
   ctx = measurementReadContext(ctx, userId)
   const prepared = await prepareAdaptiveCommand({ userId, commandName: 'prepareCanvasSession', targetId: String(args.studySessionId),
     expectedRevision: args.expectedSessionRevision, idempotencyKey: args.idempotencyKey, payload: { studySessionId: String(args.studySessionId), ...(entryPoint === 'canvas' ? {} : { entryPoint }) } })
@@ -267,7 +268,20 @@ const prepareCanvas = budgetLearnMutation('learnAdaptiveCanvas:prepareCanvasWith
 const prepareCanvasResult = v.union(canvasNotAdmitted,
   v.object({ kind: v.literal('prepared'), assessmentOpportunityId: v.id('learnAssessmentOpportunities'), sessionContentId: v.id('sessionContent') }))
 export const prepareCanvasWithinBudget = internalMutation({ ...prepareCanvas.internal, returns: prepareCanvasResult })
-export const prepareCanvasSession = mutation({ ...prepareCanvas.public, returns: prepareCanvasResult })
+export const prepareCanvasSession = mutation({ ...prepareCanvas.public, returns: prepareCanvasResult,
+  handler: async (ctx, args) => {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await prepareCanvas.public.handler(ctx, args)
+    let ownerHasAdmissions: boolean | undefined
+    try {
+      const result = await prepareCanvasSessionForOwner(ctx, args, 'canvas', owner => { ownerHasAdmissions = owner?.hasTodayAdmissions === true })
+      if (ownerHasAdmissions) await observeCanvasSessionRefusal(ctx, args, result)
+      return result
+    } catch (error) {
+      if (ownerHasAdmissions !== false && await observeCanvasSessionRefusal(ctx, args, undefined, error)) return canvasReadLimit
+      throw error
+    }
+  },
+})
 
 const startCanvas = budgetLearnMutation('learnAdaptiveCanvas:startCanvasWithinBudget', {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedContentRevision: v.number(), idempotencyKey: v.string() },
@@ -584,7 +598,7 @@ function referencedClaimOrders(raw: string | undefined): number[] {
 }
 
 async function storedTodayCanvasDuringRollback(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>) {
-  if (session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return false
+  if (!session.hasCompactState || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return false
   const row = await ctx.db.get(session.assessmentOpportunityId)
   return row?.userId === userId && row.todayAdmission !== undefined
 }

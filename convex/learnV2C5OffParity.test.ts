@@ -177,6 +177,77 @@ async function legacyCheckFixture() {
   return { owner, ...check }
 }
 
+test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document move', 'document indexing', 'Void archival'] as const)(
+  'ordinary %s with capabilities off matches current dev', async route => {
+    const f = await fixture('learning', false, true)
+    const result = route === 'terminalization' || route === 'grant' ? await (async () => {
+      const legacy = await legacyCheckFixture()
+      return await legacy.owner.mutation(async ctx => ({ value: route === 'terminalization' ? await ctx.runMutation(api.learnV2Responses.terminalizeResponse, {
+        version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: legacy.assessmentOpportunityId }, expectedRevision: 1,
+        reason: 'abandoned', idempotencyKey: 'parity_legacy_terminalization_12345',
+      }) : await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, {
+        version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: legacy.assessmentOpportunityId, expectedRevision: 1,
+        idempotencyKey: 'parity_legacy_grant_12345',
+      }), metrics: await ctx.meta.getTransactionMetrics() }))
+    })() : await (async () => {
+      if (route === 'preparation') await f.t.run(async ctx => {
+        const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+        await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
+      })
+      if (route === 'acceptance') await f.t.run(async ctx => {
+        await ctx.db.patch(f.ids.learningVoidId, { status: 'plan_review' })
+        await ctx.db.delete(f.ids.studyPlanId)
+        await ctx.db.delete(f.ids.studyPlanRevisionId)
+        await ctx.db.delete(f.ids.studySessionId)
+      })
+      const preview = route === 'acceptance' ? await f.owner.mutation(api.learnV2Plans.createPlanPreview, {
+        learningVoidId: f.ids.learningVoidId, blueprintRevisionId: f.ids.blueprintRevisionId, expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'parity_ordinary_preview_12345', schedulingInput: {
+          version: 'learn-v2.schedule-input.v1', timezone: 'America/Toronto', startLocalDate: '2030-09-16', targetLocalDate: '2030-09-20',
+          sessionMinutes: 30, minRestMinutes: 0, availability: [1, 2, 3, 4, 5].map(weekday => ({ weekday, start: '09:00', end: '13:00' })),
+          blackoutDates: [], reviewIntervalsDays: [1],
+        },
+      }) : null
+      const document = route.startsWith('document') ? await f.t.run(async ctx => {
+        const folderId = (await ctx.db.get(f.ids.learningVoidId))!.folderId
+        const destinationFolderId = await ctx.db.insert('folders', { userId, name: 'Moved sources', documentCount: 0 })
+        const id = await ctx.db.insert('documents', { userId, folderId, filename: 'Source.txt', fileSize: 1,
+          status: route === 'document move' ? 'success' : 'processing' })
+        return { id, destinationFolderId }
+      }) : null
+      const measured = await f.owner.mutation(async ctx => {
+        const value = route === 'preparation' ? await ctx.runMutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
+          studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, idempotencyKey: 'parity_ordinary_preparation_12345',
+        }) : route === 'acceptance' ? await ctx.runMutation(api.learnV2Plans.acceptPlanPreview, {
+          studyPlanRevisionId: preview!._id as typeof f.ids.studyPlanRevisionId, expectedVoidRevision: 1, expectedPlanRecordRevision: 1,
+          idempotencyKey: 'parity_ordinary_acceptance_12345',
+        }) : route === 'document move' ? await ctx.runMutation(api.documents.moveDocument, document!)
+          : route === 'document indexing' ? await ctx.runMutation(internal.documents.updateDocumentStatus, { id: document!.id, status: 'indexing' })
+          : await ctx.runMutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: f.ids.learningVoidId, expectedRevision: 1,
+            status: 'archived', idempotencyKey: 'parity_ordinary_archive_12345' })
+        return { value, metrics: await ctx.meta.getTransactionMetrics() }
+      })
+      if (document) expect(await f.t.run(ctx => ctx.db.get(document.id))).toMatchObject({ status: 'indexing',
+        ...(route === 'document move' ? { folderId: document.destinationFolderId } : {}) })
+      return measured
+    })()
+    const { value, metrics } = result
+    const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+    const disabled = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] }
+    const expected = {
+      preparation: { kind: 'not_admitted', observations: 'no_observations', reasonCode: 'disabled' },
+      acceptance: { _id: '00000000010014studyPlanRevisions', recordRevision: 2, sessionCount: 2, status: 'accepted', voidStatus: 'scheduled' },
+      terminalization: disabled, grant: disabled,
+      'document move': null, 'document indexing': null,
+      'Void archival': { _id: f.ids.learningVoidId, activeBlueprintRevisionId: f.ids.blueprintRevisionId, revision: 2, status: 'archived' },
+    }
+    const devReads = { preparation: [486, 2, 3, 0], acceptance: [11_097, 14, 15, 2], terminalization: [4_977, 9, 12, 0],
+      grant: [4_977, 9, 12, 0], 'document move': [992, 6, 4, 1], 'document indexing': [207, 1, 0, 0], 'Void archival': [917, 4, 5, 0] }
+    expect(value).toEqual(expected[route])
+    if (import.meta.env.C5_R18_DEV_CAPTURE === '24532072') console.info('C5_R18_DEV', route, JSON.stringify({ value, reads }))
+    else expect(reads).toEqual(devReads[route])
+  })
+
 test.each(['assessment', 'assessmentState', 'canvas', 'canvasDelivery', 'legacyAddressedExpiry', 'legacyBulkExpiry'] as const)(
   'responses-off %s matches dev reads without a stored admission', async route => {
     const f = await legacyCheckFixture()

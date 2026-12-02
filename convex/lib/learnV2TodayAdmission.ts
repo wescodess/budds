@@ -266,22 +266,23 @@ function changesAuthority(change: Doc<'learnMeasurementDueWork'>, authority: Aut
 }
 
 async function authorityInvalidatedAt(ctx: ReadCtx, authority: Authority, entry: Entry) {
-  if (authority.invalidatedAt !== undefined) return authority.invalidatedAt
+  if (authority.invalidatedAt !== undefined && authority.invalidatedAt < entry.closeAt) return authority.invalidatedAt
   await requireLearnAuthorityReadRoom(ctx)
   const pending = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_todayAuthorityId_and_dueAt', q =>
     q.eq('userId', authority.userId).eq('todayAuthorityId', authority._id).gte('dueAt', entry.admittedAt)).first()
   if (pending?.kind === 'today_authority' && pending.assessmentOpportunityId === entry.opportunityId && pending.assignmentId === entry.assignmentId)
-    return pending.dueAt
+    return Math.min(pending.dueAt, authority.invalidatedAt ?? Infinity)
+  return authority.invalidatedAt
 }
 
-async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number) {
+async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number, deadline?: number) {
   const pins = row.contextPins
   if (pins.kind !== 'session' || row.assessmentPins.kind !== 'measurement' || row.todayAdmission !== 'open'
     || getDocumentSize(row) > TODAY_ADMISSION_BYTES.opportunity || !row.delayedCheckId.length || row.delayedCheckId.length > 256
     || row.assignmentId !== entry.assignmentId
     || row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined
     || row.operationalEligibility !== 'eligible' || row.submissionId || !['ready', 'test_open'].includes(row.phase)) return 'assessment_unavailable'
-  if (row.openAt !== entry.openAt || row.closeAt !== entry.closeAt
+  if (row.openAt !== entry.openAt || row.closeAt !== entry.closeAt || pins.studyPlanId !== authority.studyPlanId
     || pins.studySessionId !== entry.studySessionId || pins.sessionContentId !== entry.sessionContentId
     || await bindingDigest(row) !== entry.bindingDigest) return 'pins_mismatch'
   const item = learnMeasurementItemPinsSchema.safeParse(row.assessmentPins.itemPins)
@@ -341,7 +342,9 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   }
   await requireLearnAuthorityReadRoom(ctx, 6)
   return await measurementScopeReason(ctx, row.userId, row, new Set(), true)
-    ?? await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, { checkContents: true, canvasReference, checkDeliverySettings: false })
+    ?? await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, {
+      checkContents: true, canvasReference, checkDeliverySettings: false, availableSince: entry.admittedAt, deadline,
+    })
     ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : null)
 }
 
@@ -454,6 +457,17 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     const learningVoid = await ctx.db.get(row.learningVoidId)
     if (learningVoid?.userId !== userId) throw new Error('Learn Today Void scope is unavailable')
     if (!learningVoid.hasTodayAuthorities) await ctx.db.patch(learningVoid._id, { hasTodayAuthorities: true })
+    if (!ledger) {
+      const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      if (!owner) throw new Error('Learn Today measurement owner is unavailable')
+      if (!owner.hasTodayAdmissions) await ctx.db.patch(owner._id, { hasTodayAdmissions: true })
+    }
+    for (const dependency of dependencies) {
+      const id = ctx.db.normalizeId('documents', dependency)
+      if (!id) continue
+      const document = await readLearnAuthorityDocument(ctx, id)
+      if (document?.userId === userId && !document.hasTodayAuthorities) await ctx.db.patch(id, { hasTodayAuthorities: true })
+    }
     await retainTodayCloseWork(ctx, row, assignment._id)
     const target = await checkSurface(row, { surface })
     const decision = await checkDeliverability(null, Date.now(), target)
@@ -517,7 +531,7 @@ export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: strin
 type DeliveryAttempt =
   | { surface: Surface, sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number, idempotencyKey: string }
   | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number }
-  | { surface: 'today', opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
+  | { surface: Surface, opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
   | { surface: 'today', sessionId: Entry['studySessionId'] }
   | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string,
     activity?: { id: Id<'learningThreadActivities'>, revision: number, threadRevision: number } }
@@ -560,6 +574,7 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
   if (await hasAccountDeletionTombstone(ctx, userId)) return null
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   const delivery = !('presentationRevision' in target) && !('idempotencyKey' in target) && !('sessionRevision' in target)
+    && !('activity' in target && target.activity !== undefined)
   for (const entry of ledger?.entries.slice(0, MAX_TODAY_ADMISSIONS) ?? []) {
     if ('surface' in target && entry.surface !== target.surface || entry.presentedAt !== undefined && entry.presentedAt > now
       || now < entry.openAt || now >= entry.closeAt
@@ -738,33 +753,50 @@ export async function carryTodayAuthority(ctx: MutationCtx, ledger: Ledger, prev
   }
 }
 
-export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: Entry) {
+export function recordedTodayExpiryReason(row: Opportunity) {
   if (row.todayWindowOutcome?.closedAt === row.closeAt) return row.todayWindowOutcome.reasonCode
-  if (row.todaySystemRefusal && row.todaySystemRefusal.refusedAt < row.closeAt) return LEARN_TODAY_SYSTEM_MISSING.responseRefused
-  if (row.todayDeliveryInterruptedAt !== undefined && row.todayDeliveryInterruptedAt < row.closeAt) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
+  if (row.todaySystemRefusal && inTodayWindow(row, row.todaySystemRefusal.refusedAt)) return LEARN_TODAY_SYSTEM_MISSING.responseRefused
+  if (row.todayDeliveryInterruptedAt !== undefined && inTodayWindow(row, row.todayDeliveryInterruptedAt)) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
+}
+
+function inTodayWindow(row: Pick<Opportunity, 'openAt' | 'closeAt'>, at: number) {
+  return row.openAt <= at && at < row.closeAt
+}
+
+async function readTodayMissProof(ctx: ReadCtx, row: Opportunity, entry: Entry) {
+  const interruption = await pendingTodayDeliveryInterruption(ctx, row.userId, entry)
+  const uninterrupted = !(interruption?.todayDeliveryInterrupted && interruption.assessmentOpportunityId === row._id
+    && interruption.assignmentId === row.assignmentId && inTodayWindow(row, interruption.dueAt))
+  const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
+  const matchingAuthority = sameAuthority(row, entry, authority)
+  const invalidatedAt = matchingAuthority ? await authorityInvalidatedAt(ctx, authority, entry) : undefined
+  const deadlineAuthority = matchingAuthority && matchesLiveAdmission(row, entry, row.userId, entry.closeAt - 1)
+    && (invalidatedAt === undefined || invalidatedAt >= entry.closeAt)
+    && (authority.invalidatedAt === undefined ? authority.revision === entry.authorityRevision : authority.revision > entry.authorityRevision)
+  const playable = uninterrupted && deadlineAuthority && entry.playableUntil >= entry.closeAt
+    && await todayAvailabilityCovers(ctx, entry, entry.closeAt, true)
+    && await checkBinding(ctx, row, entry, authority, entry.closeAt - 1, invalidatedAt === undefined ? undefined : entry.closeAt) === null
+  const presented = entry.presentedAt !== undefined && inTodayWindow(row, entry.presentedAt) && entry.presentedAt >= entry.admittedAt
+    && Number.isSafeInteger(entry.presentationAfterRevision) && entry.presentationAfterRevision! >= 0 && entry.presentationAfterRevision! < entry.revision
+  const minimumInterval = presented && Number.isFinite(entry.minimumPlayableMs) && entry.minimumPlayableMs > 0
+    && entry.closeAt - entry.presentedAt! >= entry.minimumPlayableMs
+  const covered = playable && (presented ? minimumInterval : !learnDueWorkEnabled()) && await coverageIncludesWindow(ctx, entry)
+  return { playable, presented, minimumInterval, covered }
+}
+
+export async function todayExpiryReason(ctx: ReadCtx, row: Opportunity, entry?: Entry) {
+  const known = recordedTodayExpiryReason(row)
+  if (known) return known
   if (!entry) return row.todayCapacityWaited && row.reasonCode !== TODAY_PLAYABILITY_READ_LIMIT ? LEARN_TODAY_SYSTEM_MISSING.capacity
     : row.eligibleAt !== undefined || row.todayAdmission === 'open' || row.todayAdmission !== undefined && !learnDueWorkEnabled()
       ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented
   ctx = learnReadContext(ctx)
   try {
-    const interruption = await pendingTodayDeliveryInterruption(ctx, row.userId, entry)
-    if (interruption?.todayDeliveryInterrupted && interruption.assessmentOpportunityId === row._id
-      && interruption.assignmentId === row.assignmentId && interruption.dueAt < row.closeAt) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
-    const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
-    if (!sameAuthority(row, entry, authority) || row.assignmentId !== entry.assignmentId || row.openAt !== entry.openAt || row.closeAt !== entry.closeAt
-      || await bindingDigest(row) !== entry.bindingDigest || entry.playableUntil < entry.closeAt
-      || !await todayAvailabilityCovers(ctx, entry, entry.closeAt, true)) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
-    const invalidatedAt = await authorityInvalidatedAt(ctx, authority, entry)
-    if (invalidatedAt !== undefined && invalidatedAt < entry.closeAt) return LEARN_TODAY_SYSTEM_MISSING.authorityLost
-    const at = entry.closeAt - 1
-    if (invalidatedAt === undefined && (authority.revision !== entry.authorityRevision || await checkBinding(ctx, row, entry, authority, at)))
-      return LEARN_TODAY_SYSTEM_MISSING.authorityLost
-    if (entry.presentedAt === undefined || entry.presentationAfterRevision === undefined) {
-      return learnDueWorkEnabled() || await coverageIncludesWindow(ctx, entry)
-        ? LEARN_TODAY_SYSTEM_MISSING.neverPresented : LEARN_TODAY_SYSTEM_MISSING.authorityLost
-    }
-    if (entry.closeAt - Math.max(entry.presentedAt, entry.admittedAt) < entry.minimumPlayableMs) return LEARN_TODAY_SYSTEM_MISSING.presentedTooLate
-    return await coverageIncludesWindow(ctx, entry) ? 'missed_window' : LEARN_TODAY_SYSTEM_MISSING.authorityLost
+    const proof = await readTodayMissProof(ctx, row, entry)
+    if (proof.playable && proof.presented && proof.minimumInterval && proof.covered) return 'missed_window'
+    if (proof.playable && !proof.presented && (learnDueWorkEnabled() || proof.covered)) return LEARN_TODAY_SYSTEM_MISSING.neverPresented
+    if (proof.playable && proof.presented && !proof.minimumInterval) return LEARN_TODAY_SYSTEM_MISSING.presentedTooLate
+    return LEARN_TODAY_SYSTEM_MISSING.authorityLost
   } catch (error) {
     if (!isLearnReadIncomplete(error)) throw error
     throwLearnReadBudgetExceeded()

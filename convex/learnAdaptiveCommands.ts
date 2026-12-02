@@ -156,7 +156,7 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
   if (!authoritativeThread || authoritativeThread.userId !== userId || committed.revision < input.expectedRevision || (!input.allowNoop && committed.revision === input.expectedRevision) || authoritativeThread.revision !== committed.revision) {
     throw new Error('Adaptive command reported a non-authoritative revision')
   }
-  if (thread.authorityKind === 'v2_mission' && thread.revision !== committed.revision) await invalidateTodayAuthority(ctx, userId, [thread._id])
+  if (ownsTodayCanvasActivity(thread) && thread.revision !== committed.revision) await invalidateTodayAuthority(ctx, userId, [thread._id])
   const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
     userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
@@ -183,8 +183,12 @@ export const redactExpiredReceiptResults = internalMutation({
   },
 })
 
+function ownsTodayCanvasActivity(thread: Doc<'learningThreads'>) {
+  return thread.authorityKind === 'v2_mission' && thread.sourceScope.kind === 'none'
+}
+
 async function markAdaptiveThreadDeleting(ctx: MutationCtx, thread: Doc<'learningThreads'>, now: number) {
-  if (thread.authorityKind === 'v2_mission' && thread.sourceScope.kind === 'none')
+  if (ownsTodayCanvasActivity(thread))
     await invalidateTodayAuthority(ctx, thread.userId, [thread._id], now)
   await ctx.db.patch(thread._id, { deletionStartedAt: now })
 }

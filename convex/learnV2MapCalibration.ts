@@ -285,7 +285,7 @@ export const acceptBlueprintMap = mutation({
     }
     if (previousActive && previousActive._id !== blueprint._id) {
       if (previousActive.status !== 'accepted' && previousActive.status !== 'active') throw new Error('Active Blueprint pointer is stale')
-      await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
+      if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [previousActive._id], now)
       await ctx.db.patch(previousActive._id, { status: 'superseded', recordRevision: previousActive.recordRevision + 1, updatedAt: now })
     }
     await ctx.db.patch(blueprint._id, { status: 'accepted', recordRevision, acceptedAt: now, updatedAt: now })

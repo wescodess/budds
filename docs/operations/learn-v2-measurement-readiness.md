@@ -367,3 +367,11 @@ Both response settings match `dev` head `24532072` on these counts. The sixteen-
 | Mission delivery | 14,338,317 | 73 | 65 |
 | Current Mission | 14,325,308 | 69 | 61 |
 | Current Mission delivery | 14,338,955 | 75 | 67 |
+
+### Stage A round 18
+
+Addressed expiry, bulk expiry and the deadline worker use the same close decision for a stored Today admission. `missed_window` requires a verified presentation with the minimum interval, the exact playable activity and its granted or startable binding, affirmative stored plan lineage, continuous committed coverage, and an interruption-free window. The decision checks lineage even when a revocation arrives after the deadline. An accepted report for the pinned Canvas activity records an interruption before or after start. A broken instructional carry stays unchanged when addressed or bulk expiry cannot prove its binding.
+
+When a native check is ready and the ordinary plan exceeds 128 candidates, `getToday` keeps the ready check and returns `reason: today_plan_capacity` and `planRoute: /app/learn?legacy=v2`. If the plan scan is incomplete, it keeps the check and returns `planIncomplete: true`. The client can render the check and plan fallback together when capacity is verified.
+
+Ordinary commands use the owner, Void, document, session or opportunity authority already resolved on the path to skip rollback lookups. The admission writer sets the owner and backing-document markers for newly opened checks. An indexing status update with responses off records its time on the existing document write. A bound check requires evidence that its backing documents stayed available from admission. If current evidence cannot establish that interval, close records system loss. This timestamp adds no read or scheduled job to the ordinary indexing path.

@@ -3,7 +3,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { carryTodayAuthority, invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isLearnCanvasColdContinuation, isStoredDedicatedLearnCheck,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isLearnCanvasColdContinuation, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
@@ -227,7 +227,7 @@ export const acceptPlanPreview = mutation({
     if (result.placements.some(placement => placement.startUtcMs <= now)) throw new Error('Plan preview contains a past placement')
     await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
     await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
-    await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
+    if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
     await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, updatedAt: now })
     const initialSessionIds: Id<'studySessions'>[] = []
     for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
@@ -313,7 +313,9 @@ const bulkExpiryOperation = {
         const assignment = measurement?.assignmentId ? await ctx.db.get(measurement.assignmentId) : null
         if (measurement?.assignmentId && assignment?.userId !== userId) continue
         if (measurement && await usesTodayAdmission(ctx, measurement, assignment)) {
-          if (await finalizeExpiredTodayAdmission(ctx, userId, measurement)) missedSessionIds.push(session._id)
+          if (measurement.todayAdmission !== 'open' || !learningVoid.hasTodayAuthorities) {
+            if (await finalizeExpiredTodayAdmission(ctx, userId, measurement)) missedSessionIds.push(session._id)
+          }
           continue
         }
         if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
@@ -330,7 +332,7 @@ const bulkExpiryOperation = {
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
     }
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && learningVoid.hasTodayAuthorities) {
+    if (learningVoid.hasTodayAuthorities) {
       const ledger = await readTodayAdmissionLedger(ctx, userId)
       if (ledger && ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
       for (const entry of ledger?.entries ?? []) {
@@ -357,16 +359,35 @@ export const markExpiredSessionsMissed = mutation({
     ? bulkExpiry.public.handler(ctx, args) : bulkExpiryOperation.handler(ctx, args, false),
 })
 
-const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinBudget', {
+const sessionExpiryOperation = {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },
-  handler: async (ctx, args) => {
+  handler: async (ctx: MutationCtx, args: { studySessionId: Id<'studySessions'>, expectedSessionRevision: number, idempotencyKey: string }, bounded: boolean): Promise<Infer<typeof schedulingReceipt>> => {
     assertPositiveInteger(args.expectedSessionRevision, 'Expected Study Session revision'); assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markStudySessionMissed', args)
     const session = await getLearnSession(ctx, args.studySessionId); if (!session || session.userId !== userId) throw new Error('Study Session not found')
-    const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
     const storedFixed = (LEARN_MEASUREMENT_CAPABILITIES.responses || session.hasCompactState) && isStoredDedicatedLearnCheck(session)
     const opportunity = storedFixed ? await ctx.db.get(session.assessmentOpportunityId!) : null
-    const fixed = storedFixed && (LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity?.todayAdmission !== undefined)
+    if (opportunity?.todayAdmission !== undefined) {
+      if (opportunity.userId !== userId || opportunity.contextPins.kind !== 'session' || opportunity.contextPins.studySessionId !== session._id)
+        return schedulingUnavailable
+      if (!bounded) {
+        try { return await ctx.runMutation(internal.learnV2Plans.markSessionMissedWithinBudget, args) }
+        catch (error) {
+          if (!isLearnReadIncomplete(error)) throw error
+          return schedulingUnavailable
+        }
+      }
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+      if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
+      const now = Date.now()
+      if (now < opportunity.closeAt) throw new Error('Future Study Session cannot be marked missed')
+      const missed = await finalizeExpiredTodayAdmission(ctx, userId, opportunity)
+      const response = missed ? { _id: session._id, status: 'missed' as const, revision: session.revision } : schedulingUnavailable
+      await receipt(ctx, { userId, learningVoidId: opportunity.learningVoidId, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
+      return response
+    }
+    const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
+    const fixed = storedFixed && LEARN_MEASUREMENT_CAPABILITIES.responses
     const legacy = !LEARN_MEASUREMENT_CAPABILITIES.responses && !fixed
     if (!legacy) {
       const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
@@ -374,7 +395,8 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
     const planRoot = await ctx.db.get(plan.studyPlanId)
     if (!planRoot || planRoot.userId !== userId) throw new Error('Study-plan revision is not current')
     const carried = isLearnCanvasColdContinuation(session) && session.carriedPlanRevisionId === planRoot.activeRevisionId
-      && session.status === 'in_progress' && await hasLearnReflowPlanAuthority(ctx, userId, plan)
+      && session.status === 'in_progress'
+    if (carried && !await hasLearnCarriedSessionAuthority(ctx, userId, session, plan)) return schedulingUnavailable
     if (planRoot.activeRevisionId !== plan._id && !carried
       && !(fixed && await hasLearnReflowPlanAuthority(ctx, userId, plan))) throw new Error('Study-plan revision is not current')
     if (legacy) {
@@ -409,9 +431,16 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
     return response
   },
+}
+const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinBudget', {
+  args: sessionExpiryOperation.args, handler: (ctx, args) => sessionExpiryOperation.handler(ctx, args, true),
 }, schedulingUnavailable)
 export const markSessionMissedWithinBudget = internalMutation({ ...sessionExpiry.internal, returns: schedulingReceipt })
-export const markStudySessionMissed = mutation({ ...sessionExpiry.public, returns: schedulingReceipt })
+export const markStudySessionMissed = mutation({
+  args: sessionExpiryOperation.args, returns: schedulingReceipt,
+  handler: (ctx, args): Promise<Infer<typeof schedulingReceipt>> => LEARN_MEASUREMENT_CAPABILITIES.responses
+    ? sessionExpiry.public.handler(ctx, args) : sessionExpiryOperation.handler(ctx, args, false),
+})
 
 const reflow = {
   args: { studyPlanRevisionId: v.id('studyPlanRevisions'), expectedPlanRecordRevision: v.number(), idempotencyKey: v.string() },

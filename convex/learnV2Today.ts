@@ -553,20 +553,11 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       const session = await getLearnSession(ctx, native.entry.studySessionId, legacy)
       if (!session) return readLimit
       sessions.push(session)
-    }
-    for (const status of native ? [] : ACTIVE_LEARN_SESSION_STATUSES) {
-      const remaining = MAX_SESSIONS - sessions.length
-      const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining, gated)
-      if (!rows) return readLimit
-      if (rows.length > remaining) return capacity
-      sessions.push(...rows)
-    }
-    if (gated && !native) {
-      const remaining = MAX_SESSIONS - sessions.length
-      const carries = await readLearnTodayCarriedSessions(ctx, userId, remaining, legacy)
-      if (!carries) return readLimit
-      if (carries.length > remaining) return capacity
-      sessions.push(...carries)
+    } else {
+      const plans = await readTodayPlanSessions(ctx, userId, gated, legacy)
+      if (plans.status === 'incomplete') return readLimit
+      if (plans.status === 'capacity') return capacity
+      sessions.push(...plans.sessions)
     }
     for (const status of native ? [] : ACTIVE_LEARN_SESSION_STATUSES) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
@@ -674,6 +665,25 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     } })() }, plan: { revisionId: candidate.plan._id, recordRevision: candidate.plan.recordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision }, ...(assessment.kind === 'ordinary' ? {} : { assessment: todayAssessmentSummary(assessment) }), nextScheduledAt }
 }
 
+async function readTodayPlanSessions(ctx: QueryCtx, userId: string, gated: boolean, legacy = legacyLearnSessionReads(ctx)) {
+  const sessions: Doc<'studySessions'>[] = []
+  for (const status of ACTIVE_LEARN_SESSION_STATUSES) {
+    const remaining = MAX_SESSIONS - sessions.length
+    const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining, gated)
+    if (!rows) return { status: 'incomplete' as const }
+    if (rows.length > remaining) return { status: 'capacity' as const }
+    sessions.push(...rows)
+  }
+  if (gated) {
+    const remaining = MAX_SESSIONS - sessions.length
+    const carries = await readLearnTodayCarriedSessions(ctx, userId, remaining, legacy)
+    if (!carries) return { status: 'incomplete' as const }
+    if (carries.length > remaining) return { status: 'capacity' as const }
+    sessions.push(...carries)
+  }
+  return { status: 'complete' as const, sessions }
+}
+
 function projectAdmission({ row, entry }: LiveTodayAdmissions[number], primary: boolean) {
   if (row.contextPins.kind !== 'session') throw new Error('Learn Today admission is missing its session binding')
   const threadId = row.contextPins.canvas?.threadId
@@ -685,9 +695,16 @@ function projectAdmission({ row, entry }: LiveTodayAdmissions[number], primary: 
     primary, state: 'ready' as const, destination }
 }
 
-type TodayProjection = Awaited<ReturnType<typeof projectToday>> & {
+type ProjectedToday = Awaited<ReturnType<typeof projectToday>>
+type ReadyTodayWithPlanCapacity = Omit<Extract<ProjectedToday, { status: 'ready' }>, 'reason'> & {
+  reason: 'today_plan_capacity'
+  planRoute: string
+}
+type TodayProjection = (ProjectedToday | ReadyTodayWithPlanCapacity) & {
   admittedChecks?: ReturnType<typeof projectAdmission>[]
   admittedChecksContinuation?: number
+  planRoute?: string
+  planIncomplete?: true
 }
 type TodayResult = TodayProjection | (TodayProjection & { checkPointers: Awaited<ReturnType<typeof readTodayCheckPointers>> })
 
@@ -704,23 +721,30 @@ export const getToday = query({
       const { live, limited, lastRevision } = inventory
       const canvas = await readTodayCanvasAdmissions(ctx, userId, live, args.pointerVersion)
       const admittedChecks = live.map((admission, index) => projectAdmission(admission, afterRevision === 0 && index === 0))
-      const rows = { ...(admittedChecks.length ? { admittedChecks } : {}), ...(limited ? { admittedChecksContinuation: lastRevision } : {}) }
       const today = limited ? todayReadLimit : await projectToday(ctx, userId, live).catch(error => {
         if (!isLearnReadIncomplete(error)) throw error
         return todayReadLimit
       })
+      const plan = !limited && live.some(({ entry }) => entry.surface === 'today') ? await readTodayPlanSessions(ctx, userId, true).catch(error => {
+        if (!isLearnReadIncomplete(error)) throw error
+        return { status: 'incomplete' as const }
+      }) : null
+      const projection: TodayProjection = plan?.status === 'capacity'
+        ? { ...(today.status === 'ready' ? today : { status: 'blocked' as const }), reason: 'today_plan_capacity', planRoute: CURRENT_V2_FALLBACK_ROUTE.href }
+        : plan?.status === 'incomplete' ? { ...today, planIncomplete: true } : today
+      const rows = { ...(admittedChecks.length ? { admittedChecks } : {}), ...(limited ? { admittedChecksContinuation: lastRevision } : {}) }
       const showCanvas = canvas.length > 0 || await surfaceCanvasPointers(ctx, userId).catch(error => {
         if (!isLearnReadIncomplete(error)) throw error
         return limited
       })
-      if (!showCanvas) return { ...today, ...rows }
-      if (limited) return { ...today, ...rows, checkPointers: pendingAdmissionPointers(canvas, inventory) }
+      if (!showCanvas) return { ...projection, ...rows }
+      if (limited) return { ...projection, ...rows, checkPointers: pendingAdmissionPointers(canvas, inventory) }
       const checkPointers = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6
         ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, canvas)
         : canvas.length ? { status: 'available' as const, reasonCode: null, checks: canvas, isDone: false,
           continueCursor: pointerCursor(rememberAdmissions(pointerCursorReference(null), canvas)) }
           : { ...pointerReadLimit, checks: [] }
-      return { ...today, ...rows, checkPointers }
+      return { ...projection, ...rows, checkPointers }
     }, todayReadLimit)
   },
 })

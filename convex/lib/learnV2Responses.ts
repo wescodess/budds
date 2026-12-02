@@ -720,10 +720,22 @@ export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string
 
 export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof terminalizeResponseSchema>): Promise<LearnV2Terminalization> {
   const request = parsePublicLearnRequest(terminalizeResponseSchema, input)
-  if ('assessmentOpportunityId' in request.target && await queueTodayDeliveryInterruption(ctx, {
-    surface: 'today', opportunityId: request.target.assessmentOpportunityId, opportunityRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
-  }, undefined, true)) return disabledLearnV2Result()
-  const row = await requireOwnedResponseTarget(ctx, userId, request.target)
+  let storedAdmission: Doc<'learnAssessmentOpportunities'> | undefined
+  const observe = (error?: unknown) => storedAdmission && queueTodayDeliveryInterruption(ctx, {
+    surface: storedAdmission.contextPins.kind === 'session' && storedAdmission.contextPins.canvas ? 'canvas' : 'today',
+    opportunityId: storedAdmission._id, opportunityRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
+  }, error, true)
+  let owned: Awaited<ReturnType<typeof requireOwnedResponseTarget>>
+  try {
+    owned = await requireOwnedResponseTarget(ctx, userId, request.target, target => {
+      if ('todayAdmission' in target && target.todayAdmission === 'open') storedAdmission = target
+    })
+  } catch (error) {
+    if (await observe(error)) return disabledLearnV2Result()
+    throw error
+  }
+  if (await observe()) return disabledLearnV2Result()
+  const row = owned
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')

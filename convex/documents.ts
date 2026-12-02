@@ -236,13 +236,14 @@ export const listDocumentsByFolder = query({
     const userId = await getOptionalAuthUserId(ctx);
     if (!userId) return [];
 
-    return await ctx.db
+    const documents = await ctx.db
       .query("documents")
       .withIndex("by_userId_and_folderId", (q) =>
         q.eq("userId", userId).eq("folderId", args.folderId),
       )
       .order("desc")
       .take(200);
+    return documents.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document);
   },
 });
 
@@ -291,7 +292,7 @@ export const prepareAudioOverviewSourceRepair = mutation({
     if (document.status !== "success")
       throw new Error("Source not found or not ready");
 
-    await invalidateTodayAuthority(ctx, userId, [document._id]);
+    if (document.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [document._id]);
     await ctx.db.patch(document._id, {
       status: "indexing",
       failureReason: undefined,
@@ -375,9 +376,13 @@ export const updateDocumentStatus = internalMutation({
     if (args.contentHash !== undefined) patch.contentHash = args.contentHash;
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
+    if (args.status === "indexing" && !LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      await ctx.db.patch(args.id, { ...patch, indexingStartedAt: Date.now() });
+      return;
+    }
     if (args.status !== "success" || args.sourceRevision !== undefined || args.contentHash !== undefined || args.r2Key !== undefined) {
       const current = await ctx.db.get(args.id);
-      if (current?.status === "success" && (args.status !== "success"
+      if (current?.status === "success" && (current.hasTodayAuthorities || LEARN_MEASUREMENT_CAPABILITIES.responses) && (args.status !== "success"
         || args.sourceRevision !== undefined && args.sourceRevision !== current.sourceRevision
         || args.contentHash !== undefined && args.contentHash !== current.contentHash
         || args.r2Key !== undefined && args.r2Key !== current.r2Key)) {
@@ -599,7 +604,7 @@ export const moveDocument = mutation({
     const srcFolder = await ctx.db.get(doc.folderId);
 
     const shouldReindex = doc.status === "success" || doc.status === "indexing";
-    await invalidateTodayAuthority(ctx, userId, [doc._id]);
+    if (doc.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [doc._id]);
     await ctx.db.patch(args.id, {
       folderId: args.destinationFolderId,
       ...(shouldReindex

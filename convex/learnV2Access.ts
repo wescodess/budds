@@ -3,7 +3,7 @@ import { internalMutation, query } from './_generated/server'
 import { internal } from './_generated/api'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
-import { invalidateTodayAuthority, recordTodayAvailabilityCoverage, setTodayAvailability } from './lib/learnV2TodayAdmission'
+import { invalidateTodayAuthority, recordTodayAvailabilityCoverage, setTodayAvailability, todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
 
 export const status = query({
   args: {},
@@ -44,7 +44,8 @@ export const setCohortEntitlement = internalMutation({
     }
     await ctx.db.patch(user._id, { learnV2Entitlement })
     if (!args.enabled) {
-      const queued = await invalidateTodayAuthority(ctx, args.tokenIdentifier, ['learn-entitlement'], learnV2Entitlement.updatedAt)
+      const queued = (user.hasTodayAdmissions || todayAdmissionEnabled())
+        && await invalidateTodayAuthority(ctx, args.tokenIdentifier, ['learn-entitlement'], learnV2Entitlement.updatedAt)
       if (!queued
         && (await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()
           || await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).first()))

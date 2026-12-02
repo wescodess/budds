@@ -1559,6 +1559,30 @@ async function startedCarry() {
   return { ...f, session, application, planned, planId }
 }
 
+test('both expiry commands leave a carried application and its facts intact after source withdrawal', async () => {
+  const f = await startedCarry()
+  const source = (await f.t.run(ctx => ctx.db.get(f.graph.sourceSnapshotId)))!
+  const userId = deliveryIdentity.tokenIdentifier
+  await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
+    idempotencyKey: 'expired_carry_source_unavailable_12345', reason: 'access_lost' })
+  vi.setSystemTime(f.session.scheduledEndAt! + 1)
+  const state = () => f.t.run(async ctx => ({
+    originalSession: await ctx.db.get(f.session._id), session: await getLearnSession(ctx, f.session._id),
+    application: await ctx.db.get(f.application._id),
+    facts: await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('fact.assessmentOpportunityId', f.application._id)).take(16),
+  }))
+  const before = await state()
+  const bulk = await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: f.graph.learningVoidId,
+    idempotencyKey: 'expired_broken_carry_bulk_12345' })
+  expect(bulk.missedSessionIds).not.toContain(f.session._id)
+  expect(await state()).toEqual(before)
+  expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: f.session._id,
+    expectedSessionRevision: f.session.revision, idempotencyKey: 'expired_broken_carry_addressed_12345' }))
+    .toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await state()).toEqual(before)
+})
+
 test.each([true, false])('Hub reserves legacy reads for a carry when its binding is valid=%s', async valid => {
   const f = await startedCarry()
   const { _id, _creationTime, hasCompactState: _compact, ...legacyCarry } = f.session
@@ -2010,6 +2034,8 @@ test('registered session paths stay bounded with maximum fixed inventory and wid
   expect(coldDiscovery.value.status).toBe('available')
 
   vi.setSystemTime(f.session.scheduledEndAt! + 1)
+  const readBroken = () => f.t.run(ctx => Promise.all(brokenIds.map(id => getLearnSession(ctx, id))))
+  const brokenBeforeExpiry = await readBroken()
   const addressedExpiry = await f.owner.mutation(async ctx => ({
     value: await ctx.runMutation(api.learnV2Plans.markStudySessionMissed, {
       studySessionId: brokenIds[0]!, expectedSessionRevision: session.revision, idempotencyKey: 'wide_session_addressed_expiry_12345',
@@ -2017,8 +2043,7 @@ test('registered session paths stay bounded with maximum fixed inventory and wid
     metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(addressedExpiry.value.status).toBe('unavailable')
-  const readBroken = () => f.t.run(ctx => Promise.all(brokenIds.map(id => getLearnSession(ctx, id))))
-  const brokenBeforeBulk = await readBroken()
+  expect(await readBroken()).toEqual(brokenBeforeExpiry)
   const bulkExpiry = await f.owner.mutation(async ctx => ({
     value: await ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, { ...args, idempotencyKey: 'wide_session_bulk_expiry_12345' }),
     metrics: await ctx.meta.getTransactionMetrics(),
@@ -2026,7 +2051,7 @@ test('registered session paths stay bounded with maximum fixed inventory and wid
   expect(bulkExpiry.value.missedSessionIds).not.toContain(f.session._id)
   expect((await f.t.run(ctx => getLearnSession(ctx, f.session._id)))?.status).toBe('cancelled')
   expect((await f.t.run(ctx => ctx.db.get(f.session._id)))?.status).toBe('cancelled')
-  expect(await readBroken()).toEqual(brokenBeforeBulk)
+  expect(await readBroken()).toEqual(brokenBeforeExpiry)
 
   await f.t.run(async ctx => {
     for (let i = 30; i < 599; i++) await ctx.db.insert('studySessions', { ...planned, studyPlanRevisionId: head,

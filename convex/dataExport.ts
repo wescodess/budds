@@ -123,8 +123,10 @@ export const getUserDataPage = query({
     switch (args.collection) {
       case 'folders':
         return await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'documents':
-        return await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      case 'documents': {
+        const page = await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return { ...page, page: page.page.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document) }
+      }
       case 'conversations':
         return await ctx.db.query('conversations').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'messages': {

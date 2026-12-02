@@ -2,6 +2,7 @@ import { internalMutation, query, mutation, type MutationCtx, type QueryCtx } fr
 import { v } from 'convex/values'
 import type { Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import {
@@ -31,22 +32,39 @@ export const getFeatureReadiness = query({
 })
 
 const assessmentUnavailable = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: ['assessment_unavailable'] }
-const grantAssessment = budgetLearnMutation('learnV2Assessments:grantWithinBudget', {
-  args: grantAssessmentDeliveryArgs,
-  handler: async (ctx, args): Promise<LearnV2DeliveryGrant> => {
-    const userId = await requireAuth(ctx)
-    const request = parsePublicLearnRequest(grantAssessmentDeliverySchema, args)
-    return await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId,
-      expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' })
-  },
-}, assessmentUnavailable, async (ctx, args, result, error) => {
+type GrantRequest = { version: typeof LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, expectedRevision: number, idempotencyKey: string }
+async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpenAdmission?: () => void) {
+  const userId = await requireAuth(ctx)
+  const request = parsePublicLearnRequest(grantAssessmentDeliverySchema, args)
+  return await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId,
+    expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' }, onOpenAdmission)
+}
+
+async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?: LearnV2DeliveryGrant, error?: unknown) {
   if (!todayDeliveryAccessDenied(error) && result?.status !== 'disabled'
     && !(result?.status === 'unavailable' && result.reasonCodes.some(isTodayDeliveryRefusal))) return false
   return await queueTodayDeliveryInterruption(ctx, { surface: 'today', opportunityId: args.assessmentOpportunityId,
     opportunityRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey }, error)
-})
+}
+const grantAssessment = budgetLearnMutation('learnV2Assessments:grantWithinBudget', {
+  args: grantAssessmentDeliveryArgs,
+  handler: (ctx, args): Promise<LearnV2DeliveryGrant> => grantTodayAssessment(ctx, args),
+}, assessmentUnavailable, observeGrantRefusal)
 export const grantWithinBudget = internalMutation({ ...grantAssessment.internal, returns: grantAssessmentDeliveryValidator })
-export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, returns: grantAssessmentDeliveryValidator })
+export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, returns: grantAssessmentDeliveryValidator,
+  handler: async (ctx, args) => {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await grantAssessment.public.handler(ctx, args)
+    let hasOpenAdmission = false
+    try {
+      const result = await grantTodayAssessment(ctx, args, () => { hasOpenAdmission = true })
+      if (hasOpenAdmission) await observeGrantRefusal(ctx, args, result)
+      return result
+    } catch (error) {
+      if (hasOpenAdmission && await observeGrantRefusal(ctx, args, undefined, error)) return assessmentUnavailable
+      throw error
+    }
+  },
+})
 
 const addressedReadTarget = (opportunityId: Id<'learnAssessmentOpportunities'>) => ({ surface: 'today' as const, opportunityId })
 const assessmentReadRefused = (value: LearnV2AssessmentDelivery | LearnV2AssessmentState) => value.status === 'disabled'

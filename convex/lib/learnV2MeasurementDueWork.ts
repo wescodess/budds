@@ -25,7 +25,7 @@ import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDu
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
-import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
+import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger, recordedTodayExpiryReason,
   isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 
@@ -70,10 +70,9 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
-  let reasonCode: string
-  if (row.todayWindowOutcome || row.todaySystemRefusal || row.todayDeliveryInterruptedAt !== undefined) reasonCode = await todayExpiryReason(ctx, row)
-  else if (verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
-  else {
+  let reasonCode = recordedTodayExpiryReason(row)
+  if (!reasonCode && verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
+  if (!reasonCode) {
     const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
     const faulted = !entry && !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
     const blocker = entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)

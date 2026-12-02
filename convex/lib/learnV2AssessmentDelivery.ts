@@ -202,11 +202,12 @@ export async function grantLearnAssessmentDeliveryForOwner(
   ctx: MutationCtx,
   userId: string,
   request: { assessmentOpportunityId: Id<'learnAssessmentOpportunities'>; expectedRevision: number; idempotencyKey: string; flow: 'today' | 'canvas' },
+  onOpenAdmission?: () => void,
 ): Promise<LearnV2DeliveryGrant> {
   ctx = measurementReadContext(ctx, userId)
   const { flow, ...input } = request
   parsePublicLearnRequest(grantAssessmentDeliverySchema, { version: LEARN_V2_PUBLIC_API_VERSION, ...input })
-  const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow)
+  const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow, onOpenAdmission)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const { row } = authority
   const key = `assessment-delivery:${await privacyDigest(request.idempotencyKey)}`
