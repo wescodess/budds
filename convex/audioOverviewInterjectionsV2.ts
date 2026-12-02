@@ -4,7 +4,7 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { assertAudioTeaching, assertInterjectionTeaching, interjectionAnswerAvailable, publishTeaching } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, mutation, pilotInternalMutation, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { interjectionUtteranceVerificationId } from '../shared/audio-overview-grounding'
@@ -424,7 +424,7 @@ export const claimRenderingAttempt = mutation({
   },
 })
 
-export const expireStaleAttempt = internalMutation({
+export const expireStaleAttempt = pilotInternalMutation({
   args: {
     interjectionId: v.id('audioOverviewInterjectionsV2'),
     phase: v.union(v.literal('scripting'), v.literal('rendering')),

@@ -38,7 +38,7 @@ audioOverviewInterjectionsV2
   claimRenderingAttempt [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
   claimScripting [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
   deleteInterjectionBatch [shared guard]: interjectionId -> audioOverviewInterjectionsV2, userId -> identifier or key
-  expireStaleAttempt [shared guard]: interjectionId -> audioOverviewInterjectionsV2
+  expireStaleAttempt [specific authority]: interjectionId -> audioOverviewInterjectionsV2
   fail [shared guard]: interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
   getForOwner [shared guard]: interjectionId -> audioOverviewInterjectionsV2
   getForOwnerDelivery [shared guard]: idempotencyKey -> identifier or key, interjectionId -> audioOverviewInterjectionsV2, orchestrationToken -> identifier or key
@@ -255,7 +255,7 @@ courseSourceDocs
 
 courses
   create [shared guard]: documentIds -> documents, folderId -> folders
-  deleteCourse [shared guard]: id -> courses
+  deleteCourse [specific authority]: id -> courses
   finalizeOutline [shared guard]: courseId -> courses
   get [shared guard]: id -> courses
   getById [shared guard]: courseId -> courses
@@ -492,7 +492,7 @@ learnV2Calendar
   markProjectionFailed [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
   markProjectionReconciliationNeeded [shared guard]: projectionId -> calendarProjections, userId -> identifier or key
   markProviderCreateAmbiguous [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
-  projectSession [shared guard]: studySessionId -> studySessions
+  projectSession [specific authority]: studySessionId -> studySessions
   reserveProjection [shared guard]: externalEventId -> identifier or key, studySessionId -> studySessions, userId -> identifier or key
 
 learnV2CalendarReconciliation
@@ -698,7 +698,7 @@ learnV2Search
 
 learnV2SearchActions
   reconcileSearchReservation [shared guard]: idempotencyKey -> identifier or key, reservationId -> searchReservations
-  searchPublicWeb [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  searchPublicWeb [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
 
 learnV2SessionContent
   beginSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
@@ -719,8 +719,8 @@ learnV2SessionContent
   terminalizeSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
 
 learnV2SourceActions
-  fetchAndPrepareSourceForReview [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
-  fetchSource [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  fetchAndPrepareSourceForReview [specific authority]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
+  fetchSource [specific authority]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots
 
 learnV2Sources
   acceptSource [shared guard]: idempotencyKey -> identifier or key, sourceSnapshotId -> learnSourceSnapshots

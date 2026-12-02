@@ -25,35 +25,50 @@ async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, 
       if (id) unresolved.set(id, { table: target.table, id })
     }
   }
-  if (other.length) await check(other)
-  if (!unresolved.size) return await handler(ctx)
+  if (!other.length && !unresolved.size) return await handler(ctx)
   const userId = owner ?? (await ctx.auth.getUserIdentity())?.tokenIdentifier
   let denied: unknown
   let pending: Promise<void> | undefined
   const finish = async () => {
     if (denied) throw denied
-    if (unresolved.size) await (pending ??= check([...unresolved.values()]))
+    if (other.length || unresolved.size) await (pending ??= check([...other, ...unresolved.values()]))
   }
   const beforeWrite = (target: object, method: (...args: never[]) => unknown) => async (...args: unknown[]) => {
     await finish()
     return Reflect.apply(method, target, args)
   }
+  const observe = (row: unknown) => {
+    if (!row || typeof row !== 'object' || !('_id' in row) || typeof row._id !== 'string' || !unresolved.has(row._id)) return
+    if ((userId ? 'userId' in row && row.userId === userId : internal) && hasStoredPilotScope(row)) {
+      try { assertStoredOrdinaryScope(row) }
+      catch (error) { denied = error; throw error }
+    }
+    unresolved.delete(row._id)
+  }
+  const readQuery = (query: object): object => new Proxy(query, { get(target, key) {
+    const method: unknown = Reflect.get(target, key)
+    if (typeof method !== 'function') return method
+    if (key === 'withIndex' || key === 'withSearchIndex' || key === 'order' || key === 'filter')
+      return (...args: unknown[]) => readQuery(Reflect.apply(method, target, args))
+    if (key === 'take' || key === 'collect' || key === 'paginate' || key === 'first' || key === 'unique') return async (...args: unknown[]) => {
+      const result: unknown = await Reflect.apply(method, target, args)
+      const rows = key === 'paginate' && result && typeof result === 'object' && 'page' in result ? result.page : result
+      if (Array.isArray(rows)) rows.forEach(observe)
+      else observe(rows)
+      return result
+    }
+    return method.bind(target)
+  } })
   const db = new Proxy(ctx.db, {
     get(target, key) {
       const method: unknown = Reflect.get(target, key)
       if (typeof method !== 'function') return method
       if (key === 'get') return async (...args: unknown[]) => {
         const row = await Reflect.apply(method, target, args)
-        const id = args.at(-1)
-        if (row && typeof id === 'string' && unresolved.has(id)) {
-          if ((userId ? row.userId === userId : internal) && hasStoredPilotScope(row)) {
-            try { assertStoredOrdinaryScope(row) }
-            catch (error) { denied = error; throw error }
-          }
-          unresolved.delete(id)
-        }
+        observe(row)
         return row
       }
+      if (key === 'query' && unresolved.size) return (...args: unknown[]) => readQuery(Reflect.apply(method, target, args))
       if (key === 'insert' || key === 'patch' || key === 'replace' || key === 'delete') return beforeWrite(target, method as (...args: never[]) => unknown)
       return method.bind(target)
     },

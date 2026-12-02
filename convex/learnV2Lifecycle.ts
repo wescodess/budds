@@ -1,4 +1,4 @@
-import { ownerPilotMarker, pilotPartitionPage } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarkerForObservedScope, pilotPartitionPage } from './lib/learnV2PilotBoundary'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
@@ -304,7 +304,7 @@ export const listLearningVoids = query({
   returns: v.object({ page: v.array(voidSummary), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx)
-    const marker = await ownerPilotMarker(ctx, userId)
+    const marker = await ownerPilotMarkerForObservedScope(ctx, userId)
     const paging = pilotPartitionPage(args.paginationOpts.cursor, !!marker)
     const voids = ctx.db.query('learningVoids')
     const page = await (paging.partitioned ? voids.withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))

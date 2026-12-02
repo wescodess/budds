@@ -21,6 +21,8 @@ const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuer
 const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnActivityEvents', 'learnAdaptiveContributionRetention.purgeUnavailableContributions'])
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
+  audioOverviewInterjectionsV2: ['expireStaleAttempt'],
+  courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
@@ -28,6 +30,7 @@ const alternateAuthority = {
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
   learnV2Assessments: ['getFeatureReadiness', 'grantAssessmentDelivery', 'getAssessment', 'getAssessmentState', 'getPostSealTeaching'],
   learnV2Assistance: ['admitHelp', 'deliverHelp', 'authorizePracticeAssistance'],
+  learnV2Calendar: ['projectSession'],
   learnV2Mastery: ['recordAssistanceUse', 'acceptMasterySubmission', 'getMasterySubmissionScoringState', 'scoreMasterySubmission', 'beginSealedMasteryScoring', 'getSealedMasteryScoringInput', 'registerSealedMasteryScoring', 'recordMasteryScoringReceipt', 'failSealedMasteryScoring', 'getSealedMasteryAttemptOutcome', 'commitSealedMasteryAttempt'],
   learnV2Measurement: ['enrollProspect'],
   learnV2MeasurementDueWork: ['sweepDelayedCheckEligibility', 'continueDelayedCheckSweep', 'processDelayedCheckWork', 'applyDelayedCheckWork', 'materializeDelayedCheckEligibility', 'listDelayedCheckFaults', 'requeueDelayedCheckWork'],
@@ -41,8 +44,10 @@ const alternateAuthority = {
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
+  learnV2SearchActions: ['searchPublicWeb'],
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery'],
+  learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
 }
 
 const storedBlocks = 'stored section.contentBlocks[].entityId via assertSectionTeaching'
@@ -805,6 +810,7 @@ test('registered retirement handles every scoped table and independent secondary
       const insert = async (table: TableNames, selected: Input & { id: string }, fields?: Record<string, Value>) => {
         const paths = new Set<string>()
         const row = testArguments(schema.tables[table].validator.json as ArgValidator, selected, paths, '', true) as Record<string, Value>
+        delete row.pilotScoped
         expect(paths.has(selected.path), `${table}.${selected.path}`).toBe(true)
         if (table === 'attemptAnswers') row.questionId = rows.get('quizQuestions') ?? row.questionId!
         else row.userId = userId

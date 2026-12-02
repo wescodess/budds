@@ -1,5 +1,5 @@
 import { publicTask } from './lib/publicTask'
-import { ConvexError, v } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
 import { mutation, query, internalMutation } from './lib/pilotSpaceFunctions'
 import type { Id } from './_generated/dataModel'
@@ -294,29 +294,17 @@ export const create = mutation({
   },
 })
 
+const pendingTask = v.object({ userId: v.string(), folderId: v.optional(v.id('folders')), type: v.string(), title: v.string(), metadata: v.optional(v.any()) })
+
+export async function insertPendingTask(ctx: MutationCtx, args: Infer<typeof pendingTask>) {
+  const now = Date.now()
+  return await ctx.db.insert('tasks', { userId: args.userId, folderId: args.folderId, type: args.type, status: 'pending', title: args.title,
+    progress: 'Preparing...', metadata: args.metadata, createdAt: now, updatedAt: now })
+}
+
 export const createInternal = internalMutation({
-  args: {
-    userId: v.string(),
-    folderId: v.optional(v.id('folders')),
-    type: v.string(),
-    title: v.string(),
-    metadata: v.optional(v.any()),
-  },
-  handler: async (ctx, args) => {
-    const now = Date.now()
-    const taskId = await ctx.db.insert('tasks', {
-      userId: args.userId,
-      folderId: args.folderId,
-      type: args.type,
-      status: 'pending',
-      title: args.title,
-      progress: 'Preparing...',
-      metadata: args.metadata,
-      createdAt: now,
-      updatedAt: now,
-    })
-    return taskId
-  },
+  args: pendingTask.fields,
+  handler: insertPendingTask,
 })
 
 export const updateProgress = internalMutation({

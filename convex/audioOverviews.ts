@@ -1,5 +1,5 @@
 import { startPilotRetirement } from './learnV2PilotRetirement'
-import { assertPilotGenerationAllowed, isRetiringPilot, pilotMarker } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, pilotMarker } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { assertAudioTeaching } from './lib/learnV2AssessmentLineage'
@@ -7,7 +7,7 @@ import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import { internalMutation, mutation, pilotInternalMutation as cleanupMutation, query } from './lib/pilotSpaceFunctions'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { releaseUploadOwnership } from './audioOverviewUploads'
@@ -248,18 +248,19 @@ export const deleteOverview = mutation({
     const overview = await ctx.db.get(args.id)
     if (!overview || overview.userId !== userId) throw new Error('Audio overview not found')
 
-    await scheduleAudioOverviewDeletion(ctx, overview._id, userId)
+    await scheduleAudioOverviewDeletion(ctx, overview, userId)
     return { scheduled: true }
   },
 })
 
 export async function scheduleAudioOverviewDeletion(
   ctx: MutationCtx,
-  overviewId: Id<'audioOverviews'>,
+  target: Id<'audioOverviews'> | Doc<'audioOverviews'>,
   userId: string,
 ): Promise<void> {
-  const overview = await ctx.db.get(overviewId)
-  if (!overview || overview.userId !== userId || await isRetiringPilot(ctx, { folderId: overview.folderId }, userId)) return
+  const overview = typeof target === 'string' ? await ctx.db.get(target) : target
+  if (!overview || overview.userId !== userId || hasStoredPilotScope(overview)
+    || await isRetiringPilot(ctx, { folderId: overview.folderId }, userId)) return
   if (overview.status !== 'deleting' || overview.shareToken || overview.publishedAt) {
     await ctx.db.patch(overview._id, {
       status: 'deleting',
@@ -449,9 +450,11 @@ const getByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
+    assertStoredOrdinaryScope(overview)
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
+    assertStoredOrdinaryScope(folder)
+    if (folder.parentId) await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
 
     const ids = overview.sourceDocumentIds ?? []
     const sourceFilenames: string[] = []
@@ -496,9 +499,11 @@ const getTurnUrlsByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
+    assertStoredOrdinaryScope(overview)
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
+    assertStoredOrdinaryScope(folder)
+    if (folder.parentId) await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
 
     await assertAudioTeaching(ctx, overview, false)
     const urls: (string | null)[] = []

@@ -1,6 +1,7 @@
 import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
-import { action, internalMutation, internalQuery, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, internalQuery, query } from './lib/pilotSpaceFunctions'
+import { action } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'

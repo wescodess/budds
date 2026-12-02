@@ -1,13 +1,15 @@
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
-import { action, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
+import { internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
+import { action } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { getOrCreateProfile } from './learnProfile'
 import { runCourseDeletionSteps } from './courseDeletion'
+import { insertPendingTask } from './tasks'
 
 export const MAX_SOURCE_DOCS = 100
 
@@ -75,16 +77,8 @@ export const create = mutation({
       })
     }
 
-    const taskId: Id<'tasks'> = await ctx.runMutation(
-      internal.tasks.createInternal,
-      {
-        userId,
-        folderId: args.folderId,
-        type: 'course-outline',
-        title: 'Generating outline...',
-        metadata: { courseId },
-      },
-    )
+    const taskId = await insertPendingTask(ctx, { userId, folderId: args.folderId,
+      type: 'course-outline', title: 'Generating outline...', metadata: { courseId } })
 
     await ctx.db.patch(courseId, { taskId })
 

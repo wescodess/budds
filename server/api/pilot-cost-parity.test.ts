@@ -11,12 +11,12 @@ import schema from '../../convex/schema'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { canvasFamilyFixture, canvasIdentity } from '../../tests/fixtures/learn-v2-canvas'
 import { publishDeliveryTeaching, syntheticDeliveryProtocol } from '../../tests/fixtures/learn-v2-assessment-delivery'
+import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from '../../convex/lib/learnV2ScorerConfig'
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { LEARN_TODAY_CHECK_POINTER_VERSION } from '../../shared/learn-v2-today-check'
-import initialDevGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-fd9e49f9.json'
-import currentDevGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import devGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { openOwnerCursor } from '../../convex/lib/ownerCursor'
 
@@ -46,8 +46,6 @@ type Test = TestConvex<typeof schema>
 type Owner = ReturnType<Test['withIdentity']>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
 type ReadCounts = { ranges: number, rows: number }
-const devGolden = { sha256: { ...initialDevGolden.sha256, ...currentDevGolden.sha256 } as Record<string, string>,
-  reads: { ...initialDevGolden.reads, ...currentDevGolden.reads } as Record<string, ReadCounts> }
 
 function measuredOwner(owner: Owner, reads: ReadCounts): Owner {
   return {
@@ -448,6 +446,26 @@ const cases: Case[] = [
       }
     },
   })),
+  {
+    endpoint: 'scoped help with an open ordinary check',
+    responses: true,
+    ownPilotReads: { ranges: 0, rows: 1 },
+    setup: async (t, owner) => {
+      const folderId = await t.run(async ctx => {
+        const fixture = await seedMeasurementStorage(ctx, userId)
+        await ctx.db.patch(fixture.rows.learnAssessmentOpportunities, { phase: 'test_open', openAt: now - 5,
+          closeAt: now + 60_000, submissionId: undefined })
+        return fixture.folderId
+      })
+      return async () => {
+        const args = { version: 'learn-v2.help-admission.v1' as const, kind: 'chat' as const, idempotencyKey: 'ordinary_open_help_parity',
+          ordinaryOnly: true, scope: { references: [{ kind: 'folder' as const, id: folderId }] } }
+        const result = await owner.mutation(api.learnV2Assistance.admitHelp, args)
+        expect(result).toMatchObject({ status: 'denied', reasonCode: 'test_open' })
+        return result
+      }
+    },
+  },
   ...[false, true].map((responses): Case => ({
     endpoint: `personal export with 8 × 1023 KiB tasks, responses ${responses ? 'on' : 'off'}`,
     responses,
@@ -615,8 +633,8 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
     if (branchOnly) baseReads = { ranges: 4, rows: 1 }
     else {
       expect(createHash('sha256').update(JSON.stringify(result)).digest('hex'), `${condition} and pinned dev`)
-        .toBe(devGolden.sha256[endpoint])
-      baseReads = devGolden.reads[endpoint]!
+        .toBe((devGolden.sha256 as Record<string, string>)[endpoint])
+      baseReads = (devGolden.reads as Record<string, ReadCounts>)[endpoint]!
     }
     const pilotReads = condition === 'same owner' ? ownPilotReads : undefined
     const additionalReads = { ranges: Math.max(0, reads.ranges - baseReads.ranges), rows: Math.max(0, reads.rows - baseReads.rows) }

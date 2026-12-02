@@ -1407,6 +1407,7 @@ export default defineSchema({
 
   courseDeletionJobs: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     courseId: v.id('courses'),
     status: v.literal('active'),
     phase: v.union(

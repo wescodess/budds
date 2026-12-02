@@ -3,7 +3,7 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
-import { action, type ActionCtx } from './lib/pilotSpaceFunctions'
+import { action, type ActionCtx } from './_generated/server'
 import {
   LEARN_V2_FETCH_POLICY_VERSION,
   SafeFetchError,

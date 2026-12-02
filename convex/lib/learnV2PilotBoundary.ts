@@ -154,7 +154,9 @@ export async function registerPilotMember(ctx: MutationCtx, markerId: Id<'learnP
 }
 
 const membershipWriter = Symbol('pilotMembershipWriter')
-export const taggableLegacyPilotTables = ['courses', 'reviewItems', 'conversations', 'tasks', 'documents', 'quizzes', 'audioOverviews', 'flashcardRooms'] as const
+export const taggableLegacyPilotTables = [
+  'courses', 'courseDeletionJobs', 'reviewItems', 'conversations', 'tasks', 'documents', 'quizzes', 'audioOverviews', 'flashcardRooms',
+] as const
 const pilotPartitionTables = new Set<TableNames>(['studySessions', 'learnAssessmentOpportunities', 'learningThreads', 'learningThreadActivities', 'masteryAttempts', 'masteryRecords', ...taggableLegacyPilotTables])
 
 export function storesPilotScope(table: string): table is TableNames {

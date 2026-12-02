@@ -39,7 +39,7 @@ function readOnlyTeachingContext(ctx: MutationCtx): QueryCtx {
       return typeof value === 'function' ? value.bind(target) : value
     },
   })
-  return { ...ctx, db }
+  return new Proxy(ctx, { get: (target, key) => key === 'db' ? db : Reflect.get(target, key) })
 }
 
 function reject(admission: LearnHelpAdmission, revision?: string): never {
