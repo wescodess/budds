@@ -7,7 +7,7 @@ import { LEARN_TODAY_SYSTEM_MISSING } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { learnAssessmentBoundSurface, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
-import { isFrozenTodayCanvasAssignment, learnTodayCheckRoute } from '../../shared/learn-v2-today-check'
+import { isFrozenTodayCanvasAssignment, learnTodayCheckRoute, todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-activity-plan'
 import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -38,7 +38,6 @@ export const MAX_TODAY_DEPENDENCIES = 512
 export const TODAY_QUEUE_PAGE_SIZE = 16
 export const TODAY_ADMISSION_BYTES = { ledger: 16 * 1024, authority: 144 * 1024, opportunity: 12 * 1024, grant: 4 * 1024 } as const
 export const TODAY_PLAYABILITY_READ_LIMIT = 'today_preparation_budget'
-const MAX_PENDING_AUTHORITY_CHANGES = 16
 export const TODAY_COVERAGE_INTERVAL_MS = 60_000
 const TODAY_COVERAGE_TOLERANCE_MS = 90_000
 const TODAY_COVERAGE_RETENTION_MS = 35 * 86_400_000
@@ -46,6 +45,26 @@ export const todayAdmissionEnabled = () => LEARN_MEASUREMENT_CAPABILITIES.respon
   && LEARN_MEASUREMENT_CAPABILITIES.enrollment
 
 const readTodayAvailability = (ctx: ReadCtx) => ctx.db.query('learnMeasurementTodayAvailability').order('desc').first()
+const todayDeliveryProtocol = () => todayAdmissionEnabled() && learnDueWorkEnabled() ? getFrozenLearnMeasurementProtocol() : null
+
+function canvasPilotGate(version: string | undefined, input: NonNullable<Parameters<typeof adaptiveV2PilotDecision>[1]>) {
+  return version === process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST && adaptiveV2PilotDecision(version, input).allowed
+}
+
+export async function canvasPilotDecision(userId: string, binding: Opportunity['scoringBinding'], contractVersion: string,
+  evaluationVersion: string, manifestVersion: string | undefined, now = Date.now()) {
+  return canvasPilotGate(manifestVersion, { model: binding.kind === 'model' ? binding.requestedModel : '', now,
+    activityContractVersion: contractVersion, evaluationContractVersion: evaluationVersion,
+    learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) })
+}
+
+async function canvasCoverageGate(now: number) {
+  const manifest = ADAPTIVE_V2_PILOT_MANIFEST
+  const allowed = canvasPilotGate(manifest.version, { model: manifest.modelPolicies[0]?.model ?? '', now,
+    activityContractVersion: manifest.activityContractVersions[0] ?? '', evaluationContractVersion: manifest.evaluationContractVersions[0] ?? '',
+    learnerHash: manifest.cohort.subjectHashes[0] ?? '' })
+  return allowed ? await privacyDigest([manifest, todayCanvasChecksEnabled()]) : undefined
+}
 
 export async function setTodayAvailability(ctx: MutationCtx, enabled: boolean, operator = false): Promise<Availability['_id'] | null> {
   const available = learnDueWorkEnabled()
@@ -68,34 +87,45 @@ export async function setTodayAvailability(ctx: MutationCtx, enabled: boolean, o
 }
 
 export async function recordTodayAvailabilityCoverage(ctx: MutationCtx) {
+  if (!Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)) return
   const now = Date.now()
-  const previous = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_startedAt').order('desc').first()
-  if (previous && previous.endsAt > now) return
   const control = await readTodayAvailability(ctx)
-  const protocol = learnDueWorkEnabled() && todayAdmissionEnabled() && !control?.operatorPaused ? getFrozenLearnMeasurementProtocol() : null
+  const protocol = !control?.operatorPaused ? todayDeliveryProtocol() : null
   const protocolDigest = protocol ? await measurementWindowPolicyDigest(protocol) : undefined
-  const allGatesOn = protocolDigest !== undefined
-  const interval = Math.floor(now / TODAY_COVERAGE_INTERVAL_MS)
-  const consecutive = previous && interval === Math.floor(previous.endsAt / TODAY_COVERAGE_INTERVAL_MS) + 1
-    && now - previous.endsAt <= TODAY_COVERAGE_TOLERANCE_MS
-  const controlChanged = !!previous && !!control?.resumedAfterShutdown && control.startedAt > previous.endsAt
-  const unchanged = previous && !controlChanged && previous.allGatesOn === allGatesOn && previous.protocolDigest === protocolDigest
-  if (unchanged && interval === Math.floor(previous.endsAt / TODAY_COVERAGE_INTERVAL_MS)) return
-  if (consecutive && unchanged)
-    await ctx.db.patch(previous._id, { endsAt: now })
-  else await ctx.db.insert('learnMeasurementTodayCoverage', { startedAt: now, endsAt: now, allGatesOn, protocolDigest })
+  await recordCoverageSample(ctx, now, control, protocolDigest)
+  await recordCoverageSample(ctx, now, control, protocolDigest, 'canvas', protocol ? await canvasCoverageGate(now) : undefined)
   const expired = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_endsAt', q =>
     q.lt('endsAt', now - TODAY_COVERAGE_RETENTION_MS)).take(8)
   for (const row of expired) await ctx.db.delete(row._id)
 }
 
+async function recordCoverageSample(ctx: MutationCtx, now: number, control: Availability | null, protocolDigest: string | undefined,
+  surface?: 'canvas', canvasGateDigest?: string) {
+  const previous = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_surface_and_startedAt', q =>
+    q.eq('surface', surface)).order('desc').first()
+  if (previous && previous.endsAt > now) return
+  const allGatesOn = protocolDigest !== undefined && (surface !== 'canvas' || canvasGateDigest !== undefined)
+  const interval = Math.floor(now / TODAY_COVERAGE_INTERVAL_MS)
+  const consecutive = previous && interval === Math.floor(previous.endsAt / TODAY_COVERAGE_INTERVAL_MS) + 1
+    && now - previous.endsAt <= TODAY_COVERAGE_TOLERANCE_MS
+  const controlChanged = !!previous && !!control?.resumedAfterShutdown && control.startedAt > previous.endsAt
+  const unchanged = previous && !controlChanged && previous.allGatesOn === allGatesOn && previous.protocolDigest === protocolDigest
+    && previous.canvasGateDigest === canvasGateDigest
+  if (unchanged && interval === Math.floor(previous.endsAt / TODAY_COVERAGE_INTERVAL_MS)) return
+  if (consecutive && unchanged)
+    await ctx.db.patch(previous._id, { endsAt: now })
+  else await ctx.db.insert('learnMeasurementTodayCoverage', { startedAt: now, endsAt: now, allGatesOn, protocolDigest, surface, canvasGateDigest })
+}
+
 async function coverageIncludesWindow(ctx: ReadCtx, entry: Entry) {
-  const run = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_startedAt', q =>
-    q.lte('startedAt', entry.openAt)).order('desc').first()
-  if (!run?.allGatesOn || run.protocolDigest !== entry.protocolDigest) return false
+  const surface = entry.surface === 'canvas' ? 'canvas' : undefined
+  if (surface && entry.canvasGateDigest === undefined) return false
+  const run = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_surface_and_startedAt', q =>
+    q.eq('surface', surface).lte('startedAt', entry.openAt)).order('desc').first()
+  if (!run?.allGatesOn || run.protocolDigest !== entry.protocolDigest || run.canvasGateDigest !== entry.canvasGateDigest) return false
   if (run.endsAt >= entry.closeAt) return true
-  const next = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_startedAt', q =>
-    q.gt('startedAt', entry.openAt)).first()
+  const next = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_surface_and_startedAt', q =>
+    q.eq('surface', surface).gt('startedAt', entry.openAt)).first()
   if (!next && Date.now() <= run.endsAt + TODAY_COVERAGE_TOLERANCE_MS) throwLearnReadBudgetExceeded()
   return false
 }
@@ -134,20 +164,18 @@ export async function readTodayAdmissionLedger(ctx: ReadCtx, userId: string) {
 }
 
 export async function todayCapacityAuthorityDigest(ctx: ReadCtx, ledger: Ledger, now: number) {
-  const pending = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
-    q.eq('userId', ledger.userId).eq('kind', 'today_authority')).take(MAX_PENDING_AUTHORITY_CHANGES + 1)
-  if (pending.length > MAX_PENDING_AUTHORITY_CHANGES) throwLearnReadBudgetExceeded()
   const control = await readTodayAvailability(ctx)
   const pins = []
   for (const entry of ledger.entries) {
     const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
     const row = await readLearnAuthorityDocument(ctx, entry.opportunityId)
     pins.push([authority?.userId, authority?.opportunityId, authority?.revision, authority?.activePlanRevisionId,
+      row && sameAuthority(row, entry, authority) ? await authorityInvalidatedAt(ctx, authority, entry) : null,
       row?.userId, row?.assignmentId, row?.revision, now >= entry.openAt && now < Math.min(entry.closeAt, entry.playableUntil)])
   }
   const protocol = getFrozenLearnMeasurementProtocol()
-  return await privacyDigest([ledger.revision, ledger.entries, pins, control ?? null,
-    pending.map(work => [work._id, work.todayAuthorityChange, work.dueAt]), protocol ? await measurementWindowPolicyDigest(protocol) : null])
+  return await privacyDigest([ledger.revision, ledger.entries, pins, control ?? null, protocol ? await measurementWindowPolicyDigest(protocol) : null,
+    ledger.entries.some(entry => entry.surface === 'canvas') ? await canvasCoverageGate(now) : null])
 }
 
 export async function readTodayTeachingScope(ctx: ReadCtx, userId: string, row: Opportunity) {
@@ -204,12 +232,12 @@ function changesAuthority(change: Doc<'learnMeasurementDueWork'>, authority: Aut
 }
 
 async function authorityInvalidatedAt(ctx: ReadCtx, authority: Authority, entry: Entry) {
-  const changed = await privacyRead(ctx, authority.userId, ['today-authority-changes', entry.admittedAt], null, ctx =>
-    ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
-      q.eq('userId', authority.userId).eq('kind', 'today_authority').gte('dueAt', entry.admittedAt)).take(MAX_PENDING_AUTHORITY_CHANGES + 1))
-  if (!changed || changed.length > MAX_PENDING_AUTHORITY_CHANGES) throwLearnReadBudgetExceeded()
-  const pendingAt = changed.find(change => changesAuthority(change, authority, entry))?.dueAt
-  return pendingAt === undefined ? authority.invalidatedAt : Math.min(pendingAt, authority.invalidatedAt ?? Infinity)
+  if (authority.invalidatedAt !== undefined) return authority.invalidatedAt
+  await requireLearnAuthorityReadRoom(ctx)
+  const pending = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_todayAuthorityId_and_dueAt', q =>
+    q.eq('userId', authority.userId).eq('todayAuthorityId', authority._id).gte('dueAt', entry.admittedAt)).first()
+  if (pending?.kind === 'today_authority' && pending.assessmentOpportunityId === entry.opportunityId && pending.assignmentId === entry.assignmentId)
+    return pending.dueAt
 }
 
 async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number) {
@@ -268,12 +296,8 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
       || activity.activityClass !== 'factual' || ['ended', 'replaced', 'blocked'].includes(activity.status)
       || activity.planVersion !== canvas.planVersion || activity.replayVersion !== canvas.replayVersion
       || activity.rendererVersion !== canvas.rendererVersion || activity.evaluationContract.version !== canvas.evaluationVersion
-      || canvas.pilotConfigurationVersion !== process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
-      || !adaptiveV2PilotDecision(canvas.pilotConfigurationVersion, {
-        model: row.scoringBinding.kind === 'model' ? row.scoringBinding.requestedModel : '', now,
-        activityContractVersion: activity.contractVersion, evaluationContractVersion: activity.evaluationContract.version,
-        learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', row.userId]),
-      }).allowed) return 'canvas_not_admitted'
+      || !await canvasPilotDecision(row.userId, row.scoringBinding, activity.contractVersion, activity.evaluationContract.version,
+        canvas.pilotConfigurationVersion, now)) return 'canvas_not_admitted'
     const reference = await readVerifiedCanvasAssessmentReference(activity, entry.grantId ?? null)
     if (!reference || reference.assessmentOpportunityId !== row._id
       || activity.generationInputs.sessionContentRevision !== content.revision
@@ -289,7 +313,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
 }
 
 async function checkPlayability(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number) {
-  const protocol = getFrozenLearnMeasurementProtocol()
+  const protocol = todayDeliveryProtocol()
   if (!protocol || entry.protocolDigest !== await measurementWindowPolicyDigest(protocol)
     || !await hasLearnV2Access(ctx, row.userId) || entry.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, row.userId)) return 'not_admitted'
   return await checkBinding(ctx, row, entry, authority, now)
@@ -400,7 +424,8 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
       studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, sessionRevision: pins.sessionRevision,
       bindingDigest: (await bindingDigest(row))!, openAt: row.openAt, closeAt: row.closeAt, admittedAt: Date.now(),
       minimumPlayableMs: todayPresentationPolicy(protocol).minimumPlayableMs, protocolDigest: assignment.windowPolicyDigest,
-      playableUntil: surface === 'canvas' ? Date.parse(ADAPTIVE_V2_PILOT_MANIFEST.endsAt) : row.closeAt }]
+      playableUntil: surface === 'canvas' ? Date.parse(ADAPTIVE_V2_PILOT_MANIFEST.endsAt) : row.closeAt,
+      canvasGateDigest: surface === 'canvas' ? await canvasCoverageGate(Date.now()) : undefined }]
   } else {
     const entry = entries.find(entry => entry.opportunityId === transition.id)
     if (!entry) return false
@@ -449,15 +474,42 @@ export async function freezeTodayWindow(ctx: MutationCtx, row: Opportunity, reas
   await ctx.db.patch(row._id, { todayWindowOutcome: { closedAt: row.closeAt, reasonCode } })
 }
 
+async function queueTodayAuthorityInterruptions(ctx: MutationCtx, ledger: Ledger, changes: ReadonlySet<string>, at: number,
+  except?: Opportunity['_id']) {
+  const { userId } = ledger
+  for (const entry of ledger.entries.slice(0, MAX_TODAY_ADMISSIONS)) {
+    if (entry.opportunityId === except || at < entry.admittedAt) continue
+    const direct = changes.has('learn-entitlement') || changes.has('canvas-entitlement') && entry.surface === 'canvas'
+      || entry.grantId && changes.has(entry.grantId)
+    if (!direct) {
+      if (changes.size === 1 && changes.has('canvas-entitlement')) continue
+      const authority = await ctx.db.get(entry.authorityId)
+      if (!authority || authority.userId !== userId || authority.opportunityId !== entry.opportunityId
+        || authority.invalidatedAt !== undefined || !authority.dependencyKeys.some(key => changes.has(key))) continue
+    }
+    await enqueueLearnDueWork(ctx, { userId, key: `today-authority-interruption:${entry.authorityId}`, kind: 'today_authority',
+      dueAt: at, todayAuthorityId: entry.authorityId, assessmentOpportunityId: entry.opportunityId,
+      assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId })
+  }
+}
+
+export async function invalidateOpenTodayAdmissions(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now()) {
+  const ledger = await readTodayAdmissionLedger(ctx, userId)
+  if (ledger?.entries.length) await queueTodayAuthorityInterruptions(ctx, ledger, new Set(keys), at)
+}
+
 export async function invalidateTodayAuthority(ctx: MutationCtx, userId: string, keys: readonly string[], at = Date.now(),
-  except?: Id<'learnAssessmentOpportunities'>) {
-  if (!todayAdmissionEnabled() && !(await readTodayAdmissionLedger(ctx, userId))?.entries.length) return false
-  const changed = [...new Set(keys)]
+  except?: Opportunity['_id']) {
+  const ledger = await readTodayAdmissionLedger(ctx, userId)
+  if (!todayAdmissionEnabled() && !ledger?.entries.length) return false
+  const changes = new Set(keys)
+  if (ledger?.entries.length) await queueTodayAuthorityInterruptions(ctx, ledger, changes, at, except)
+  const changed = [...changes]
   for (let offset = 0; offset < changed.length; offset += MAX_TODAY_DEPENDENCIES) {
     await ctx.db.insert('learnMeasurementDueWork', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       key: `today-authority:${crypto.randomUUID()}`, kind: 'today_authority', state: 'pending', dueAt: at,
       createdAt: at, updatedAt: at, nextAttemptAt: at, attempts: 0, generation: 0,
-      todayAuthorityChange: { keys: changed.slice(offset, offset + MAX_TODAY_DEPENDENCIES), ...(except ? { except } : {}) } })
+      todayAuthorityChange: { keys: changed.slice(offset, offset + MAX_TODAY_DEPENDENCIES), scoped: true, ...(except ? { except } : {}) } })
   }
   return changed.length > 0
 }
@@ -470,13 +522,17 @@ async function invalidateAdmission(ctx: MutationCtx, authority: Authority, entry
 }
 
 export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
-  if (work.kind !== 'today_authority' || !work.todayAuthorityChange) return
-  const ledger = await hasAccountDeletionTombstone(ctx, work.userId) ? null : await readTodayAdmissionLedger(ctx, work.userId)
-  for (const entry of (ledger?.entries ?? []).slice(0, MAX_TODAY_ADMISSIONS)) {
-    const authority = await ctx.db.get(entry.authorityId)
-    if (authority?.userId === work.userId && authority.opportunityId === entry.opportunityId
-      && getDocumentSize(authority) <= TODAY_ADMISSION_BYTES.authority && changesAuthority(work, authority, entry))
-      await invalidateAdmission(ctx, authority, entry, work.dueAt)
+  if (work.kind !== 'today_authority' || !work.todayAuthorityChange && !work.todayAuthorityId) return
+  if (!work.todayAuthorityChange?.scoped) {
+    const ledger = await hasAccountDeletionTombstone(ctx, work.userId) ? null : await readTodayAdmissionLedger(ctx, work.userId)
+    const matches = work.todayAuthorityId ? ledger?.entries.filter(entry => entry.authorityId === work.todayAuthorityId
+      && entry.opportunityId === work.assessmentOpportunityId && entry.assignmentId === work.assignmentId) : ledger?.entries
+    for (const entry of (matches ?? []).slice(0, MAX_TODAY_ADMISSIONS)) {
+      const authority = await ctx.db.get(entry.authorityId)
+      if (authority?.userId === work.userId && authority.opportunityId === entry.opportunityId
+        && getDocumentSize(authority) <= TODAY_ADMISSION_BYTES.authority && (work.todayAuthorityId || changesAuthority(work, authority, entry)))
+        await invalidateAdmission(ctx, authority, entry, work.dueAt)
+    }
   }
   await ctx.db.delete(work._id)
 }

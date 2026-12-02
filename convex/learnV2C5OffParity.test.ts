@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
 import schema from './schema'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
@@ -96,8 +96,24 @@ test.each(['today', 'hub', 'mission', 'currentMission', 'missionDelivery', 'curr
   const digest = await privacyDigest(JSON.parse(JSON.stringify(after.value)))
   if (import.meta.env.C5_WIDE_DEV_CAPTURE === 'fd9e49f9') console.info('C5_WIDE_DEV', surface, digest)
   else expect(digest).toBe(wideDev[surface])
+  if (surface === 'today') {
+    expect(after.metrics.bytesRead.used).toBe(16_259_032)
+    expect(after.metrics.documentsRead.used).toBe(129)
+    expect(after.metrics.databaseQueries.used).toBe(135)
+  }
   console.info('round-6-parity-budget', surface, after.metrics.bytesRead.used, after.metrics.documentsRead.used, after.metrics.databaseQueries.used)
 }, 30_000)
+
+test('the coverage observer performs no database reads or writes with all capabilities off', async () => {
+  const f = await fixture('learning', false, true)
+  const metrics = await f.t.mutation(async ctx => {
+    await ctx.runMutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+    return await ctx.meta.getTransactionMetrics()
+  })
+  expect(metrics.databaseQueries.used).toBe(0)
+  expect(metrics.documentsRead.used).toBe(0)
+  expect(metrics.documentsWritten.used).toBe(0)
+})
 
 test.each([false, true])('off-state retained content matches pinned dev when started=%s', async started => {
   const f = await fixture('retained_review', started)

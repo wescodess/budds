@@ -21,10 +21,10 @@ import { isFrozenTodayCanvasAssignment } from '../../shared/learn-v2-today-check
 import { learnMeasurementEventInputSchema, LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION } from '../../shared/learn-adaptive-events'
 import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, LEARN_DUE_WORK_LEASE_MS, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
+import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, LEARN_DUE_WORK_LEASE_MS, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retainTodayCloseWork, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
-import { throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
   freezeTodayWindow, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
@@ -157,25 +157,23 @@ async function closingBlockReason(ctx: MutationCtx, assignment: AdmittedAssignme
 async function readTodayQueueHead(ctx: MutationCtx, userId: string, now: number) {
   const scheduled = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_openAt', q =>
     q.eq('userId', userId).eq('todayAdmission', 'scheduled').lte('openAt', now))
-  const promote: Doc<'learnAssessmentOpportunities'>[] = []
   const iterator = scheduled[Symbol.asyncIterator]()
+  const reserve = 2 * TODAY_WRITE_HEADROOM
   let complete = false
   try {
-    while (promote.length < TODAY_QUEUE_PAGE_SIZE) {
-      if (!await hasTodayReadRoom(ctx, 1)) throwLearnReadBudgetExceeded()
+    for (let promoted = 0; promoted < TODAY_QUEUE_PAGE_SIZE; promoted++) {
+      if (!await hasTodayReadRoom(ctx, 2, reserve)) break
       const next = await iterator.next()
       if (next.done) { complete = true; break }
-      promote.push(next.value)
+      await ctx.db.patch(next.value._id, { todayAdmission: 'queued' })
     }
   } finally {
     await iterator.return?.()
   }
-  for (const row of promote) await ctx.db.patch(row._id, { todayAdmission: 'queued' })
-  if (!complete) {
+  if (!complete || !await hasTodayReadRoom(ctx, 2, reserve)) {
     await wakeTodayAdmission(ctx, userId)
     return { head: null, complete: false }
   }
-  if (!await hasTodayReadRoom(ctx, 2)) throwLearnReadBudgetExceeded()
   const heads = (await Promise.all((['queued', 'waiting'] as const).map(state =>
     ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
       q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now)).first()))).filter(row => row !== null)
@@ -233,6 +231,7 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
     return
   }
   if (!row.todayAdmission) {
+    await retainTodayCloseWork(ctx, row, assignment._id)
     await ctx.db.patch(row._id, { todayAdmission: 'queued' })
     row = { ...row, todayAdmission: 'queued' }
   }

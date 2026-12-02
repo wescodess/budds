@@ -4,7 +4,6 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
-import { adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
@@ -17,8 +16,8 @@ import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
-import { hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
-import { throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { canvasPilotDecision, hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
+import { isLearnReadIncomplete, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { validateAdaptiveActivityPrimitive } from '../../shared/learn-adaptive-activity-registry'
 
 const VERSION = LEARN_DELAYED_DELIVERY_VERSION
@@ -65,7 +64,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: row._id })
     await ctx.db.patch(row._id, { todayAdmission: 'closed' })
   }
-  if (await usesTodayAdmission(ctx, row) && !row.submissionId && !['invalid', 'cancelled', 'abandoned'].includes(row.phase)) return null
+  if (!row.submissionId && !['invalid', 'cancelled', 'abandoned'].includes(row.phase) && await usesTodayAdmission(ctx, row)) return null
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
   if (!status) return null
@@ -79,17 +78,26 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   return status
 }
 
-export async function releaseLearnCheckForDeletion(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
+export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, rows: Doc<'learnAssessmentOpportunities'>[],
   reasonCode: 'void_deleted' | 'account_deleted') {
-  if (row.userId !== userId) throw new Error('Learn check deletion ownership mismatch')
-  const admitted = row.todayAdmission === 'open'
-  if (admitted) {
-    await transitionTodayAdmission(ctx, userId, reasonCode === 'account_deleted' ? { kind: 'release', id: row._id, wake: false } : { kind: 'release', id: row._id })
-    row = { ...row, todayAdmission: 'closed' }
+  for (const row of rows) {
+    if (row.userId !== userId) throw new Error('Learn check deletion ownership mismatch')
+    const admitted = row.todayAdmission === 'open'
+    if (admitted || LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      if (!await hasTodayReadRoom(ctx, 4)) break
+      try {
+        await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, todayAdmission: admitted ? 'closed' : row.todayAdmission,
+          phase: 'cancelled', reasonCode })
+      } catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
+        break
+      }
+    }
+    if (admitted) await transitionTodayAdmission(ctx, userId,
+      { kind: 'release', id: row._id, wake: reasonCode === 'account_deleted' ? false : undefined })
+    await ctx.db.delete(row._id)
   }
-  if (admitted || LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: 'cancelled', reasonCode })
-  }
+  return rows.length > 0
 }
 
 type CanvasPreparation = { providerModel?: string, pilotConfigurationVersion: string }
@@ -153,10 +161,8 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   if (canvasSurface) {
     const pilotConfigurationVersion = canvasPreparation?.pilotConfigurationVersion
       ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
-    if (pilotConfigurationVersion === undefined || pilotConfigurationVersion !== process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
-      || !adaptiveV2PilotDecision(pilotConfigurationVersion, { model: row.scoringBinding.kind === 'model' ? row.scoringBinding.requestedModel : '', now: Date.now(),
-        activityContractVersion: 'learn-adaptive.activity-contract.v1', evaluationContractVersion: 'learn-adaptive.evaluation.v1',
-        learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed) return assignment.checkSurface ? 'pilot_not_admitted' : 'canvas_not_admitted'
+    if (!await canvasPilotDecision(userId, row.scoringBinding, 'learn-adaptive.activity-contract.v1',
+      'learn-adaptive.evaluation.v1', pilotConfigurationVersion)) return assignment.checkSurface ? 'pilot_not_admitted' : 'canvas_not_admitted'
   }
   return null
 }

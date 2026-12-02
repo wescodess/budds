@@ -28,6 +28,7 @@ import * as dedicatedChecks from './lib/learnV2DelayedDelivery'
 import * as canvasPreparation from './learnAdaptiveCanvas'
 import { LEARN_CHECK_SURFACE_VERSION, LEARN_V2_MEASUREMENT_ADMISSION_REASONS } from '../shared/learn-v2-measurement'
 import { todayCheckLabel } from './lib/learnV2TodayCheckLabel'
+import * as todayAdmissions from './lib/learnV2TodayAdmission'
 import { TODAY_ADMISSION_BYTES } from './lib/learnV2TodayAdmission'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
 import { runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
@@ -2667,35 +2668,47 @@ test('all eight maximum families open through the due-work dispatcher', async ()
   const { f, checks } = await pendingTodayAdmissionFixture(9, undefined, {
     reserveCount: 3, inventory: { claims: 32, supports: 2, sources: 64, backingDocuments: true },
   })
+  const used: number[][] = []
+  const prefixes: NonNullable<Doc<'learnMeasurementTodayLedgers'>['capacityVerification']>[] = []
+  const transition = todayAdmissions.transitionTodayAdmission
+  vi.spyOn(todayAdmissions, 'transitionTodayAdmission').mockImplementation(async (ctx, owner, command) => {
+    const result = await transition(ctx, owner, command)
+    if (result && command.kind === 'open') {
+      const metrics = await ctx.meta.getTransactionMetrics()
+      used.push([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used])
+    }
+    if (result && command.kind === 'capacity_verification') prefixes.push(command.verification)
+    return result
+  })
   vi.setSystemTime(f.delayed.openAt)
-  const used = []
-  for (const check of checks.slice(0, 8)) {
-    const { metrics } = await processTodayWork(f, check, 'open')
-    used.push([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used])
-  }
+  await runLearnDueCron(f.t)
   const { row, ledger } = await readTodayDomainState(f, checks[7]!)
   expect.soft(row).toMatchObject({ phase: 'ready', todayAdmission: 'open' })
   expect(ledger?.entries.map(entry => entry.opportunityId)).toEqual(checks.slice(0, 8).map(check => check._id))
-  console.info('today-maximum-family-admission', used)
   const queued = checks[8]!
-  await processTodayWork(f, queued, 'open')
-  const partial = await readTodayDomainState(f, queued)
-  expect(partial.row.todayCapacityWaited).toBeUndefined()
-  expect(partial.ledger?.capacityVerification?.afterRevision).toBeGreaterThan(0)
-  expect(partial.ledger?.capacityVerification?.afterRevision).toBeLessThan(8)
-  await expect(f.t.mutation(async ctx => {
-    const first = partial.ledger!.entries[0]!
-    const authority = (await ctx.db.get(first.authorityId))!
-    await ctx.db.patch(authority._id, { revision: authority.revision + 1 })
-    await ctx.runMutation(retryAdmission, { userId })
-    expect((await ctx.db.get(queued._id))?.todayCapacityWaited).toBeUndefined()
-    expect((await ctx.db.get(partial.ledger!._id))?.entries).toHaveLength(7)
-    throw new Error('Restore the full inventory for the next attempt')
-  })).rejects.toThrow('Restore the full inventory')
-  await f.t.mutation(retryAdmission, { userId })
   expect((await readTodayDomainState(f, queued)).row).toMatchObject({
     todayAdmission: 'waiting', todayCapacityWaited: true, reasonCode: 'system_today_capacity_v1',
   })
+  const prefix = prefixes.find(proof => proof.afterRevision > 0 && proof.afterRevision < 8)
+  expect(prefix).toBeDefined()
+  expect(prefixes.at(-1)?.afterRevision).toBe(8)
+  expect(used).toHaveLength(8)
+  console.info('today-maximum-family-admission', used)
+  for (const gate of ['authority', 'manifest'] as const) {
+    if (gate === 'manifest') vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', 'other-manifest')
+    await expect(f.t.mutation(async ctx => {
+      await ctx.db.patch(ledger!._id, { capacityVerification: prefix })
+      await ctx.db.patch(queued._id, { todayAdmission: 'queued', todayCapacityWaited: undefined })
+      if (gate === 'authority') {
+        const authority = (await ctx.db.get(ledger!.entries[0]!.authorityId))!
+        await ctx.db.patch(authority._id, { revision: authority.revision + 1 })
+      }
+      await ctx.runMutation(retryAdmission, { userId })
+      expect((await ctx.db.get(queued._id))?.todayCapacityWaited).toBeUndefined()
+      expect((await ctx.db.get(ledger!._id))?.entries.map(entry => entry.opportunityId)).not.toContain(ledger!.entries[0]!.opportunityId)
+      throw new Error('Restore the full inventory')
+    })).rejects.toThrow('Restore the full inventory')
+  }
 }, 240_000)
 
 test('a scheduled Today opportunity closes as system loss during rollback', async () => {
@@ -2707,6 +2720,55 @@ test('a scheduled Today opportunity closes as system loss during rollback', asyn
   expect((await readTodayDomainState(f, check!)).row).toMatchObject({
     todayAdmission: 'closed', phase: 'abandoned', reasonCode: 'system_today_authority_lost_v1',
   })
+})
+
+test('a wide Today queue commits the promoted prefix before the read budget is exhausted', async () => {
+  const { f, checks: [check] } = await pendingTodayAdmissionFixture(1)
+  const { _id, _creationTime, ...fields } = check!
+  const ids: Id<'learnAssessmentOpportunities'>[] = []
+  for (let index = 0; index < 11; index++) ids.push(await f.t.run(ctx => ctx.db.insert('learnAssessmentOpportunities', {
+    ...fields, delayedCheckId: `wide-queue-${index}`, reasonCode: 'x'.repeat(990 * 1024),
+  })))
+  vi.setSystemTime(check!.openAt)
+  const metrics = await f.t.mutation(async ctx => {
+    await ctx.runMutation(retryAdmission, { userId })
+    return await ctx.meta.getTransactionMetrics()
+  })
+  const result = await f.t.run(async ctx => {
+    const rows = await Promise.all(ids.map(id => ctx.db.get(id)))
+    const queued = rows.filter(row => row?.todayAdmission === 'queued').length
+    return { queued, waited: rows.some(row => row?.todayCapacityWaited),
+      retry: await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+        q.eq('userId', userId).eq('key', 'today-admission-retry')).unique() }
+  })
+  expect(result.queued).toBeGreaterThan(0)
+  expect(result.queued).toBeLessThan(ids.length)
+  expect(result.waited).toBe(false)
+  expect(result.retry).toMatchObject({ kind: 'today_retry', dueAt: Date.now() })
+  expect(metrics.bytesRead.remaining).toBeGreaterThan(0)
+})
+
+test('adopting a legacy opportunity retains its Today close edge before it can open', async () => {
+  const { f, checks } = await pendingTodayAdmissionFixture(2)
+  const adopted = checks[1]!
+  const closeWork = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+    q.eq('userId', userId).eq('key', `${adopted._id}:close`)).unique())
+  const olderEdge = (await closeWork())!
+  await f.t.run(async ctx => {
+    await ctx.db.patch(adopted._id, { todayAdmission: undefined })
+    await ctx.db.patch(olderEdge._id, { kind: 'close' })
+  })
+  vi.setSystemTime(adopted.openAt)
+  await processTodayWork(f, adopted, 'open')
+  expect((await readTodayDomainState(f, adopted)).row).toMatchObject({ todayAdmission: 'queued', phase: 'preparing' })
+  expect(await closeWork()).toMatchObject({ _id: olderEdge._id, kind: 'today_close', dueAt: adopted.closeAt })
+  policy.responses = false
+  vi.setSystemTime(adopted.closeAt)
+  await runLearnDueCron(f.t)
+  expect((await readTodayDomainState(f, adopted)).row).toMatchObject({
+    todayAdmission: 'closed', phase: 'abandoned', todayWindowOutcome: { closedAt: adopted.closeAt, reasonCode: 'system_today_authority_lost_v1' },
+  })
+  expect(await closeWork()).toBeNull()
 })
 
 test('restoring responses after a window with no availability coverage cannot record a learner miss', async () => {
@@ -2752,6 +2814,24 @@ test.each([
   expect(Date.now()).toBe(check.closeAt)
   await processTodayClose(f, check)
   const after = await readTodayDomainState(f, check)
+  expect(after.row).toMatchObject({ phase: 'abandoned', todayAdmission: 'closed',
+    todayWindowOutcome: { closedAt: check.closeAt, reasonCode } })
+  expect(after.facts.at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode })
+})
+
+test.each([
+  ['canvas', 'manifest'], ['canvas', 'rollout'], ['today', 'manifest'],
+] as const)('a %s check keeps the correct coverage through a Canvas %s change', async (surface, gate) => {
+  const { f, check } = await presentedTodayCheck(surface, 4)
+  for (let sample = 0; sample <= 4; sample++) {
+    vi.setSystemTime(check.openAt + sample * 60_000)
+    if (gate === 'manifest') vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', sample === 2 ? 'other-manifest' : ADAPTIVE_V2_PILOT_MANIFEST.version)
+    else policy.pointers = sample !== 2
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  }
+  await processTodayClose(f, check)
+  const after = await readTodayDomainState(f, check)
+  const reasonCode = surface === 'canvas' ? 'system_today_authority_lost_v1' : 'missed_window'
   expect(after.row).toMatchObject({ phase: 'abandoned', todayAdmission: 'closed',
     todayWindowOutcome: { closedAt: check.closeAt, reasonCode } })
   expect(after.facts.at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode })
@@ -2993,6 +3073,87 @@ test.each(['folder', 'account'] as const)('%s cleanup releases an admission in t
   throw new Error('Expected scheduled cleanup to delete the opportunity')
 }, 60_000)
 
+test.each(['folder', 'account'] as const)('%s deletion commits a prefix before the legacy check read limit', async scope => {
+  const { f, check } = await presentedTodayCheck('today', 4)
+  const { row, session } = await readTodayDomainState(f, check)
+  if (!session || row.contextPins.kind !== 'session') throw new Error('Expected a delayed session')
+  const pins = row.contextPins
+  const folderId = (await f.t.run(ctx => ctx.db.get(row.learningVoidId)))!.folderId
+  const legacy = await f.t.run(async ctx => {
+    const { _id: _sessionId, _creationTime: _sessionCreated, hasCompactState: _compact, ...sessionFields } = session
+    const { _id: _contentId, _creationTime: _contentCreated, ...contentFields } = (await ctx.db.get(pins.sessionContentId))!
+    const { _id: _opportunityId, _creationTime: _opportunityCreated, todayAdmission: _admission, ...opportunityFields } = row
+    const references = []
+    for (let index = 0; index < 6; index++) {
+      const sessionId = await ctx.db.insert('studySessions', { ...sessionFields, auditReasonCode: 'x'.repeat(990 * 1024) })
+      const contentId = await ctx.db.insert('sessionContent', { ...contentFields, studySessionId: sessionId })
+      const opportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...opportunityFields,
+        delayedCheckId: `legacy-deletion-${index}`, contextPins: { ...pins, studySessionId: sessionId, sessionContentId: contentId } })
+      await ctx.db.patch(sessionId, { assessmentOpportunityId: opportunityId })
+      await ctx.db.patch(contentId, { assessmentOpportunityId: opportunityId })
+      references.push({ sessionId, opportunityId })
+    }
+    return references
+  })
+  if (scope === 'folder') await f.owner.mutation(api.folders.deleteFolder, { id: folderId })
+  else await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+  let observedPrefix = false
+  for (let batch = 0; batch < 160; batch++) {
+    if (scope === 'folder') await f.t.mutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId })
+    else await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+    const remaining = await f.t.run(async ctx => ({
+      opportunities: (await Promise.all(legacy.map(({ opportunityId }) => ctx.db.get(opportunityId)))).filter(Boolean).length,
+      sessions: (await Promise.all(legacy.map(({ sessionId }) => ctx.db.get(sessionId)))).filter(Boolean).length,
+    }))
+    if (remaining.opportunities > 0 && remaining.opportunities < legacy.length) observedPrefix = true
+    if (!remaining.opportunities && !remaining.sessions) {
+      expect(observedPrefix).toBe(true)
+      return
+    }
+  }
+  throw new Error('Legacy checks were not deleted')
+}, 60_000)
+
+test.each(['addressed', 'bulk'] as const)('responses-off %s expiry treats an unadmitted dedicated session as ordinary', async expiry => {
+  const { f, check } = await presentedTodayCheck('today', 4)
+  const { ledger, row, session } = await readTodayDomainState(f, check)
+  await f.t.run(async ctx => {
+    await ctx.db.patch(row._id, { todayAdmission: undefined })
+    await ctx.db.delete(ledger!.entries[0]!.authorityId)
+    await ctx.db.delete(ledger!._id)
+  })
+  policy.responses = false
+  vi.setSystemTime(row.closeAt + 1)
+  if (expiry === 'addressed') expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+    studySessionId: session!._id, expectedSessionRevision: session!.revision, idempotencyKey: 'legacy_addressed_expiry_12345',
+  })).toEqual({ _id: session!._id, status: 'missed', revision: session!.revision + 1 })
+  else expect(await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+    learningVoidId: row.learningVoidId, idempotencyKey: 'legacy_bulk_expiry_12345',
+  })).toEqual({ missedSessionIds: [f.graph.studySessionId, session!._id] })
+  expect(await f.t.run(ctx => getLearnSession(ctx, session!._id))).toMatchObject({
+    status: 'missed', revision: session!.revision + 1, missedAt: Date.now(), auditReasonCode: 'session_expired',
+  })
+  expect(await f.t.run(ctx => ctx.db.get(row._id))).toEqual({ ...row, todayAdmission: undefined })
+})
+
+test.each([false, true])('deleting a document with no affected admission keeps the original scheduled work (responses=%s)', async enabled => {
+  policy.responses = enabled
+  const f = await fixture()
+  const id = await f.t.run(async ctx => {
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Unrelated document deletion', documentCount: 1 })
+    return await ctx.db.insert('documents', { userId, folderId, filename: 'unrelated.txt', fileSize: 1, status: 'failed' })
+  })
+  const metrics = await f.owner.mutation(async ctx => {
+    await ctx.runMutation(api.documents.deleteDocument, { id })
+    return await ctx.meta.getTransactionMetrics()
+  })
+  expect(metrics.functionsScheduled.used).toBe(2)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await f.t.run(ctx => ctx.db.get(id))).toBeNull()
+  expect(await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+    q.eq('userId', userId).eq('kind', 'today_authority')).first())).toBeNull()
+})
+
 test('a check admitted after a shutdown during its window stays playable and expires as system loss', async () => {
   const { f, checks: [check] } = await pendingTodayAdmissionFixture(1)
   vi.setSystemTime(check!.openAt - 1)
@@ -3037,6 +3198,61 @@ test('temporary document status loss journals Today authority while responses ar
     todayAdmission: 'closed', phase: 'cancelled', reasonCode: 'system_today_authority_lost_v1',
   })
 })
+
+test.each([false, true])('seventeen unrelated document changes cannot interfere with a Today grant (affected=%s)', async affected => {
+  const { f, checks: [check] } = await pendingTodayAdmissionFixture(1, 'today', {
+    inventory: { claims: 3, supports: 1, sources: 3, backingDocuments: true },
+  })
+  vi.setSystemTime(check!.openAt)
+  await processTodayWork(f, check!, 'open')
+  const today = await f.owner.query(api.learnV2Today.getToday, {})
+  const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
+  expect(shown?.assessmentOpportunityId).toBe(check!._id)
+  expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
+    assessmentOpportunityId: shown!.assessmentOpportunityId, ledgerRevision: shown!.ledgerRevision,
+  })).toEqual({ status: 'recorded' })
+  await seedCompleteCoverage(f, check!)
+  const { row, ledger } = await readTodayDomainState(f, check!)
+  const { unrelated, pinned } = await f.t.run(async ctx => {
+    const authority = (await ctx.db.get(ledger!.entries[0]!.authorityId))!
+    const pinned = (await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).take(8))
+      .find(document => authority.dependencyKeys.includes(document._id))
+    if (!pinned) throw new Error('Expected a pinned document')
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Unrelated documents', documentCount: 17 })
+    const unrelated = []
+    for (let index = 0; index < 17; index++) unrelated.push(await ctx.db.insert('documents', {
+      userId, folderId, filename: `unrelated-${index}.txt`, fileSize: 1, status: 'success',
+    }))
+    return { unrelated, pinned }
+  })
+  for (const id of unrelated) await f.t.mutation(internal.documents.updateDocumentStatus, { id, status: 'failed' })
+  if (affected) {
+    await f.t.mutation(internal.documents.updateDocumentStatus, { id: pinned._id, status: 'failed' })
+    await f.t.mutation(internal.documents.updateDocumentStatus, { id: pinned._id, status: 'success' })
+  }
+  const pending = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+    q.eq('userId', userId).eq('kind', 'today_authority')).take(20))
+  const changedDocuments = new Set<string>([...unrelated, ...(affected ? [pinned._id] : [])])
+  expect(pending.filter(work => work.todayAuthorityChange?.keys.some(key => changedDocuments.has(key))))
+    .toHaveLength(changedDocuments.size)
+  const args = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: row._id, expectedRevision: row.revision,
+    idempotencyKey: 'document_journal_today_grant_12345' }
+  if (affected) await expect(f.owner.mutation(async ctx => {
+    expect(await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, args)).toMatchObject({
+      status: 'unavailable', reasonCodes: ['assessment_unavailable'],
+    })
+    throw new Error('Discard the grant transaction')
+  })).rejects.toThrow('Discard the grant transaction')
+  else expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, args)).toMatchObject({ status: 'granted' })
+  await runLearnDueCron(f.t)
+  vi.setSystemTime(check!.closeAt)
+  await runLearnDueCron(f.t)
+  const after = await readTodayDomainState(f, check!)
+  const reasonCode = affected ? 'system_today_authority_lost_v1' : 'missed_window'
+  expect(after.row).toMatchObject({ todayAdmission: 'closed', reasonCode })
+  expect(after.facts.at(-1)?.fact).toMatchObject({ reasonCode })
+  expect(after.ledger?.entries.map(entry => entry.opportunityId)).not.toContain(check!._id)
+}, 30_000)
 
 test('Canvas attachment and Today pointers survive nineteen large reflow revisions', async () => {
   vi.setSystemTime(NOW - 8 * 60 * 60_000)
@@ -3143,6 +3359,7 @@ async function seedCompleteCoverage(f: TodayFixture, check: Doc<'learnAssessment
   if (!entry) throw new Error('Expected Today availability pins')
   await f.t.run(ctx => ctx.db.insert('learnMeasurementTodayCoverage', {
     startedAt: check.openAt, endsAt: check.closeAt, allGatesOn: true, protocolDigest: entry.protocolDigest,
+    surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest,
   }))
 }
 

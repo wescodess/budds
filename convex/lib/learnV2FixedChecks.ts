@@ -55,14 +55,9 @@ export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string
 }
 
 export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number, skipCarried = false) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_status_and_scheduledStartAt', q =>
-      q.eq('userId', userId).eq('hasCompactState', undefined).eq('status', status)).take(limit + 1)
-    if (rows.length > limit) return rows
-    const states = await ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q =>
-      q.eq('userId', userId).eq('status', status)).take(limit - rows.length + 1)
-    return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
-  }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses)
+    return await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
+      q.eq('userId', userId).eq('status', status)).take(limit + 1)
   ctx = learnReadContext(ctx)
   const states = await hasCompactOrdinarySessions(ctx, userId) ? await ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q => {
     const range = q.eq('userId', userId).eq('status', status).eq('fixed', false)

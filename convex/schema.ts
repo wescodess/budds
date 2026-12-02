@@ -1937,7 +1937,8 @@ export default defineSchema({
   learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
     resumedAfterShutdown: v.optional(v.literal(true)) }),
   learnMeasurementTodayCoverage: defineTable({ startedAt: v.number(), endsAt: v.number(), allGatesOn: v.boolean(),
-    protocolDigest: v.optional(v.string()) }).index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']),
+    protocolDigest: v.optional(v.string()), canvasGateDigest: v.optional(v.string()), surface: v.optional(v.literal('canvas')) })
+    .index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']).index('by_surface_and_startedAt', ['surface', 'startedAt']),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_entryPoint_and_status', ['userId', 'flow', 'entryPoint', 'status'])
@@ -2014,7 +2015,9 @@ export default defineSchema({
     domainChecks: v.optional(v.number()), recoveryAttempts: v.optional(v.number()), inFlight: v.optional(v.boolean()),
     incompleteChecks: v.optional(v.number()),
     todayVerificationExhausted: v.optional(v.literal(true)),
-    todayAuthorityChange: v.optional(v.object({ keys: v.array(v.string()), except: v.optional(v.id('learnAssessmentOpportunities')) })),
+    todayAuthorityChange: v.optional(v.object({ keys: v.array(v.string()), except: v.optional(v.id('learnAssessmentOpportunities')),
+      scoped: v.optional(v.literal(true)) })),
+    todayAuthorityId: v.optional(v.id('learnMeasurementTodayAuthorities')),
     previousScheduledFunctionId: v.optional(v.id('_scheduled_functions')),
     scheduledFunctionId: v.optional(v.id('_scheduled_functions')), reasonCode: v.optional(v.literal('retries_exhausted')),
     windowFaultAt: v.optional(v.number()),
@@ -2027,6 +2030,7 @@ export default defineSchema({
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_key', ['userId', 'key'])
     .index('by_userId_and_kind_and_dueAt', ['userId', 'kind', 'dueAt'])
+    .index('by_userId_and_todayAuthorityId_and_dueAt', ['userId', 'todayAuthorityId', 'dueAt'])
     .index('by_kind_and_nextAttemptAt', ['kind', 'nextAttemptAt'])
     .index('by_kind_and_inFlight', ['kind', 'inFlight'])
     .index('by_userId_and_state_and_dueAt', ['userId', 'state', 'dueAt'])

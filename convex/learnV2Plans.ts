@@ -307,17 +307,14 @@ const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
           if (await finalizeExpiredTodayAdmission(ctx, userId, opportunity)) missedSessionIds.push(session._id)
           continue
         }
-        if (!LEARN_MEASUREMENT_CAPABILITIES.responses) continue
-        if (!opportunity && isDedicatedLearnCheck(session)) continue
-        const terminal = opportunity && !opportunity.submissionId && await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session)
-        if (terminal) {
+        if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+          const terminal = opportunity && !opportunity.submissionId && await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session)
           if (terminal === 'missed') {
             missedSessionIds.push(session._id)
             await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
           }
-          continue
+          if (terminal || isDedicatedLearnCheck(session)) continue
         }
-        if (isDedicatedLearnCheck(session)) continue
       }
       if ((session.status === 'planned' || session.status === 'ready') && (session.scheduledEndAt ?? session.scheduledStartAt) < now) {
         await patchLearnSession(ctx, session._id, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' }); missedSessionIds.push(session._id)
@@ -339,7 +336,9 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markStudySessionMissed', args)
     const session = await getLearnSession(ctx, args.studySessionId); if (!session || session.userId !== userId) throw new Error('Study Session not found')
     const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
-    const fixed = isStoredDedicatedLearnCheck(session)
+    const storedFixed = isStoredDedicatedLearnCheck(session)
+    const opportunity = storedFixed ? await ctx.db.get(session.assessmentOpportunityId!) : null
+    const fixed = storedFixed && (LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity?.todayAdmission !== undefined)
     const legacy = !LEARN_MEASUREMENT_CAPABILITIES.responses && !fixed
     if (!legacy) {
       const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
@@ -354,15 +353,14 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
       const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
     }
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId); const now = Date.now()
-    const opportunity = fixed ? await ctx.db.get(session.assessmentOpportunityId!) : null
-    const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
+    const assignment = fixed && opportunity?.userId === userId && opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
     const unavailable = async () => {
       const response = { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const }
       await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
       return response
     }
-    if (opportunity && (opportunity.userId !== userId || opportunity.assignmentId && assignment?.userId !== userId)) return await unavailable()
-    const todayAdmission = opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
+    if (fixed && opportunity && (opportunity.userId !== userId || opportunity.assignmentId && assignment?.userId !== userId)) return await unavailable()
+    const todayAdmission = fixed && opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
     if (session.revision !== args.expectedSessionRevision || (!['planned', 'ready'].includes(session.status)
       && !(todayAdmission && session.status === 'in_progress') && !carried)) throw new Error('Study Session revision conflict')
     if (todayAdmission ? now < todayAdmission.closeAt : (session.scheduledEndAt ?? session.scheduledStartAt) >= now)

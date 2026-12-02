@@ -109,6 +109,7 @@ async function cohort(route: ProofRoute) {
   for (const horizon of [7, 30] as const) {
     const original = (await first.opportunities()).find(row => row.horizonDays === horizon)!
     await advanceProofClock(first.t, original.openAt)
+    let seededCoverage = false
     for (const f of learners) {
       const opportunity = (await f.opportunities()).find(row => row.horizonDays === horizon)!
       expect(opportunity.operationalEligibility).toBe('eligible')
@@ -119,17 +120,22 @@ async function cohort(route: ProofRoute) {
         expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
           assessmentOpportunityId: row.assessmentOpportunityId, ledgerRevision: row.ledgerRevision,
         })).toEqual({ status: 'recorded' })
+        if (!seededCoverage) {
+          // The journey jumps to the deadline. The coverage regressions drive each scheduled sample.
+          await f.t.run(async ctx => {
+            const ledger = await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', opportunity.userId)).unique()
+            const entry = ledger?.entries.find(entry => entry.opportunityId === opportunity._id)
+            if (!entry) throw new Error('Expected a coverage protocol')
+            await ctx.db.insert('learnMeasurementTodayCoverage', {
+              startedAt: opportunity.openAt, endsAt: opportunity.closeAt, allGatesOn: true, protocolDigest: entry.protocolDigest,
+              surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest,
+            })
+          })
+          seededCoverage = true
+        }
       }
       await submitMeasurement(f, opportunity, horizon === 7 ? f.scenario.day7 : f.scenario.day30, setVerdict)
     }
-    if (route !== 'canvas' && horizon === 7) await first.t.run(async ctx => {
-      const assignment = await ctx.db.get(original.assignmentId!)
-      if (assignment?.status !== 'admitted') throw new Error('Expected a coverage protocol')
-      // The journey jumps to the deadline. The coverage regressions drive each scheduled sample.
-      await ctx.db.insert('learnMeasurementTodayCoverage', {
-        startedAt: original.openAt, endsAt: original.closeAt, allGatesOn: true, protocolDigest: assignment.windowPolicyDigest,
-      })
-    })
     await advanceProofClock(first.t, original.closeAt + 1)
   }
   return learners

@@ -1,4 +1,4 @@
-import { invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
+import { invalidateOpenTodayAdmissions, invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
@@ -530,7 +530,7 @@ export const deleteDocument = mutation({
       throw new Error("Document not found");
     }
 
-    await invalidateTodayAuthority(ctx, userId, [doc._id]);
+    await invalidateOpenTodayAdmissions(ctx, userId, [doc._id]);
     const { r2Enqueued, aiSearchEnqueued } = await enqueueDocumentCleanup(ctx, {
       userId,
       documentId: String(doc._id),

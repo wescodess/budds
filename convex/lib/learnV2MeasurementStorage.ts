@@ -264,7 +264,7 @@ export const todayAdmissionLedgerFields = {
     studySessionId: v.id('studySessions'), sessionContentId: v.id('sessionContent'), sessionRevision: v.number(),
     surface: v.union(v.literal('today'), v.literal('canvas')), bindingDigest: v.string(),
     openAt: v.number(), closeAt: v.number(), admittedAt: v.number(), minimumPlayableMs: v.number(),
-    protocolDigest: v.string(), playableUntil: v.number(),
+    protocolDigest: v.string(), playableUntil: v.number(), canvasGateDigest: v.optional(v.string()),
     grantId: v.optional(v.id('learnAssessmentExposures')), presentedAt: v.optional(v.number()),
     presentationAfterRevision: v.optional(v.number()),
   })),

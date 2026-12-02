@@ -9,7 +9,7 @@ import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { applyTodayAuthorityChangeWork, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { budgetLearnMutation, hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
+import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -22,7 +22,6 @@ type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'comp
 const workArgs = { userId: v.string(), workId: v.id('learnMeasurementDueWork'), generation: v.number(), recovering: v.optional(v.boolean()), todayWork: v.optional(v.boolean()) }
 const step = makeFunctionReference<'mutation', Chain, SweepResult>('learnV2MeasurementDueWork:continueDelayedCheckSweep')
 const ownerWork = makeFunctionReference<'mutation', WorkArgs, null>('learnV2MeasurementDueWork:processDelayedCheckWork')
-const todayBatch = makeFunctionReference<'mutation', { items: WorkArgs[] }, null>('learnV2MeasurementDueWork:processTodayWorkBatch')
 const applyWork = makeFunctionReference<'mutation', WorkArgs, null>('learnV2MeasurementDueWork:applyDelayedCheckWork')
 const continuation = makeFunctionReference<'mutation', { userId: string, cursor?: string, through: number, expectedSequence?: number, coverageComplete?: boolean, fromCron?: boolean }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
 const sweepResult = v.object({ status: v.union(v.literal('disabled'), v.literal('busy'), v.literal('stale'), v.literal('scheduled'), v.literal('complete')),
@@ -42,10 +41,6 @@ async function readDueWork(ctx: MutationCtx, target: number, limit: number, roll
   return [...authority, ...await dueRange(ctx, target, 'today_close').take(limit - authority.length)]
 }
 
-function batchedTodayWork(work: Doc<'learnMeasurementDueWork'>) {
-  return work.kind === 'today_authority' || work.kind === 'today_retry'
-}
-
 function dispatchArgs(work: Doc<'learnMeasurementDueWork'>): WorkArgs {
   return { userId: work.userId, workId: work._id, generation: work.generation + 1,
     recovering: work.state === 'parked' || work.state === 'terminal' || work.attempts >= LEARN_DUE_WORK_MAX_ATTEMPTS }
@@ -56,13 +51,11 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
   const rollbackOnly = !learnDueWorkEnabled()
   const rows = await readDueWork(ctx, chain.target, LEARN_DUE_WORK_PAGE_SIZE, rollbackOnly)
-  const batch = rows.filter(batchedTodayWork).map(dispatchArgs)
-  const batchId = batch.length ? await ctx.scheduler.runAfter(0, todayBatch, { items: batch }) : null
   for (const work of rows) {
     const now = Date.now()
     const input = dispatchArgs(work)
     const { generation, recovering } = input
-    const scheduledFunctionId = batchedTodayWork(work) ? batchId! : await ctx.scheduler.runAfter(0, ownerWork, input)
+    const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, input)
     await ctx.db.patch(work._id, { state: work.state === 'terminal' ? 'terminal' : recovering ? 'parked' : 'pending', generation, scheduledFunctionId, inFlight: true,
       previousScheduledFunctionId: work.inFlight ? work.scheduledFunctionId : undefined,
       ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
@@ -131,11 +124,27 @@ export const applyTodayAuthorityChange = internalMutation({
   handler: async (ctx, { workId }) => {
     ctx = learnReadContext(ctx)
     const work = await ctx.db.get(workId)
-    if (work?.kind === 'today_authority' && work.todayAuthorityChange) {
+    if (work?.kind === 'today_authority' && (work.todayAuthorityChange || work.todayAuthorityId)) {
       if (await hasAccountDeletionTombstone(ctx, work.userId)) await ctx.db.delete(work._id)
       else await applyTodayAuthorityEvent(ctx, work)
     }
     return null
+  },
+})
+
+export const retireVoidCheckWork = internalMutation({
+  args: { userId: v.string(), learningVoidId: v.id('learningVoids'), workId: v.id('learnMeasurementDueWork') },
+  returns: v.null(),
+  handler: async (ctx, { userId, learningVoidId, workId }) => {
+    try {
+      ctx = learnReadContext(ctx)
+      const work = await ctx.db.get(workId)
+      if (work?.userId === userId && work.learningVoidId === learningVoidId) await retireLearnMeasurementDueWork(ctx, work)
+      return null
+    } catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      throwLearnReadBudgetExceeded()
+    }
   },
 })
 
@@ -202,7 +211,11 @@ export const processDelayedCheckWork = internalMutation({
   handler: async (ctx, input): Promise<null> => {
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
-    if (!learnDueWorkEnabled() && work.kind !== 'today_authority' && work.kind !== 'today_close' && work.kind !== 'close') return null
+    if (!learnDueWorkEnabled() && work.kind !== 'today_authority' && work.kind !== 'today_close' && work.kind !== 'close') {
+      await ctx.db.patch(work._id, { inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
+        nextAttemptAt: Date.now(), updatedAt: Date.now() })
+      return null
+    }
     if (work.previousScheduledFunctionId) {
       const previous = await ctx.db.system.get(work.previousScheduledFunctionId)
       if (previous?.state.kind === 'failed') {
@@ -233,8 +246,10 @@ export const processTodayWorkBatch = internalMutation({
   handler: async (ctx, { items }) => {
     if (items.length > LEARN_DUE_WORK_PAGE_SIZE) throw new Error('Today due work exceeds its batch bound')
     for (const input of items) {
-      if (!await hasTodayReadRoom(ctx, 2)) break
-      await ctx.runMutation(ownerWork, input)
+      const work = await ctx.db.get(input.workId)
+      if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) continue
+      const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, input)
+      await ctx.db.patch(work._id, { scheduledFunctionId })
     }
     return null
   },
@@ -246,7 +261,7 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
   if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
   if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
   if (work.kind === 'today_authority') {
-    if (work.todayAuthorityChange) await applyTodayAuthorityEvent(ctx, work)
+    if (work.todayAuthorityChange || work.todayAuthorityId) await applyTodayAuthorityEvent(ctx, work)
     else {
       await closeInvalidatedToday(ctx, work)
       await ctx.db.delete(work._id)

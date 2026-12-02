@@ -1,14 +1,18 @@
 import { v } from 'convex/values'
+import { makeFunctionReference } from 'convex/server'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
-import { releaseLearnCheckForDeletion } from './learnV2DelayedDelivery'
-import { invalidateTodayAuthority } from './learnV2TodayAdmission'
+import { deleteLearnCheckBatch } from './learnV2DelayedDelivery'
+import { invalidateOpenTodayAdmissions } from './learnV2TodayAdmission'
 import { readPostSealSourceLinks, purgePostSealSourceLink } from './learnV2PostSealRetention'
 import { learnDueWorkEnabled } from './learnV2DueWorkQueue'
-import { retireLearnMeasurementDueWork } from './learnV2Measurement'
+import { isLearnReadIncomplete } from './learnV2AuthorityReads'
 
 const BATCH_SIZE = LEARN_MEASUREMENT_STORAGE_LIMITS.pageSize
+const retireVoidCheckWork = makeFunctionReference<'mutation', {
+  userId: string, learningVoidId: Id<'learningVoids'>, workId: Id<'learnMeasurementDueWork'>,
+}, null>('learnV2MeasurementDueWork:retireVoidCheckWork')
 export const measurementSourceValidator = v.union(
   v.object({ kind: v.literal('snapshot'), id: v.id('learnSourceSnapshots') }),
   v.object({ kind: v.literal('excerpt'), id: v.id('learnSourceExcerpts') }),
@@ -88,7 +92,7 @@ export async function deleteMeasurementReportRunsBatch(ctx: MutationCtx, userId:
 }
 
 export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId: string, source: Source) {
-  await invalidateTodayAuthority(ctx, userId, [source.id])
+  await invalidateOpenTodayAdmissions(ctx, userId, [source.id])
   const references = await readMeasurementSourceDescendants(ctx, userId, source)
   for (const reference of references) {
     if (reference.collection === 'learnPostSealSourceLinks') {
@@ -109,7 +113,7 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
         await ctx.db.patch(item._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now(), prompt: undefined, declaredStimulus: undefined })
         const family = await ctx.db.get(item.familyId)
         if (family?.userId === userId) {
-          await invalidateTodayAuthority(ctx, userId, [family._id])
+          await invalidateOpenTodayAdmissions(ctx, userId, [family._id])
           await ctx.db.patch(family._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: Date.now() })
         }
       }
@@ -173,29 +177,29 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
   for (const event of events) await ctx.db.delete(event._id)
   if (events.length) return true
   for (const table of VOID_CHILDREN) {
+    if (table === 'learnMeasurementDueWork' && learnDueWorkEnabled()) {
+      const work = await ctx.db.query(table).withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', userId).eq('learningVoidId', learningVoidId)).first()
+      if (!work) continue
+      try {
+        await ctx.runMutation(retireVoidCheckWork, { userId, learningVoidId, workId: work._id })
+      } catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
+        await ctx.db.delete(work._id)
+      }
+      return true
+    }
     if (table === 'learnAssessmentOpportunities') {
       const opportunities = await readVoidOpportunities(ctx, userId, learningVoidId)
-      for (const row of opportunities) {
-        await releaseLearnCheckForDeletion(ctx, userId, row, 'void_deleted')
-        await ctx.db.delete(row._id)
-      }
-      if (opportunities.length) return true
+      if (await deleteLearnCheckBatch(ctx, userId, opportunities, 'void_deleted')) return true
       continue
     }
     const rows = await readMeasurementVoidDescendants(ctx, userId, learningVoidId, table)
-    for (const row of rows) {
-      if (learnDueWorkEnabled() && row.collection === 'learnMeasurementDueWork') {
-        const id = ctx.db.normalizeId('learnMeasurementDueWork', row.id)
-        const work = id && await ctx.db.get(id)
-        if (work?.userId === userId) await retireLearnMeasurementDueWork(ctx, work)
-        continue
-      }
-      await ctx.db.delete(row.id)
-    }
+    for (const row of rows) await ctx.db.delete(row.id)
     if (rows.length) return true
   }
   const exposures = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
-  if (exposures.length) await invalidateTodayAuthority(ctx, userId, exposures.map(exposure => exposure._id))
+  if (exposures.length) await invalidateOpenTodayAdmissions(ctx, userId, exposures.map(exposure => exposure._id))
   for (const exposure of exposures) {
     const detached = { learningVoidId: undefined, blueprintRevisionId: undefined, objectiveId: undefined, studySessionId: undefined, assignmentId: undefined }
     await ctx.db.patch(exposure._id, exposure.practiceHelp ? detached : { ...detached, assessmentOpportunityId: undefined })
@@ -222,7 +226,7 @@ export async function deleteMeasurementThreadBatch(ctx: MutationCtx, userId: str
     if (rows.length) return true
   }
   const exposures = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_threadId', q => q.eq('userId', userId).eq('threadId', threadId)).take(BATCH_SIZE)
-  if (exposures.length) await invalidateTodayAuthority(ctx, userId, exposures.map(exposure => exposure._id))
+  if (exposures.length) await invalidateOpenTodayAdmissions(ctx, userId, exposures.map(exposure => exposure._id))
   for (const exposure of exposures) await ctx.db.patch(exposure._id, { threadId: undefined, activityId: undefined })
   return exposures.length > 0
 }

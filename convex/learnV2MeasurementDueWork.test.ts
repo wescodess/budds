@@ -189,6 +189,23 @@ test('the first enabled tick after downtime drains more than one page without a 
   expect((await f.opportunities()).filter(row => row.horizonDays)).toHaveLength(2)
 })
 
+test('the due sweep gives each leased Today owner a separate execution transaction', async () => {
+  const f = await fixture({ transactionLimits: true })
+  const followingOwner = 'https://due.example|following-owner'
+  await f.t.run(async ctx => {
+    await enqueueLearnDueWork(ctx, { userId, key: 'today-admission-retry', kind: 'today_retry', dueAt: START })
+    await ctx.db.insert('users', { tokenIdentifier: followingOwner, name: 'Following owner' })
+  })
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: followingOwner, enabled: false })
+  expect(await tick(f)).toMatchObject({ scheduledLearners: 2, visited: 2 })
+  const leased = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_inFlight', q => q.eq('inFlight', true)).take(2))
+  expect(new Set(leased.map(work => work.scheduledFunctionId)).size).toBe(2)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await f.work()).toEqual([])
+  expect(await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', followingOwner)).first())).toBeNull()
+  expect(Date.now() - START).toBeLessThan(60_000)
+})
+
 test.each(['archived_void', 'missing_cold_opportunity', 'protocol_pins_mismatch'] as const)(
   'a permanently unavailable %s assignment settles its due work and resolves coverage', async reason => {
     const f = await fixture()

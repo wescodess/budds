@@ -510,13 +510,13 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
   if (await removeRows(ctx, planReceipts)) return true
 
   const plans = await ctx.db.query('studyPlans')
-    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(1)
   for (const plan of plans) {
     const planRevisions = await ctx.db.query('studyPlanRevisions')
-      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).take(BATCH_SIZE)
+      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).take(1)
     for (const planRevision of planRevisions) {
       const sessions = await ctx.db.query('studySessions')
-        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', userId).eq('studyPlanRevisionId', planRevision._id)).take(BATCH_SIZE)
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', userId).eq('studyPlanRevisionId', planRevision._id)).take(1)
       for (const session of sessions) {
         const retrievalObjectives = await ctx.db.query('studySessionRetrievalObjectives')
           .withIndex('by_userId_and_studySessionId_and_order', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(BATCH_SIZE)
@@ -536,7 +536,7 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
         }
         if (await removeRows(ctx, projections)) return true
         const contents = await ctx.db.query('sessionContent')
-          .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(BATCH_SIZE)
+          .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(1)
         for (const content of contents) {
           const blocks = await ctx.db.query('sessionContentBlocks')
             .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(BATCH_SIZE)
@@ -553,7 +553,7 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
           await ctx.db.delete(content._id)
           return true
         }
-        await deleteLearnSession(ctx, session._id)
+        await deleteLearnSession(ctx, session._id, userId)
         return true
       }
       await ctx.db.delete(planRevision._id)

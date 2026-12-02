@@ -14,7 +14,7 @@ import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
-import { releaseLearnCheckForDeletion } from './lib/learnV2DelayedDelivery'
+import { deleteLearnCheckBatch } from './lib/learnV2DelayedDelivery'
 import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
@@ -364,8 +364,7 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
   }
   if (table === 'learnAssessmentOpportunities') {
     const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
-    for (const row of rows) await releaseLearnCheckForDeletion(ctx, userId, row, 'account_deleted')
-    return await deleteRows(ctx, rows)
+    return await deleteLearnCheckBatch(ctx, userId, rows, 'account_deleted')
   }
   if (table === 'learnMeasurementReportRuns') return await deleteMeasurementReportRunsBatch(ctx, userId)
   if (table === 'learnJobs') {

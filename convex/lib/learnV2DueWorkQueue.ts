@@ -34,7 +34,7 @@ export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWo
 }
 
 type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' | 'dueAt'>
-  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId'>>
+  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'todayAuthorityId'>>
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
   if (input.kind !== 'today_authority' && input.kind !== 'today_close' && !learnDueWorkEnabled()) return
@@ -59,12 +59,15 @@ export async function retainTodayCloseWork(ctx: MutationCtx, row: Doc<'learnAsse
 }
 
 export async function enqueueLearnOpportunityEdges(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {
-  if (!learnDueWorkEnabled() || !row.assignmentId) return
-  for (const kind of ['open', 'close'] as const) await enqueueLearnDueWork(ctx, {
-    userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: row.assignmentId,
-    assessmentOpportunityId: row._id, key: `${row._id}:${kind}`,
-    kind: kind === 'close' && row.todayAdmission !== undefined ? 'today_close' : kind, dueAt: kind === 'open' ? row.openAt : row.closeAt,
-  })
+  if (!row.assignmentId) return
+  const today = row.todayAdmission !== undefined && row.todayAdmission !== 'closed'
+  if (learnDueWorkEnabled()) {
+    for (const kind of (today ? ['open'] as const : ['open', 'close'] as const)) await enqueueLearnDueWork(ctx, {
+      userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: row.assignmentId,
+      assessmentOpportunityId: row._id, key: `${row._id}:${kind}`, kind, dueAt: kind === 'open' ? row.openAt : row.closeAt,
+    })
+  }
+  if (today) await retainTodayCloseWork(ctx, row, row.assignmentId)
 }
 
 export async function retireLearnOpportunityDueWork(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {
