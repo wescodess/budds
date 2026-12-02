@@ -45,6 +45,7 @@ const coverage = {
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
       folderId: 'Access is checked by liveFolder; a document move preserves content and history.',
+      pilotScoped: 'Pilot scope is resolved by the access boundary before the content projection.',
       filename: 'Organizational filename; backing revision, hash and object identify content.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       failureReason: 'Failure diagnostics are separate from current lifecycle admission.',

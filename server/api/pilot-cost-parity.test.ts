@@ -44,6 +44,27 @@ const modules = import.meta.glob('../../convex/**/*.ts')
 type Test = TestConvex<typeof schema>
 type Owner = ReturnType<Test['withIdentity']>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
+type ReadCounts = { ranges: number, rows: number }
+
+function measuredOwner(owner: Owner, reads: ReadCounts): Owner {
+  return {
+    ...owner,
+    query: (async (reference: FunctionReference<'query'>, args: never) => await owner.query(async ctx => {
+      const result = await ctx.runQuery(reference, args)
+      const metrics = await ctx.meta.getTransactionMetrics()
+      reads.ranges += metrics.databaseQueries.used
+      reads.rows += metrics.documentsRead.used
+      return result
+    })) as Owner['query'],
+    mutation: (async (reference: FunctionReference<'mutation'>, args: never) => await owner.mutation(async ctx => {
+      const result = await ctx.runMutation(reference, args)
+      const metrics = await ctx.meta.getTransactionMetrics()
+      reads.ranges += metrics.databaseQueries.used
+      reads.rows += metrics.documentsRead.used
+      return result
+    })) as Owner['mutation'],
+  }
+}
 
 afterEach(() => {
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, adaptiveManifest)
@@ -115,15 +136,15 @@ async function createCourse(ctx: MutationCtx, folderId: Id<'folders'>, index: nu
     totalSectionCount: 0, webSearchEnabled: false, createdAt: now, updatedAt: now })
 }
 
-async function loadScopedChat(owner: Owner, folderIds: Id<'folders'>[]) {
+async function loadScopedChat(owner: Owner, folderIds: Id<'folders'>[], rootFolderId = folderIds[0]!) {
   query.mockReset().mockImplementation((reference: FunctionReference<'query'>, args: never) => owner.query(reference, args))
   vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
   vi.stubGlobal('createError', (error: { message: string }) => Object.assign(new Error(error.message), error))
-  vi.stubGlobal('useRuntimeConfig', () => ({ public: { convex: { url: 'https://parity.example' } } }))
+  vi.stubGlobal('useRuntimeConfig', () => ({ betterAuthSecret: 'synthetic-parity-message-signing', public: { convex: { url: 'https://parity.example' } } }))
   vi.stubGlobal('getConvexTokenIdentifier', () => userId)
   vi.stubGlobal('isAllowedModel', isAllowedModel)
   vi.stubGlobal('SERVER_DEFAULT_MODEL', SERVER_DEFAULT_MODEL)
-  vi.stubGlobal('readBody', async () => ({ query: 'Explain the source', model: SERVER_DEFAULT_MODEL, folderId: folderIds[0], scope: { folderIds } }))
+  vi.stubGlobal('readBody', async () => ({ query: 'Explain the source', model: SERVER_DEFAULT_MODEL, folderId: rootFolderId, scope: { folderIds } }))
   vi.stubGlobal('getRequestHeader', () => 'pilot-cost-parity')
   vi.stubGlobal('searchDocuments', vi.fn(async () => ({ data: [] })))
   vi.stubGlobal('fetchFolderDocs', vi.fn(async () => []))
@@ -131,7 +152,8 @@ async function loadScopedChat(owner: Owner, folderIds: Id<'folders'>[]) {
   const chat = (await import('./rag/chat.post')).default
   const result = await chat({ context: { convexToken: 'fixture-token' } } as never)
   expect(result).toMatchObject({ answer: 'Ordinary answer', sources: [] })
-  expect(query.mock.calls.map(([reference]) => getFunctionName(reference))).toContain('folders:resolveScope')
+  expect(query.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(folderIds.includes(rootFolderId)
+    ? ['folders:resolveScope'] : ['folders:resolveScope', 'learnV2PilotSpaces:assertRouteTarget'])
   return result
 }
 
@@ -206,6 +228,7 @@ type Case = {
   responses?: boolean
   pointers?: boolean
   branchOnly?: boolean
+  ownPilotReads?: ReadCounts
   pilotSessions?: number
   setup: (t: Test, owner: Owner) => Promise<(pilot: Awaited<ReturnType<typeof studySpaceFixture>>, condition: Setup) => Promise<unknown>>
 }
@@ -231,21 +254,44 @@ const cases: Case[] = [
     },
   },
   {
-    endpoint: 'resolveScope with 1,100 folders',
+    endpoint: 'setReferenceScope with 4,094 references',
     setup: async (t, owner) => {
-      const folderIds = await folders(t, 1_100)
+      const [folderId] = await folders(t, 1)
+      const fileIds = await t.run(async ctx => {
+        const ids: Id<'documents'>[] = []
+        for (let i = 0; i < 4_095; i++) ids.push(await ctx.db.insert('documents', { userId, folderId: folderId!,
+          filename: `Source ${i}`, status: 'failed', fileSize: 1 }))
+        return ids
+      })
       return async () => {
-        const result = await owner.query(api.folders.resolveScope, { folderIds })
-        expect(result.ownedFolderIds).toEqual(folderIds)
+        await expect(owner.mutation(api.folders.setReferenceScope, { folderId: folderId!, scope: { fileIds } })).rejects.toThrow(/database queries|index ranges/u)
+        const result = await owner.mutation(api.folders.setReferenceScope, { folderId: folderId!, scope: { fileIds: fileIds.slice(0, 4_094) } })
+        const stored = (await t.run(ctx => ctx.db.get(folderId!)))?.referenceScope
+        return { result, stored }
+      }
+    },
+  },
+  {
+    endpoint: 'resolveScope with 1,365 folders',
+    setup: async (t, owner) => {
+      const folderIds = await folders(t, 1_366)
+      return async () => {
+        await expect(owner.query(api.folders.resolveScope, { folderIds })).rejects.toThrow(/database queries|index ranges/u)
+        const atLimit = folderIds.slice(0, 1_365)
+        const result = await owner.query(api.folders.resolveScope, { folderIds: atLimit })
+        expect(result.ownedFolderIds).toEqual(atLimit)
         return result
       }
     },
   },
   {
-    endpoint: 'scoped chat with 1,100 folders',
+    endpoint: 'scoped chat with 1,365 folders',
     setup: async (t, owner) => {
-      const folderIds = await folders(t, 1_100)
-      return async () => await loadScopedChat(owner, folderIds)
+      const folderIds = await folders(t, 1_366)
+      return async () => {
+        await expect(loadScopedChat(owner, folderIds)).rejects.toThrow(/database queries|index ranges/u)
+        return await loadScopedChat(owner, folderIds.slice(0, 1_365))
+      }
     },
   },
   {
@@ -272,14 +318,16 @@ const cases: Case[] = [
     },
   },
   ...[false, true].map((responses): Case => ({
-    endpoint: `personal export with 8 × 800 KiB tasks, responses ${responses ? 'on' : 'off'}`,
+    endpoint: `personal export with 8 × 1023 KiB tasks, responses ${responses ? 'on' : 'off'}`,
     responses,
+    ownPilotReads: { ranges: 0, rows: 2 },
     setup: async (t, owner) => {
-      const ids = await largeTasks(t, owner, 8, 800)
+      const ids = await largeTasks(t, owner, 8, 1023)
+      await largeTasks(t, owner, 1, 1)
       return async () => {
         const result = await owner.query(api.dataExport.getUserDataPage, { collection: 'tasks',
-          authorizationId: await authorizeExport(owner), paginationOpts: { cursor: null, numItems: 8 } })
-        expect(result.page.map(row => row._id)).toEqual(ids)
+          authorizationId: await authorizeExport(owner), paginationOpts: { cursor: null, numItems: 9 } })
+        expect(result.page.map(row => row._id)).toEqual(ids.slice(0, 8))
         return result
       }
     },
@@ -287,6 +335,7 @@ const cases: Case[] = [
   ...[false, true].map((responses): Case => ({
     endpoint: `ordinary ZIP, responses ${responses ? 'on' : 'off'}`,
     responses,
+    ownPilotReads: { ranges: 14, rows: 157 },
     setup: async (t, owner) => {
       await largeTasks(t, owner, 1, 1)
       return async () => await loadExportZip(owner)
@@ -395,7 +444,7 @@ const cases: Case[] = [
   { endpoint: 'Today check pointers across two pages', responses: true, pointers: true, setup: pointerWorkload },
 ]
 
-test.each(cases)('$endpoint has identical ordinary results across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, branchOnly, pilotSessions, setup }) => {
+test.each(cases)('$endpoint preserves ordinary results and read budgets across pilot setups', async ({ endpoint, pilotFirst, responses, pointers, branchOnly, ownPilotReads, pilotSessions, setup }) => {
   policy.responses = responses ?? false
   policy.pointers = pointers ?? false
   policy.protocol = null
@@ -413,16 +462,55 @@ test.each(cases)('$endpoint has identical ordinary results across pilot setups',
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: requestingIdentity.tokenIdentifier, enabled: true })
     const pilotOwner = condition === 'same owner' ? requestingIdentity.tokenIdentifier : other
     const earlyPilot = pilotFirst ? await studySpaceFixture(t, pilotOwner, pilotSessions) : null
-    const workload = await setup(t, owner)
+    const reads: ReadCounts = { ranges: 0, rows: 0 }
+    const workload = await setup(t, measuredOwner(owner, reads))
     const pilot = earlyPilot ?? await studySpaceFixture(t, pilotOwner, pilotSessions)
     if (condition !== 'no pilot') await t.run(async ctx => {
       const markerId = await ctx.db.insert('learnPilotFolderTombstones', pilot.marker)
-      for (const [table, rowId] of pilot.members) await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
+      await ctx.db.patch(pilot.marker.folderId, { pilotSpaceId: pilot.marker.learningVoidId })
+      await ctx.db.patch(pilot.marker.learningVoidId, { pilotScoped: true })
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', pilotOwner)).unique()
+      if (user) await ctx.db.patch(user._id, { hasPilotAuthority: true })
+      for (const [table, rowId] of pilot.members) {
+        await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
+        if (table === 'studySessions') await ctx.db.patch(rowId, { pilotScoped: true })
+      }
     })
+    reads.ranges = 0
+    reads.rows = 0
     const result = await workload(pilot, condition)
     if (condition !== 'no pilot') expect(result, condition).toEqual(results.get('no pilot'))
-    if (!branchOnly) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex'), `${condition} and pinned dev`)
-      .toBe((devGolden.sha256 as Record<string, string>)[endpoint])
+    let baseReads: ReadCounts
+    if (branchOnly) baseReads = { ranges: 4, rows: 1 }
+    else {
+      expect(createHash('sha256').update(JSON.stringify(result)).digest('hex'), `${condition} and pinned dev`)
+        .toBe((devGolden.sha256 as Record<string, string>)[endpoint])
+      baseReads = (devGolden.reads as Record<string, ReadCounts>)[endpoint]!
+    }
+    const pilotReads = condition === 'same owner' ? ownPilotReads : undefined
+    expect(reads.ranges, `${condition} ranges`).toBeLessThanOrEqual(baseReads.ranges + (pilotReads?.ranges ?? 0))
+    expect(reads.rows, `${condition} rows`).toBeLessThanOrEqual(baseReads.rows + (pilotReads?.rows ?? 0))
     results.set(condition, result)
   }
+}, 45_000)
+
+test('scoped chat leaves the full resolver budget available when the context folder is outside the source scope', async () => {
+  policy.responses = false
+  vi.useFakeTimers()
+  vi.setSystemTime(now)
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const [context, ...sourceIds] = await folders(t, 1_366)
+  const reads: ReadCounts = { ranges: 0, rows: 0 }
+  const owner = measuredOwner(t.withIdentity(identity), reads)
+  expect(await loadScopedChat(owner, sourceIds, context)).toMatchObject({ answer: 'Ordinary answer' })
+  expect(reads).toEqual({ ranges: 4098, rows: 1365 })
+
+  await t.run(async ctx => {
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId: context!, pilotScoped: true,
+      title: 'Pilot context', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    await ctx.db.patch(context!, { pilotSpaceId: learningVoidId })
+    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId: context!, learningVoidId })
+  })
+  await expect(loadScopedChat(owner, sourceIds, context)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(generateCompletion).not.toHaveBeenCalled()
 }, 45_000)

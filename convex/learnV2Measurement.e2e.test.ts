@@ -447,7 +447,7 @@ test('all measurement tables remain enumerated for export and bounded account de
   await owner.mutation(api.users.upsertUser, {})
   const seeded = await t.run(ctx => seedCompleteMeasurementStorage(ctx, userId))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
-  const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact|Separation)/u.test(table))
+  const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact|Separation|PilotStimulus)/u.test(table))
   expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, 'learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits'].sort())
   for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)

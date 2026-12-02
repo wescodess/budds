@@ -30,7 +30,7 @@ import {
   hasWithdrawnPilotProof, readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
 } from './learnV2SeparationEvidence'
 import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
-import { assertPilotGenerationAllowed, pilotMarkerForOwner } from './learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasStoredPilotScope, pilotMarkerForOwner } from './learnV2PilotBoundary'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -1912,13 +1912,12 @@ export async function readPublishedSeparationTeaching(ctx: ReadCtx, catalog: Doc
 
 export async function pilotCheckSeparationStatus(ctx: ReadCtx, userId: string,
   row: Doc<'learnAssessmentOpportunities'>): Promise<'available' | 'unavailable' | 'incomplete'> {
-  if (row.assessmentPins.kind !== 'measurement') return 'available'
+  if (row.assessmentPins.kind !== 'measurement' || !hasStoredPilotScope(row)) return 'available'
   const pilotSpaceId = row.learningVoidId
   const { itemId } = row.assessmentPins.itemPins
   try {
     const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
-    if (!marker) return 'available'
-    if (marker.userId !== userId || marker.retirement || await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId)) return 'unavailable'
+    if (!marker || marker.userId !== userId || marker.retirement || await hasWithdrawnPilotProof(ctx, userId, pilotSpaceId)) return 'unavailable'
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return 'available'
     return await withArtifactLineageInvocation(withReadBudget(ctx), async scope => {
       const catalog = await readCatalog(scope, userId)

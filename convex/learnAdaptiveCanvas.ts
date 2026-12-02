@@ -7,7 +7,7 @@ import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
-import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, ownerHasPilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, ownerHasPilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { ConvexError, v } from 'convex/values'
@@ -98,8 +98,11 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   if (!frozen) return canvasUnavailable('protocol_not_frozen')
   const protocol = learnMeasurementProtocolSchema.parse(frozen)
   const { session, revision, learningVoid, objective, blueprint } = await requireMeasurementSession(ctx, userId, { studySessionId: args.studySessionId, entryPoint: 'canvas' })
-  if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return canvasUnavailable('evidence_unavailable')
-  ctx = await withPilotMembership(ctx, userId, learningVoid._id)
+  const pilotTeaching = hasStoredPilotScope(learningVoid)
+  if (pilotTeaching) {
+    if (await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return canvasUnavailable('evidence_unavailable')
+    ctx = await withPilotMembership(ctx, userId, learningVoid._id)
+  }
   if (session.assessmentOpportunityId) {
     const opportunity = await ctx.db.get(session.assessmentOpportunityId)
     const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
@@ -148,7 +151,6 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const item = await ctx.db.get(member.pins.itemId)
     if (!item || item.responseSpec.kind !== 'bounded_rubric' || !assessmentPrimitive(item.prompt).ok) return canvasUnavailable('response_format_unavailable')
   }
-  const pilotTeaching = await isPilotTarget(ctx, [{ table: 'sessionContent', id: content._id }], userId)
   const teachingAdmitted = pilotTeaching
     ? content.pilotSpaceId === learningVoid._id && Boolean(await readPilotSessionProofs(ctx, userId, content))
     : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: content.providerModel ?? '', now,
@@ -878,7 +880,7 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
     || !assessmentContentBound(content, opportunity) || session.assessmentOpportunityId !== opportunity._id
     || content.objectiveId !== opportunity.objectiveId || content.blueprintRevisionId !== opportunity.blueprintRevisionId
     || opportunity.contextPins.kind !== 'session' || !await hasAdaptiveExperienceAccess(ctx, userId)) return null
-  if (await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
+  if ((hasStoredPilotScope(thread) || hasStoredPilotScope(opportunity)) && await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
   const pins = opportunity.contextPins
   const canvas = pins.canvas
   if (!canvas || canvas.threadId !== thread._id || canvas.activityId !== activity._id
@@ -960,7 +962,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
     || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   return await privacyRead(ctx, userId, ['saved-canvas-check', opportunity._id, opportunity.revision, surface], null, async ctx => {
-    if (await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
+    if (hasStoredPilotScope(opportunity) && await isRetiringPilot(ctx, { learningVoidId: opportunity.learningVoidId }, userId)) return null
     const response = await ctx.db.get(opportunity.submissionId!)
     if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)
       || response.assessmentOpportunityId !== opportunity._id || response.flow !== 'canvas'

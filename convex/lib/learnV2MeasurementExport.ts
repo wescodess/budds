@@ -41,7 +41,7 @@ const metadataFields = {
   learnMeasurementReportFacts: ['learningVoidId', 'sequence', 'epoch', 'factVersion', 'occurredAt'],
   learnMeasurementSourceWatermarks: ['sequence', 'sourceVersion', 'historyCoverage'],
   learnMeasurementReportViewerGrants: [],
-} as const satisfies Record<Exclude<MeasurementQueryCollection, ReportSnapshotCollection>, readonly string[]>
+} as const satisfies Record<Exclude<MeasurementQueryCollection, ReportSnapshotCollection | 'learnPilotStimulusExposures'>, readonly string[]>
 
 function projectResponseMetadata(row: Doc<'learnResponses'>) {
   const assistance = row.assistanceSnapshot
@@ -115,6 +115,10 @@ export async function exportMeasurementPage(
   ctx: QueryCtx, userId: string, collection: MeasurementQueryCollection,
   paginationOpts: { cursor: string | null, numItems: number },
 ) {
+  if (collection === 'learnPilotStimulusExposures') {
+    const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+    return { ...result, page: result.page.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
+  }
   if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
     || collection === 'learnMeasurementReportRuns') {
     return { page: [], isDone: true, continueCursor: '' }

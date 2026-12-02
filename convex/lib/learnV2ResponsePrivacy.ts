@@ -1,4 +1,4 @@
-import { isRetiringPilot } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { learnResponsePayloadSchema } from '../../shared/learn-v2-responses'
 import { projectSchedulingSnapshot } from './learnV2SchedulingProjection'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -49,7 +49,8 @@ export async function liveResponseAggregate(ctx: QueryCtx | MutationCtx, userId:
     }
     const aggregate = await ctx.db.get(row.learningVoidId)
     const folder = aggregate && await ctx.db.get(aggregate.folderId)
-    return !!aggregate && aggregate.userId === userId && !await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId) && (retainedExport || aggregate.status !== 'archived') && !!folder && folder.userId === userId
+    return !!aggregate && aggregate.userId === userId && (retainedExport || aggregate.status !== 'archived') && !!folder && folder.userId === userId
+      && (!hasStoredPilotScope(aggregate) || !await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId))
   })
 }
 
@@ -59,14 +60,14 @@ export async function threadSourceAvailable(ctx: QueryCtx | MutationCtx, userId:
     if (thread.sourceScope.kind === 'folder') {
       const id = ctx.db.normalizeId('folders', thread.sourceScope.sourceId)
       const folder = id && await ctx.db.get(id)
-      return !!folder && folder.userId === userId && !await isRetiringPilot(ctx, { folderId: folder._id }, userId)
+      return !!folder && folder.userId === userId && (!hasStoredPilotScope(folder) || !await isRetiringPilot(ctx, { folderId: folder._id }, userId))
     }
     if (thread.sourceScope.kind === 'document') {
       const id = ctx.db.normalizeId('documents', thread.sourceScope.sourceId)
       const document = id && await ctx.db.get(id)
       const folder = document && await ctx.db.get(document.folderId)
       return !!document && document.userId === userId && document.status === 'success' && !!folder && folder.userId === userId
-        && !await isRetiringPilot(ctx, { folderId: folder._id }, userId) && documentHasCurrentRevision(document)
+        && (!hasStoredPilotScope(folder) || !await isRetiringPilot(ctx, { folderId: folder._id }, userId)) && documentHasCurrentRevision(document)
     }
     // URL and pasted scopes retain only a digest; snapshot dependencies, when
     // present, carry the revocable source identity and revision authority.

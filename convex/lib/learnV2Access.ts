@@ -2,6 +2,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
+import { observePilotAuthority } from './learnV2PilotBoundary'
 
 export type LearnV2PublicStatus =
   | {
@@ -56,6 +57,7 @@ async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
+  if (user) observePilotAuthority(ctx, user)
   return user?.learnV2Entitlement?.enabled === true
 }
 

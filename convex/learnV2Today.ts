@@ -1,7 +1,7 @@
 import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
-import { PILOT_SPACE_TITLE, ownerPilotMarker } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc, Id } from './_generated/dataModel'
 import type { IndexRange, IndexRangeBuilder } from 'convex/server'
@@ -385,8 +385,8 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
   const continuation = await pointerCursorReference(userId, cursor)
   if (!continuation) return restartPointers('cursor_invalid')
   if (continuation.startedAt < Date.now() - 3_600_000) return restartPointers('cursor_expired')
-  const pilot = await ownerPilotMarker(ctx, userId)
-  const retiringVoidId = pilot?.retirement ? pilot.learningVoidId : undefined
+  const pilot = await retiringPilotMarkerForObservedScope(ctx, userId)
+  const retiringVoidId = pilot?.learningVoidId
   if (retiringVoidId && continuation.position?.learningVoidId === retiringVoidId
     || continuation.legacyScan && (!retiringVoidId || continuation.legacyScan.markerId !== pilot?._id))
     return restartPointers('cursor_scope_retired')
@@ -569,53 +569,6 @@ export const getCheckPointers = query({
   },
 })
 
-async function todaySessionsOutsidePilot(ctx: QueryCtx, userId: string, status: Doc<'studySessions'>['status'],
-  objective: Id<'learnObjectives'>, limit: number, dedicated = false) {
-  const sessions: Doc<'studySessions'>[] = []
-  if (dedicated || !LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    for (const before of [true, false]) {
-      const rows = dedicated ? ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', q => {
-        const range = q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
-        return before ? range.lt('primaryObjectiveId', objective) : range.gt('primaryObjectiveId', objective)
-      }) : ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q => {
-        const range = q.eq('userId', userId).eq('status', status)
-        return before ? range.lt('primaryObjectiveId', objective) : range.gt('primaryObjectiveId', objective)
-      })
-      sessions.push(...await rows.take(limit - sessions.length + 1))
-      if (sessions.length > limit) break
-    }
-    return sessions
-  }
-  // Skip each pilot objective range while keeping historical scheduler versions readable.
-  for (const before of [true, false]) {
-    let skipped: { version: string | undefined } | null = null
-    for (let ranges = 0; ; ranges++) {
-      if (ranges === 16) throw new Error('Today pilot scheduler versions exceed their bounded contract')
-      const rows = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', q => {
-        const prefix = q.eq('userId', userId).eq('status', status)
-        if (before) return skipped ? prefix.gt('schedulerVersion', skipped.version).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
-          : prefix.lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
-        return prefix.gt('schedulerVersion', skipped ? skipped.version : LEARN_DELAYED_DELIVERY_VERSION)
-      })
-      let pilot: Doc<'studySessions'> | undefined
-      for await (const row of rows) {
-        if (row.primaryObjectiveId === objective) { pilot = row; break }
-        sessions.push(row)
-        if (sessions.length > limit) return sessions
-      }
-      if (!pilot) break
-      const version = pilot.schedulerVersion
-      skipped = { version }
-      const rest = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion_and_primaryObjectiveId', q =>
-        q.eq('userId', userId).eq('status', status).eq('schedulerVersion', version).gt('primaryObjectiveId', objective))
-        .take(limit - sessions.length + 1)
-      sessions.push(...rest)
-      if (sessions.length > limit) return sessions
-    }
-  }
-  return sessions
-}
-
 async function currentTodayContent(ctx: QueryCtx, userId: string, session: Doc<'studySessions'>, plan: Doc<'studyPlanRevisions'>, blueprint: Doc<'learnBlueprintRevisions'>) {
   if (session.status !== 'ready' && session.status !== 'in_progress') return null
   const content = session.status === 'in_progress'
@@ -630,29 +583,26 @@ async function currentTodayContent(ctx: QueryCtx, userId: string, session: Doc<'
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
 async function projectToday(ctx: QueryCtx, userId: string) {
-    const marker = await ownerPilotMarker(ctx, userId)
-    const pilotHidden = !!marker && (!!marker.retirement || !LEARN_MEASUREMENT_CAPABILITIES.responses
-      || !!marker.learningVoidId && await hasWithdrawnPilotProof(ctx, userId, marker.learningVoidId))
-    const pilotObjective = marker?.objectiveId
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     let dedicatedOverflow = false
     for (const status of ACTIVE_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
-      const rows = pilotObjective ? await todaySessionsOutsidePilot(ctx, userId, status, pilotObjective, remaining)
-        : await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
+      const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
       if (rows.length > remaining) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
       sessions.push(...rows)
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
         const remainingChecks = MAX_LEARN_DEDICATED_CHECKS - dedicated.length
-        const checks = pilotObjective ? await todaySessionsOutsidePilot(ctx, userId, status, pilotObjective, remainingChecks, true)
-          : await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-            q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remainingChecks + 1)
+        const checks = await ctx.db.query('studySessions').withIndex('by_owner_status_pilot_schedulerVersion', q =>
+          q.eq('userId', userId).eq('status', status).eq('pilotScoped', undefined).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remainingChecks + 1)
         if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
         else dedicated.push(...checks)
       }
     }
     if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
+    const marker = LEARN_MEASUREMENT_CAPABILITIES.responses ? await potentiallyDeliverablePilot(ctx, userId) : null
+    const pilotObjective = marker?.objectiveId
+    let pilotHidden = !marker
     if (pilotObjective && !pilotHidden) {
       const pilotSessions: Doc<'studySessions'>[] = []
       for (const status of ['in_progress', 'ready'] as const) {
@@ -660,8 +610,11 @@ async function projectToday(ctx: QueryCtx, userId: string) {
           q.eq('userId', userId).eq('status', status).eq('primaryObjectiveId', pilotObjective)).take(MAX_SESSIONS + 1 - pilotSessions.length))
         if (pilotSessions.length > MAX_SESSIONS) break
       }
-      if (pilotSessions.length <= MAX_SESSIONS) sessions.push(...pilotSessions.filter(session =>
-        session.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION || isDedicatedLearnCheck(session)))
+      if (pilotSessions.length && pilotSessions.length <= MAX_SESSIONS) {
+        pilotHidden = !!marker?.learningVoidId && await hasWithdrawnPilotProof(ctx, userId, marker.learningVoidId)
+        if (!pilotHidden) sessions.push(...pilotSessions.filter(session =>
+          session.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION || isDedicatedLearnCheck(session)))
+      }
     }
     const now = Date.now()
     const pilotEvidenceCtx = marker && !pilotHidden ? createArtifactLineageReadContext(ctx).ctx : ctx
@@ -684,8 +637,8 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       const currentPlan = plan && root && (root.activeRevisionId === plan._id && plan.status === 'accepted'
         || await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
-      const inPilot = marker?.folderId === voidRow.folderId
-      if (inPilot && pilotHidden) continue
+      const inPilot = hasStoredPilotScope(voidRow)
+      if (inPilot && (pilotHidden || marker?.folderId !== voidRow.folderId)) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }
       catch (error) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnBlueprintAuthorityError)) throw error

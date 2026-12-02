@@ -6,6 +6,7 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectAttemptHistory } from '.
 import { learnAssistanceSnapshotSchema, learnValiditySnapshotSchema } from '../../shared/learn-v2-responses'
 import { activityResponseAvailable, legacyResponseAvailable, privacyDigest, privateFields, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import { PERSONAL_EXPORT_COLLECTION_POLICY, PERSONAL_EXPORT_CONTENT_COLLECTIONS, type PersonalExportContentCollection } from './learnV2PersonalExportCollections'
+import { assertStoredOrdinaryScope } from './learnV2PilotBoundary'
 
 export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
@@ -31,6 +32,8 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
     const document = await ctx.db.get(args.documentId)
     const folder = document && await ctx.db.get(document.folderId)
     if (!document || document.userId !== userId || document.status !== 'success' || !folder || folder.userId !== userId) throw new Error('Export authorization unavailable')
+    assertStoredOrdinaryScope(document)
+    assertStoredOrdinaryScope(folder)
   }
   const inventory = await inventoryDigest(ctx, userId, args.documentId)
   const completeReceiptHash = await privacyDigest('personal-export-complete')

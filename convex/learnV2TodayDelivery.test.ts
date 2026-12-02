@@ -99,7 +99,7 @@ async function fixture(options: { reserve?: boolean, reserveCount?: number, inve
   return { ...f, contentId, request, reads, opportunities, exposures, cold, open, seal, pending }
 }
 
-test('ordinary scoring registration and commit each read the owner pilot marker once', async () => {
+test('ordinary scoring registration and commit reuse the loaded scope', async () => {
   const f = await fixture({ transactionLimits: true })
   const { accepted, opportunity } = await f.seal()
   const command = { tokenIdentifier: userId, submissionId: accepted.submissionId }
@@ -109,7 +109,7 @@ test('ordinary scoring registration and commit each read the owner pilot marker 
   const receipt = await deterministicLearnScoringReceipt(input, { dispatchedAt: Date.now(), dispatchOrdinal: 1, leaseIdentityHash: await privacyDigest(reserved.leaseToken) })
   const wrap = pilotBoundary.pilotMarkerReadContext
   let stats: ReturnType<typeof tracePrivacyReads>['stats'] | undefined
-  const markerReads = () => stats?.byTable['query:learnPilotFolderTombstones']
+  const markerReads = () => stats && (stats.byTable['query:learnPilotFolderTombstones'] ?? 0)
   vi.spyOn(pilotBoundary, 'pilotMarkerReadContext').mockImplementation(<T extends Pick<QueryCtx, 'db'>>(ctx: T) => {
     if (stats) return wrap(ctx)
     const traced = tracePrivacyReads(ctx as T & QueryCtx)
@@ -117,11 +117,11 @@ test('ordinary scoring registration and commit each read the owner pilot marker 
     return wrap(traced.ctx)
   })
   const executionId = await f.owner.mutation(mastery.registerSealedMasteryScoring, { ...command, receiptJson: JSON.stringify(receipt) })
-  expect(markerReads()).toBe(1)
+  expect(markerReads()).toBe(0)
   expect(await f.t.run(ctx => ctx.db.get(executionId))).toMatchObject({ submissionId: accepted.submissionId })
   stats = undefined
   const attemptId = await f.owner.mutation(mastery.commitSealedMasteryAttempt, { ...command, executionId })
-  expect(markerReads()).toBe(1)
+  expect(markerReads()).toBe(0)
   expect(await f.t.run(ctx => ctx.db.get(attemptId))).toMatchObject({ assessmentOpportunityId: opportunity._id })
 })
 

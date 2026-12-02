@@ -117,9 +117,10 @@ export default definePilotRoute(async (event) => {
   // Unbound client history may originate outside the selected scope.
   const client = makeConvexClient(event)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && !client) throw createError({ statusCode: 503, message: 'Convex client unavailable' })
-  const authorizeHelp = createHelpAdmissionGuard(event, { kind: 'chat', scope: body.history?.length ? null : { references }, pilotReferences: references,
+  const authorizeHelp = hasScope && !LEARN_MEASUREMENT_CAPABILITIES.responses ? null
+    : createHelpAdmissionGuard(event, { kind: 'chat', scope: body.history?.length ? null : { references }, pilotReferences: references,
     ...(hasScope || body.history?.length ? { pilotTarget: { kind: 'folder', id: body.folderId as Id<'folders'> } as const } : {}) }, client ?? undefined)
-  await authorizeHelp()
+  await authorizeHelp?.()
   let scopedDocumentIds: Set<string> | null = hasScope ? new Set() : null
   let scopedDocuments: Array<{
     documentId: string
@@ -132,6 +133,10 @@ export default definePilotRoute(async (event) => {
     const resolved = await client.query(api.folders.resolveScope, {
       folderIds: body.scope?.folderIds as Id<'folders'>[] | undefined,
       fileIds: body.scope?.fileIds as Id<'documents'>[] | undefined,
+      ...(!authorizeHelp ? { rootFolderId: body.folderId as Id<'folders'> } : {}),
+    })
+    if (resolved.uncheckedFolderIds?.length) await client.query(api.learnV2PilotSpaces.assertRouteTarget, {
+      references: resolved.uncheckedFolderIds.map(id => ({ kind: 'folder' as const, id })),
     })
 
     scopedDocumentIds = new Set((resolved.documentIds ?? []) as string[])
@@ -151,7 +156,7 @@ export default definePilotRoute(async (event) => {
     const current = await loadTeachingScope(client, { documentIds: teachingScope?.map(source => source.documentId) })
     for (const source of teachingScope ?? []) assertTeachingSourcePins(current, source)
     for (const chunk of usedChunks) assertTeachingSourcePins(current, chunk.attributes)
-    await authorizeHelp(delivery)
+    await authorizeHelp?.(delivery)
   }
 
   await authorizeContent()

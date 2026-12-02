@@ -1,8 +1,21 @@
 import type { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../shared/adaptive-learn-storage-manifest'
 import type { LEARN_MEASUREMENT_COLLECTIONS } from '../../shared/learn-v2-measurement-storage-manifest'
+import type { Doc } from '../_generated/dataModel'
+import type { MutationCtx } from '../_generated/server'
 
 type RegisteredCollection = typeof ADAPTIVE_LEARN_EXPORT_COLLECTIONS[number] | typeof LEARN_MEASUREMENT_COLLECTIONS[number]
 type ContentKind = 'metadata' | 'content' | 'response_body' | 'legacy_response'
+
+export const PILOT_EXPORT_FLAGS = {
+  learnSeparationProofs: 'hasPilotProofs',
+  learnPilotStimulusExposures: 'hasPilotStimulusHistory',
+} as const satisfies Record<string, keyof Doc<'users'>>
+
+export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
+  const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  const field = PILOT_EXPORT_FLAGS[collection]
+  if (user && user[field] !== present) await ctx.db.patch(user._id, { [field]: present })
+}
 
 // One inventory for both export paths. Content includes saved work, source
 // downloads, free-form descriptions, prompts, feedback, transcripts and caches.
@@ -33,6 +46,7 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnArtifactCaseBindings: 'metadata',
   learnArtifactValidations: 'metadata',
   learnSeparationProofs: 'metadata',
+  learnPilotStimulusExposures: 'metadata',
   learnArtifactSourceLinks: 'metadata',
   learnMeasurementReportCells: 'metadata',
   learnMeasurementReportRows: 'metadata',

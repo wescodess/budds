@@ -1,9 +1,9 @@
-import { ownerPilotMarker, pilotMarkerForOwner, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, hasStoredPilotScope, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
 import type { QueryCtx, MutationCtx } from './_generated/server'
-import { internalMutation, mutation, pilotMutation, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, mutation, pilotMutation, pilotQuery, query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { enqueueDocumentCleanup } from './accountDeletion'
@@ -51,11 +51,8 @@ export const listAllFolders = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const pilot = await ownerPilotMarker(ctx, userId)
-    const folders = ctx.db.query('folders')
-    return pilot ? await takeWithoutLegacyPilotRows(folders.withIndex('by_userId_and_pilotSpaceId', q =>
-      q.eq('userId', userId).eq('pilotSpaceId', undefined)), 500, row => row._id === pilot.folderId)
-      : await folders.withIndex('by_userId', q => q.eq('userId', userId)).take(500)
+    return await ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', undefined)).take(500)
   },
 })
 
@@ -65,11 +62,8 @@ export const listTopLevelFolders = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const pilot = await ownerPilotMarker(ctx, userId)
-    const folders = ctx.db.query('folders')
-    return pilot ? await takeWithoutLegacyPilotRows(folders.withIndex('by_userId_and_parentId_and_pilotSpaceId', q =>
-      q.eq('userId', userId).eq('parentId', undefined).eq('pilotSpaceId', undefined)).order('desc'), 50, row => row._id === pilot.folderId)
-      : await folders.withIndex('by_userId_and_parentId', q => q.eq('userId', userId).eq('parentId', undefined)).order('desc').take(50)
+    return await ctx.db.query('folders').withIndex('by_userId_and_parentId_and_pilotSpaceId', q =>
+      q.eq('userId', userId).eq('parentId', undefined).eq('pilotSpaceId', undefined)).order('desc').take(50)
   },
 })
 
@@ -290,7 +284,7 @@ export const setPreferredMainPane = mutation({
   },
 })
 
-export const setReferenceScope = mutation({
+export const setReferenceScope = pilotMutation({
   args: {
     folderId: v.id('folders'),
     scope: v.optional(v.object({
@@ -302,6 +296,7 @@ export const setReferenceScope = mutation({
     const userId = await requireAuth(ctx)
     const folder = await ctx.db.get(args.folderId)
     if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+    assertStoredOrdinaryScope(folder)
 
     const ownedFolderIds: Id<'folders'>[] = []
     const ownedFileIds: Id<'documents'>[] = []
@@ -309,11 +304,11 @@ export const setReferenceScope = mutation({
     if (args.scope) {
       for (const fid of args.scope.folderIds ?? []) {
         const f = await ctx.db.get(fid)
-        if (f && f.userId === userId) ownedFolderIds.push(fid)
+        if (f && f.userId === userId) { assertStoredOrdinaryScope(f); ownedFolderIds.push(fid) }
       }
       for (const did of args.scope.fileIds ?? []) {
         const d = await ctx.db.get(did)
-        if (d && d.userId === userId) ownedFileIds.push(did)
+        if (d && d.userId === userId) { assertStoredOrdinaryScope(d); ownedFileIds.push(did) }
       }
     }
 
@@ -333,13 +328,13 @@ export const deleteFolder = pilotMutation({
   args: { id: v.id('folders') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const marker = await pilotMarkerForOwner(ctx, userId, { folderId: args.id })
+    const folder = await ctx.db.get(args.id)
+    const marker = !folder || hasStoredPilotScope(folder) ? await pilotMarkerForOwner(ctx, userId, { folderId: args.id }) : null
     if (marker) {
       if (marker.userId !== userId) throw new Error('Folder not found')
       await startPilotRetirement(ctx, marker, userId)
       return { deletedFolders: 1, deletedDocuments: 0 }
     }
-    const folder = await ctx.db.get(args.id)
     if (!folder || folder.userId !== userId) throw new Error('Folder not found')
 
     const descendants = await collectDescendants(ctx, userId, args.id)
@@ -548,10 +543,11 @@ export const searchScopeItems = query({
   },
 })
 
-export const resolveScope = query({
+export const resolveScope = pilotQuery({
   args: {
     folderIds: v.optional(v.array(v.id('folders'))),
     fileIds: v.optional(v.array(v.id('documents'))),
+    rootFolderId: v.optional(v.id('folders')),
   },
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
@@ -559,24 +555,34 @@ export const resolveScope = query({
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const documents = new Map<string, { id: Id<'documents'>, folderId: Id<'folders'>, filename: string, r2Key?: string }>()
       const ownedFolderIds: Id<'folders'>[] = []
+      const checkedFolders = new Set<Id<'folders'>>()
       const add = (doc: Doc<'documents'>) => {
+        assertStoredOrdinaryScope(doc)
         if (doc.status === 'success') documents.set(doc._id, { id: doc._id, folderId: doc.folderId, filename: doc.filename, r2Key: doc.r2Key })
       }
       for (const folderId of args.folderIds ?? []) {
         const folder = await ctx.db.get(folderId)
         if (!folder || folder.userId !== userId) continue
+        assertStoredOrdinaryScope(folder)
         ownedFolderIds.push(folderId)
         const descendants = await collectDescendants(ctx, userId, folderId)
+        for (const child of descendants) assertStoredOrdinaryScope(child)
         for (const id of [folderId, ...descendants.map(row => row._id)]) {
+          checkedFolders.add(id)
           const rows = await ctx.db.query('documents').withIndex('by_userId_and_folderId', q => q.eq('userId', userId).eq('folderId', id)).collect()
           for (const row of rows) add(row)
         }
       }
+      const uncheckedFolders = new Set<Id<'folders'>>()
+      if (args.rootFolderId && !checkedFolders.has(args.rootFolderId)) uncheckedFolders.add(args.rootFolderId)
       for (const id of args.fileIds ?? []) {
         const doc = await ctx.db.get(id)
-        if (doc?.userId === userId) add(doc)
+        if (doc?.userId !== userId) continue
+        add(doc)
+        if (args.rootFolderId && !checkedFolders.has(doc.folderId)) uncheckedFolders.add(doc.folderId)
       }
-      return { documentIds: [...documents.keys()], documents: [...documents.values()], ownedFolderIds }
+      return { documentIds: [...documents.keys()], documents: [...documents.values()], ownedFolderIds,
+        ...(uncheckedFolders.size ? { uncheckedFolderIds: [...uncheckedFolders] } : {}) }
     }
     if ((args.folderIds?.length ?? 0) + (args.fileIds?.length ?? 0) > 64) throw new Error('Teaching input is unavailable')
     const documentIds = new Set<string>()
@@ -594,6 +600,7 @@ export const resolveScope = query({
     for (const folderId of args.folderIds ?? []) {
       const folder = await ctx.db.get(folderId)
       if (!folder || folder.userId !== userId) continue
+      assertStoredOrdinaryScope(folder)
       ownedFolderIds.push(folderId)
       if (!visited.has(folderId)) { visited.add(folderId); pending.push(folderId) }
     }
@@ -604,6 +611,7 @@ export const resolveScope = query({
       inspectedDocuments += docs.length
       if (inspectedDocuments > 64) throw new Error('Teaching input is unavailable')
       for (const doc of docs) {
+        assertStoredOrdinaryScope(doc)
         if (doc.status !== 'success') continue
         documentIds.add(doc._id)
         documents.set(doc._id, { id: doc._id, folderId: doc.folderId, filename: doc.filename, r2Key: doc.r2Key })
@@ -611,6 +619,7 @@ export const resolveScope = query({
       const children = await ctx.db.query('folders').withIndex('by_userId_and_parentId', q => q.eq('userId', userId).eq('parentId', folderId)).take(65)
       if (children.length > 64) throw new Error('Teaching input is unavailable')
       for (const child of children) {
+        assertStoredOrdinaryScope(child)
         if (visited.has(child._id)) continue
         visited.add(child._id)
         if (visited.size > 64) throw new Error('Teaching input is unavailable')
@@ -622,6 +631,7 @@ export const resolveScope = query({
       if (documentIds.has(fileId)) continue
       const doc = await ctx.db.get(fileId)
       if (!doc || doc.userId !== userId) continue
+      assertStoredOrdinaryScope(doc)
       if (doc.status !== 'success') continue
       if (++inspectedDocuments > 64) throw new Error('Teaching input is unavailable')
       const key = doc._id as unknown as string

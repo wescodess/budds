@@ -24,7 +24,7 @@ import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { EQUAL_GROUPS_LOSS_RENDERER, EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, isEqualGroupsRenderer, renderEqualGroupsCheck } from './learnV2EqualGroupsPack'
 import { compareLearnSeparation, isPackTeaching, type SeparationComparison, type SeparationDecision, type SeparationTeaching } from './learnV2SeparationPolicy'
 import { readSeparationChecks, readSeparationSource, readStagedSeparationChecks, writeSeparationProofs } from './learnV2SeparationEvidence'
-import { isPilotTarget, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
@@ -116,6 +116,7 @@ export async function requireMeasurementScope(ctx: QueryCtx | MutationCtx, userI
   const folder = await ctx.db.get(learningVoid.folderId)
   if (!folder || folder.userId !== userId) fail('evidence_unavailable')
   await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
+  return learningVoid
 }
 export async function sessionMeasurementScope(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>) {
   const plan = await ctx.db.get(session.studyPlanRevisionId)
@@ -128,9 +129,9 @@ export async function sessionMeasurementScope(ctx: QueryCtx | MutationCtx, userI
   const scope: Capability = { learningVoidId: plan.learningVoidId, blueprintRevisionId: blueprint._id, objectiveId: objective._id,
     blueprintRecordRevision: blueprint.recordRevision, assessmentContractVersion: objective.assessmentContract.version,
     assessmentContractDigest: await measurementDigest(objective.assessmentContract), depth: objective.depth }
-  await requireMeasurementScope(ctx, userId, scope)
+  const learningVoid = await requireMeasurementScope(ctx, userId, scope)
   await requireLearnActiveWorkPlan(ctx, userId, plan)
-  return { scope, plan }
+  return { scope, plan, learningVoid }
 }
 async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin: Support, links: Doc<'learnObjectiveSources'>[] | null = null) {
   const [source, excerpt] = await Promise.all([ctx.db.get(pin.sourceSnapshotId), ctx.db.get(pin.sourceExcerptId)])
@@ -197,9 +198,8 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
   const catalog = await requireMeasurementCapability(ctx, userId)
   const session = await ctx.db.get(args.studySessionId)
   if (!session || !await familyGenerationSession(ctx, userId, session, args.expectedSessionRevision)) fail('pins_mismatch')
-  const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
-  const target = [{ table: 'learningVoids', id: scope.learningVoidId }]
-  const inPilot = await isPilotTarget(ctx, target, userId)
+  const { scope, plan, learningVoid } = await sessionMeasurementScope(ctx, userId, session)
+  const inPilot = hasStoredPilotScope(learningVoid)
   if (inPilot && (!await pilotSessionSpace(ctx, session) || args.coreFormCount !== 3) || !inPilot && args.pilotReserve !== undefined) fail('pins_mismatch')
   parseLearnContract(z.strictObject({ familyKey: learnVersionSchema, revision: z.number().int().positive(), equivalenceVersion: learnVersionSchema,
     idempotencyKey: learnTextSchema(128) }), { familyKey: args.familyKey, revision: args.revision, equivalenceVersion: args.equivalenceVersion, idempotencyKey: args.idempotencyKey })
@@ -252,7 +252,7 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
   const sources = await Promise.all(links.map(link => ctx.db.get(link.sourceSnapshotId)))
   if (sources.some(source => !source || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.evidencePurgedAt !== undefined || source.rightsStatus !== 'permitted' || source.conflictStatus !== 'clear')) fail('unmeasurable_no_t0')
-  const inPilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: family.learningVoidId }], family.userId)
+  const inPilot = family.pilotReserve !== undefined
   const candidate = inPilot ? await equalGroupsFamilyRenderer.render(ctx, family, links)
     : await measurementItemAdapters.generate({ job, family, sources: sources as Doc<'learnSourceSnapshots'>[] })
   const generated = parseLearnContract(generationSchema, candidate, MAX_BYTES)
@@ -426,7 +426,7 @@ function passed(decision: Decision) { return decision.decision === 'pass' && dec
 
 async function measurementPilotSpace(ctx: ReadCtx, family: Doc<'learnMeasurementFamilies'>, pack: boolean) {
   if (!pack) {
-    if (await isPilotTarget(ctx, [{ table: 'learningVoids', id: family.learningVoidId }], family.userId)) fail('comparison_coverage_unknown')
+    if (family.pilotReserve !== undefined) fail('comparison_coverage_unknown')
     return undefined
   }
   const pilot = await readPilotSpace(ctx, family.userId, family.learningVoidId)

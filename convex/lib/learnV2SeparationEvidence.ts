@@ -12,6 +12,7 @@ import { EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, isEqualGroupsRenderer } fro
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
 import { readPilotSpace } from './learnV2PilotBoundary'
 import { isPackCheck, SEPARATION_LIMITS, SEPARATION_POLICY, type SeparationCheck, type SeparationSource, type SeparationTeaching } from './learnV2SeparationPolicy'
+import { setPilotExportFlag } from './learnV2PersonalExportCollections'
 
 type ReadCtx = Pick<QueryCtx, 'db'>
 type Case = Doc<'learnAssessmentCases'>
@@ -257,6 +258,7 @@ export async function writeSeparationProofs(ctx: Pick<MutationCtx, 'db'>, catalo
     catalogRevision: catalog.catalogRevision, instrumentationEpoch: catalog.instrumentationEpoch,
     historyBasisVersion: catalog.historyBasisVersion, coverageWatermark: catalog.historyCoverageWatermark,
   })
+  if (pending.length) await setPilotExportFlag(ctx, catalog.userId, 'learnSeparationProofs', true)
 }
 
 export function separationProofMatches(row: Proof, catalog: Catalogue, pilotSpaceId: Id<'learningVoids'>, teaching: TeachingPins, check: CheckPins) {

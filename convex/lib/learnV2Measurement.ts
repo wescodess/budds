@@ -30,9 +30,10 @@ import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { isPilotTarget, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { hasWithdrawnPilotProof, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
+import { pilotStimulusWasExposed } from './learnV2PilotStimulusExposure'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -68,7 +69,8 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
-    || learningVoid.status === 'archived' || await isRetiringPilot(ctx, { learningVoidId: scope.learningVoidId }, userId) || blueprint.learningVoidId !== learningVoid._id
+    || learningVoid.status === 'archived' || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: scope.learningVoidId }, userId)
+    || blueprint.learningVoidId !== learningVoid._id
     || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || !['accepted', 'active'].includes(blueprint.status)
     || blueprint.acceptedAt === undefined || blueprint.recordRevision !== scope.blueprintRecordRevision
@@ -331,7 +333,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const protocol = parseLearnContract(learnMeasurementProtocolSchema, supplied)
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return { status: 'disabled' as const, assignmentId: null, reasonCodes: ['disabled'] }
   const { session, revision, plan, learningVoid, objective, blueprint } = authority
-  const inPilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: learningVoid._id }], userId)
+  const inPilot = hasStoredPilotScope(learningVoid)
   const pilot = inPilot ? await readPilotSpace(ctx, userId, learningVoid._id) : null
   if (inPilot && pilot?.objectiveId !== objective._id)
     return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['novel_item_unavailable'] }
@@ -406,7 +408,8 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     if (!parsed.success) { reasons.add('pins_mismatch'); continue }
     const reason = await measurementItemReason(ctx, userId, parsed.data, scope, protocol.scoringBinding)
     if (reason) reasons.add(reason)
-    if (await measurementCaseExposed(ctx, userId, parsed.data.caseId)) reasons.add('novel_item_unavailable')
+    if (await measurementCaseExposed(ctx, userId, parsed.data.caseId)
+      || pilotSpaceId && caseRow && await pilotStimulusWasExposed(ctx, userId, caseRow.scenarioFingerprint)) reasons.add('novel_item_unavailable')
     pins.push(parsed.data)
   }
   if (family?.coreFormCount === 3 && protocol.windows.length !== 2 || family?.coreFormCount === 2 && protocol.windows.length !== 1) reasons.add('protocol_horizon_mismatch')

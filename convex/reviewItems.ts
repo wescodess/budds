@@ -9,7 +9,7 @@ import { computeSM2 } from './lib/sm2'
 import { updateStreakForActivity } from './learnProfile'
 import { getTodayInTimezone } from './lib/dates'
 import type { QueryCtx } from './_generated/server'
-import { assertPilotGenerationAllowed, legacyPilotCourses, ownerPilotMarker, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 
 function getTomorrowDate(): string {
   const d = new Date()
@@ -22,12 +22,8 @@ function getTodayDate(): string {
 }
 
 async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
-  const marker = await ownerPilotMarker(ctx, userId)
-  const courses = marker ? await legacyPilotCourses(ctx, marker) : []
-  const reviews = ctx.db.query('reviewItems').withIndex('by_userId_and_nextReviewDate', q =>
-    q.eq('userId', userId).lte('nextReviewDate', getTodayDate()))
-  const excluded = new Set(courses.map(course => course._id))
-  return excluded.size ? await takeWithoutLegacyPilotRows(reviews, limit, row => excluded.has(row.courseId)) : await reviews.take(limit)
+  return await ctx.db.query('reviewItems').withIndex('by_userId_and_pilotScoped_and_nextReviewDate', q =>
+    q.eq('userId', userId).eq('pilotScoped', undefined).lte('nextReviewDate', getTodayDate())).take(limit)
 }
 
 export const extractFromSection = internalMutation({

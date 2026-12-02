@@ -2,17 +2,17 @@ import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
-import { mutation, query } from './lib/pilotSpaceFunctions'
+import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
-import { createResponsePrivacyReadContext, RESPONSE_PRIVACY_READ_BUDGET } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
+import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
 import { personalResponsePage } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
-import { outsidePilotSpace, ownerHasPilotSpace, PILOT_SCOPE_READ_LIMIT } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
 import type { TableNames } from './_generated/dataModel'
 
@@ -43,7 +43,7 @@ function exportPublicLocator(value: string | undefined) {
   }
 }
 
-export const getExportMetadata = query({
+export const getExportMetadata = pilotQuery({
   args: {},
   handler: async (ctx) => {
     const userId = await requireAuth(ctx)
@@ -51,9 +51,13 @@ export const getExportMetadata = query({
       .query('users')
       .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
       .unique()
+    const pilotCollections = (Object.keys(PILOT_EXPORT_FLAGS) as (keyof typeof PILOT_EXPORT_FLAGS)[])
+      .filter(collection => userRow?.[PILOT_EXPORT_FLAGS[collection]] === true
+        && (collection !== 'learnSeparationProofs' || LEARN_MEASUREMENT_CAPABILITIES.responses))
 
     return {
       userId,
+      ...(pilotCollections.length ? { pilotCollections } : {}),
       user: userRow
         ? {
             name: userRow.name,
@@ -64,13 +68,13 @@ export const getExportMetadata = query({
   },
 })
 
-export const authorizePersonalExport = mutation({
+export const authorizePersonalExport = pilotMutation({
   args: { authorizationId: v.optional(v.id('learnAssessmentExposures')), cursor: v.optional(v.string()), documentId: v.optional(v.id('documents')) },
   returns: v.object({ authorizationId: v.id('learnAssessmentExposures'), cursor: v.union(v.string(), v.null()), done: v.boolean() }),
   handler: async (ctx, args) => await authorizePersonalExportPage(ctx, await requireAuth(ctx), args),
 })
 
-export const getResponseReceiptPage = mutation({
+export const getResponseReceiptPage = pilotMutation({
   args: {
     paginationOpts: paginationOptsValidator,
     authorizationId: v.optional(v.id('learnAssessmentExposures')),
@@ -83,7 +87,7 @@ export const getResponseReceiptPage = mutation({
   },
 })
 
-export const getUserDataPage = query({
+export const getUserDataPage = pilotQuery({
   args: {
     collection: exportCollectionValidator,
     paginationOpts: paginationOptsValidator,
@@ -91,9 +95,8 @@ export const getUserDataPage = query({
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const boundary = await ownerHasPilotSpace(ctx, userId) ? ctx : null
-    ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId,
-      boundary ? RESPONSE_PRIVACY_READ_BUDGET - PILOT_SCOPE_READ_LIMIT - 32 : undefined).ctx
+    const boundary = ctx
+    ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
 
@@ -392,7 +395,7 @@ export const getUserDataPage = query({
   },
 })
 
-export const getAttemptAnswersPage = query({
+export const getAttemptAnswersPage = pilotQuery({
   args: {
     attemptId: v.id('quizAttempts'),
     paginationOpts: paginationOptsValidator,
@@ -402,6 +405,7 @@ export const getAttemptAnswersPage = query({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get('quizAttempts', args.attemptId)
     if (!attempt || attempt.userId !== userId) return null
+    await assertPilotGenerationAllowed(ctx, [{ table: 'quizzes', id: attempt.quizId }], userId)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
 
     return await ctx.db
@@ -411,7 +415,7 @@ export const getAttemptAnswersPage = query({
   },
 })
 
-export const getCourseSourceDocsPage = query({
+export const getCourseSourceDocsPage = pilotQuery({
   args: {
     courseId: v.id('courses'),
     paginationOpts: paginationOptsValidator,
@@ -421,6 +425,7 @@ export const getCourseSourceDocsPage = query({
     const userId = await requireAuth(ctx)
     const course = await ctx.db.get('courses', args.courseId)
     if (!course || course.userId !== userId) return null
+    assertStoredOrdinaryScope(course)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
 
     return await ctx.db
@@ -430,15 +435,17 @@ export const getCourseSourceDocsPage = query({
   },
 })
 
-export const getDocumentDownloadUrl = query({
+export const getDocumentDownloadUrl = pilotQuery({
   args: { documentId: v.id('documents'), authorizationId: v.optional(v.id('learnAssessmentExposures')) },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     const doc = await ctx.db.get('documents', args.documentId)
     if (!doc || doc.userId !== userId) return null
+    assertStoredOrdinaryScope(doc)
     await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, doc._id)
     const folder = await ctx.db.get(doc.folderId)
     if (doc.status !== 'success' || !folder || folder.userId !== userId) return null
+    assertStoredOrdinaryScope(folder)
 
     const url = doc.fileId ? await ctx.storage.getUrl(doc.fileId) : null
     return { url, filename: doc.filename }

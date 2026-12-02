@@ -272,13 +272,13 @@ courses
   updatePace [shared guard]: courseId -> courses
 
 dataExport
-  authorizePersonalExport [shared guard]: authorizationId -> learnAssessmentExposures, documentId -> documents
-  getAttemptAnswersPage [shared guard]: attemptId -> quizAttempts, authorizationId -> learnAssessmentExposures
-  getCourseSourceDocsPage [shared guard]: authorizationId -> learnAssessmentExposures, courseId -> courses
-  getDocumentDownloadUrl [shared guard]: authorizationId -> learnAssessmentExposures, documentId -> documents
-  getExportMetadata [shared guard]
-  getResponseReceiptPage [shared guard]: authorizationId -> learnAssessmentExposures
-  getUserDataPage [shared guard]: authorizationId -> learnAssessmentExposures
+  authorizePersonalExport [specific authority]: authorizationId -> learnAssessmentExposures, documentId -> documents
+  getAttemptAnswersPage [specific authority]: attemptId -> quizAttempts, authorizationId -> learnAssessmentExposures
+  getCourseSourceDocsPage [specific authority]: authorizationId -> learnAssessmentExposures, courseId -> courses
+  getDocumentDownloadUrl [specific authority]: authorizationId -> learnAssessmentExposures, documentId -> documents
+  getExportMetadata [specific authority]
+  getResponseReceiptPage [specific authority]: authorizationId -> learnAssessmentExposures
+  getUserDataPage [specific authority]: authorizationId -> learnAssessmentExposures
 
 documentActions
   ingestDocument [shared guard]: documentId -> documents, folderId -> folders, taskId -> tasks, userId -> identifier or key
@@ -341,10 +341,10 @@ folders
   listSubtree [shared guard]: folderId -> folders
   listTopLevelFolders [shared guard]
   renameFolder [shared guard]: id -> folders
-  resolveScope [shared guard]: fileIds -> documents, folderIds -> folders
+  resolveScope [specific authority]: fileIds -> documents, folderIds -> folders, rootFolderId -> folders
   searchScopeItems [shared guard]: rootFolderId -> folders
   setPreferredMainPane [shared guard]: folderId -> folders
-  setReferenceScope [shared guard]: folderId -> folders, scope.fileIds -> documents, scope.folderIds -> folders
+  setReferenceScope [specific authority]: folderId -> folders, scope.fileIds -> documents, scope.folderIds -> folders
   updateFolder [shared guard]: id -> folders
 
 learnActivityEventRetention
@@ -634,7 +634,7 @@ learnV2MeasurementReports
 
 learnV2PilotRetirement
   deleteVoid [specific authority]: learningVoidId -> learningVoids
-  readActivationInventoryPage [specific authority]: markerId -> learnPilotFolderTombstones
+  readActivationInventoryPage [specific authority]: cursor.markerId -> learnPilotFolderTombstones, cursor.rowId -> identifier or key, markerId -> learnPilotFolderTombstones
   resumeStale [specific authority]
   runBatch [specific authority]: markerId -> learnPilotFolderTombstones, userId -> identifier or key
 

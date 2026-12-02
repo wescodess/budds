@@ -1,4 +1,4 @@
-import { isRetiringPilot } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -12,7 +12,7 @@ export async function requireActiveBlueprint(
   expectedBlueprintRevisionId?: Id<'learnBlueprintRevisions'>,
 ) {
   if (learningVoid.userId !== userId || !learningVoid.activeBlueprintRevisionId
-    || await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) {
+    || hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) {
     throw new LearnBlueprintAuthorityError('Active Blueprint pointer is unavailable')
   }
   const blueprint = await ctx.db.get(learningVoid.activeBlueprintRevisionId)

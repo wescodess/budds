@@ -134,7 +134,7 @@ export async function seedMeasurementStorage(ctx: Pick<MutationCtx, 'db'>, userI
     learnResponseEvidenceLinks: linkId, learnResponseIntegrityEvents: integrityId, learnResponseCommandReceipts: receiptId,
     learnScoringExecutions: executionId, learnMeasurementReportFacts: factId, learnMeasurementSourceWatermarks: watermarkId,
     learnMeasurementReportRuns: runId, learnMeasurementReportRows: rowId, learnMeasurementReportCells: cellId, learnMeasurementReportViewerGrants: viewerGrantId,
-  } satisfies { [Table in Exclude<LearnMeasurementCollection, `learnPostSeal${string}` | 'learnMeasurementDueWork' | 'learnSeparationProofs'>]: Id<Table> }
+  } satisfies { [Table in Exclude<LearnMeasurementCollection, `learnPostSeal${string}` | 'learnMeasurementDueWork' | 'learnSeparationProofs' | 'learnPilotStimulusExposures'>]: Id<Table> }
   return { rows, folderId, documentId, learningVoidId, sourceIdentityId, sourceSnapshotId, sourceExcerptId, threadId, activityId, studySessionId, scope, itemPins, scoringBinding, assistanceSnapshot, validitySnapshot, base, reportKeys }
 }
 
@@ -162,7 +162,9 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
     assignmentId: f.rows.learnMeasurementAssignments, key: 'fixture', kind: 'assignment', state: 'pending',
     dueAt: f.base.createdAt, nextAttemptAt: f.base.createdAt, attempts: 0, generation: 0, updatedAt: f.base.createdAt })
   const proofId = await seedSeparationProof(ctx, f)
-  const rows = { ...f.rows, learnSeparationProofs: proofId, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
+  const stimulusHash = await privacyDigest(['synthetic-pilot', userId])
+  const stimulusId = await ctx.db.insert('learnPilotStimulusExposures', { userId, stimulusHash })
+  const rows = { ...f.rows, learnSeparationProofs: proofId, learnPilotStimulusExposures: stimulusId, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
     learnPostSealHelpReceipts: postSeal.helpReceiptId, learnPostSealSourceLinks: postSeal.sourceLinkIds[0]!,
   } satisfies { [Table in LearnMeasurementCollection]: Id<Table> }
   return { ...f, rows, postSeal }

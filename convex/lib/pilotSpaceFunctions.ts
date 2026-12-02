@@ -1,7 +1,7 @@
 import { makeFunctionReference } from 'convex/server'
 import { asObjectValidator, type GenericValidator, type PropertyValidators } from 'convex/values'
 import * as server from '../_generated/server'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, pilotMarkerReadContext, pilotTargets, type PilotTarget } from './learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, pilotMarkerReadContext, pilotTargets, storesPilotScope, type PilotTarget } from './learnV2PilotBoundary'
 import { isPilotScopedTable, scopeFields } from './learnV2PilotReferences'
 
 export type { ActionCtx, MutationCtx, QueryCtx } from '../_generated/server'
@@ -11,6 +11,71 @@ type Context = server.QueryCtx | server.MutationCtx | server.ActionCtx
 type Definition = {
   args: PropertyValidators | GenericValidator
   handler: (ctx: Context, args: unknown) => unknown
+}
+
+async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, targets: PilotTarget[], internal: boolean, owner: string | undefined,
+  handler: (ctx: Context) => unknown) {
+  const check = (targets: PilotTarget[]) => internal ? assertInternalPilotGenerationAllowed(ctx, targets, owner) : assertPilotGenerationAllowed(ctx, targets, owner)
+  const unresolved = new Map<string, PilotTarget>()
+  const other: PilotTarget[] = []
+  for (const target of targets) {
+    if (!storesPilotScope(target.table)) other.push(target)
+    else {
+      const id = ctx.db.normalizeId(target.table, target.id)
+      if (id) unresolved.set(id, { table: target.table, id })
+    }
+  }
+  if (other.length) await check(other)
+  if (!unresolved.size) return await handler(ctx)
+  const userId = owner ?? (await ctx.auth.getUserIdentity())?.tokenIdentifier
+  let denied: unknown
+  let pending: Promise<void> | undefined
+  const finish = async () => {
+    if (denied) throw denied
+    if (unresolved.size) await (pending ??= check([...unresolved.values()]))
+  }
+  const beforeWrite = (target: object, method: (...args: never[]) => unknown) => async (...args: unknown[]) => {
+    await finish()
+    return Reflect.apply(method, target, args)
+  }
+  const db = new Proxy(ctx.db, {
+    get(target, key) {
+      const method: unknown = Reflect.get(target, key)
+      if (typeof method !== 'function') return method
+      if (key === 'get') return async (...args: unknown[]) => {
+        const row = await Reflect.apply(method, target, args)
+        const id = args.at(-1)
+        if (row && typeof id === 'string' && unresolved.has(id)) {
+          if ((userId ? row.userId === userId : internal) && hasStoredPilotScope(row)) {
+            try { assertStoredOrdinaryScope(row) }
+            catch (error) { denied = error; throw error }
+          }
+          unresolved.delete(id)
+        }
+        return row
+      }
+      if (key === 'insert' || key === 'patch' || key === 'replace' || key === 'delete') return beforeWrite(target, method as (...args: never[]) => unknown)
+      return method.bind(target)
+    },
+  })
+  const guardedEffects = <T extends object>(target: T, keys: string[]) => new Proxy(target, {
+    get(target, key) {
+      const method: unknown = Reflect.get(target, key)
+      return typeof method === 'function' && typeof key === 'string' && keys.includes(key) ? beforeWrite(target, method as (...args: never[]) => unknown) : method
+    },
+  })
+  const guarded = new Proxy(ctx, { get(target, key) {
+    if (key === 'db') return db
+    if (key === 'scheduler' && 'scheduler' in target) return guardedEffects(target.scheduler, ['runAt', 'runAfter', 'cancel'])
+    if (key === 'storage') return guardedEffects(target.storage, ['store', 'delete', 'generateUploadUrl'])
+    const value: unknown = Reflect.get(target, key)
+    return key === 'runMutation' && typeof value === 'function' ? beforeWrite(target, value as (...args: never[]) => unknown) : value
+  } })
+  let result
+  try { result = await handler(guarded) }
+  catch (error) { await finish(); throw error }
+  await finish()
+  return result
 }
 
 function withPilotContext<Builder>(builder: Builder): Builder {
@@ -32,15 +97,13 @@ function guarded<Builder>(builder: Builder, internal = false): Builder {
       ...definition,
       async handler(ctx, args) {
         if (hasScope) {
-          const targets = pilotTargets(validator, args)
+          const targets = [...pilotTargets(validator, args)]
           const input = args as Record<string, unknown>
           const owner = ownerFields.map(key => input[key]).find(value => typeof value === 'string')
           if ('db' in ctx) {
-            if (internal) await assertInternalPilotGenerationAllowed(ctx, targets, owner)
-            else await assertPilotGenerationAllowed(ctx, targets)
+            if (targets.length) return await guardUsingStoredScope(ctx, targets, internal, owner, scoped => definition.handler(scoped, args))
           } else {
-            const inputs = [...targets]
-            if (inputs.length) await ctx.runQuery(checkActionTarget, { targets: inputs, ...(owner ? { ownerId: owner } : {}), ...(internal ? { internalCall: true } : {}) })
+            if (targets.length) await ctx.runQuery(checkActionTarget, { targets, ...(owner ? { ownerId: owner } : {}), ...(internal ? { internalCall: true } : {}) })
           }
         }
         return await definition.handler(ctx, args)

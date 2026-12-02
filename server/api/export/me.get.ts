@@ -2,7 +2,7 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
@@ -277,10 +277,11 @@ export default definePilotRoute(async (event) => {
   ;(async () => {
     try {
       for (const collection of EXPORT_COLLECTIONS) {
-        const proofCollection = collection === 'learnSeparationProofs'
-        if (proofCollection && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
-        const count = await addJsonStream(`${collection}.json`, readCollection(collection), proofCollection)
-        if (!proofCollection || count > 0) counts[collection] = count
+        const pilotCollection = Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
+        if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
+        if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
+        const count = await addJsonStream(`${collection}.json`, readCollection(collection), pilotCollection)
+        if (!pilotCollection || count > 0) counts[collection] = count
       }
 
       counts.attemptAnswers = await addJsonStream('attemptAnswers.json', readAttemptAnswers())
@@ -298,7 +299,7 @@ export default definePilotRoute(async (event) => {
         },
         measurementStorage: {
           version: LEARN_MEASUREMENT_STORAGE_VERSION,
-          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.table !== 'learnSeparationProofs' || Object.hasOwn(counts, 'learnSeparationProofs'))
+          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => !Object.hasOwn(PILOT_EXPORT_FLAGS, entry.table) || Object.hasOwn(counts, entry.table))
             .map(entry => ({ collection: entry.table, projection: entry.export })),
           omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
         },

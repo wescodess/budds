@@ -64,7 +64,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false) {
+async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false,
+  options: Pick<Parameters<typeof prepareMeasurementFamilyFixture>[1], 'test' | 'fixtureKey'> = {}) {
   let scoringBinding: LearnScorerBinding = numericBinding
   if (lossFixture) {
     const definition = { configurationId: 'separation.synthetic.v1', configurationVersion: 'separation.synthetic.v1',
@@ -86,7 +87,7 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false) {
       rollback: { ...manifest.rollback, ownerSubjectHash: await measurementDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', userId]) } })
   }
   policy.protocol = learnMeasurementProtocolSchema.parse({ ...syntheticDeliveryProtocol(now, lossFixture), scoringBinding })
-  const f = await prepareMeasurementFamilyFixture(scoringBinding, { identity, adapters: false, equalGroups: true, rubric: lossFixture, reserve: labels.includes('D') })
+  const f = await prepareMeasurementFamilyFixture(scoringBinding, { ...options, identity, adapters: false, equalGroups: true, rubric: lossFixture, reserve: labels.includes('D') })
   const { t, graph } = f
   const candidate = renderEqualGroupsSession(graph.sourceSnapshotId)
   const publish = async (teaching?: typeof candidate, studySessionId = graph.studySessionId) => {
@@ -168,6 +169,47 @@ test('reserve first publishes exact proofs for the whole pack lesson and opens i
   expect(await f.proofs()).toEqual(proofs)
   expect(fetch).not.toHaveBeenCalled()
 })
+
+test('retiring and reprovisioning a pilot preserves stimulus novelty until account deletion', async () => {
+  const first = await pilot()
+  await first.reserve()
+  await first.publish()
+  const { assessmentOpportunityId } = await openTodayCold(first, first.graph.studySessionId, false)
+  const { studyCase, history } = await first.t.run(async ctx => {
+    const opportunity = (await ctx.db.get(assessmentOpportunityId))!
+    if (opportunity.assessmentPins.kind !== 'measurement') throw new Error('Expected a measurement check')
+    const studyCase = (await ctx.db.get(opportunity.assessmentPins.itemPins.caseId))!
+    return { studyCase, history: await ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId)).unique() }
+  })
+  expect(history).toEqual({ _id: expect.any(String), _creationTime: expect.any(Number), userId,
+    stimulusHash: await measurementDigest(['learn-v2.pilot-stimulus.v1', userId, studyCase.scenarioFingerprint]) })
+  await first.t.run(ctx => ctx.db.delete(history!._id))
+  await first.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: first.graph.learningVoidId })
+  await first.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await first.t.run(ctx => ctx.db.get(studyCase._id))).toBeNull()
+
+  const next = await pilot(false, 'ABC', false, { test: first.t, fixtureKey: 'replacement' })
+  await next.reserve()
+  await next.publish()
+  expect(await next.owner.mutation(measurement.enrollProspect, { studySessionId: next.graph.studySessionId,
+    familyId: next.begun.familyId, entryPoint: 'today',
+  })).toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['novel_item_unavailable']) })
+  const authorizationId = await authorizeExport(next.owner)
+  const exported = await next.owner.query(api.dataExport.getUserDataPage, { collection: 'learnPilotStimulusExposures', authorizationId, paginationOpts: { cursor: null, numItems: 1 } })
+  expect(exported.page).toEqual([{ _id: expect.any(String), _creationTime: expect.any(Number), stimulusHash: history!.stimulusHash }])
+  await next.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: next.graph.learningVoidId })
+  await next.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  policy.enabled = false
+  await next.t.mutation(internal.accountDeletion.deleteAccountCascade, { userId })
+  let phase
+  for (let batch = 0; batch < 250; batch++) {
+    await next.t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+    phase = (await next.t.query(internal.accountDeletion.getDeletionTombstone, { userId }))?.phase
+    if (phase === 'waitingExternal' || phase === 'complete') break
+  }
+  expect(phase).toMatch(/^(waitingExternal|complete)$/u)
+  expect(await next.t.run(ctx => ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId)).first())).toBeNull()
+}, 30_000)
 
 test('publication refuses a fourth pilot lesson before it can strand a granted check', async () => {
   const f = await pilot(false, 'ABCD')
@@ -822,13 +864,13 @@ test('legacy previews, course starts and offline copies are refused at the pilot
   const outsideFolder = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary library' })
   const { courseId } = await f.owner.mutation(api.courses.create, { folderId: outsideFolder, title: 'Ordinary course', sourceType: 'web-only' })
   const { first, cached } = await f.t.run(async ctx => {
-    await ctx.db.patch(courseId, { status: 'ready', folderId: space.folderId })
+    await ctx.db.patch(courseId, { status: 'ready', folderId: space.folderId, pilotScoped: true })
     await ctx.db.patch(f.graph.studyPlanRevisionId, { inputSnapshot: 'PRIVATE-PILOT-PLAN' })
     const section = { courseId, userId, title: 'PRIVATE-PILOT-COURSE', knowledgeType: 'factual' as const, masteryLevel: 'new' as const, contentBlocks: [] }
     const first = await ctx.db.insert('courseSections', { ...section, order: 0, status: 'locked' })
     const cached = await ctx.db.insert('courseSections', { ...section, order: 1, status: 'completed', offlineAvailable: true,
       contentBlocks: [{ type: 'text', order: 0, content: 'PRIVATE-PILOT-CACHE' }] })
-    await ctx.db.insert('reviewItems', { userId, courseId, sectionId: cached, prompt: 'PRIVATE-PILOT-REVIEW', answer: 'Private answer',
+    await ctx.db.insert('reviewItems', { userId, courseId, sectionId: cached, pilotScoped: true, prompt: 'PRIVATE-PILOT-REVIEW', answer: 'Private answer',
       easeFactor: 2.5, interval: 1, repetitions: 0, nextReviewDate: '2000-01-01', flagged: false, createdAt: now })
     return { first, cached }
   })

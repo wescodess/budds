@@ -14,7 +14,7 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
 import { standaloneResponseFixture } from '../../../tests/fixtures/learn-v2-standalone-response'
 import { BACKING_SOURCE_CASES, BACKING_SOURCE_KINDS, backingResponseFixture, replaceBackingDocument, purgeBackingResponse } from '../../../tests/fixtures/learn-v2-backing-response'
@@ -94,7 +94,7 @@ const { default: handler, EXPORT_COLLECTIONS } = await import('./me.get')
 await Promise.all([import('../../../convex/documents'), import('../../../convex/documentActions')])
 
 function mockExportData(data: Record<string, any>) {
-  getExportMetadataMock.mockResolvedValue({ userId: data.userId, user: data.user })
+  getExportMetadataMock.mockResolvedValue({ userId: data.userId, user: data.user, pilotCollections: data.pilotCollections })
   getUserDataPageMock.mockImplementation(({ collection }: { collection: string }) => ({
     page: data[collection] ?? [],
     isDone: true,
@@ -132,13 +132,18 @@ describe('GET /api/export/me', () => {
     process.env.CONVEX_URL = 'https://test.convex.cloud'
   })
 
-  test('the responses-off ZIP skips a populated proof collection and its manifest entries', async () => {
+  test('the responses-off ZIP retains stimulus history and omits proofs', async () => {
     capabilities.responses = false
-    mockExportData({ userId: 'fixture-owner', user: null, learnSeparationProofs: [{ _id: 'fixture-proof' }] })
+    const history = [{ _id: 'fixture-exposure', stimulusHash: 'a'.repeat(64) }]
+    mockExportData({ userId: 'fixture-owner', user: null, pilotCollections: ['learnPilotStimulusExposures', 'learnSeparationProofs'],
+      learnPilotStimulusExposures: history, learnSeparationProofs: [{ _id: 'fixture-proof' }] })
     const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
     expect(entries).not.toHaveProperty('learnSeparationProofs.json')
+    expect(JSON.parse(strFromU8(entries['learnPilotStimulusExposures.json']!))).toEqual(history)
     expect(getUserDataPageMock.mock.calls.map(([args]) => args.collection)).not.toContain('learnSeparationProofs')
     const manifest = JSON.parse(strFromU8(entries['manifest.json']!))
+    expect(manifest.counts.learnPilotStimulusExposures).toBe(1)
+    expect(manifest.measurementStorage.policies).toContainEqual(expect.objectContaining({ collection: 'learnPilotStimulusExposures' }))
     expect(manifest.counts).not.toHaveProperty('learnSeparationProofs')
     expect(manifest.measurementStorage.policies).not.toContainEqual(expect.objectContaining({ collection: 'learnSeparationProofs' }))
   })
@@ -417,7 +422,8 @@ describe('GET /api/export/me', () => {
         if (mode === 'reduced') expect(rows[0]).toMatchObject({ bodyAvailability: 'unavailable' })
         else expect(rows[0]).toMatchObject({ bodyAvailability: 'available' })
       }
-      expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS.filter(collection => collection !== 'learnResponseCommandReceipts')))
+      expect(new Set(calls.map(row => row.collection))).toEqual(new Set(PERSONAL_EXPORT_COLLECTIONS
+        .filter(collection => collection !== 'learnResponseCommandReceipts' && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -570,7 +576,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(132)
+    expect(EXPORT_COLLECTIONS).toHaveLength(133)
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
     expect(new Set(PERSONAL_EXPORT_CONTENT_CASES.map(([collection]) => collection))).toEqual(new Set(PERSONAL_EXPORT_CONTENT_COLLECTIONS))
     vi.stubEnv('LEARN_V2_ENABLED', 'false')
@@ -635,6 +641,7 @@ describe('GET /api/export/me', () => {
     const f = await t.run(ctx => seedCompleteMeasurementStorage(ctx, identity.tokenIdentifier))
     const other = await t.run(ctx => seedCompleteMeasurementStorage(ctx, 'https://other.example.com|zip-owner'))
     await t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: identity.tokenIdentifier, name: 'Pilot owner', hasPilotProofs: true, hasPilotStimulusHistory: true })
       await ctx.db.patch(f.rows.learnArtifactLineages, { nextId: f.rows.learnArtifactLineages, invalidatedAt: 0 })
       await ctx.db.patch(f.rows.learnArtifactValidations, { invalidatedAt: 0 })
       await ctx.db.patch(f.rows.learnArtifactSourceLinks, { invalidatedAt: 0 })
@@ -687,6 +694,8 @@ describe('GET /api/export/me', () => {
         expect(rows).toEqual([{ _id: f.rows.learnSeparationProofs, _creationTime: expect.any(Number),
           createdAt: f.base.createdAt, decision: 'pass', coverage: 'complete' }])
       }
+      if (entry.table === 'learnPilotStimulusExposures') expect(rows).toEqual([{ _id: f.rows.learnPilotStimulusExposures,
+        _creationTime: expect.any(Number), stimulusHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) }])
       if (entry.table.startsWith('learnArtifact')) {
         const collection = entry.table as keyof typeof LINEAGE_EXPORT_FIELDS
         const allowed = ['_id', '_creationTime', 'createdAt', ...LINEAGE_EXPORT_FIELDS[collection]]
@@ -814,7 +823,7 @@ describe('GET /api/export/me', () => {
     expect(Object.keys(entries).sort()).toEqual(
       [
         ...ADAPTIVE_LEARN_EXPORT_COLLECTIONS.map(table => `${table}.json`),
-        ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => table !== 'learnSeparationProofs').map(table => `${table}.json`),
+        ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => table !== 'learnSeparationProofs' && table !== 'learnPilotStimulusExposures').map(table => `${table}.json`),
         'calendarReconciliationProposals.json', 'calendarWebhookReceipts.json', 'calendarWatchChannels.json', 'learnMasteryScoringRateEvents.json',
         'attemptAnswers.json',
         'audioOverviewAlignmentSegments.json',

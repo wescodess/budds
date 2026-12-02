@@ -1,6 +1,7 @@
 import { isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
+import { pilotStimulusWasExposed } from './learnV2PilotStimulusExposure'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -200,6 +201,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
       scoringSpecId: item.scoringSpecId, scoringSpecRevision: item.scoringSpecRevision, scoringSpecDigest: item.scoringSpecDigest,
       supportManifestDigest: item.supportManifestDigest, publicationValidationId: item.publicationValidationId })
     if (!parsed.success || await measurementCaseExposed(ctx, userId, item.caseId)
+      || assignment.pilotSpaceId && caseRow && await pilotStimulusWasExposed(ctx, userId, caseRow.scenarioFingerprint)
       || await measurementItemReason(ctx, userId, parsed.data, original, assignment.scoringBinding)) continue
     const assigned = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id)).take(9)
     if (assigned.length > 8) return { status: 'novel_item_unavailable' as const }

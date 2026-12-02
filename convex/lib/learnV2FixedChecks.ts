@@ -28,12 +28,12 @@ export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string
 }
 
 export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
-    q.eq('userId', userId).eq('status', status)).take(limit + 1)
-  const before = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('status', status).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
-  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
-    q.eq('userId', userId).eq('status', status).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await ctx.db.query('studySessions').withIndex('by_owner_status_pilot_scheduledStartAt', q =>
+    q.eq('userId', userId).eq('status', status).eq('pilotScoped', undefined)).take(limit + 1)
+  const before = await ctx.db.query('studySessions').withIndex('by_owner_status_pilot_schedulerVersion', q =>
+    q.eq('userId', userId).eq('status', status).eq('pilotScoped', undefined).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
+  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_owner_status_pilot_schedulerVersion', q =>
+    q.eq('userId', userId).eq('status', status).eq('pilotScoped', undefined).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
   return [...before, ...after].sort((a, b) => a.scheduledStartAt - b.scheduledStartAt || a._creationTime - b._creationTime || String(a._id).localeCompare(String(b._id)))
 }
 

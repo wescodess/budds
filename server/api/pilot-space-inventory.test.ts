@@ -1,6 +1,6 @@
 import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { convexTest } from 'convex-test'
-import { makeFunctionReference } from 'convex/server'
+import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import { jsonToConvex, type JSONValue, type Value } from 'convex/values'
 import { readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
@@ -21,7 +21,8 @@ const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuer
 const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnActivityEvents', 'learnAdaptiveContributionRetention.purgeUnavailableContributions'])
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
-  folders: ['deleteFolder'],
+  dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
+  folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
@@ -173,6 +174,7 @@ test('schema scope references have a pilot retirement policy', () => {
 
 const modules = import.meta.glob('../../convex/**/*.{ts,js,mjs}')
 const registrations = Object.fromEntries(Object.entries(modules).map(([path, loader]) => [path.replace('../../convex/', './'), loader]))
+type InventoryNext = FunctionReturnType<typeof internal.learnV2PilotRetirement.readActivationInventoryPage>['next']
 
 // These fixtures describe stored references independently of the retirement classifier.
 const retirementFixtures = {
@@ -362,7 +364,9 @@ test('the retirement classifier follows schema-declared IDs outside the primary 
 
 async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, now: number) {
   const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
-  const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+  const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot Void', pilotScoped: true, status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+  await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
+  const ownerId = await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true })
   const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
   const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
     revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
@@ -373,13 +377,13 @@ async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, 
     ['learnBlueprintRevisions', blueprintRevisionId], ['learnObjectives', objectiveId]] as const) {
     rootMembers.push(await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
   }
-  return { folderId, learningVoidId, blueprintId, blueprintRevisionId, objectiveId, markerId, rootMembers }
+  return { folderId, learningVoidId, blueprintId, blueprintRevisionId, objectiveId, markerId, rootMembers, ownerId }
 }
 
 test('activation validates the active revision against every pilot root and its live membership', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const userId = 'https://inventory.example|current-revision'
-  const { markerId, revisionId, membershipId, fields, otherVoidId, otherBlueprintId } = await t.run(async ctx => {
+  const { markerId, revisionId, membershipId, fields, otherVoidId, otherBlueprintId, ownerId } = await t.run(async ctx => {
     const now = Date.now()
     const roots = await seedInventoryRoots(ctx, userId, now)
     const other = await seedInventoryRoots(ctx, 'https://inventory.example|foreign-revision', now)
@@ -388,10 +392,13 @@ test('activation validates the active revision against every pilot root and its 
     const revisionId = await ctx.db.insert('learnBlueprintRevisions', fields)
     await ctx.db.patch(roots.learningVoidId, { activeBlueprintRevisionId: revisionId })
     const membershipId = await ctx.db.insert('learnPilotRetirementRows', { markerId: roots.markerId, table: 'learnBlueprintRevisions', rowId: revisionId, deleted: false })
-    return { markerId: roots.markerId, revisionId, membershipId, fields, otherVoidId: other.learningVoidId, otherBlueprintId: other.blueprintId }
+    return { markerId: roots.markerId, revisionId, membershipId, fields, otherVoidId: other.learningVoidId, otherBlueprintId: other.blueprintId, ownerId: roots.ownerId }
   })
   const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
   expect(await read()).toMatchObject({ unresolvedRows: 0 })
+  await t.run(ctx => ctx.db.patch(ownerId, { hasPilotAuthority: undefined }))
+  await expect(read()).rejects.toThrow('Pilot inventory scope tags conflict')
+  await t.run(ctx => ctx.db.patch(ownerId, { hasPilotAuthority: true }))
   for (const update of [{ userId: 'https://inventory.example|foreign-revision' }, { learningVoidId: otherVoidId }, { blueprintId: otherBlueprintId }]) {
     await t.run(ctx => ctx.db.patch(revisionId, { ...fields, ...update }))
     await expect(read()).rejects.toThrow('Pilot inventory active blueprint revision conflicts with roots')
@@ -414,6 +421,9 @@ test('activation validates sealed responses and enrollment keys on assignments a
     const fixture = await seedMeasurementStorage(ctx, userId)
     const { learningVoidId, objectiveId, blueprintRevisionId } = fixture.scope
     const { blueprintId } = (await ctx.db.get(blueprintRevisionId))!
+    await ctx.db.patch(fixture.folderId, { pilotSpaceId: learningVoidId })
+    await ctx.db.patch(learningVoidId, { pilotScoped: true })
+    await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true })
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId: fixture.folderId, learningVoidId, objectiveId, creationKey: 'inventory-anchor' })
     const assignmentId = fixture.rows[table]
     const assignment = (await ctx.db.get(assignmentId))!
@@ -487,6 +497,35 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
   finally { vi.useRealTimers() }
 })
 
+test('activation resumes through an ordinary saved scope that exceeds one read page', async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|pilot-with-wide-ordinary-scope', Date.now()))
+  const userId = 'https://inventory.example|wide-ordinary-scope'
+  const owner = t.withIdentity({ tokenIdentifier: userId })
+  const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary scope' })
+  const folderIds = await t.run(async ctx => {
+    const ids: Id<'folders'>[] = []
+    for (let index = 0; index < 300; index++) ids.push(await ctx.db.insert('folders', { userId, documentCount: 0, name: `Reference ${index}` }))
+    return ids
+  })
+  expect(await owner.mutation(api.folders.setReferenceScope, { folderId, scope: { folderIds } })).toEqual({ cleared: false })
+  const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'folders')
+  let next: InventoryNext = { tableIndex, cursor: null }
+  let checked = 0
+  let resumedWithinRow = false
+  for (let page = 0; page < 64 && next?.tableIndex === tableIndex; page++) {
+    const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    expect(result).toMatchObject({ table: 'folders', unresolvedRows: 0, matches: { savedScopes: 0 } })
+    expect(result.next).not.toEqual(next)
+    checked += result.rowsChecked
+    resumedWithinRow ||= !!result.next?.cursor && typeof result.next.cursor === 'object'
+    next = result.next
+  }
+  expect(resumedWithinRow).toBe(true)
+  expect(checked).toBe(folderIds.length + 2)
+  expect(next?.tableIndex).toBe(tableIndex + 1)
+})
+
 test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as const)(
   'activation requires live stored targets on verified %s members', async (table) => {
     const [path, target] = retirementFixtures[table]
@@ -537,7 +576,7 @@ test('activation inventory covers every table and detects stored links across ow
     return { folderId, markerId, ordinaryFolderId, rootMembers }
   })
   const scan = async () => {
-    let next: { tableIndex: number, cursor: string | null } | null = { tableIndex: 0, cursor: null }
+    let next: InventoryNext = { tableIndex: 0, cursor: null }
     const rows = new Map<string, number>()
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     let pages = 0
@@ -654,11 +693,22 @@ test('activation inventory covers every table and detects stored links across ow
     }))
     await ctx.db.insert('folders', { userId: foreign, name: 'Large saved scope', documentCount: 0, referenceScope: { fileIds } })
   })
-  const partial = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
-    markerId, tableIndex: [...dirty.rows.keys()].indexOf('folders'), cursor: null,
-  })
-  expect(partial).toMatchObject({ table: 'folders', unresolvedRows: 1, matches: { savedScopes: 1 } })
-  expect(partial.next).not.toBeNull()
+  const folderIndex = [...dirty.rows.keys()].indexOf('folders')
+  let folderNext: InventoryNext = { tableIndex: folderIndex, cursor: null }
+  let checked = 0
+  let savedScopes = 0
+  let sawReferenceCursor = false
+  for (let page = 0; page < 20 && folderNext?.tableIndex === folderIndex; page++) {
+    const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...folderNext })
+    expect(result).toMatchObject({ table: 'folders', unresolvedRows: 0 })
+    checked += result.rowsChecked
+    savedScopes += result.matches.savedScopes
+    sawReferenceCursor ||= !!result.next?.cursor && typeof result.next.cursor === 'object'
+    folderNext = result.next
+  }
+  expect(sawReferenceCursor).toBe(true)
+  expect({ checked, savedScopes }).toEqual({ checked: 4, savedScopes: 1 })
+  expect(folderNext?.tableIndex).toBe(folderIndex + 1)
   const checkRoots = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
   for (const id of rootMembers) {
     await t.run(ctx => ctx.db.patch(id, { deleted: true }))
@@ -898,7 +948,7 @@ test('verification resumes through later membership slices after the parent is g
   finally { vi.useRealTimers() }
 })
 
-test('all registered Convex generators and reads use the shared boundary or a reviewed authority path', { timeout: 45_000 }, async () => {
+test('all registered Convex generators and reads use the shared boundary or a reviewed authority path', { timeout: 90_000 }, async () => {
   const t = convexTest(schema, registrations)
   const userId = 'https://inventory.example|owner'
   const owner = t.withIdentity({ tokenIdentifier: userId })

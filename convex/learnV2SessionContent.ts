@@ -1081,6 +1081,7 @@ export const publishPilotLesson = pilotInternalMutation({
     const publishedLesson = existing.length === 1 && existing[0]!.inputDigest === inputDigest && await readSeparationSession(ctx, userId, existing[0]!) ? existing[0] : undefined;
     if (!publishedLesson && (existing.length || session.status !== 'planned' || session.revision !== args.expectedSessionRevision)) requireSeparation(false);
     await registerPilotMember(ctx, pilot.markerId, 'studySessions', session._id);
+    if (!session.pilotScoped) await ctx.db.patch(session._id, { pilotScoped: true });
     await registerPilotMember(ctx, pilot.markerId, 'studyPlans', plan.studyPlanId);
     await registerPilotMember(ctx, pilot.markerId, 'studyPlanRevisions', plan._id);
     await registerPilotMember(ctx, pilot.markerId, 'learnObjectiveSources', links[0]!._id);

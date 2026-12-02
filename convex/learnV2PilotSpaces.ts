@@ -70,6 +70,9 @@ export const create = internalMutation({
     const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working',
       assessmentContract: renderEqualGroupsSession('unused').assessmentRubric })
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
+    const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    if (!user) throw new Error('Pilot owner unavailable')
+    await ctx.db.patch(user._id, { hasPilotAuthority: true })
     forgetOwnerPilotMarker(ctx, userId)
     await registerPilotMember(ctx, markerId, 'folders', folderId)
     await registerPilotMember(ctx, markerId, 'learningVoids', learningVoidId)

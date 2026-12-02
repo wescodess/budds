@@ -56,7 +56,8 @@ export async function prepareMeasurementFamilyFixture(modelBinding: LearnScorerB
     const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1,
       blueprintRevisionId, blueprintRecordRevision: 1, status: 'accepted', acceptedAt: now, timezone: 'UTC', createdAt: now, updatedAt: now })
     await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
-    const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now })
+    const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now,
+      ...(pilot ? { pilotScoped: true as const } : {}) })
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url',
       externalKey: options.equalGroups ? EQUAL_GROUPS_SOURCE.externalKey : `synthetic-rule.v1${options.fixtureKey ?? ''}` })
     const sourceContentHash = await measurementDigest(options.equalGroups ? EQUAL_GROUPS_SOURCE.text : 'Synthetic source: total = groups * members.')
