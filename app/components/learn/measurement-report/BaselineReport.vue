@@ -11,7 +11,7 @@ const { session } = defineProps<{ session: ReportSession | null }>()
 const DENIED: ReportView = { kind: 'denied' }
 const view = computed(() => session?.view.value ?? DENIED)
 const notice = computed(() => session?.state.notice ?? null)
-const announcement = computed(() => session?.state.announcement ?? '')
+const announcement = computed(() => session?.announcement.value ?? '')
 const building = computed(() => session?.building.value ?? null)
 const requesting = computed(() => session?.state.requesting ?? false)
 const exporting = computed(() => session?.state.exporting ?? false)

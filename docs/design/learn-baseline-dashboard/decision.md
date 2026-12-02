@@ -185,3 +185,9 @@ Resolve these against the real report API before building:
 **Status:** provisional, on the same basis as the entries above.
 
 **Change:** the session stores only inputs (authority, Refresh gate, discovery snapshot, the requested run and its exact status, the ordinary read of the displayed target, and a watched build), and every shown state is computed from them through the decision table. Effects a viewer can notice: Export and Copy are available as soon as a Refresh settles; a run that replaces a refresh keeps its building banner and the Refresh gate while it builds; "A newer report replaced this refresh." is announced only while that newer report’s own seal is shown, and an unavailable replacement is announced as "The refresh didn’t finish." No copy is added.
+
+### 2026-12-02: replacement announcements and read errors (provisional)
+
+**Status:** provisional, on the same basis as the entries above. It refines the entry above.
+
+**Change:** a Refresh keeps its record, including the run that replaced it, after it settles. "A newer report replaced this refresh." is announced whenever the replacing run's own seal is shown, including when it seals after later polls. A failed read no longer ends a known build or re-enables Refresh; the building banner stays until a final result arrives. The live region always reflects the current state and clears when there is nothing to announce. No copy is added.

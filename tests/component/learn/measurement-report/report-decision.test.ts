@@ -8,7 +8,7 @@ const AUTHORITIES: DecisionAuthority[] = ['live', 'mismatch', 'denied']
 const GATES: DecisionGate[] = ['none', 'refresh']
 const DISCOVERIES: DecisionDiscovery[] = ['run', 'run_other', 'empty', 'incomplete', 'errored']
 const REQUESTED: DecisionRequested[] = ['none', 'building', 'sealed', 'unavailable', 'unknown']
-const MANIFESTS: DecisionManifest[] = ['seal', 'fallback_building', 'fallback_ended', 'building', 'unavailable', 'protocol', 'reading', 'none']
+const MANIFESTS: DecisionManifest[] = ['seal', 'fallback_building', 'fallback_unknown', 'fallback_ended', 'building', 'unavailable', 'protocol', 'reading', 'none']
 
 function reachable(input: DecisionInput) {
   const { discovery, requested, manifest, watching } = input
@@ -16,13 +16,14 @@ function reachable(input: DecisionInput) {
   if (discovery === 'run_other') return requested !== 'none' && manifest !== 'none'
   if (requested === 'none') return discovery !== 'run' || manifest !== 'none'
   if ((requested === 'sealed' || requested === 'unavailable') && manifest === 'fallback_building') return false
+  if (manifest === 'fallback_unknown') return requested === 'unknown'
   return manifest !== 'none'
 }
 
 const combinations: DecisionInput[] = []
 for (const authority of AUTHORITIES) for (const gate of GATES) for (const discovery of DISCOVERIES)
-  for (const requested of REQUESTED) for (const manifest of MANIFESTS) for (const watching of [false, true]) {
-    const input = { authority, gate, discovery, requested, manifest, watching }
+  for (const requested of REQUESTED) for (const manifest of MANIFESTS) for (const readFailed of [false, true]) for (const watching of [false, true]) {
+    const input = { authority, gate, discovery, requested, manifest, readFailed, watching }
     if (reachable(input)) combinations.push(input)
   }
 
@@ -31,17 +32,21 @@ type Row = { name: string, when: (input: DecisionInput) => boolean, then: (input
 
 const idle = { latestUnavailable: false, poll: false, settle: false, reportable: false, announcement: null }
 const listUnknown = (discovery: DecisionDiscovery) => discovery === 'incomplete' || discovery === 'errored'
+const unread = (input: DecisionInput) => input.manifest === 'reading' || input.manifest === 'none'
+const inFlight = (input: DecisionInput) => input.requested === 'building' || input.requested === 'unknown'
 const watchEnd = (input: DecisionInput, success: boolean) => input.watching ? success ? ANNOUNCEMENTS.sealed : ANNOUNCEMENTS.ended : null
 function plain(input: DecisionInput): Expected {
+  if (input.readFailed && unread(input)) return { ...idle, view: 'error' }
   switch (input.manifest) {
     case 'seal': return { ...idle, view: 'report', reportable: true, announcement: watchEnd(input, true) }
     case 'fallback_ended': return { ...idle, view: 'report', latestUnavailable: true, reportable: true, announcement: watchEnd(input, false) }
-    case 'fallback_building': return { ...idle, view: 'building_over_seal', poll: true }
+    case 'fallback_building':
+    case 'fallback_unknown': return { ...idle, view: 'building_over_seal', poll: true }
     case 'building': return { ...idle, view: 'building_placeholder', poll: true }
     case 'unavailable': return { ...idle, view: listUnknown(input.discovery) ? 'incomplete_list' : 'unavailable', announcement: watchEnd(input, false) }
     case 'protocol': return { ...idle, view: 'protocol', announcement: watchEnd(input, false) }
     case 'reading': return { ...idle, view: 'loading' }
-    case 'none': return { ...idle, view: input.discovery === 'empty' ? 'no_report' : 'incomplete_list', announcement: watchEnd(input, false) }
+    case 'none': return { ...idle, view: input.discovery === 'empty' ? 'no_report' : input.discovery === 'run' ? 'loading' : 'incomplete_list', announcement: watchEnd(input, false) }
   }
 }
 
@@ -51,32 +56,32 @@ const ROWS: Row[] = [
   { name: 'no request follows the ordinary read', when: i => i.requested === 'none', then: plain },
   {
     name: 'a building request whose own seal is readable settles as sealed',
-    when: i => (i.requested === 'building' || i.requested === 'unknown') && i.discovery !== 'run_other' && i.manifest === 'seal',
+    when: i => inFlight(i) && i.discovery !== 'run_other' && i.manifest === 'seal',
     then: () => ({ ...idle, view: 'report', reportable: true, settle: true, announcement: ANNOUNCEMENTS.sealed }),
   },
   {
     name: 'a building request with reports off settles as ended',
-    when: i => (i.requested === 'building' || i.requested === 'unknown') && i.manifest === 'protocol',
+    when: i => inFlight(i) && i.manifest === 'protocol',
     then: () => ({ ...idle, view: 'protocol', settle: true, announcement: ANNOUNCEMENTS.ended }),
   },
   {
-    name: 'a building request keeps any readable seal under the building banner',
-    when: i => (i.requested === 'building' || i.requested === 'unknown') && ['seal', 'fallback_building', 'fallback_ended'].includes(i.manifest),
-    then: () => ({ ...idle, view: 'building_over_seal', poll: true }),
+    name: 'a building request keeps any readable seal under the building banner, whatever the read errors',
+    when: i => inFlight(i) && ['seal', 'fallback_building', 'fallback_unknown', 'fallback_ended'].includes(i.manifest),
+    then: () => ({ ...idle, view: 'building_over_seal', poll: true, announcement: ANNOUNCEMENTS.building }),
   },
   {
-    name: 'a building request without a readable seal shows the building placeholder',
-    when: i => i.requested === 'building' || i.requested === 'unknown',
-    then: () => ({ ...idle, view: 'building_placeholder', poll: true }),
+    name: 'a building request without a readable seal keeps the building placeholder, whatever the read errors',
+    when: inFlight,
+    then: () => ({ ...idle, view: 'building_placeholder', poll: true, announcement: ANNOUNCEMENTS.building }),
   },
   {
-    name: 'a finished request waits while its target is still being read',
-    when: i => i.manifest === 'reading',
-    then: () => ({ ...idle, view: 'loading' }),
+    name: 'a finished request waits while its target is unread or its read failed',
+    when: i => unread(i),
+    then: i => ({ ...plain({ ...i, watching: false }), announcement: null }),
   },
   {
     name: 'a finished request replaced by a building run settles and keeps the build state',
-    when: i => i.discovery === 'run_other' && (i.manifest === 'building' || i.manifest === 'fallback_building'),
+    when: i => i.discovery === 'run_other' && ['building', 'fallback_building', 'fallback_unknown'].includes(i.manifest),
     then: i => ({ ...plain({ ...i, watching: false }), settle: true, announcement: null }),
   },
   {
@@ -114,7 +119,7 @@ function expected(input: DecisionInput): Decision & { row: string } {
 
 describe('resolveReportView decision table', () => {
   it('covers a known number of reachable combinations', () => {
-    expect(combinations.length).toBe(1164)
+    expect(combinations.length).toBe(2520)
   })
 
   it.each(combinations.map(input => [JSON.stringify(input), input] as const))('%s', (_name, input) => {
@@ -158,7 +163,7 @@ describe('resolveReportView properties', () => {
 
   it('gates Refresh while any run known to be building is shown or pending', () => {
     for (const { input, decision } of results.filter(({ input }) => input.authority === 'live')) {
-      const shownBuilding = input.manifest === 'building' || input.manifest === 'fallback_building'
+      const shownBuilding = ['building', 'fallback_building', 'fallback_unknown'].includes(input.manifest)
       const pendingBuild = (input.requested === 'building' || input.requested === 'unknown')
         && !(input.discovery !== 'run_other' && input.manifest === 'seal') && input.manifest !== 'protocol'
       if (shownBuilding || pendingBuild) {
@@ -168,10 +173,20 @@ describe('resolveReportView properties', () => {
     }
   })
 
-  it('announces nothing while the requested run is still building', () => {
-    for (const { input, decision } of results.filter(({ input, decision }) => decision.poll && input.discovery !== 'run_other')) {
-      expect(decision.announcement).toBeNull()
-      expect(input.watching && decision.settle).toBe(false)
+  it('announces only the building message while anything is still building', () => {
+    for (const { decision } of results.filter(({ decision }) => decision.poll)) {
+      expect([null, ANNOUNCEMENTS.building]).toContain(decision.announcement)
+    }
+  })
+
+  it('never lets a read error end a known build, enable Refresh or settle a request', () => {
+    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.readFailed)) {
+      const withoutError = resolveReportView({ ...input, readFailed: false })
+      if (withoutError.poll) expect(decision).toEqual(withoutError)
+      if (decision.view === 'error') {
+        expect(decision.settle).toBe(false)
+        expect(decision.announcement).toBeNull()
+      }
     }
   })
 
