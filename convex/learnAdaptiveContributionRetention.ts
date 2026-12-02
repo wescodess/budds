@@ -1,9 +1,8 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
+import { internalMutation, type MutationCtx } from './_generated/server'
 import type { Doc } from './_generated/dataModel'
 import { loadContributionSource, type ContributionSource } from './learnAdaptive'
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 
 const BATCH_SIZE = 32
 
@@ -34,7 +33,7 @@ export const purgeUnavailableContributions = internalMutation({
     const page = await ctx.db.query('learningThreadContributions')
       .withIndex('by_userId', q => q.eq('userId', args.userId))
       .paginate({ numItems: BATCH_SIZE, cursor: args.cursor ?? null })
-    for (const row of await outsidePilotSpace(ctx, 'learningThreadContributions', page.page, true, args.userId)) {
+    for (const row of page.page) {
       if (row.sourceStatus === 'source_unavailable') continue
       const source = contributionSource(ctx, row)
       const current = source ? await loadContributionSource(ctx, args.userId, source) : null

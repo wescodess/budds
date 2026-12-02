@@ -8,7 +8,6 @@ import { readPostSealCitationForOwner, preparePostSealPracticeForOwner, publishP
 import { purgePostSealSourceLink } from './lib/learnV2PostSealRetention'
 import { postSealTeachingArgs, postSealTeachingReferenceSchema, postSealTeachingValidator, parsePublicLearnRequest, type LearnV2PostSealTeaching } from './lib/learnV2PublicContract'
 import { requireOwnedSubmission, requireOwnedResponseTarget } from './lib/learnV2PublicAccess'
-import { isRetiringPilot } from './lib/learnV2PilotBoundary'
 
 const accessPurgeTables = ['learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnPostSealHelpReceipts', 'learnPostSealSourceLinks'] as const
 
@@ -65,7 +64,6 @@ export const purgeAccess = internalMutation({
     const table = accessPurgeTables[args.table]!
     const page = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', args.userId)).paginate({ cursor: args.cursor, numItems: 8 })
     for (const row of page.page) {
-      if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, args.userId)) continue
       if ('target' in row) {
         await purgePostSealSourceLink(ctx, args.userId, row._id)
         continue

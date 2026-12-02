@@ -82,34 +82,4 @@ describe('Adaptive Learn event retention', () => {
     expect(events.page).toHaveLength(1)
     expect(events.page[0]).toMatchObject({ eventType: 'activity_eligible', occurredAt: now - 89 * DAY_MS })
   })
-
-  test('the scheduled sweep advances past a full page held for pilot retirement', async () => {
-    vi.useFakeTimers()
-    try {
-      const t = convexTest({ schema, modules, transactionLimits: true })
-      const cutoff = Date.now() - 90 * DAY_MS
-      const userId = OWNER_A.tokenIdentifier
-      const first = await insertEvent(t, userId, cutoff - 2, 'pilot-event')
-      const held = await t.run(async ctx => {
-        const row = (await ctx.db.get(first))!
-        const { _id, _creationTime, ...event } = row
-        const folderId = await ctx.db.insert('folders', { userId, name: 'Retiring pilot', documentCount: 0 })
-        const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot', status: 'archived', revision: 1, createdAt: cutoff, updatedAt: cutoff })
-        const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, creationKey: 'held-event-fixture',
-          retirement: { phase: 'discover', table: 0, cursor: null, found: false } })
-        await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learningThreads', rowId: event.threadId!, deleted: true })
-        await ctx.db.delete(event.threadId!)
-        const ids = [first]
-        for (let i = 0; i < 128; i++) ids.push(await ctx.db.insert('learnActivityEvents', { ...event, dedupeKeyHash: `expired-held-${i}` }))
-        return ids
-      })
-      const ordinary = await insertEvent(t, userId, cutoff - 1, 'ordinary-event')
-      const other = await insertEvent(t, OWNER_B.tokenIdentifier, cutoff, 'other-event')
-      await t.mutation(internal.learnActivityEventRetention.purgeExpiredLearnActivityEvents, { cutoff })
-      await t.finishAllScheduledFunctions(vi.runAllTimers)
-      expect(await t.run(ctx => Promise.all([ordinary, other].map(id => ctx.db.get(id))))).toEqual([null, null])
-      expect(await t.run(ctx => Promise.all(held.map(id => ctx.db.get(id))))).not.toContain(null)
-    }
-    finally { vi.useRealTimers() }
-  })
 })

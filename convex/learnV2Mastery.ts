@@ -1,4 +1,4 @@
-import { outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
@@ -830,19 +830,17 @@ export const recordMasteryScoringPayload = internalMutation({
  * running, a provider may have accepted it even if this worker lost the reply.
  */
 export const recoverExpiredMasteryScoringJobs = internalMutation({
-  args: { status: v.optional(v.union(v.literal('leased'), v.literal('running'))), cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
-  handler: async (ctx, args) => {
-    const cutoff = args.cutoff ?? Date.now()
+  args: {},
+  handler: async (ctx) => {
+    const now = Date.now()
     let recovered = 0
     let blocked = 0
-    let remaining = SCORING_RECOVERY_BATCH
-    for (const status of args.status ? [args.status] : ['leased', 'running'] as const) {
-      const due = ctx.db.query('learnJobs').withIndex('by_type_and_status_and_leaseExpiresAt', q =>
-        q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', cutoff))
-      const page = args.status ? await due.paginate({ cursor: args.cursor ?? null, numItems: remaining }) : null
-      const jobs = page?.page ?? (remaining ? await due.take(remaining) : [])
-      for (const job of await outsidePilotSpace(ctx, 'learnJobs', jobs, true)) {
-        const now = Date.now()
+    for (const status of ['leased', 'running'] as const) {
+      const jobs = await ctx.db.query('learnJobs')
+        .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
+        .take(SCORING_RECOVERY_BATCH - recovered - blocked)
+      for (const job of jobs) {
+        if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
         if (status === 'running') {
           blocked += 1
           await blockAmbiguousMasteryJob(ctx, job, now)
@@ -852,30 +850,26 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
           await ctx.db.patch(job._id, { status: 'queued', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, terminalReason: 'provider_not_dispatched', revision: job.revision + 1, updatedAt: now })
         }
       }
-      if (page ? !page.isDone : jobs.length === remaining)
-        await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, { status, cutoff, cursor: page?.continueCursor })
-      remaining -= jobs.length
+      if (recovered + blocked >= SCORING_RECOVERY_BATCH) break
     }
+    if (recovered + blocked >= SCORING_RECOVERY_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.recoverExpiredMasteryScoringJobs, {})
     return { recovered, blocked }
   },
 })
 
 export const cleanupExpiredMasteryScoringRateEvents = internalMutation({
-  args: { cutoff: v.optional(v.number()), cursor: v.optional(v.string()), ratesDone: v.optional(v.boolean()) },
-  handler: async (ctx, args) => {
-    const cutoff = args.cutoff ?? Date.now()
-    const page = args.ratesDone ? null : await ctx.db.query('learnMasteryScoringRateEvents')
-      .withIndex('by_expiresAt', q => q.lte('expiresAt', cutoff))
-      .paginate({ cursor: args.cursor ?? null, numItems: RATE_EVENT_CLEANUP_BATCH })
-    const rows = page ? await outsidePilotSpace(ctx, 'learnMasteryScoringRateEvents', page.page, true) : []
+  args: {},
+  handler: async (ctx) => {
+    const rows = await ctx.db.query('learnMasteryScoringRateEvents')
+      .withIndex('by_expiresAt', q => q.lte('expiresAt', Date.now()))
+      .take(RATE_EVENT_CLEANUP_BATCH)
     for (const row of rows) await ctx.db.delete(row._id)
     const productRows = await ctx.db.query('learnAdaptiveProviderBudgets')
-      .withIndex('by_expiresAt', q => q.gt('expiresAt', 0).lte('expiresAt', cutoff))
+      .withIndex('by_expiresAt', q => q.gt('expiresAt', 0).lte('expiresAt', Date.now()))
       .take(RATE_EVENT_CLEANUP_BATCH)
     for (const row of productRows) await ctx.db.delete(row._id)
-    if (page && !page.isDone) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.cleanupExpiredMasteryScoringRateEvents, { cutoff, cursor: page.continueCursor })
-    else if (productRows.length === RATE_EVENT_CLEANUP_BATCH)
-      await ctx.scheduler.runAfter(0, internal.learnV2Mastery.cleanupExpiredMasteryScoringRateEvents, { cutoff, ratesDone: true })
+    if (productRows.length >= RATE_EVENT_CLEANUP_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.cleanupExpiredMasteryScoringRateEvents, {})
+    if (rows.length >= RATE_EVENT_CLEANUP_BATCH) await ctx.scheduler.runAfter(0, internal.learnV2Mastery.cleanupExpiredMasteryScoringRateEvents, {})
     return { deleted: rows.length }
   },
 })

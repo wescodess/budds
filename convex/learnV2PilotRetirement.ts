@@ -19,6 +19,8 @@ const batchSize = 16
 const largeRowBatchSize = 4
 const scanBytes = 512 * 1024
 const membershipBatchSize = 1024
+const finishBatchSize = 64
+const finishReadBytes = 8 * 1024 * 1024
 const initial: Retirement = { phase: 'discover', table: 0, cursor: null, found: false }
 
 const ownerIndexes: Partial<Record<TableNames, string>> = {
@@ -46,7 +48,7 @@ const inventoryLinkReads = 512
 const inventoryLinksPerRow = 4096
 const inventoryReadBytes = 10 * 1024 * 1024
 
-type InventoryTarget = PilotTarget & { encoded?: true }
+type InventoryTarget = PilotTarget & { requiredId?: true }
 
 function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
   const references = [...retirementReferences(table, row)]
@@ -56,7 +58,7 @@ function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSav
       ...(scope?.fileIds ?? []).map(id => ({ table: 'documents', id })))
   }
   const encoded = table === 'pendingCleanup' ? pendingCleanupReference(row) : null
-  return encoded ? references.map(target => target.table === encoded.table && target.id === encoded.id ? { ...target, encoded: true } : target) : references
+  return encoded ? references.map(target => target.table === encoded.table && target.id === encoded.id ? { ...target, requiredId: true } : target) : references
 }
 
 function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, table: TableNames, rows: Doc<TableNames>[]) {
@@ -94,7 +96,7 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
       if (!Object.hasOwn(schema.tables, target.table)) continue
       const table = target.table as TableNames
       const id = ctx.db.normalizeId(table, target.id)
-      if (!id) { if (target.encoded) return false; continue }
+      if (!id) { if (target.requiredId) return false; continue }
       if (roots.has(id) || visited.has(id)) continue
       if (visited.size >= inventoryLinksPerRow || await readStoredTarget(id, table) === null) return false
       visited.add(id)
@@ -111,7 +113,7 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
         if (!isPilotScopedTable(target.table)) continue
         const table = target.table as TableNames
         const id = ctx.db.normalizeId(table, target.id)
-        if (!id) { if (target.encoded) complete = false; continue }
+        if (!id) { if (target.requiredId) complete = false; continue }
         if (roots.has(id)) { linked = true; continue }
         if (visited.has(id)) continue
         if (visited.size >= inventoryLinksPerRow) { complete = false; continue }
@@ -151,6 +153,12 @@ export const readActivationInventoryPage = internalQuery({
 
     const roots = new Map<string, TableNames>([[folder._id, 'folders'], [space._id, 'learningVoids'], [objective._id, 'learnObjectives'],
       [revision._id, 'learnBlueprintRevisions'], [blueprint._id, 'learnBlueprints']])
+    if (space.activeBlueprintRevisionId && space.activeBlueprintRevisionId !== revision._id) {
+      const active = await ctx.db.get('learnBlueprintRevisions', space.activeBlueprintRevisionId)
+      if (!active || active.userId !== marker.userId || active.learningVoidId !== space._id || active.blueprintId !== blueprint._id)
+        throw new Error('Pilot inventory active blueprint revision conflicts with roots')
+      roots.set(active._id, 'learnBlueprintRevisions')
+    }
     const membership = (id: string) => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId).eq('rowId', id))
     for (const [id, table] of roots) {
       if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) throw new Error('Pilot inventory roots exceed read budget')
@@ -288,12 +296,12 @@ async function queueCleanup(ctx: MutationCtx, marker: OwnedMarker, fields: Pick<
   await stage(ctx, marker, 'pendingCleanup', id)
 }
 
-async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPilotRetirementRows'>) {
+async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPilotRetirementRows'>): Promise<'orphan' | 'pending' | 'removed'> {
   const table = entry.table as TableNames
   const id = ctx.db.normalizeId(table, entry.rowId)
   if (!id) throw new Error('Pilot cleanup target unavailable')
   const row = await ctx.db.get(id)
-  if (!row) return true
+  if (!row) return 'orphan'
   if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
   switch (table) {
     case 'quizQuestions': {
@@ -305,14 +313,14 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
       }
       if (!page.isDone) {
         await ctx.db.patch(entry._id, { cursor: page.continueCursor })
-        return false
+        return 'pending'
       }
       break
     }
     case 'quizAttempts': {
       const answers = await ctx.db.query('attemptAnswers').withIndex('by_attemptId', q => q.eq('attemptId', id as Id<'quizAttempts'>)).take(largeRowBatchSize)
       for (const answer of answers) await ctx.db.delete(answer._id)
-      if (answers.length === largeRowBatchSize) return false
+      if (answers.length === largeRowBatchSize) return 'pending'
       break
     }
     case 'documents': {
@@ -348,10 +356,10 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
       break
     case 'learnMeasurementReportFacts':
       await ctx.db.patch(row._id as Id<'learnMeasurementReportFacts'>, { learningVoidId: undefined, fact: { kind: 'scope_retired' } })
-      return true
+      return 'removed'
     case 'pendingCleanup':
       await ctx.db.patch(row._id as Id<'pendingCleanup'>, { pilotRetirementId: marker._id })
-      return true
+      return 'removed'
   }
   for (const target of referenceTargets(scopeFields(schema.tables[table].validator), row)) {
     if (target.table !== '_storage') continue
@@ -359,7 +367,27 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
     if (fileId && await ctx.db.system.get(fileId)) await ctx.storage.delete(fileId)
   }
   await ctx.db.delete(id)
-  return true
+  return 'removed'
+}
+
+async function finishMembership(ctx: MutationCtx, marker: OwnedMarker) {
+  const entries = await ctx.db.query('learnPilotRetirementRows')
+    .withIndex('by_markerId_and_deleted', q => q.eq('markerId', marker._id)).take(finishBatchSize)
+  for (const entry of entries) {
+    if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= finishReadBytes) return 'more'
+    const table = entry.table as TableNames
+    const id = Object.hasOwn(schema.tables, table) ? ctx.db.normalizeId(table, entry.rowId) : null
+    const row = id ? await ctx.db.get(table, id) : null
+    if (row && (!('userId' in row) || row.userId !== marker.userId)) throw new Error('Pilot cleanup ownership mismatch')
+    const retiredFact = table === 'learnMeasurementReportFacts' && row as Doc<'learnMeasurementReportFacts'> | null
+    if (!row || retiredFact && retiredFact.learningVoidId === undefined && retiredFact.fact.kind === 'scope_retired') {
+      await ctx.db.delete(entry._id)
+      continue
+    }
+    if (entry.deleted) await ctx.db.patch(entry._id, { deleted: false, cursor: undefined })
+    return 'delete'
+  }
+  return entries.length < finishBatchSize ? 'done' : 'more'
 }
 
 export const runBatch = internalMutation({
@@ -376,9 +404,10 @@ export const runBatch = internalMutation({
       const entries = await ctx.db.query('learnPilotRetirementRows')
         .withIndex('by_markerId_and_deleted', q => q.eq('markerId', marker._id).eq('deleted', false)).take(2)
       for (const entry of entries) {
-        const complete = await remove(ctx, owned, entry)
-        if (complete) await ctx.db.patch(entry._id, { deleted: true })
-        if (!complete || entry.table === 'quizAttempts' || entry.table === 'quizQuestions') break
+        const result = await remove(ctx, owned, entry)
+        if (result === 'orphan') await ctx.db.delete(entry._id)
+        else if (result === 'removed') await ctx.db.patch(entry._id, { deleted: true })
+        if (result === 'pending' || entry.table === 'quizAttempts' || entry.table === 'quizQuestions') break
       }
       if (!entries.length) state = { ...initial, phase: 'verify' }
     } else {
@@ -388,10 +417,9 @@ export const runBatch = internalMutation({
         await ctx.scheduler.runAfter(0, internal.accountDeletion.drainPendingCleanup, { userId: args.userId })
         delay = 60_000
       } else {
-        const entries = await ctx.db.query('learnPilotRetirementRows')
-          .withIndex('by_markerId_and_deleted', q => q.eq('markerId', marker._id)).take(64)
-        for (const entry of entries) await ctx.db.delete(entry._id)
-        if (entries.length < 64) {
+        const result = await finishMembership(ctx, owned)
+        if (result === 'delete') state = { ...initial, phase: 'delete' }
+        if (result === 'done') {
           await ctx.db.delete(marker._id)
           if (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', args.userId)).first())
             await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId: args.userId })

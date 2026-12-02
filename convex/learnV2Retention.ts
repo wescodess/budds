@@ -1,4 +1,4 @@
-import { isRetiringPilot, isRetiringPilotTarget, outsidePilotSpace, pilotMarker, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, isRetiringPilotTarget, pilotMarker, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -384,31 +384,22 @@ async function removeRows<TableName extends TableNames>(ctx: MutationCtx, rows: 
 }
 
 export const purgeExpiredResponseRejections = internalMutation({
-  args: { cutoff: v.optional(v.number()), cursor: v.optional(v.union(v.string(), v.null())) },
+  args: { cutoff: v.optional(v.number()) },
   returns: v.object({ deleted: v.number() }),
   handler: async (ctx, args) => {
     const now = Date.now()
     const cutoff = Math.min(args.cutoff ?? now, now)
-    const due = () => ctx.db.query('learnResponseCommandReceipts')
+    const oldest = await ctx.db.query('learnResponseCommandReceipts')
       .withIndex('by_result_kind_and_expiresAt', q => q.eq('result.kind', 'rejected').lte('expiresAt', cutoff))
-    const options = { cursor: args.cursor ?? null, numItems: REJECTION_RECEIPT_BATCH_SIZE, maximumBytesRead: REJECTION_RECEIPT_BATCH_BYTES }
-    if (args.cursor !== undefined) {
-      const page = await due().paginate(options)
-      const expired = await outsidePilotSpace(ctx, 'learnResponseCommandReceipts', page.page, true)
-      const deleted = await removeRows(ctx, expired)
-      if (!page.isDone) await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeExpiredResponseRejections, { cutoff, cursor: page.continueCursor })
-      return { deleted }
-    }
-
-    const oldest = await due().first()
+      .first()
     if (!oldest) return { deleted: 0 }
-    const { page } = await ctx.db.query('learnResponseCommandReceipts')
+
+    const { page: expired } = await ctx.db.query('learnResponseCommandReceipts')
       .withIndex('by_userId_and_result_kind_and_expiresAt', q => q.eq('userId', oldest.userId)
         .eq('result.kind', 'rejected').lte('expiresAt', cutoff))
-      .paginate(options)
-    const expired = await outsidePilotSpace(ctx, 'learnResponseCommandReceipts', page, true)
+      .paginate({ cursor: null, numItems: REJECTION_RECEIPT_BATCH_SIZE, maximumBytesRead: REJECTION_RECEIPT_BATCH_BYTES })
     const deleted = await removeRows(ctx, expired)
-    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeExpiredResponseRejections, expired.length === page.length ? { cutoff } : { cutoff, cursor: null })
+    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeExpiredResponseRejections, { cutoff })
     return { deleted }
   },
 })

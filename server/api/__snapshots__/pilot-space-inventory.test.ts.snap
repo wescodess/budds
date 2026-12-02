@@ -348,7 +348,7 @@ folders
   updateFolder [shared guard]: id -> folders
 
 learnActivityEventRetention
-  purgeExpiredLearnActivityEvents [shared guard]: userId -> identifier or key
+  purgeExpiredLearnActivityEvents [ordinary sweep]: userId -> identifier or key
 
 learnAdaptive
   applyOverride [shared guard]: activityId -> learningThreadActivities, idempotencyKey -> identifier or key, threadId -> learningThreads
@@ -410,7 +410,7 @@ learnAdaptiveCommands
   runThreadDeletionJob [specific authority]: jobId -> learnAdaptiveThreadDeletionJobs
 
 learnAdaptiveContributionRetention
-  purgeUnavailableContributions [shared guard]: userId -> identifier or key
+  purgeUnavailableContributions [ordinary sweep]: userId -> identifier or key
 
 learnAdaptiveDrafts
   createThreadDraft [shared guard]: idempotencyKey -> identifier or key, sourceScope.documentId -> documents, sourceScope.folderId -> folders
@@ -1125,6 +1125,7 @@ learnAssessmentOpportunities [owner]
   objectiveId -> learnObjectives
   purpose.assignmentId -> learnMeasurementAssignments
   purpose.basisAttemptId -> masteryAttempts
+  purpose.clock.anchorEventId -> learnResponses
   replacementBinding.assessmentOpportunityId -> learnAssessmentOpportunities
   replacesOpportunityId -> learnAssessmentOpportunities
   scoringJobId -> learnJobs
@@ -1193,6 +1194,7 @@ learnMeasurementAssignments [owner]
   allocation.delayed.itemId -> learnMeasurementItems
   allocation.delayed.publicationValidationId -> learnMeasurementValidations
   allocation.delayed.scoringSpecId -> learnMeasurementScoringSpecs
+  anchorEventId -> learnResponses
   blueprintRevisionId -> learnBlueprintRevisions
   familyId -> learnMeasurementFamilies
   learningVoidId -> learningVoids
@@ -1228,12 +1230,15 @@ learnMeasurementReportFacts [owner]
   fact.attemptId -> masteryAttempts
   fact.basisAttemptId -> masteryAttempts
   fact.blueprintRevisionId -> learnBlueprintRevisions
+  fact.clock.anchorEventId -> learnResponses
   fact.executionId -> learnScoringExecutions
   fact.firstCheckOpportunityId -> learnAssessmentOpportunities
+  fact.firstSlot.clock.anchorEventId -> learnResponses
   fact.firstSlot.firstCheckOpportunityId -> learnAssessmentOpportunities
   fact.firstSlot.stratum.familyId -> learnMeasurementFamilies
   fact.integrityEventId -> learnResponseIntegrityEvents
   fact.objectiveId -> learnObjectives
+  fact.slot.clock.anchorEventId -> learnResponses
   fact.slot.firstCheckOpportunityId -> learnAssessmentOpportunities
   fact.slot.stratum.familyId -> learnMeasurementFamilies
   fact.snapshot.attemptId -> masteryAttempts
@@ -1253,6 +1258,7 @@ learnMeasurementReportRows [owner]
   snapshot.assignmentId -> learnMeasurementAssignments
   snapshot.blueprintRevisionId -> learnBlueprintRevisions
   snapshot.claim.basisAttemptId -> masteryAttempts
+  snapshot.clock.anchorEventId -> learnResponses
   snapshot.cold.attemptId -> masteryAttempts
   snapshot.cold.caseId -> learnAssessmentCases
   snapshot.cold.executionId -> learnScoringExecutions
@@ -1276,6 +1282,7 @@ learnMeasurementReportRows [owner]
   snapshot.delayedAcceptance.submissionId -> learnResponses
   snapshot.firstCheckOpportunityId -> learnAssessmentOpportunities
   snapshot.firstSlot.acceptance.submissionId -> learnResponses
+  snapshot.firstSlot.clock.anchorEventId -> learnResponses
   snapshot.firstSlot.firstCheckOpportunityId -> learnAssessmentOpportunities
   snapshot.firstSlot.result.attemptId -> masteryAttempts
   snapshot.firstSlot.result.caseId -> learnAssessmentCases
@@ -1292,6 +1299,7 @@ learnMeasurementReportRows [owner]
   snapshot.replacement.itemId -> learnMeasurementItems
   snapshot.replacement.submissionId -> learnResponses
   snapshot.replacementAcceptance.submissionId -> learnResponses
+  snapshot.replacementClock.anchorEventId -> learnResponses
   snapshot.replacementOpportunityId -> learnAssessmentOpportunities
   snapshot.result.attemptId -> masteryAttempts
   snapshot.result.caseId -> learnAssessmentCases

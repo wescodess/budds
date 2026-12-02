@@ -282,21 +282,22 @@ export const discard = mutation({
 })
 
 export const cleanupExpired = internalMutation({
-  args: { cutoff: v.optional(v.number()), cursor: v.optional(v.string()) },
-  handler: async (ctx, args) => {
-    const cutoff = args.cutoff ?? Date.now()
-    const page = await ctx.db
+  args: {},
+  handler: async (ctx) => {
+    const expired = await ctx.db
       .query('audioOverviewUploadClaims')
-      .withIndex('by_expiresAt', q => q.lt('expiresAt', cutoff))
-      .paginate({ cursor: args.cursor ?? null, numItems: 25, maximumBytesRead: 4 * 1024 * 1024 })
+      .withIndex('by_expiresAt', q => q.lt('expiresAt', Date.now()))
+      .take(25)
 
-    let processed = 0
-    for (const claim of page.page) {
-      if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) continue
-      processed++
+    let processed = expired.length
+    for (const claim of expired) {
       const storageId = claim.storageId ?? claim.abortingStorageId
       if (!storageId) {
         if (claim.begunAt && claim.begunAt + ABORT_RECONCILIATION_MS > Date.now()) {
+          if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) {
+            processed--
+            continue
+          }
           await ctx.db.patch(claim._id, {
             expiresAt: claim.begunAt + ABORT_RECONCILIATION_MS,
           })
@@ -310,11 +311,17 @@ export const cleanupExpired = internalMutation({
         await ctx.db.delete(claim._id)
       }
       catch {
+        if (await isRetiringPilotTarget(ctx, claim.userId, { table: 'audioOverviewUploadClaims', id: claim._id })) {
+          processed--
+          continue
+        }
         await ctx.db.patch(claim._id, { expiresAt: Date.now() + 60 * 60 * 1000 })
       }
     }
 
-    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupExpired, { cutoff, cursor: page.continueCursor })
+    if (processed > 0 && expired.length === 25) {
+      await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupExpired, {})
+    }
     return { processed }
   },
 })

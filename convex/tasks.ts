@@ -11,7 +11,6 @@ import {
 } from './lib/audioOverviewPolicy'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 
 async function requireIdentity(ctx: QueryCtx | MutationCtx) {
   return await requireAuth(ctx)
@@ -579,26 +578,41 @@ export const get = query({
 export const cleanupTerminalTasks = internalMutation({
   args: {},
   handler: async (ctx) => {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000
-    let deleted = 0
+    const twentyFourHoursAgo = Date.now() - 24 * 60 * 60 * 1000
 
-    for (const status of ['completed', 'failed', 'cancelled']) {
+    const terminalStatuses = ['completed', 'failed', 'cancelled']
+    let totalDeleted = 0
+
+    for (const status of terminalStatuses) {
       while (true) {
-        const batch = await ctx.db.query('tasks').withIndex('by_status', q => q.eq('status', status)).take(100)
-        const old = batch.filter(task => task.completedAt && task.completedAt < cutoff)
+        const batch = await ctx.db
+          .query('tasks')
+          .withIndex('by_status', (q) => q.eq('status', status))
+          .take(100)
+
+        const old = batch.filter(
+          (t) => t.completedAt && t.completedAt < twentyFourHoursAgo,
+        )
+        if (old.length === 0) break
+
         let deletedThisBatch = 0
-        for (const task of await outsidePilotSpace(ctx, 'tasks', old, true)) {
+        for (const task of old) {
           if (task.type === 'audio-overview-generation') {
-            const durableJob = await ctx.db.query('audioOverviewJobs').withIndex('by_taskId', q => q.eq('taskId', task._id)).unique()
+            const durableJob = await ctx.db
+              .query('audioOverviewJobs')
+              .withIndex('by_taskId', q => q.eq('taskId', task._id))
+              .unique()
             if (durableJob) continue
           }
           await ctx.db.delete(task._id)
-          deletedThisBatch++
+          totalDeleted += 1
+          deletedThisBatch += 1
         }
-        deleted += deletedThisBatch
+
         if (batch.length < 100 || deletedThisBatch === 0) break
       }
     }
-    return { deleted }
+
+    return { deleted: totalDeleted }
   },
 })

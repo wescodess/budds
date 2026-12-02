@@ -55,7 +55,8 @@ export function pilotStringTargets(path: string): readonly TableNames[] {
   return stringTargets[name] ?? stringTargets[field.charAt(0).toLowerCase() + field.slice(1)] ?? []
 }
 
-type Reference = { path: string, tables: readonly string[] }
+type Reference = { path: string, tables: readonly string[], sealedColdAnchor?: true }
+type ReferenceTarget = PilotTarget & { requiredId?: true }
 export function* scopeFields(validator: GenericValidator, path = ''): Generator<Reference> {
   switch (validator.kind) {
     case 'id': yield { path, tables: [validator.tableName] }; break
@@ -65,6 +66,9 @@ export function* scopeFields(validator: GenericValidator, path = ''): Generator<
       break
     }
     case 'object':
+      if (validator.fields.anchorKind && validator.fields.anchorEventId) {
+        yield { path: path ? `${path}.anchorEventId` : 'anchorEventId', tables: ['learnResponses'], sealedColdAnchor: true }
+      }
       for (const [key, field] of Object.entries(validator.fields))
         yield* scopeFields(field, path ? `${path}.${key}` : key)
       break
@@ -90,10 +94,14 @@ function atPath(value: unknown, parts: string[], index: number): unknown[] {
   return atPath((value as Record<string, unknown>)[part], parts, index + 1)
 }
 
-export function* referenceTargets(fields: Iterable<Reference>, value: unknown): Generator<PilotTarget> {
+export function* referenceTargets(fields: Iterable<Reference>, value: unknown): Generator<ReferenceTarget> {
   const seen = new Set<string>()
-  for (const { path, tables } of fields) {
-    for (const field of atPath(value, path ? path.split('.') : [], 0)) {
+  for (const { path, tables, sealedColdAnchor } of fields) {
+    const parts = path ? path.split('.') : []
+    const values = sealedColdAnchor ? atPath(value, parts.slice(0, -1), 0).flatMap(parent =>
+      parent && typeof parent === 'object' && 'anchorKind' in parent && parent.anchorKind === 'sealed_cold' && 'anchorEventId' in parent
+        ? [parent.anchorEventId] : []) : atPath(value, parts, 0)
+    for (const field of values) {
       if (typeof field !== 'string') continue
       let ids = [field]
       if (path.endsWith('IdsJson')) {
@@ -106,10 +114,10 @@ export function* referenceTargets(fields: Iterable<Reference>, value: unknown): 
       }
       for (const table of tables) {
         for (const id of ids) {
-          const key = `${table}:${id}`
+          const key = `${table}:${id}:${sealedColdAnchor ?? false}`
           if (seen.has(key)) continue
           seen.add(key)
-          yield { table, id }
+          yield sealedColdAnchor ? { table, id, requiredId: true } : { table, id }
         }
       }
     }
@@ -139,8 +147,8 @@ export function isPilotScopedTable(table: string) {
 }
 
 export function* pilotTargets(validator: GenericValidator, value: unknown) {
-  for (const target of referenceTargets(scopeFields(validator), value)) {
-    if (isPilotScopedTable(target.table)) yield target
+  for (const { table, id } of referenceTargets(scopeFields(validator), value)) {
+    if (isPilotScopedTable(table)) yield { table, id }
   }
 }
 

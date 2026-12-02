@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { isRetiringPilotTarget, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
 import { internalAction, internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
@@ -284,15 +284,15 @@ export const renewWatch = internalAction({ args: { userId: v.string(), calendarC
   } catch (error) { await ctx.runMutation(internal.learnV2CalendarReconciliation.releaseSync, { calendarConnectionId: connection._id, leaseToken }); throw error }
 } })
 
-export const expireProposals = internalMutation({ args: { cutoff: v.optional(v.number()), cursor: v.optional(v.string()) }, returns: v.number(), handler: async (ctx, args) => {
-  const cutoff = args.cutoff ?? Date.now()
-  const page = await ctx.db.query('calendarReconciliationProposals').withIndex('by_status_and_expiresAt', q => q.eq('status', 'open').lt('expiresAt', cutoff))
-    .paginate({ cursor: args.cursor ?? null, numItems: 100 })
-  const rows = await outsidePilotSpace(ctx, 'calendarReconciliationProposals', page.page, true)
-  for (const row of rows) await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
-  if (!page.isDone && (args.cursor !== undefined || rows.length < page.page.length))
-    await ctx.scheduler.runAfter(0, internal.learnV2CalendarReconciliation.expireProposals, { cutoff, cursor: page.continueCursor })
-  return rows.length
+export const expireProposals = internalMutation({ args: {}, handler: async ctx => {
+  const rows = await ctx.db.query('calendarReconciliationProposals').withIndex('by_status_and_expiresAt', q => q.eq('status', 'open').lt('expiresAt', Date.now())).take(100)
+  let expired = 0
+  for (const row of rows) {
+    if (await isRetiringPilotTarget(ctx, row.userId, { table: 'calendarReconciliationProposals', id: row._id })) continue
+    await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
+    expired++
+  }
+  return expired
 } })
 
 export const purgeWebhookReceipts = internalMutation({ args: {}, handler: async ctx => {

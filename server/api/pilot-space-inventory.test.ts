@@ -13,10 +13,12 @@ import type { MutationCtx } from '../../convex/_generated/server'
 import { isPilotScopedTable, pilotStringTargets, retirementReferences, scopeFields } from '../../convex/lib/learnV2PilotReferences'
 import { retirementTablePolicy } from '../../convex/learnV2PilotRetirement'
 import schema from '../../convex/schema'
+import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
 const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuery', 'pilotInternalMutation'])
+const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnActivityEvents', 'learnAdaptiveContributionRetention.purgeUnavailableContributions'])
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
   folders: ['deleteFolder'],
@@ -110,11 +112,12 @@ function* validatorPaths(shape: ArgValidator, path: string, fixture?: Input): Ge
   }
 }
 
-type Input = { path: string, target: string }
+type Input = { path: string, target: string, values?: Record<string, Value> }
 const fixtureId = (table: string, pilot = false) => `${pilot ? '2' : '1'}${table}`
 
 function testArguments(validator: ArgValidator, selected: Input & { id?: string }, paths: Set<string>, path = '', retirement = false): Value {
   const fixture = retirement ? selected : undefined
+  if (selected.values && Object.hasOwn(selected.values, path)) return selected.values[path]!
   switch (validator.type) {
     case 'object':
       return Object.fromEntries(Object.entries(validator.value as Record<string, { fieldType: ArgValidator }>).map(([name, field]) =>
@@ -309,6 +312,12 @@ const secondaryRetirementFixtures = {
   flashcardRoomCards: [
     { path: 'metadata.source.documentId', target: 'documents' },
   ],
+  learnAssessmentOpportunities: [
+    { path: 'purpose.clock.anchorEventId', target: 'learnResponses', values: { 'purpose.clock.anchorKind': 'sealed_cold' } },
+  ],
+  learnMeasurementAssignments: [
+    { path: 'anchorEventId', target: 'learnResponses', values: { anchorKind: 'sealed_cold' } },
+  ],
   learnMeasurementReportRows: [
     { path: 'snapshot.learningVoidId', target: 'learningVoids' },
   ],
@@ -364,8 +373,67 @@ async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, 
     ['learnBlueprintRevisions', blueprintRevisionId], ['learnObjectives', objectiveId]] as const) {
     rootMembers.push(await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
   }
-  return { folderId, learningVoidId, objectiveId, markerId, rootMembers }
+  return { folderId, learningVoidId, blueprintId, blueprintRevisionId, objectiveId, markerId, rootMembers }
 }
+
+test('activation validates the active revision against every pilot root and its live membership', async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const userId = 'https://inventory.example|current-revision'
+  const { markerId, revisionId, membershipId, fields, otherVoidId, otherBlueprintId } = await t.run(async ctx => {
+    const now = Date.now()
+    const roots = await seedInventoryRoots(ctx, userId, now)
+    const other = await seedInventoryRoots(ctx, 'https://inventory.example|foreign-revision', now)
+    const fields = { userId, learningVoidId: roots.learningVoidId, blueprintId: roots.blueprintId,
+      revision: 2, recordRevision: 1, status: 'active' as const, createdAt: now, updatedAt: now }
+    const revisionId = await ctx.db.insert('learnBlueprintRevisions', fields)
+    await ctx.db.patch(roots.learningVoidId, { activeBlueprintRevisionId: revisionId })
+    const membershipId = await ctx.db.insert('learnPilotRetirementRows', { markerId: roots.markerId, table: 'learnBlueprintRevisions', rowId: revisionId, deleted: false })
+    return { markerId: roots.markerId, revisionId, membershipId, fields, otherVoidId: other.learningVoidId, otherBlueprintId: other.blueprintId }
+  })
+  const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
+  expect(await read()).toMatchObject({ unresolvedRows: 0 })
+  for (const update of [{ userId: 'https://inventory.example|foreign-revision' }, { learningVoidId: otherVoidId }, { blueprintId: otherBlueprintId }]) {
+    await t.run(ctx => ctx.db.patch(revisionId, { ...fields, ...update }))
+    await expect(read()).rejects.toThrow('Pilot inventory active blueprint revision conflicts with roots')
+  }
+  await t.run(async ctx => {
+    await ctx.db.patch(revisionId, fields)
+    await ctx.db.patch(membershipId, { deleted: true })
+  })
+  await expect(read()).rejects.toThrow('Pilot inventory root membership incomplete')
+  await t.run(ctx => ctx.db.delete(membershipId))
+  await expect(read()).rejects.toThrow('Pilot inventory root membership incomplete')
+})
+
+test('activation resolves sealed-cold anchors using the expected response reference', async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const table = 'learnMeasurementAssignments'
+  const { path, target, values } = secondaryRetirementFixtures[table][0]!
+  const { markerId, assignmentId, responseId } = await t.run(async ctx => {
+    const userId = 'https://inventory.example|sealed-anchor'
+    const fixture = await seedMeasurementStorage(ctx, userId)
+    const { learningVoidId, objectiveId, blueprintRevisionId } = fixture.scope
+    const { blueprintId } = (await ctx.db.get(blueprintRevisionId))!
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId: fixture.folderId, learningVoidId, objectiveId, creationKey: 'inventory-anchor' })
+    const assignmentId = fixture.rows[table]
+    const responseId = fixture.rows[target]
+    for (const [kind, rowId] of [['folders', fixture.folderId], ['learningVoids', learningVoidId], ['learnObjectives', objectiveId],
+      ['learnBlueprintRevisions', blueprintRevisionId], ['learnBlueprints', blueprintId], [table, assignmentId], [target, responseId]]) {
+      await ctx.db.insert('learnPilotRetirementRows', { markerId, table: kind!, rowId: rowId!, deleted: false })
+    }
+    await ctx.db.patch(assignmentId, { ...values, [path]: responseId, anchorAt: fixture.base.createdAt })
+    return { markerId, assignmentId, responseId }
+  })
+  const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
+  const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+  expect(await read()).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+  await t.run(ctx => ctx.db.delete(responseId))
+  expect(await read()).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
+  await t.run(ctx => ctx.db.patch(assignmentId, { anchorEventId: 'malformed-response-id' }))
+  expect(await read()).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
+  await t.run(ctx => ctx.db.patch(assignmentId, { anchorKind: 'enrollment', anchorEventId: responseId }))
+  expect(await read()).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+})
 
 test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as const)(
   'activation requires live stored targets on verified %s members', async (table) => {
@@ -678,6 +746,46 @@ test('registered retirement handles every scoped table and independent secondary
   finally { send.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers() }
 })
 
+test('retirement clears expired membership during deletion and verifies live members before finishing', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const userId = 'https://inventory.example|expiry-retirement'
+    const { markerId, learningVoidId, expiredId, expiredMembership, liveId } = await t.run(async ctx => {
+      const now = Date.now()
+      const { markerId, learningVoidId } = await seedInventoryRoots(ctx, userId, now)
+      const insertReceipt = async (key: string, expiresAt: number) => await ctx.db.insert('learnResponseCommandReceipts', {
+        userId, learningVoidId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now,
+        commandVersion: 'accept.v1', idempotencyKeyHash: key, requestDigest: key, expiresAt, result: { kind: 'rejected', reasonCode: 'fixture_expiry' },
+      })
+      const expiredId = await insertReceipt('expired', now - 1)
+      const liveId = await insertReceipt('live', now + 60_000)
+      const expiredMembership = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learnResponseCommandReceipts', rowId: expiredId, deleted: false })
+      await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learnResponseCommandReceipts', rowId: liveId, deleted: true })
+      return { markerId, learningVoidId, expiredId, expiredMembership, liveId }
+    })
+    await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    const marker = () => t.run(ctx => ctx.db.get(markerId))
+    const batch = () => t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
+    for (let i = 0; i < 128 && (await marker())?.retirement?.phase === 'discover'; i++) await batch()
+    expect((await marker())?.retirement?.phase).toBe('delete')
+    expect(await t.mutation(internal.learnV2Retention.purgeExpiredResponseRejections, {})).toEqual({ deleted: 1 })
+    expect(await t.run(ctx => ctx.db.get(expiredId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(expiredMembership))).not.toBeNull()
+
+    for (let i = 0; i < 16 && (await marker())?.retirement?.phase === 'delete'; i++) await batch()
+    expect((await marker())?.retirement?.phase).toBe('verify')
+    expect(await t.run(ctx => ctx.db.get(expiredMembership))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(liveId))).not.toBeNull()
+
+    for (let i = 0; i < 128 && await marker(); i++) await batch()
+    expect(await marker()).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(liveId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).first())).toBeNull()
+  }
+  finally { vi.useRealTimers() }
+})
+
 test('verification resumes through later membership slices after the parent is gone', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   vi.useFakeTimers()
@@ -723,7 +831,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
       await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId: fixtureId(table, true), deleted: true })
   })
   let secondaryProbes = 0
-  const expected = Object.entries(alternateAuthority).flatMap(([module, names]) => names.map(name => `${module}.${name}`))
+  const expected = [...unscopedSweeps, ...Object.entries(alternateAuthority).flatMap(([module, names]) => names.map(name => `${module}.${name}`))]
   const raw: string[] = []
   const convex = resolve(root, 'convex')
   const files = ts.sys.readDirectory(convex, ['.ts', '.js', '.mjs'], ['_generated', '**/*.test.ts'], ['**/*'])
@@ -760,7 +868,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
       if (!policy) return
       if (!ts.isVariableDeclaration(node.parent) || !ts.isIdentifier(node.parent.name)) throw new Error(`Unclassified registration in ${module}`)
       const name = node.parent.name.text
-      if (policy === 'unscoped') throw new Error(`${module}.${name} is missing the pilot marker context`)
+      if (policy === 'unscoped' && !unscopedSweeps.has(`${module}.${name}`)) throw new Error(`${module}.${name} is missing the pilot marker context`)
       registered.add(name)
       if (policy === 'guarded') guarded.add(name)
       else raw.push(`${module}.${name}`)
@@ -795,7 +903,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
     if (exports.length) guardedRegistrations.push([module, ...exports.sort((left, right) => left.name.localeCompare(right.name)).map(({ name, args }) => {
       const fields = [...new Set([...validatorPaths(args as ArgValidator, '')].map(({ path, target }) => `${path} -> ${target}`))].sort()
       const stored = indirectAuthority[module]?.[name]
-      const policy = guarded.has(name) ? 'shared guard' : 'specific authority'
+      const policy = unscopedSweeps.has(`${module}.${name}`) ? 'ordinary sweep' : guarded.has(name) ? 'shared guard' : 'specific authority'
       return `  ${name} [${policy}]${fields.length ? `: ${fields.join(', ')}` : ''}${stored ? ` (${stored})` : ''}`
     })].join('\n'))
   }
