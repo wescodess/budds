@@ -1637,6 +1637,22 @@ describe('report access audits', () => {
     expect(await codeOf(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBeNull()
   })
 
+  test('legacy report queries log operational failures as failed and the audited-access outcome as denied', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string } }) => error.data?.code ?? null)
+    vi.spyOn(reportAccess, 'requireReportRun').mockRejectedValueOnce(new Error('private-legacy-canary'))
+    expect(await codeOf(f.viewer.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))).toBe('report_operational_failure')
+    expect(log.mock.calls).toEqual([[{ status: 'failed' }]])
+    expect(await f.viewer.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))
+      .toEqual({ version, status: 'unavailable', reasonCodes: ['audited_access_required'] })
+    expect(log.mock.calls).toEqual([[{ status: 'failed' }], [{ status: 'denied' }]])
+    expect(await codeOf(f.t.withIdentity(FOREIGN).query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))).toBe('report_access_denied')
+    expect(log.mock.calls.at(-1)).toEqual([{ status: 'denied' }])
+  })
+
   test('an unavailable audit store fails closed without returning cells or logging a payload', async () => {
     const f = await fixture()
     const reportRunId = await f.begin()

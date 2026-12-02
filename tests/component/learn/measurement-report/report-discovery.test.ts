@@ -34,31 +34,27 @@ mockNuxtImport('useUserSession', () => () => {
   auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true) }
   return auth.session
 })
-mockNuxtImport('useConvex', () => () => ({
-  getAuth: () => auth.installed ? { token: jwt(auth.installed), decoded: { sub: auth.installed.subject } } : undefined,
-  mutation: (reference: never) => {
-    server.calls.push({ name: getFunctionName(reference), principal: auth.subject })
-    return server.discover(auth.subject)
-  },
-}))
 const FULL = admission('published', 'not_admitted', 'not_admitted')
 const sealed = sealedManifest('run_sealed', { populationAdmission: FULL })
 const pages = cellPages('run_sealed', SCENARIOS.complete())
-mockNuxtImport('useConvexMutation', () => (reference: never) => ({
-  error: ref(null), isLoading: ref(false),
-  mutate: async (args: { cursor?: string | null }) => {
+async function report(name: string, principal: string | null, args: { cursor?: string | null }) {
+  if (server.deny) throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' })
+  if (name.endsWith('readReportManifest')) return sealed
+  const page = pages[args.cursor ? Number(args.cursor) / 8 : 0]!
+  if (name.endsWith('readReportCells')) return page
+  if (name.endsWith('downloadReportPage')) {
+    await server.download?.(principal)
+    return aggregatePage(sealed, page)
+  }
+  throw new Error(`Unexpected ${name}`)
+}
+mockNuxtImport('useConvex', () => () => ({
+  getAuth: () => auth.installed ? { token: jwt(auth.installed), decoded: { sub: auth.installed.subject } } : undefined,
+  mutation: async (reference: never, args: { cursor?: string | null }) => {
     const name = getFunctionName(reference)
     const principal = auth.subject
     server.calls.push({ name, principal })
-    if (server.deny) throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' })
-    if (name.endsWith('readReportManifest')) return sealed
-    const page = pages[args.cursor ? Number(args.cursor) / 8 : 0]!
-    if (name.endsWith('readReportCells')) return page
-    if (name.endsWith('downloadReportPage')) {
-      await server.download?.(principal)
-      return aggregatePage(sealed, page)
-    }
-    throw new Error(`Unexpected ${name}`)
+    return name.endsWith('discoverReports') ? server.discover(principal) : report(name, principal, args)
   },
 }))
 

@@ -694,11 +694,9 @@ async function cellsFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasu
   } catch { return failedReceipt }
 }
 async function legacyReportRead(ctx: QueryCtx, reference: () => Id<'learnMeasurementReportRuns'>) {
-  try {
-    await requireReportRun(ctx, reference())
-    return unavailable('unavailable', 'audited_access_required')
-  } catch (error) { throw reportAccessError(error) }
-  finally { deniedReportAccess() }
+  try { await requireReportRun(ctx, reference()) } catch (error) { throw failedReportAccess(error) }
+  deniedReportAccess()
+  return unavailable('unavailable', 'audited_access_required')
 }
 async function exportFor(ctx: QueryCtx | MutationCtx, request: ReturnType<typeof reportPageSchema.parse>): Promise<LearnV2AggregateExport> {
   const manifest = await manifestFor(ctx, request.reportRunId)
