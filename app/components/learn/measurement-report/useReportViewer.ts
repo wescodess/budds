@@ -1,4 +1,4 @@
-import { computed, ref, type ComputedRef, type Ref } from 'vue'
+import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { installedTokenClaims, type ConvexTokenClaims } from '~/utils/convex-token'
 
 export type ReportAuthority = { principal: string, expiresAt: number }
@@ -6,8 +6,10 @@ export type ReportViewer = {
   authority: ComputedRef<ReportAuthority | null>
   account: ComputedRef<string | null>
   current: () => ReportAuthority | null
-  revalidate: () => Promise<boolean>
+  revalidate: (isCurrent?: () => boolean) => Promise<boolean>
 }
+const READY_TIMEOUT_MS = 15_000
+
 export type ConvexAuthSource = { getAuth?: () => { token?: string } | undefined }
 
 export function useReportViewer(client: ConvexAuthSource): ReportViewer {
@@ -33,17 +35,37 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     return { principal: expected.principal, expiresAt: live.expiresAt }
   }
 
-  async function revalidate() {
+  function readiness(isCurrent: () => boolean) {
+    const settled = () => !isCurrent() ? false : convexReady.value ? convexAuthenticated.value : null
+    const initial = settled()
+    if (initial !== null) return Promise.resolve(initial)
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => finish(false), READY_TIMEOUT_MS)
+      const stop = watch([convexReady, convexAuthenticated], () => {
+        const value = settled()
+        if (value !== null) finish(value)
+      })
+      function finish(value: boolean) {
+        clearTimeout(timer)
+        stop()
+        resolve(value && isCurrent())
+      }
+    })
+  }
+
+  async function revalidate(isCurrent: () => boolean = () => true) {
+    if (!isCurrent()) return false
     try {
       await fetchSession({ force: true })
     } catch {
       return false
     }
     const id = account.value
-    if (!id || !reauthenticate) return false
+    if (!id || !reauthenticate || !isCurrent()) return false
     const fresh = await reauthenticate()
-    if (!fresh || fresh.subject !== id || fresh.expiresAt <= Date.now() || account.value !== id) return false
-    return current()?.principal === id
+    if (!fresh || fresh.subject !== id || !isCurrent()) return false
+    if (!await readiness(isCurrent)) return false
+    return account.value === id && current()?.principal === id
   }
 
   return { authority, account, current, revalidate }

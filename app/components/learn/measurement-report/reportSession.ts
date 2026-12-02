@@ -16,7 +16,7 @@ export type ReportView =
 
 export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
-export type SessionEnd = 'authority' | 'expired' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
+export type SessionEnd = 'authority' | 'expired' | 'clock' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
 type BuildingRun = { reportRunId: string, cutoff: number }
 
 export type ReportSessionDeps = {
@@ -31,6 +31,7 @@ export type ReportSessionDeps = {
 export const POLL_MS = 15_000
 const MAX_RANGE_MS = 90 * 86_400_000
 const MAX_TIMER = 2_147_483_647
+const MAX_CLOCK_SKEW_MS = 120_000
 const isDenied = (error: unknown) => error instanceof Error && /access denied/i.test(error.message)
 const delay = (at: number, now: number) => Math.min(Math.max(at - now, 0), MAX_TIMER)
 
@@ -63,7 +64,11 @@ export function createReportSession(deps: ReportSessionDeps) {
     selected: null as string | null,
   })
   let alive = true
-  let tokenExpiresAt = deps.authority.expiresAt
+  const monotonic = () => performance.now()
+  const anchor = { wall: now(), mono: monotonic() }
+  const deadlineAt = (expiresAt: number) => ({ wall: expiresAt, mono: monotonic() + (expiresAt - now()) })
+  let tokenDeadline = deadlineAt(deps.authority.expiresAt)
+  let grantDeadline: { wall: number, mono: number } | null = null
   let expiryTimer: ReturnType<typeof setTimeout> | undefined
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let openingTimer: ReturnType<typeof setTimeout> | undefined
@@ -71,6 +76,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   let running: Promise<void> | null = null
   let again = false
   let exportJob: { seal: string, cancelled: boolean } | null = null
+  let pendingDiscovered = false
 
   const computeds = scope.run(() => {
     const grant = computed(() => firstGrant(state.discovery))
@@ -115,14 +121,20 @@ export function createReportSession(deps: ReportSessionDeps) {
   })!
   const { grant, latestRun, listComplete, building, refreshRange, refreshBlock, canRefresh, settledSeal, canExport } = computeds
 
-  const deadline = () => Math.min(tokenExpiresAt, grant.value?.expiresAt ?? Number.POSITIVE_INFINITY)
+  const skewed = () => Math.abs((now() - anchor.wall) - (monotonic() - anchor.mono)) > MAX_CLOCK_SKEW_MS
+  function remaining() {
+    const wall = now()
+    const mono = monotonic()
+    return Math.min(...[tokenDeadline, grantDeadline].filter(value => value !== null).map(value => Math.min(value.wall - wall, value.mono - mono)))
+  }
   function owns() {
-    return alive && deps.owns(principal) && now() < deadline()
+    return alive && deps.owns(principal) && !skewed() && remaining() > 0
   }
   function commit(apply: () => void) {
     if (!alive) return false
     if (!deps.owns(principal)) { destroy('authority'); return false }
-    if (now() >= deadline()) { destroy('expired'); return false }
+    if (skewed()) { destroy('clock'); return false }
+    if (remaining() <= 0) { destroy('expired'); return false }
     apply()
     return true
   }
@@ -135,9 +147,10 @@ export function createReportSession(deps: ReportSessionDeps) {
     expiryTimer = undefined
     if (!alive || !grant.value) return
     expiryTimer = setTimeout(() => {
-      if (now() >= deadline()) destroy('expired')
+      if (skewed()) destroy('clock')
+      else if (remaining() <= 0) destroy('expired')
       else armExpiry()
-    }, delay(deadline(), now()))
+    }, delay(remaining(), 0))
   }
   function scheduleOpening(at: number | null) {
     clearTimeout(openingTimer)
@@ -190,8 +203,14 @@ export function createReportSession(deps: ReportSessionDeps) {
       return
     }
     const next = currentDiscovery(found, now())
-    const hasGrant = !!firstGrant(next)
-    if (!commit(() => { state.discovery = next; state.clock = now(); state.phase = hasGrant ? 'ready' : 'no_grant' })) return
+    const received = firstGrant(next)
+    const hasGrant = !!received
+    if (!commit(() => {
+      grantDeadline = received ? deadlineAt(received.expiresAt) : null
+      state.discovery = next
+      state.clock = now()
+      state.phase = hasGrant ? 'ready' : 'no_grant'
+    })) return
     if (!hasGrant) return
     armExpiry()
     await load()
@@ -211,7 +230,11 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (commit(() => {})) destroy('grant_changed')
       return false
     }
-    if (!commit(() => { state.discovery = next })) return false
+    if (!commit(() => {
+      grantDeadline = deadlineAt(firstGrant(next)!.expiresAt)
+      state.discovery = next
+      if (state.pending) pendingDiscovered = true
+    })) return false
     armExpiry()
     return true
   }
@@ -254,26 +277,34 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (manifest.status === 'sealed') return { view: await sealedView(manifest, latest, at), building: null }
     return { view: { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run: latest }, building: manifest.status === 'building' ? current : null }
   }
-  async function settlePending(at: number) {
-    const requested = state.pending
-    if (!requested || latestRun.value?.reportRunId === requested.reportRunId) return
+  async function pendingOutcome(requested: BuildingRun | null, next: { view: ReportView, building: BuildingRun | null }, at: number) {
+    if (!requested) return null
+    const latest = latestRun.value
+    if (latest?.reportRunId === requested.reportRunId) {
+      if (next.building) return null
+      return next.view.kind === 'sealed' && next.view.manifest.reportRunId === requested.reportRunId ? 'sealed' : 'ended'
+    }
+    if (!pendingDiscovered || !latest || latest.cutoff < requested.cutoff) return null
     const exact = await readManifest(requested.reportRunId as RunSummary['reportRunId'], at, true)
     guard(at)
-    if (exact.status !== 'building') commit(() => { if (state.pending === requested) state.pending = null })
+    return exact.status === 'building' ? null : 'ended'
   }
 
   async function loadOnce(at: number) {
     const wasBuilding = building.value !== null
+    const requested = state.pending
     try {
       const next = await resolve(at)
-      await settlePending(at)
+      const outcome = await pendingOutcome(requested, next, at)
       guard(at)
       commit(() => {
         state.clock = now()
         setView(next.view)
         state.buildingRun = next.building
-        if (state.pending && latestRun.value?.reportRunId === state.pending.reportRunId && !next.building) state.pending = null
-        if (wasBuilding && !building.value) {
+        if (requested && outcome && state.pending === requested) {
+          state.pending = null
+          state.announcement = outcome === 'sealed' ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
+        } else if (!requested && wasBuilding && !building.value) {
           state.announcement = next.view.kind === 'sealed' && next.view.manifest.reportRunId === latestRun.value?.reportRunId
             ? 'The new report sealed and is now shown.' : 'The refresh didn’t finish.'
         }
@@ -326,6 +357,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (result.status === 'requested') {
         commit(() => {
           state.pending = { reportRunId: result.reportRunId, cutoff }
+          pendingDiscovered = false
           state.announcement = 'Building a new report. The sealed report stays visible until it finishes.'
         })
         if (await rediscover()) await load()
@@ -421,7 +453,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function renew(authority: ReportAuthority) {
     if (!alive || authority.principal !== principal) return
-    tokenExpiresAt = authority.expiresAt
+    tokenDeadline = deadlineAt(authority.expiresAt)
     armExpiry()
   }
 

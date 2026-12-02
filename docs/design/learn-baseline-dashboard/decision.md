@@ -139,3 +139,13 @@ Resolve these against the real report API before building:
 - Leaving the page (`pagehide`) clears all report content. A restore from the back/forward cache shows only the neutral loading shell until the session and a fresh Convex token are confirmed over the network. While offline it stays on that shell and retries when the browser is back online.
 - An audited denial on the page hides the sidebar's Baseline report link at once. The denied state is kept for the signed-in account through a temporary Convex credential drop and clears only when another account signs in.
 - Copy report reference follows the Export rule: it is unavailable while a Refresh is pending or a new report builds, and a Refresh that starts mid-export cancels the export.
+
+### 2026-12-01: documented viewer residual for open tabs (provisional)
+
+**Status:** provisional. Auto-accepted under the owner's standing instruction of 2026-12-01 after review gate rounds 1 to 5 each found another cross-tab or cross-account browser race. The owner confirms it before anything reaches `main`.
+
+**Reason:** the report threat model keeps learners strictly separate and treats viewer-grant holders as trusted staff with documented residual access.
+
+**Residual:** in an open, resumed or restored tab of a browser where a viewer was signed in, report data that was already loaded, or that the tab's still-valid viewer credential can read, may remain visible until the tab's next check detects a session change. The server never returns report data to a principal without a live grant. Every new read is authorized server-side. It is also listed under the C1.4 viewer-grant residuals in `docs/plans/learn-v2-c1-public-api-contract.md`.
+
+**Kept mitigations:** the `pagehide` wipe, network revalidation on restore, session expiry measured on a monotonic clock, the account-keyed denial and authority read from the installed Convex credential. No cross-tab broadcast or extra refetching is added.

@@ -1,8 +1,9 @@
-import { computed, onScopeDispose, ref, shallowRef, watch, type ComputedRef, type ShallowRef } from 'vue'
+import { computed, onScopeDispose, shallowRef, watch, type ComputedRef, type ShallowRef } from 'vue'
 import { api } from '#convex/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import type { ReportDiscovery, ReportTransport } from './model'
+import { useReportRestore } from './reportRestore'
 import { createReportSession, type ReportSession, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
@@ -26,7 +27,6 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const session = shallowRef<ReportSession | null>(null)
   const deniedAccount = useState<string | null>('learn-report-denied-account', () => null)
   const invalidation = useState('learn-report-grant-invalidation', () => ({ epoch: 0, origin: 0 }))
-  const suspended = ref(false)
   const active = enabled && import.meta.client
   const client = active && (!options.viewer || !options.discover) ? useConvex() : null
   const viewer = active ? options.viewer ?? useReportViewer(client!) : null
@@ -35,15 +35,17 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const transport = active && options.full ? options.transport ?? useReportTransport() : null
   const id = ++controllers
   const denied = computed(() => !!viewer?.account.value && deniedAccount.value === viewer.account.value)
+  const restoring = viewer ? useReportRestore(viewer.revalidate, () => session.value?.destroy('suspended')) : null
+  const suspended = computed(() => restoring?.suspended.value ?? false)
   let closed = false
-  let restoring = 0
 
   function end(target: ReportSession, reason: SessionEnd) {
     if (session.value !== target) return
     session.value = null
     if (reason === 'denied') deniedAccount.value = viewer?.account.value ?? null
     if (reason === 'expired' || reason === 'grant_changed') invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id }
-    if (RESTART.includes(reason)) queueMicrotask(open)
+    if (reason === 'clock') queueMicrotask(() => restoring?.reconfirm())
+    else if (RESTART.includes(reason)) queueMicrotask(open)
   }
 
   function open() {
@@ -59,23 +61,8 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     void next.start()
   }
 
-  function suspend() {
-    restoring++
-    suspended.value = true
-    session.value?.destroy('suspended')
-  }
-
-  async function restore() {
-    if (!viewer) return
-    const attempt = ++restoring
-    const confirmed = await viewer.revalidate()
-    if (attempt !== restoring || closed || !confirmed) return
-    suspended.value = false
-    open()
-  }
-
   function retry() {
-    if (suspended.value) void restore()
+    if (suspended.value) void restoring?.restore()
     else open()
   }
 
@@ -97,28 +84,13 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     watch(() => invalidation.value.epoch, () => {
       if (invalidation.value.origin !== id && session.value) open()
     })
-    const hidden = () => suspend()
-    const shown = (event: PageTransitionEvent) => {
-      if (event.persisted || suspended.value) {
-        suspend()
-        void restore()
-      }
-    }
+    watch(() => restoring!.confirmed.value, () => open())
     const resumed = () => {
-      if (document.visibilityState === 'hidden') return
-      if (suspended.value) void restore()
-      else session.value?.verify()
+      if (document.visibilityState !== 'hidden' && !suspended.value) session.value?.verify()
     }
-    const online = () => { if (suspended.value) void restore() }
-    window.addEventListener('pagehide', hidden)
-    window.addEventListener('pageshow', shown)
-    window.addEventListener('online', online)
     document.addEventListener('visibilitychange', resumed)
     onScopeDispose(() => {
       closed = true
-      window.removeEventListener('pagehide', hidden)
-      window.removeEventListener('pageshow', shown)
-      window.removeEventListener('online', online)
       document.removeEventListener('visibilitychange', resumed)
       session.value?.destroy('closed')
     })

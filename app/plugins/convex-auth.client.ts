@@ -1,14 +1,20 @@
 import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import { makeFunctionReference } from 'convex/server'
-import { inject } from 'vue'
+import { inject, type Ref } from 'vue'
 import { installedTokenClaims, type ConvexTokenClaims } from '~/utils/convex-token'
 
 const upsertUserRef = makeFunctionReference<'mutation'>('users:upsertUser')
+type ConvexAuthProvide = {
+  convexAuthReady: Ref<boolean>
+  convexAuthenticated: Ref<boolean>
+  convexToken: Ref<ConvexTokenClaims | null>
+  convexReauthenticate?: () => Promise<ConvexTokenClaims | null>
+}
 
 export default defineNuxtPlugin({
   name: 'convex-auth',
   enforce: 'post',
-  setup(nuxtApp) {
+  setup(nuxtApp): { provide: ConvexAuthProvide } {
     const convexClient = nuxtApp.vueApp.runWithContext(
       () => inject(CONVEX_INJECTION_KEY, null),
     )
@@ -22,8 +28,7 @@ export default defineNuxtPlugin({
     if (!convexClient) {
       console.warn('[convex-auth] Convex client injection is unavailable')
       convexAuthReady.value = true
-      const convexReauthenticate = async () => null
-      return { provide: { convexAuthReady, convexAuthenticated, convexToken, convexReauthenticate } }
+      return { provide: { convexAuthReady, convexAuthenticated, convexToken } }
     }
 
     let upsertDone = false

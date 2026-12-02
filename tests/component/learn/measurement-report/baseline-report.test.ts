@@ -33,6 +33,7 @@ function transport(runs: Record<string, Run | Error>) {
 }
 
 type Api = ReturnType<typeof transport>
+const hosts: { unmount: () => void }[] = []
 const VIEWER: ReportAuthority = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER }
 
 async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | Error> | Api, now: () => number = () => FIXTURE_NOW,
@@ -57,6 +58,14 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
     },
   })
   const wrapper = await mountSuspended(Host, { attachTo: document.body })
+  const unmount = wrapper.unmount.bind(wrapper)
+  let unmounted = false
+  wrapper.unmount = () => {
+    if (unmounted) return
+    unmounted = true
+    unmount()
+  }
+  hosts.push(wrapper)
   await flushPromises()
   return {
     wrapper, api, discover, authority, revalidate,
@@ -74,6 +83,7 @@ beforeAll(async () => {
   (await mountSuspended(defineComponent({ render: () => null }))).unmount()
 })
 afterEach(() => {
+  for (const host of hosts.splice(0)) host.unmount()
   vi.useRealTimers()
   document.body.innerHTML = ''
 })
@@ -421,10 +431,10 @@ describe('Baseline report: unavailable states keep the grid', () => {
   })
 
   it('recomputes the range and cutoff from the clock at submit time', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] })
     vi.setSystemTime(FIXTURE_NOW)
     const { wrapper, api } = await mount(discovery(), {}, () => Date.now())
-    vi.setSystemTime(FIXTURE_NOW + 3_600_000)
+    vi.advanceTimersByTime(3_600_000)
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
     expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: FIXTURE_FROZEN_AT, enrollmentEndAt: FIXTURE_NOW + 3_600_000, cutoff: FIXTURE_NOW + 3_600_000 }))
@@ -980,16 +990,19 @@ describe('Baseline report: suspension, restore and resume', () => {
 
   it('stays on the neutral shell while restore confirmation fails offline, then retries when back online', async () => {
     const { wrapper, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns())
-    revalidate.mockResolvedValueOnce(false)
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
     window.dispatchEvent(new Event('pagehide'))
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await flushPromises()
+    expect(revalidate).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
     expect(wrapper.find('[data-testid="baseline-report-pending"]').exists()).toBe(true)
     expect(discover).toHaveBeenCalledTimes(1)
+    online.mockReturnValue(true)
     window.dispatchEvent(new Event('online'))
     await flushPromises()
-    expect(revalidate).toHaveBeenCalledTimes(2)
+    online.mockRestore()
+    expect(revalidate).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     wrapper.unmount()
   })
@@ -1083,6 +1096,71 @@ describe('Baseline report: drawer focus and denial scope', () => {
     await flushPromises()
     expect(discover).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: monotonic expiry and the requested run', () => {
+  it('ends the session at grant expiry by elapsed time even when the wall clock does not move', async () => {
+    const expiring = { ...discovery(sealedRun()), grants: discovery(sealedRun()).grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const { wrapper, reports, setFound } = await mount(expiring, sealedRuns())
+    const session = reports().session.value!
+    setFound(empty())
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(session.alive).toBe(false)
+    expect(session.activeTimers).toBe(0)
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('treats a rolled-back wall clock as expired and reconfirms before reopening', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const { wrapper, reports, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now())
+    const session = reports().session.value!
+    const confirmation = deferred<boolean>()
+    revalidate.mockImplementationOnce(() => confirmation.promise)
+    vi.setSystemTime(FIXTURE_NOW - 3 * 3_600_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(session.alive).toBe(false)
+    expect(revalidate).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    expect(discover).toHaveBeenCalledTimes(1)
+    confirmation.resolve(true)
+    await flushPromises()
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(reports().session.value).not.toBe(session)
+    wrapper.unmount()
+  })
+
+  it('keeps the requested run pending while rediscovery fails, then shows and announces it once reflected', async () => {
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() },
+    }
+    const { wrapper, discover, setFound } = await mount(discovery(sealedRun()), runs)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    discover.mockRejectedValueOnce(new Error('network'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    expect(text(wrapper, 'baseline-live')).toContain('Building a new report')
+
+    discover.mockRejectedValueOnce(new Error('network'))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).not.toContain('sealed and is now shown')
+
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
     wrapper.unmount()
   })
 })
