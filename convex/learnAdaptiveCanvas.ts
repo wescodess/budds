@@ -31,7 +31,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../shared/adaptive-v2-pilot-policy'
 import type { LearnV2AssessmentDelivery } from './lib/learnV2PublicContract'
-import { canvasCheckReadArgs, responseReceiptValidator, retryableResponseReceipt } from './lib/learnV2PublicContract'
+import { canvasCheckReadArgs, disabledResponseReceipt, responseReceiptValidator, retryableResponseReceipt } from './lib/learnV2PublicContract'
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner, readLearnAssessmentStateForOwner, readLearnAssessmentGrantReason } from './lib/learnV2AssessmentDelivery'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, type LearnResponsePayload, type LearnResponseReceipt } from '../shared/learn-v2-responses'
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses'
@@ -566,9 +566,9 @@ function referencedClaimOrders(raw: string | undefined): number[] {
 }
 
 async function storedTodayCanvasDuringRollback(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>) {
-  if (!session.hasCompactState || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return false
+  if (session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return false
   const row = await ctx.db.get(session.assessmentOpportunityId)
-  return row?.userId === userId && row.todayAdmission === 'open'
+  return row?.userId === userId && row.todayAdmission !== undefined
 }
 
 // This is the existing V2-session entry path. It creates a fresh V2-backed
@@ -1337,11 +1337,20 @@ const getCanvasRead = defineTeachingRead({name:'learnAdaptiveCanvas.getCanvas',s
   },
 }, {hasContent:value=>Boolean(value?.activity.primitive)})
 export const getCanvas = query({ ...getCanvasRead.query, handler: (ctx, args) => withLearnReadBudget(ctx, async ctx => {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await getCanvasRead.query.handler(ctx, args)
+  const target = { surface: 'canvas' as const, threadId: args.threadId, reference: args.checkReference }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    let value: Awaited<ReturnType<typeof getCanvasRead.query.handler>>
+    try { value = await getCanvasRead.query.handler(ctx, args) }
+    catch (error) {
+      if (todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target)
+      throw error
+    }
+    if (!value || value.status === 'blocked') await requireTodayDeliveryMutation(ctx, target)
+    return value
+  }
   const ownerId = await savedCanvasOwner(ctx)
   const saved = ownerId ? await loadSavedCheckCanvas(ctx, ownerId, args.threadId, args) : null
   if (saved) return saved
-  const target = { surface: 'canvas' as const, threadId: args.threadId, reference: args.checkReference }
   let userId: string
   try { userId = await requireAdaptiveQueryAccess(ctx) }
   catch (error) {
@@ -1417,6 +1426,21 @@ export const submitCanvasResponse = mutation({
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await canvasSubmission.public.handler(ctx, args)
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')
+    const owner = (await ctx.auth.getUserIdentity())?.tokenIdentifier
+    const scoped = learnReadContext(ctx)
+    let session: Doc<'studySessions'> | null = null
+    if (owner) {
+      try {
+        session = await getLearnSession(scoped, args.studySessionId)
+        if (session?.userId === owner && await storedTodayCanvasDuringRollback(scoped, owner, session)) {
+          if (!await hasAccountDeletionTombstone(scoped, owner)) await recordCanvasResponseRefusal(scoped, owner, args, session)
+          return disabledResponseReceipt()
+        }
+      } catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
+        return retryableResponseReceipt
+      }
+    }
     const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`
     return await executeAdaptiveThreadCommand(ctx, {
       threadId: args.threadId, expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey,
@@ -1425,7 +1449,6 @@ export const submitCanvasResponse = mutation({
       apply: async (commandCtx, thread, userId) => {
         const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)
         const content = activity?.sessionContentId && await commandCtx.db.get(activity.sessionContentId)
-        const session = await getLearnSession(commandCtx, args.studySessionId)
         const plan = session && await commandCtx.db.get(session.studyPlanRevisionId)
         const stablePlan = plan && await commandCtx.db.get(plan.studyPlanId)
         const learningVoid = plan && await commandCtx.db.get(plan.learningVoidId)
@@ -1486,15 +1509,18 @@ type CanvasSubmissionRequest = {
   expectedSessionRevision: number, expectedRevision: number, response: string, confidence: number, idempotencyKey: string,
 }
 
-async function recordCanvasResponseRefusal(ctx: MutationCtx, userId: string, args: CanvasSubmissionRequest) {
-  const session = await getLearnSession(ctx, args.studySessionId)
+async function recordCanvasResponseRefusal(ctx: MutationCtx, userId: string, args: CanvasSubmissionRequest, current?: Doc<'studySessions'>) {
+  if (!args.response.trim() || args.response.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1
+    || args.confidence > 5 || !args.idempotencyKey.trim() || args.idempotencyKey.length > 128) return false
+  ctx = learnReadContext(ctx)
+  const session = current ?? await getLearnSession(ctx, args.studySessionId)
   if (session?.userId !== userId || session.revision !== args.expectedSessionRevision || !session.assessmentOpportunityId) return false
   const opportunity = await ctx.db.get(session.assessmentOpportunityId)
   if (opportunity?.userId !== userId || opportunity.contextPins.kind !== 'session' || opportunity.contextPins.studySessionId !== args.studySessionId
     || opportunity.contextPins.canvas?.threadId !== args.threadId || opportunity.contextPins.canvas.threadRevision !== args.expectedRevision) return false
   const activity = await ctx.db.get(opportunity.contextPins.canvas.activityId)
-  if (activity && (activity.userId !== userId || activity.threadId !== args.threadId || activity.activityId !== args.activityId)) return false
-  return await recordTodayResponseRefusal(ctx, userId, opportunity, 'unavailable')
+  if (!activity || activity.userId !== userId || activity.threadId !== args.threadId || activity.activityId !== args.activityId) return false
+  return await recordTodayResponseRefusal(ctx, userId, opportunity, opportunity.revision, 'unavailable')
 }
 
 async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRequest): Promise<LearnResponseReceipt> {
@@ -1525,12 +1551,12 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
   const { opportunity, activity } = scope
   if (activity.evaluationContract.kind !== 'server_scored' || !await canvasPilotAllowed(userId, scope)
     || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) {
-    await recordTodayResponseRefusal(ctx, userId, opportunity, 'unavailable')
+    await recordTodayResponseRefusal(ctx, userId, opportunity, opportunity.revision, 'unavailable')
     return unavailable
   }
   const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
   if (delivery.status !== 'delivered') {
-    await recordTodayResponseRefusal(ctx, userId, opportunity, 'evidence_unavailable')
+    await recordTodayResponseRefusal(ctx, userId, opportunity, opportunity.revision, 'evidence_unavailable')
     return { ...unavailable, reasonCode: 'evidence_unavailable' as const }
   }
   if (prior) {

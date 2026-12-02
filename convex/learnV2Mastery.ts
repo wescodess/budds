@@ -4,8 +4,9 @@ import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion }
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { LearnInputValidationError, LearnScoringProtocolError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
-import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
+import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext } from './lib/learnV2AuthorityReads'
 import { defineTeachingMutation } from './lib/learnV2TeachingReads'
+import { queueTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
 import { internal } from './_generated/api'
@@ -645,7 +646,14 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
     return { status: 'recorded' as const, revision: scope.session.revision + 1, replayed: false, assistance }
   },
 })
-export const recordAssistanceUse = mutation(recordAssistanceUseTeaching)
+export const recordAssistanceUse = mutation({
+  args: recordAssistanceUseTeaching.args,
+  handler: async (ctx, args) => {
+    if (await queueTodayDeliveryInterruption(ctx, { sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision }, undefined, true))
+      return { status: 'denied' as const, revision: args.expectedSessionRevision, reasonCode: 'unavailable' as const }
+    return await recordAssistanceUseTeaching.handler(ctx, args)
+  },
+})
 
 export const beginMasteryScoring = internalMutation({
   args: {
@@ -1095,7 +1103,13 @@ async function acceptMasteryResponse(
   ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptMasterySubmission,
 ): Promise<LearnResponseReceipt> {
   const request = parsePublicLearnRequest(acceptMasterySubmissionSchema, input)
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await acceptResponseForOwner(ctx, tokenIdentifier, request.submission)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    try { return await acceptResponseForOwner(learnReadContext(ctx), tokenIdentifier, request.submission) }
+    catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      return retryableResponseReceipt
+    }
+  }
   ctx = measurementReadContext(ctx, tokenIdentifier)
   const entry = 'response' in request.submission ? request.submission.response : request.submission.application
   const target = 'assessmentOpportunityId' in entry.target ? await ctx.db.get(entry.target.assessmentOpportunityId) : null

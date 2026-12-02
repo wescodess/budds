@@ -459,9 +459,11 @@ export async function readLearnExpiringCarries(ctx: ReadCtx, userId: string, lin
   ctx = learnReadContext(ctx)
   const incomplete = legacy.incomplete
   const sessions: Doc<'studySessions'>[] = []
+  const plans = new Map<Plan['_id'], Plan | null>()
   for await (const row of carriedSessionRows(ctx, userId, lineage, legacy)) {
     if (isLearnCanvasColdContinuation(row) && row.status === 'in_progress' && lineage.revisions.has(row.studyPlanRevisionId)
-      && row.scheduledEndAt !== undefined && row.scheduledEndAt < now) sessions.push(row)
+      && row.scheduledEndAt !== undefined && row.scheduledEndAt < now
+      && await readLearnStartedSessionBinding(ctx, userId, row, lineage, undefined, legacy, plans)) sessions.push(row)
   }
   return { sessions, complete: legacy.incomplete === incomplete }
 }

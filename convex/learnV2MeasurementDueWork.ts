@@ -2,6 +2,7 @@ import { ConvexError, v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
 import { internal } from './_generated/api'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Doc, Id } from './_generated/dataModel'
 import { closeUnplayableLearnCheck, finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
 import { enqueueLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
@@ -16,6 +17,7 @@ export const LEARN_DUE_WORK_PAGE_SIZE = 16
 export const LEARN_DUE_WORK_IDLE_PASSES = 8
 const MAX_INCOMPLETE_TODAY_CLOSES = 4
 const TODAY_CLOSE_RETRY_HORIZON_MS = 24 * LEARN_DUE_WORK_HOUR_MS
+const ROLLBACK_WORK_KINDS = new Set<Doc<'learnMeasurementDueWork'>['kind']>(['today_authority', 'today_close', 'today_retry', 'close'])
 type Chain = { leaseId: string, target: number, idlePasses?: number, authorityOnly?: boolean }
 type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean, todayWork?: boolean }
 type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'complete', visited: number, scheduledLearners: number, continued: boolean }
@@ -78,7 +80,13 @@ export const sweepDelayedCheckEligibility = internalMutation({
   args: {}, returns: sweepResult,
   handler: async (ctx): Promise<SweepResult> => {
     const now = Date.now()
-    if (!learnDueWorkEnabled() && !(await readDueWork(ctx, now, 1, true)).length) return idle('disabled')
+    if (!learnDueWorkEnabled() && !(await readDueWork(ctx, now, 1, true)).length) {
+      if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return idle('disabled')
+      const retry = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_nextAttemptAt', q =>
+        q.eq('kind', 'today_retry').lte('nextAttemptAt', now)).first()
+      if (!retry) return idle('disabled')
+      await ctx.db.patch(retry._id, { duringRollback: true })
+    }
     const cursor = await readCursor(ctx)
     if (cursor?.leaseId && cursor.leaseExpiresAt > now) return idle('busy')
     const leaseId = crypto.randomUUID()
@@ -178,6 +186,17 @@ async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWor
       : Math.min(now + learnDueWorkBackoff(domainChecks), retryBy > now ? retryBy : Infinity), updatedAt: now })
 }
 
+async function hasOpenTodayRetry(ctx: MutationCtx, userId: string, now: number) {
+  const ledger = await readTodayAdmissionLedger(ctx, userId)
+  if (ledger?.entries.some(entry => entry.closeAt > now)) return true
+  for (const state of ['queued', 'waiting'] as const) {
+    const pending = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q =>
+      q.eq('userId', userId).eq('todayAdmission', state).gt('closeAt', now)).first()
+    if (pending) return true
+  }
+  return false
+}
+
 const errorClass = (error: unknown) => {
   if (!(error instanceof Error)) return typeof error
   if (error instanceof ConvexError) return 'ConvexError'
@@ -207,7 +226,7 @@ export const processDelayedCheckWork = internalMutation({
   handler: async (ctx, input): Promise<null> => {
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
-    if (!learnDueWorkEnabled() && work.kind !== 'today_authority' && work.kind !== 'today_close' && work.kind !== 'close') {
+    if (!learnDueWorkEnabled() && !ROLLBACK_WORK_KINDS.has(work.kind)) {
       await ctx.db.patch(work._id, { inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
         nextAttemptAt: Date.now(), updatedAt: Date.now() })
       return null
@@ -266,12 +285,16 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
     return null
   }
   const enabled = learnDueWorkEnabled()
-  if (!enabled && work.kind !== 'today_close' && work.kind !== 'close') return null
   if (work.kind === 'today_retry') {
+    if (!enabled && await hasOpenTodayRetry(ctx, work.userId, Date.now())) {
+      await waitForDomain(ctx, work, Infinity)
+      return null
+    }
     await ctx.db.delete(work._id)
-    await retryTodayAdmissionForOwner(ctx, work.userId)
+    if (enabled) await retryTodayAdmissionForOwner(ctx, work.userId)
     return null
   }
+  if (!enabled && work.kind !== 'today_close' && work.kind !== 'close') return null
   if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: input.generation, lastProcessedAt: Date.now() })
   if (work.kind === 'owner') {
     const through = work.through ?? Date.now()

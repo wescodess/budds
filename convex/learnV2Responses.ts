@@ -1,7 +1,7 @@
 import { internalMutation, mutation, query, type MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import {
-  acceptResponseArgs, parsePublicLearnRequest,
+  acceptResponseArgs, LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest,
   responseReceiptValidator, retryableResponseReceipt, responseStateArgs, responseStateSchema, responseStateValidator,
   terminalizeResponseArgs, terminalizeResponseSchema, terminalizeResponseValidator,
   type LearnV2AcceptResponseCommand, type LearnV2ResponseState, type LearnV2Terminalization,
@@ -36,11 +36,14 @@ export const getResponseState = query({
   },
 })
 
-export const terminalizeResponse = mutation({
-  args: terminalizeResponseArgs, returns: terminalizeResponseValidator,
+const terminalization = budgetLearnMutation('learnV2Responses:terminalizeResponseWithinBudget', {
+  args: terminalizeResponseArgs,
   handler: async (ctx, args): Promise<LearnV2Terminalization> => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(terminalizeResponseSchema, args)
     return await terminalizeLearnResponseForOwner(ctx, userId, request)
   },
-})
+}, { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: ['unavailable'] } satisfies LearnV2Terminalization)
+
+export const terminalizeResponseWithinBudget = internalMutation({ ...terminalization.internal, returns: terminalizeResponseValidator })
+export const terminalizeResponse = mutation({ ...terminalization.public, returns: terminalizeResponseValidator })

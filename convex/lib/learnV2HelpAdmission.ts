@@ -8,7 +8,8 @@ import { LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest } from './learnV2P
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
-import { hasTodayReadRoom, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
+import { hasTodayReadRoom, readInterruptedTodayTeachingScope, readTodayAdmissionInventory, readTodayGateInterruptions, readTodayPreparationRows,
+  readTodayTeachingScope, recordTodayGateInterruptions, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
@@ -233,6 +234,30 @@ async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows:
 
 export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery = false, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
   if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
+  if (input.scope) {
+    try {
+      const candidates = await readTodayGateInterruptions(ctx, userId)
+      if (candidates.length) {
+        const request = parsePublicLearnRequest(admitHelpSchema, input)
+        const resolver = scopeResolver(ctx, userId, true)
+        const scope = emptyScope()
+        for (const reference of request.scope!.references) await resolver.reference(scope, reference)
+        const matches = []
+        for (const candidate of candidates) {
+          const { row } = candidate
+          if (directlyMatchesTodayCheck(scope, row) || await matchesTodayTeachingScope(scope, await readInterruptedTodayTeachingScope(ctx, candidate)))
+            matches.push(candidate)
+        }
+        if (matches.length) {
+          await recordTodayGateInterruptions(ctx, matches)
+          return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }
+        }
+      }
+    } catch (error) {
+      if (isLearnReadIncomplete(error)) return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'disclosure_unknown' }
+      if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
+    }
+  }
   return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent)
 }
 
@@ -342,16 +367,25 @@ async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, base
   return { kind: 'rows', open, future }
 }
 
+function directlyMatchesTodayCheck(scope: Scope, row: Doc<'learnAssessmentOpportunities'>) {
+  return scope.voids.has(row.learningVoidId)
+    || row.contextPins.kind === 'session' && row.contextPins.canvas && scope.threads.has(row.contextPins.canvas.threadId)
+}
+
+async function matchesTodayTeachingScope(scope: Scope, check: Awaited<ReturnType<typeof readTodayTeachingScope>>) {
+  return !!check && (check.folders.some(folder => scope.ancestors.has(folder)) || check.ancestors.some(folder => scope.folders.has(folder))
+    || (await todayScopeDigests(scope)).some(digest => check.sourceDigests.includes(digest)))
+}
+
 async function matchesOpenCheck(ctx: ReadCtx, userId: string, resolver: ReturnType<typeof scopeResolver>, scope: Scope,
   row: Doc<'learnAssessmentOpportunities'>, assignmentId?: Id<'learnMeasurementAssignments'>) {
   if (row.submissionId) throw new ScopeUnavailable()
   if (assignmentId && row.assignmentId === assignmentId) return true
   if (row.todayAdmission === 'open') {
-    if (scope.voids.has(row.learningVoidId) || row.contextPins.kind === 'session' && row.contextPins.canvas && scope.threads.has(row.contextPins.canvas.threadId)) return true
+    if (directlyMatchesTodayCheck(scope, row)) return true
     const check = await readTodayTeachingScope(ctx, userId, row)
     if (!check) throw new ScopeUnavailable()
-    return check.folders.some(folder => scope.ancestors.has(folder)) || check.ancestors.some(folder => scope.folders.has(folder))
-      || (await todayScopeDigests(scope)).some(digest => check.sourceDigests.includes(digest))
+    return await matchesTodayTeachingScope(scope, check)
   }
   const assessment = emptyScope()
   await resolver.learningVoid(assessment, row.learningVoidId)

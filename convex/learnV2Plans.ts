@@ -317,7 +317,7 @@ const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
         }
       }
       if ((session.status === 'planned' || session.status === 'ready') && (session.scheduledEndAt ?? session.scheduledStartAt) < now) {
-        await patchLearnSession(ctx, session._id, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' }); missedSessionIds.push(session._id)
+        await patchLearnSession(ctx, session, { status: 'missed', revision: session.revision + 1, missedAt: now, auditReasonCode: 'session_expired' }); missedSessionIds.push(session._id)
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
     }
@@ -375,7 +375,7 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
         if (!await finalizeExpiredTodayAdmission(ctx, userId, todayAdmission)) return await unavailable()
       } else if (!opportunity || await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session) !== 'missed') throw new Error('Fixed check window is unavailable')
       revision = session.revision
-    } else await patchLearnSession(ctx, session._id, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
+    } else await patchLearnSession(ctx, session, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
     const response = { _id: session._id, status: 'missed' as const, revision }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: 'session_expired', details: { scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })

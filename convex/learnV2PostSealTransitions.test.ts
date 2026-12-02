@@ -2017,12 +2017,16 @@ test('registered session paths stay bounded with maximum fixed inventory and wid
     metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(addressedExpiry.value.status).toBe('unavailable')
+  const readBroken = () => f.t.run(ctx => Promise.all(brokenIds.map(id => getLearnSession(ctx, id))))
+  const brokenBeforeBulk = await readBroken()
   const bulkExpiry = await f.owner.mutation(async ctx => ({
     value: await ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, { ...args, idempotencyKey: 'wide_session_bulk_expiry_12345' }),
     metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(bulkExpiry.value.missedSessionIds).not.toContain(f.session._id)
   expect((await f.t.run(ctx => getLearnSession(ctx, f.session._id)))?.status).toBe('cancelled')
+  expect((await f.t.run(ctx => ctx.db.get(f.session._id)))?.status).toBe('cancelled')
+  expect(await readBroken()).toEqual(brokenBeforeBulk)
 
   await f.t.run(async ctx => {
     for (let i = 30; i < 599; i++) await ctx.db.insert('studySessions', { ...planned, studyPlanRevisionId: head,

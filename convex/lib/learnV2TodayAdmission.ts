@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_TODAY_SYSTEM_MISSING } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
+import { LearnAccessError } from '../../shared/learn-v2-errors'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision, isFiniteAdaptiveV2PilotManifest } from '../../shared/adaptive-v2-pilot-policy'
 import { learnAssessmentBoundSurface, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { isFrozenTodayCanvasAssignment, learnTodayCheckRoute, todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
@@ -344,12 +345,12 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : null)
 }
 
-async function checkPlayability(ctx: ReadCtx, row: Opportunity, entry: Entry, authority: Authority, now: number) {
-  const decision = await checkDeliverability(null, now, await checkSurface(row, entry))
+async function todayDeliveryGateReason(ctx: ReadCtx, row: Opportunity, entry: Entry, now: number, control: Availability | null = null) {
+  const decision = await checkDeliverability(control, now, await checkSurface(row, entry))
   if (decision.reason) return decision.reason
   if (entry.protocolDigest !== decision.protocolDigest
     || !await hasLearnV2Access(ctx, row.userId) || entry.surface === 'canvas' && !await hasAdaptiveExperienceAccess(ctx, row.userId)) return 'not_admitted'
-  return await checkBinding(ctx, row, entry, authority, now)
+  return null
 }
 
 export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Opportunity, supplied?: Entry, at?: number) {
@@ -367,7 +368,7 @@ export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Oppo
       if (!sameAuthority(row, entry, authority) || authority.revision !== entry.authorityRevision
         || await authorityInvalidatedAt(ctx, authority, entry) !== undefined
         || now >= entry.playableUntil || !await todayAvailabilityCovers(ctx, entry, now + 1)) return { reason: 'assessment_unavailable', entry: null }
-      const reason = await checkPlayability(ctx, row, entry, authority, now)
+      const reason = await todayDeliveryGateReason(ctx, row, entry, now) ?? await checkBinding(ctx, row, entry, authority, now)
       return reason ? { reason, entry: null } : { reason: null, entry }
     })
     if (decision.reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
@@ -493,15 +494,16 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
   return true
 }
 
-export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: string, row: Opportunity, reasonCode: string) {
-  if (!todayAdmissionEnabled() || row.userId !== userId || row.todayAdmission !== 'open' || row.submissionId
-    || !['unavailable', 'pins_mismatch', 'evidence_unavailable', 'disclosure_unknown', 'not_admitted', 'not_delivered',
+export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: string, row: Opportunity, expectedRevision: number, reasonCode: string) {
+  if (row.userId !== userId || row.todayAdmission !== 'open' || row.revision !== expectedRevision || row.submissionId
+    || !['disabled', 'unavailable', 'pins_mismatch', 'evidence_unavailable', 'disclosure_unknown', 'not_admitted', 'not_delivered',
       'source_scope_too_large', 'item_evidence_limit', 'item_payload_limit', 'item_scoring_request_limit', 'provider_payload_unavailable'].includes(reasonCode)) return false
   const refusedAt = Date.now()
   if (refusedAt < row.openAt || refusedAt >= row.closeAt || row.todayWindowOutcome) return false
+  ctx = learnReadContext(ctx)
   const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(value => value.opportunityId === row._id)
-  if (entry?.presentedAt === undefined || entry.presentedAt > refusedAt || entry.assignmentId !== row.assignmentId) return false
-  if (!entry.grantId) {
+  if (!entry || !matchesLiveAdmission(row, entry, userId, refusedAt) || entry.presentedAt !== undefined && entry.presentedAt > refusedAt) return false
+  if (entry.grantId === undefined || row.deliveryGrantId !== entry.grantId || row.phase !== 'test_open') {
     const session = await getLearnSession(ctx, entry.studySessionId)
     if (session?.userId !== userId || session.assessmentOpportunityId !== row._id || session.status !== 'in_progress'
       || session.startedSessionContentId !== entry.sessionContentId || session.revision !== entry.sessionRevision + 1) return false
@@ -514,12 +516,17 @@ export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: strin
 
 type DeliveryAttempt =
   | { surface: Surface, sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number, idempotencyKey: string }
+  | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number }
   | { surface: 'today', opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
   | { surface: 'today', sessionId: Entry['studySessionId'] }
   | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string }
+  | { surface: 'today', opportunityId: Entry['opportunityId'] }
+  | { opportunityId: Entry['opportunityId'], presentationRevision: number }
+
+type TodayInterruption = { entry: Entry, row: Opportunity, userId: string }
 
 export function todayDeliveryAccessDenied(error: unknown) {
-  return error instanceof Error && error.message === 'Learn V2 access denied'
+  return error instanceof LearnAccessError || error instanceof Error && error.message === 'Learn V2 access denied'
     || error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
       && 'code' in error.data && error.data.code === 'adaptive_access_denied'
 }
@@ -534,54 +541,98 @@ const pendingTodayDeliveryInterruption = (ctx: ReadCtx, userId: string, entry: E
   ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', userId).eq('key', todayDeliveryInterruptionKey(entry))).first()
 
-async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttempt, now: number) {
+function matchesLiveAdmission(row: Opportunity | null, entry: Entry, userId: string, now: number): row is Opportunity {
+  return !!row && row.userId === userId && row.assignmentId === entry.assignmentId && row.contextPins.kind === 'session'
+    && row.learningVoidId === entry.learningVoidId && row.objectiveId === entry.objectiveId
+    && row.contextPins.studySessionId === entry.studySessionId && row.contextPins.sessionContentId === entry.sessionContentId
+    && (row.contextPins.sessionRevision === entry.sessionRevision || entry.grantId !== undefined
+      && row.contextPins.sessionRevision === entry.sessionRevision + 1 && row.deliveryGrantId === entry.grantId)
+    && row.openAt === entry.openAt && row.closeAt === entry.closeAt && now >= entry.openAt && now < entry.closeAt
+    && row.todayAdmission === 'open' && !row.submissionId && !row.todayWindowOutcome && ['ready', 'test_open'].includes(row.phase)
+}
+
+async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttempt, now: number): Promise<TodayInterruption | null> {
   if ('idempotencyKey' in target && (!target.idempotencyKey.trim() || target.idempotencyKey.length > 128)) return null
   const identity = await ctx.auth.getUserIdentity()
   if (!identity) return null
   const userId = identity.tokenIdentifier
   if (await hasAccountDeletionTombstone(ctx, userId)) return null
   const ledger = await readTodayAdmissionLedger(ctx, userId)
+  const delivery = !('presentationRevision' in target) && !('idempotencyKey' in target) && !('sessionRevision' in target)
   for (const entry of ledger?.entries.slice(0, MAX_TODAY_ADMISSIONS) ?? []) {
-    if (entry.surface !== target.surface || entry.presentedAt === undefined || entry.presentedAt > now
+    if ('surface' in target && entry.surface !== target.surface || entry.presentedAt !== undefined && entry.presentedAt > now
       || now < entry.openAt || now >= entry.closeAt
+      || 'presentationRevision' in target && entry.revision !== target.presentationRevision
       || 'sessionId' in target && entry.studySessionId !== target.sessionId
       || 'opportunityId' in target && entry.opportunityId !== target.opportunityId
-      || 'threadId' in target && entry.canvasThreadId !== undefined && entry.canvasThreadId !== target.threadId
-      || !('idempotencyKey' in target) && !entry.grantId) continue
+      || 'threadId' in target && entry.canvasThreadId !== undefined && entry.canvasThreadId !== target.threadId) continue
     const row = await ctx.db.get(entry.opportunityId)
-    if (!row || row.userId !== userId || row.assignmentId !== entry.assignmentId || row.contextPins.kind !== 'session'
-      || row.todayAdmission !== 'open' || row.submissionId || row.todayWindowOutcome
-      || !('idempotencyKey' in target) && (row.phase !== 'test_open' || row.deliveryGrantId !== entry.grantId)
+    if (!matchesLiveAdmission(row, entry, userId, now) || row.contextPins.kind !== 'session'
       || 'threadId' in target && (row.contextPins.canvas?.threadId !== target.threadId || target.reference !== undefined && row.delayedCheckId !== target.reference)
       || 'opportunityRevision' in target && row.revision !== target.opportunityRevision
       || 'sessionRevision' in target && (row.contextPins.sessionRevision !== target.sessionRevision
         && (!entry.grantId || entry.sessionRevision !== target.sessionRevision)
         || target.contentRevision !== undefined && row.contextPins.contentRevision !== target.contentRevision)) continue
+    if (delivery && (!entry.grantId || row.phase !== 'test_open' || row.deliveryGrantId !== entry.grantId)
+      && !await todayDeliveryGateReason(ctx, row, entry, now)) continue
     return { entry, row, userId }
   }
   return null
 }
 
-export async function requireTodayDeliveryMutation(ctx: QueryCtx, target: DeliveryAttempt) {
+export async function requireTodayDeliveryMutation(ctx: QueryCtx, target: DeliveryAttempt, confirmed = false) {
   const now = Date.now()
-  const attempt = await readPresentedDeliveryAttempt(learnReadContext(ctx), target, now)
-  if (attempt && (await checkDeliverability(null, now, await checkSurface(attempt.row, attempt.entry))).reason)
-    throw new ConvexError({ code: 'help_delivery_required',
-      admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' } })
+  ctx = learnReadContext(ctx)
+  try {
+    const attempt = await readPresentedDeliveryAttempt(ctx, target, now)
+    if (attempt && (confirmed || await todayDeliveryGateReason(ctx, attempt.row, attempt.entry, now)))
+      throw new ConvexError({ code: 'help_delivery_required',
+        admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' } })
+  } catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+  }
 }
 
-export async function queueTodayDeliveryInterruption(ctx: MutationCtx, target: DeliveryAttempt, error?: unknown) {
+export async function readTodayGateInterruptions(ctx: ReadCtx, userId: string, opportunityId?: Opportunity['_id']) {
+  ctx = learnReadContext(ctx)
+  const now = Date.now()
+  const candidates: TodayInterruption[] = []
+  const ledger = await readTodayAdmissionLedger(ctx, userId)
+  if (!ledger?.entries.length) return candidates
+  const control = await readTodayAvailability(ctx)
+  for (const entry of ledger.entries.slice(0, MAX_TODAY_ADMISSIONS)) {
+    if (opportunityId !== undefined && entry.opportunityId !== opportunityId || now < entry.openAt || now >= entry.closeAt) continue
+    const row = await ctx.db.get(entry.opportunityId)
+    if (matchesLiveAdmission(row, entry, userId, now) && await todayDeliveryGateReason(ctx, row, entry, now, control))
+      candidates.push({ row, userId, entry })
+  }
+  return candidates
+}
+
+export async function readInterruptedTodayTeachingScope(ctx: ReadCtx, { entry, row }: TodayInterruption) {
+  const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
+  return sameAuthority(row, entry, authority) ? authority.teachingScope ?? null : null
+}
+
+export async function recordTodayGateInterruptions(ctx: MutationCtx, candidates: readonly TodayInterruption[]) {
+  const pending = candidates.filter(({ row }) => row.todayDeliveryInterruptedAt === undefined)
+  if (!pending.length) return
+  // Reserve the complete owner-key lookup batch before the first journal write.
+  await requireLearnAuthorityReadRoom(ctx, pending.length)
+  for (const { userId, entry } of pending)
+    await enqueueLearnDueWork(ctx, { userId, key: todayDeliveryInterruptionKey(entry), kind: 'today_authority',
+      dueAt: Date.now(), todayDeliveryInterrupted: true, assessmentOpportunityId: entry.opportunityId,
+      assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId })
+}
+
+export async function queueTodayDeliveryInterruption(ctx: MutationCtx, target: DeliveryAttempt, error?: unknown, gateOnly = false) {
   if (isLearnReadIncomplete(error)) return false
   ctx = learnReadContext(ctx)
   try {
     const now = Date.now()
     const attempt = await readPresentedDeliveryAttempt(ctx, target, now)
-    if (!attempt) return false
-    const { row, userId, entry } = attempt
-    if (row.todayDeliveryInterruptedAt === undefined)
-      await enqueueLearnDueWork(ctx, { userId, key: todayDeliveryInterruptionKey(entry), kind: 'today_authority',
-        dueAt: now, todayDeliveryInterrupted: true, assessmentOpportunityId: entry.opportunityId,
-        assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId })
+    if (!attempt || gateOnly && !await todayDeliveryGateReason(ctx, attempt.row, attempt.entry, now, await readTodayAvailability(ctx))) return false
+    await recordTodayGateInterruptions(ctx, [attempt])
     return true
   } catch (cause) {
     if (!isLearnReadIncomplete(cause)) throw cause

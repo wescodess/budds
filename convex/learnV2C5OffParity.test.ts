@@ -111,6 +111,42 @@ test.each(['today', 'hub', 'mission', 'currentMission', 'missionDelivery', 'curr
   expect([after.metrics.bytesRead.used, after.metrics.documentsRead.used, after.metrics.databaseQueries.used]).toEqual(reads[surface])
 }, 30_000)
 
+test.each(['addressed', 'bulk'] as const)('responses-off %s expiry matches dev outputs and reads', async scope => {
+  const f = await fixture('learning', false, true)
+  const now = Date.now()
+  const expired = await f.t.run(async ctx => {
+    await ctx.db.patch(f.ids.studySessionId, { scheduledStartAt: now - 60_000, scheduledEndAt: now - 1 })
+    const planned = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: f.ids.studyPlanRevisionId, primaryObjectiveId: f.ids.objectiveId,
+      status: 'planned', revision: 1, scheduledStartAt: now - 20_000, scheduledEndAt: now - 2 })
+    return [f.ids.studySessionId, planned]
+  })
+  const { value, metrics } = await f.owner.mutation(async ctx => ({
+    value: scope === 'addressed' ? await ctx.runMutation(api.learnV2Plans.markStudySessionMissed, {
+      studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, idempotencyKey: 'dev_parity_addressed_expiry',
+    }) : await ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, {
+      learningVoidId: f.ids.learningVoidId, idempotencyKey: 'dev_parity_bulk_expiry',
+    }),
+    metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(value).toEqual(scope === 'addressed' ? { _id: f.ids.studySessionId, status: 'missed', revision: 2 } : { missedSessionIds: expired })
+  const reads = { addressed: [1_908, 7, 8], bulk: [2_502, 9, 8] }
+  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used]).toEqual(reads[scope])
+  expect(metrics.functionsScheduled.used).toBe(0)
+})
+
+test('responses-off ordinary unavailable delivery matches dev outputs and reads', async () => {
+  const f = await fixture('learning', false, true)
+  await f.t.run(ctx => ctx.db.patch(f.ids.studySessionId, { status: 'planned' }))
+  const { value, metrics } = await f.owner.mutation(async ctx => ({
+    value: await ctx.runMutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: f.ids.studySessionId, idempotencyKey: 'dev_parity_unavailable_delivery',
+    }), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(value).toEqual({ admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' }, value: null })
+  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used]).toEqual([489, 2, 3])
+  expect(metrics.functionsScheduled.used).toBe(0)
+})
+
 test.each([false, true])('ordinary deletion reads and scheduling match dev with responses enabled=%s', async enabled => {
   rollout.responses = enabled
   const dev = {

@@ -13,11 +13,14 @@ import { deleteMeasurementVoidBatch } from './lib/learnV2MeasurementRetention'
 import { enqueueLearnDueWork, hasUnresolvedLearnDueWork, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
+import { readLearnMeasurementWatermarkSnapshot } from './lib/learnV2MeasurementFacts'
+import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../shared/learn-v2-measurement-report'
 
-const policy = vi.hoisted(() => ({ protocol: null as unknown }))
+const policy = vi.hoisted(() => ({ protocol: null as unknown, responses: true, reports: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, responses: true, enrollment: true, delivery: true } }
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return policy.responses }, get reports() { return policy.reports }, enrollment: true, delivery: true } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -26,7 +29,10 @@ vi.mock('./lib/learnV2MeasurementAssignment', async original => {
 const START = Date.parse('2027-03-07T15:00:00Z')
 const userId = deliveryIdentity.tokenIdentifier
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(START); policy.protocol = syntheticDeliveryProtocol(START) })
+beforeEach(() => {
+  vi.useFakeTimers(); vi.setSystemTime(START)
+  Object.assign(policy, { protocol: syntheticDeliveryProtocol(START), responses: true, reports: false })
+})
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
 async function fixture(options: Parameters<typeof assessmentDeliveryFixture>[0] = {}) {
@@ -204,6 +210,34 @@ test('the due sweep gives each leased Today owner a separate execution transacti
   expect(await f.work()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', followingOwner)).first())).toBeNull()
   expect(Date.now() - START).toBeLessThan(60_000)
+})
+
+test.each(['marked', 'legacy'] as const)('the rollback dispatcher retires an obsolete %s Today retry from report coverage', async state => {
+  const f = await fixture({ transactionLimits: true })
+  const runId = await f.t.run(async ctx => {
+    await enqueueLearnDueWork(ctx, { userId, key: 'today-admission-retry', kind: 'today_retry', dueAt: START })
+    if (state === 'legacy') {
+      const retry = (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+        q.eq('userId', userId).eq('key', 'today-admission-retry')).unique())!
+      await ctx.db.patch(retry._id, { duringRollback: undefined })
+    }
+    await ctx.db.insert('learnMeasurementSourceWatermarks', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: START,
+      sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, sequence: 0, dueWorkThrough: START, historyCoverage: 'complete', updatedAt: START })
+    return await ctx.db.insert('learnMeasurementReportRuns', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: START,
+      reportVersion: LEARN_V2_MEASUREMENT_REPORT_VERSION, queryVersion: LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, cohortVersion: 'fixture.v1',
+      epoch: 'fixture.v1', protocolVersion: 'fixture.v1', baselineSha: 'fixture', adapterVersion: 'fixture.v1', codeVersion: 'fixture.v1', rosterDigest: 'fixture',
+      cutoff: START, enrollmentStartAt: START - 1, enrollmentEndAt: START, status: 'building', extractionStartedAt: START,
+      sourceCoverage: 'complete', rowCount: 0, inputBytes: 0, bootstrapSeed: 'fixture', bootstrapReplicates: 10000 })
+  })
+  const opportunities = await f.opportunities()
+  policy.responses = false
+  policy.reports = true
+  const watermark = () => f.t.run(ctx => readLearnMeasurementWatermarkSnapshot(ctx, userId, runId))
+  expect(await watermark()).toMatchObject({ dueWorkThrough: null })
+  expect(await runLearnDueCron(f.t)).toMatchObject({ scheduledLearners: 1 })
+  expect(await f.work()).toEqual([])
+  expect(await f.opportunities()).toEqual(opportunities)
+  expect(await watermark()).toMatchObject({ dueWorkThrough: START })
 })
 
 test.each(['archived_void', 'missing_cold_opportunity', 'protocol_pins_mismatch'] as const)(

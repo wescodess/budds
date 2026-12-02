@@ -1,5 +1,5 @@
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
-import { throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -40,7 +40,9 @@ import {
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
-import { hasTodayReadRoom, readTodayAdmission, readTodayPreparationRows, recordTodayResponseRefusal, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
+import { hasTodayReadRoom, queueTodayDeliveryInterruption, readTodayAdmission, readTodayGateInterruptions, readTodayPreparationRows,
+  recordTodayGateInterruptions, recordTodayResponseRefusal, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
+import { finalizeExpiredTodayAdmission } from './learnV2MeasurementDueWork'
 import { todayMeasurementCaseExposed } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
@@ -520,8 +522,8 @@ async function findLiveCommandReceipt(ctx: MutationCtx, userId: string, key: str
   return { idempotencyKeyHash, receipt }
 }
 
-async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key: string, requestDigest: string, reason: Rejection) {
-  if ('assessmentPins' in row) await recordTodayResponseRefusal(ctx, userId, row, reason)
+async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key: string, requestDigest: string, expectedRevision: number, reason: Rejection) {
+  if ('assessmentPins' in row) await recordTodayResponseRefusal(ctx, userId, row, expectedRevision, reason)
   const { idempotencyKeyHash, receipt } = await findLiveCommandReceipt(ctx, userId, key)
   if (!receipt) {
     const now = Date.now()
@@ -546,29 +548,32 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
     try {
       row = await requireOwnedResponseTarget(ctx, userId, entry.target)
     } catch (error) {
-      if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !(error instanceof LearnAccessError)
+      if (!(error instanceof LearnAccessError) || !('response' in request)
         || !('assessmentOpportunityId' in entry.target) || (await ctx.auth.getUserIdentity())?.tokenIdentifier !== userId) throw error
       const opportunity = await ctx.db.get(entry.target.assessmentOpportunityId)
-      if (!opportunity || opportunity.revision !== entry.expectedRevision
-        || !await recordTodayResponseRefusal(ctx, userId, opportunity, 'unavailable')) throw error
+      if (!opportunity || !await recordTodayResponseRefusal(ctx, userId, opportunity, entry.expectedRevision, 'unavailable')) throw error
       return rejected('unavailable')
     }
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !await liveResponseAggregate(ctx, userId, row)) {
-      if ('assessmentPins' in row && row.revision === entry.expectedRevision) await recordTodayResponseRefusal(ctx, userId, row, 'unavailable')
+      if ('assessmentPins' in row) await recordTodayResponseRefusal(ctx, userId, row, entry.expectedRevision, 'unavailable')
       return rejected('unavailable')
     }
     if ('stage' in row && row.stage === 'diagnostic') {
       try { learnSerializedBytes(entry.payload, LEARN_V2_RESPONSE_LIMITS.maxDiagnosticBytes) }
       catch (error) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError)) throw error
-        if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await saveRejection(ctx, userId, row, request.idempotencyKey, await digest(request), 'payload_too_large')
+        if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await saveRejection(ctx, userId, row, request.idempotencyKey, await digest(request), entry.expectedRevision, 'payload_too_large')
         throw new Error('Invalid Learn request', { cause: error })
       }
     }
     rows.push(row)
   }
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledResponseReceipt()
   const main = rows[rows.length - 1]!
+  const expectedRevision = entries[entries.length - 1]!.expectedRevision
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if ('response' in request && 'assessmentPins' in main) await recordTodayResponseRefusal(ctx, userId, main, expectedRevision, 'disabled')
+    return disabledResponseReceipt()
+  }
   const requestDigest = await digest(request)
   const { receipt, idempotencyKeyHash } = await findLiveCommandReceipt(ctx, userId, request.idempotencyKey)
   if (receipt) {
@@ -600,7 +605,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   } catch (error) {
     const payloadError = error instanceof LearnInputValidationError
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof ResponseRejection) && !(error instanceof z.ZodError) && !payloadError) throw error
-    return await saveRejection(ctx, userId, main, request.idempotencyKey, requestDigest, error instanceof ResponseRejection ? error.code : 'invalid_payload')
+    return await saveRejection(ctx, userId, main, request.idempotencyKey, requestDigest, expectedRevision, error instanceof ResponseRejection ? error.code : 'invalid_payload')
   }
   const receiptId = await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, ...anchors(main), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
@@ -715,6 +720,9 @@ export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string
 
 export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof terminalizeResponseSchema>): Promise<LearnV2Terminalization> {
   const request = parsePublicLearnRequest(terminalizeResponseSchema, input)
+  if ('assessmentOpportunityId' in request.target && await queueTodayDeliveryInterruption(ctx, {
+    surface: 'today', opportunityId: request.target.assessmentOpportunityId, opportunityRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
+  }, undefined, true)) return disabledLearnV2Result()
   const row = await requireOwnedResponseTarget(ctx, userId, request.target)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
@@ -727,13 +735,27 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'terminal', target: result.target, revision: result.revision, reason: result.reasonCode, terminalizedAt: result.terminalizedAt }
   }
   if (row.submissionId) return unavailable('already_accepted')
-  if (request.expectedRevision !== row.revision) return unavailable('stale_revision')
-  if ('stage' in row ? row.status !== 'open' : !['preparing', 'ready', 'test_open'].includes(row.phase)) return unavailable('unavailable')
-  const result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
-    revision: row.revision + 1, reasonCode: request.reason, terminalizedAt: Date.now() })
+  const afterTodayDeadline = !('stage' in row) && row.todayAdmission !== undefined && Date.now() >= row.closeAt
+  let result: z.infer<typeof learnResponseTerminalizedResultSchema>
+  if (afterTodayDeadline) {
+    if (request.expectedRevision !== row.revision
+      && !(row.todayWindowOutcome && row.phase === 'abandoned' && request.expectedRevision === row.revision - 1)) return unavailable('stale_revision')
+    if (!row.todayWindowOutcome) await finalizeExpiredTodayAdmission(ctx, userId, row)
+    const closed = await ctx.db.get(row._id)
+    if (!closed?.todayWindowOutcome || closed.phase !== 'abandoned') return unavailable('unavailable')
+    result = { kind: 'terminalized', target: request.target, revision: closed.revision, reasonCode: 'abandoned', terminalizedAt: closed.todayWindowOutcome.closedAt }
+  } else {
+    if (request.expectedRevision !== row.revision) return unavailable('stale_revision')
+    if ('stage' in row ? row.status !== 'open' : !['preparing', 'ready', 'test_open'].includes(row.phase)) return unavailable('unavailable')
+    result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
+      revision: row.revision + 1, reasonCode: request.reason, terminalizedAt: Date.now() })
+  }
   await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: result.terminalizedAt, ...anchors(row), idempotencyKeyHash, requestDigest: await digest(request),
     commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION, target: result.target, result })
+  const terminal = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'terminal' as const, target: result.target,
+    revision: result.revision, reason: result.reasonCode, terminalizedAt: result.terminalizedAt }
+  if (afterTodayDeadline) return terminal
   if ('stage' in row) await ctx.db.patch(row._id, { status: 'terminal', terminalReason: result.reasonCode, revision: result.revision })
   else {
     await ctx.db.patch(row._id, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
@@ -749,7 +771,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
         status: result.reasonCode, dueAt: row.dueAt ?? null, closeAt: row.closeAt, clock: 'clock' in row.purpose ? row.purpose.clock : null, originalSlot: row.originalSlot,
         stateAtEligibility: previous?.fact.kind === 'opportunity' ? previous.fact.stateAtEligibility ?? 'unknown' : 'unknown' } })
   }
-  return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'terminal', target: result.target, revision: result.revision, reason: result.reasonCode, terminalizedAt: result.terminalizedAt }
+  return terminal
 }
 
 export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof authorizeAssistanceSchema>) {
@@ -796,6 +818,19 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
 }
 
 export async function authorizeLearnResponseAssistanceForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof authorizeAssistanceSchema>): Promise<LearnV2AssistanceAuthorization> {
+  if (input.assessmentOpportunityId) {
+    const bounded = learnReadContext(ctx)
+    try {
+      const candidates = await readTodayGateInterruptions(bounded, userId, input.assessmentOpportunityId)
+      if (candidates.length) {
+        await recordTodayGateInterruptions(bounded, candidates)
+        return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'denied', reasonCode: LEARN_MEASUREMENT_CAPABILITIES.responses ? 'unavailable' : 'disabled' }
+      }
+    } catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'denied', reasonCode: 'disclosure_unknown' }
+    }
+  }
   const prepared = await prepareLearnResponseAssistanceForOwner(ctx, userId, input)
   return 'status' in prepared ? prepared : await prepared.commit()
 }

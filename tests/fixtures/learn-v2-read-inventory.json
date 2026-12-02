@@ -337,7 +337,17 @@
     "handling": "assessment_or_own_response"
   },
   {
+    "path": "learnV2Assessments.getAssessmentDelivery",
+    "functionType": "mutation",
+    "handling": "assessment_or_own_response"
+  },
+  {
     "path": "learnV2Assessments.getAssessmentState",
+    "handling": "assessment_or_own_response"
+  },
+  {
+    "path": "learnV2Assessments.getAssessmentStateDelivery",
+    "functionType": "mutation",
     "handling": "assessment_or_own_response"
   },
   {

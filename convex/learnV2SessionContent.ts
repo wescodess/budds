@@ -1,4 +1,4 @@
-import { getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
+import { getLearnSession, patchLearnSession, readPreviouslyLoadedLearnSessionState } from './lib/learnV2SessionStates'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
   generateCompletion } from '../server/utils/ai-gateway'
@@ -1820,10 +1820,19 @@ export const getSessionContent = query({
       throw error;
     }
     if (gate.kind === 'withheld') {
-      if (gate.value?.delivered?.status !== 'delivered') await requireTodayDeliveryMutation(ctx, target);
+      const delivered = gate.value?.delivered;
+      if (delivered?.status !== 'delivered') await requireTodayDeliveryMutation(ctx, target, delivered?.status === 'unavailable');
       return gate.value;
     }
-    const content = await getSessionContentRead.query.handler(ctx, args);
+    let content: Awaited<ReturnType<typeof getSessionContentRead.query.handler>>;
+    try { content = await getSessionContentRead.query.handler(ctx, args); }
+    catch (error) {
+      if (todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target);
+      throw error;
+    }
+    if (!content && !LEARN_MEASUREMENT_CAPABILITIES.responses
+      && (await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId))?.assessmentPurpose === 'measurement_delayed')
+      await requireTodayDeliveryMutation(ctx, target);
     return gate.kind === 'teach' ? todayTeachingProjection(content) : content;
   }, null),
 });
@@ -1842,7 +1851,10 @@ const studyDelivery = budgetLearnMutation('learnV2SessionContent:deliverStudyWit
   },
 }, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null },
 async (ctx, args, result, error) => {
-  const refused = todayDeliveryAccessDenied(error) || result && (!result.value
+  const accessDenied = todayDeliveryAccessDenied(error);
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !accessDenied
+    && (await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId))?.assessmentPurpose !== 'measurement_delayed') return false;
+  const refused = accessDenied || result && (!result.value
     || 'delivered' in result.value && result.value.delivered?.status !== 'delivered');
   return Boolean(refused) && await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId }, error);
 });

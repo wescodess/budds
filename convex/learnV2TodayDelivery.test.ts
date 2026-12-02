@@ -4,7 +4,7 @@ import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/serve
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
-import type { Doc } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import { deterministicLearnScoringReceipt } from './lib/learnV2MeasurementScoring'
 import { replaceLearnMeasurementOpportunityForOwner } from './lib/learnV2MeasurementDueWork'
@@ -387,8 +387,7 @@ test.each(['unrecorded', 'wrong_record', 'wrong_parent', 'foreign_parent', 'chan
           supportManifestDigest: item.supportManifestDigest, publicationValidationId: item.publicationValidationId } } })
       }
     })
-    expect(await f.owner.query(api.learnV2Assessments.getAssessmentState, { version: LEARN_V2_PUBLIC_API_VERSION,
-      assessmentOpportunityId: row._id })).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
+    expect(await readAssessmentState(f, row._id, forgery !== 'clock')).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
     expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
       assessmentOpportunityId: row._id, expectedRevision: row.revision, idempotencyKey: 'forged_reserve_grant_1234567890' }))
       .toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
@@ -396,6 +395,15 @@ test.each(['unrecorded', 'wrong_record', 'wrong_parent', 'foreign_parent', 'chan
       idempotencyKey: 'forged_reserve_seal_1234567890', response: { target: { assessmentOpportunityId: row._id }, expectedRevision: row.revision,
         payload: { kind: 'numeric', value: 0, unit: 'members' } } } })).toMatchObject({ kind: 'rejected', reasonCode: 'pins_mismatch' })
   })
+
+async function readAssessmentState(f: Awaited<ReturnType<typeof fixture>>, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, handoff: boolean) {
+  const args = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId } as const
+  const state = f.owner.query(api.learnV2Assessments.getAssessmentState, args)
+  if (!handoff) return await state
+  await expect(state).rejects.toMatchObject({ data: { code: 'help_delivery_required' } })
+  return (await f.owner.mutation(api.learnV2Assessments.getAssessmentStateDelivery, { ...args,
+    idempotencyKey: 'authority_assessment_state_handoff_12345' })).value
+}
 
 test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('plan reflow preserves %s fixed checks and their recovery', async state => {
   const f = await fixture()
@@ -606,8 +614,7 @@ test.each(['valid', 'wrong_reason', 'wrong_blueprint', 'record_revision', 'cycle
     }
     if (change === 'cycle') await ctx.db.patch(current._id, { parentRevisionId: current._id })
   })
-  const state = await f.owner.query(api.learnV2Assessments.getAssessmentState, { version: LEARN_V2_PUBLIC_API_VERSION,
-    assessmentOpportunityId: check.before._id })
+  const state = await readAssessmentState(f, check.before._id, change !== 'valid')
   if (change === 'valid') {
     expect(state).toMatchObject({ status: 'available', phase: 'test_open' })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: check.today.sessionId })

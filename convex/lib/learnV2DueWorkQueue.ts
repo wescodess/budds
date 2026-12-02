@@ -37,8 +37,9 @@ type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' 
   & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'todayAuthorityId' | 'todayDeliveryInterrupted'>>
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
-  const duringRollback = input.kind === 'today_authority' || input.kind === 'today_close' ? true as const : undefined
-  if (!duringRollback && !learnDueWorkEnabled()) return
+  const closesDuringRollback = input.kind === 'today_authority' || input.kind === 'today_close'
+  if (!closesDuringRollback && !learnDueWorkEnabled()) return
+  const duringRollback = closesDuringRollback || input.kind === 'today_retry' ? true as const : undefined
   const previous = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', input.userId).eq('key', input.key)).unique()
   if (previous) {
@@ -47,6 +48,8 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
         || previous.assignmentId !== input.assignmentId || previous.dueAt !== input.dueAt) throw new Error('Learn Today close work conflicts')
       if (previous.kind === 'close' || !previous.duringRollback) await ctx.db.patch(previous._id, { kind: 'today_close', duringRollback })
     }
+    if (input.kind === 'today_retry' && previous.kind === 'today_retry' && !previous.duringRollback)
+      await ctx.db.patch(previous._id, { duringRollback })
     return
   }
   const now = Date.now()

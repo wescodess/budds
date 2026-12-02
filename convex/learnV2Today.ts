@@ -29,8 +29,8 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
-import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayPreparationRows,
-  todayAdmissionEnabled, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, queueTodayDeliveryInterruption, readTodayAdmissionInventory, readTodayPreparationRows,
+  todayAdmissionEnabled, todayDeliveryAccessDenied, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 
 const MAX_SESSIONS = 128
@@ -513,22 +513,28 @@ function pendingAdmissionPointers(checks: LearnTodayCheckPointer[], inventory: {
 }
 
 const presentationStatus = v.object({ status: v.union(v.literal('disabled'), v.literal('unavailable'), v.literal('recorded')) })
+const validPresentation = (revision: number, afterRevision: number) =>
+  validAdmissionCursor(afterRevision) && Number.isSafeInteger(revision) && revision > afterRevision
 const checkPresentation = budgetLearnMutation('learnV2Today:recordPresentationWithinBudget', {
   args: { assessmentOpportunityId: v.id('learnAssessmentOpportunities'), ledgerRevision: v.number(), admissionCursor: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)
     if (!todayAdmissionEnabled()) return { status: 'disabled' as const }
     const afterRevision = args.admissionCursor ?? 0
-    if (!validAdmissionCursor(afterRevision) || !Number.isSafeInteger(args.ledgerRevision) || args.ledgerRevision <= afterRevision)
-      return { status: 'unavailable' as const }
+    if (!validPresentation(args.ledgerRevision, afterRevision)) return { status: 'unavailable' as const }
     ctx = measurementReadContext(ctx, userId)
     const { live, limited } = await readTodayAdmissionInventory(ctx, userId, { afterRevision, throughRevision: args.ledgerRevision })
-    if (limited || !live.some(({ row, entry }) => row._id === args.assessmentOpportunityId && entry.revision === args.ledgerRevision))
+    if (limited) throwLearnReadBudgetExceeded()
+    if (!live.some(({ row, entry }) => row._id === args.assessmentOpportunityId && entry.revision === args.ledgerRevision))
       return { status: 'unavailable' as const }
     return { status: await transitionTodayAdmission(ctx, userId, { kind: 'present', id: args.assessmentOpportunityId, revision: args.ledgerRevision, afterRevision })
       ? 'recorded' as const : 'unavailable' as const }
   },
-}, { status: 'unavailable' as const })
+}, { status: 'unavailable' as const }, async (ctx, args, result, error) => {
+  if (!validPresentation(args.ledgerRevision, args.admissionCursor ?? 0)
+    || !todayDeliveryAccessDenied(error) && result?.status !== 'disabled' && result?.status !== 'unavailable') return false
+  return await queueTodayDeliveryInterruption(ctx, { opportunityId: args.assessmentOpportunityId, presentationRevision: args.ledgerRevision }, error)
+})
 export const recordPresentationWithinBudget = internalMutation({ ...checkPresentation.internal, returns: presentationStatus })
 export const recordCheckPresentation = mutation({ ...checkPresentation.public, returns: presentationStatus })
 

@@ -2,7 +2,7 @@ import { getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { hasTodayReadRoom } from './learnV2AuthorityReads'
+import { hasTodayReadRoom, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 export const MAX_LEGACY_FIXED_SESSION_READS = 4
@@ -75,6 +75,10 @@ export async function readLearnSessionFromOriginal(ctx: ReadCtx, row: Session) {
   if (!row.hasCompactState) return row
   const state = await compactSession(ctx, row._id)
   return state ? projectLearnSessionState(state) : null
+}
+
+export async function readPreviouslyLoadedLearnSessionState(ctx: ReadCtx, id: Session['_id']) {
+  return await transactionStates.get(ctx.meta)?.get(id) ?? null
 }
 
 export async function getLearnSession(ctx: ReadCtx, id: Id<'studySessions'>, legacy?: LegacyReads) {
@@ -166,9 +170,20 @@ export async function insertLearnSession(ctx: MutationCtx, fields: SessionFields
   return sessionId
 }
 
-export async function patchLearnSession(ctx: MutationCtx, id: Id<'studySessions'>, patch: Partial<SessionFields>) {
+export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessions'> | Pick<Session, '_id' | 'hasCompactState'>, patch: Partial<SessionFields>) {
+  const id = typeof target === 'string' ? target : target._id
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && typeof target !== 'string' && !target.hasCompactState) {
+    await ctx.db.patch(id, patch)
+    return
+  }
   const state = await compactSession(ctx, id)
   if (state) {
+    if (patch.status !== undefined && patch.status !== state.status) {
+      await requireLearnAuthorityReadRoom(ctx)
+      if ((await ctx.meta.getTransactionMetrics()).bytesWritten.remaining < FULL_SESSION_BYTES + MAX_LEARN_SESSION_STATE_BYTES)
+        throwLearnReadBudgetExceeded()
+      await ctx.db.patch(id, { status: patch.status })
+    }
     await ctx.db.patch(state._id, stateFields({ ...state, ...patch }, id, state.sessionCreatedAt))
     clearReadSessionState(ctx, id)
     return
@@ -179,7 +194,7 @@ export async function patchLearnSession(ctx: MutationCtx, id: Id<'studySessions'
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && updated && (updated.canvasColdCheckId || updated.carriedPlanRevisionId
     || updated.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
     await ctx.db.insert('learnSessionStates', stateFields(updated, id, updated._creationTime))
-    await ctx.db.patch(id, { hasCompactState: true })
+    await ctx.db.patch(id, { hasCompactState: true, status: updated.status })
     clearReadSessionState(ctx, id)
     return
   }
