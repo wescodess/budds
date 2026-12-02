@@ -12,6 +12,7 @@ const report = useBaselineReport(toRef(props, 'discovery'), props.transport, { n
 const { view, notice, announcement, building, requesting, exporting, canRefresh, canExport, refreshBlock, grant } = report
 
 const selected = ref<string | null>(null)
+const opener = shallowRef<HTMLElement | null>(null)
 const drawerOpen = computed({ get: () => selected.value !== null, set: (value) => { if (!value) selected.value = null } })
 const sealed = computed(() => view.value.kind === 'sealed' ? view.value : null)
 const placeholderView = computed(() => view.value.kind === 'placeholder' ? view.value : null)
@@ -22,7 +23,8 @@ const columns = computed(() => populationColumns(cells.value, admission.value))
 const audit = computed(() => legacyAudit(cells.value))
 const selectedMeasure = computed(() => selected.value ? grouped.value.measures.get(selected.value) ?? null : null)
 const showsGrid = computed(() => view.value.kind === 'sealed' || view.value.kind === 'placeholder')
-const showsRefreshNote = computed(() => !!sealed.value || placeholderView.value?.placeholder === 'failed' || placeholderView.value?.placeholder === 'no_report')
+const showsRefreshNote = computed(() => !!sealed.value || ['failed', 'no_report', 'list_incomplete'].includes(placeholderView.value?.placeholder ?? ''))
+const listIncomplete = computed(() => placeholderView.value?.placeholder === 'list_incomplete' && !building.value)
 
 type Banner = { tone: Tone, icon: Component, title: string, body: string, testid: string }
 const banners = computed<Banner[]>(() => {
@@ -49,6 +51,8 @@ const banners = computed<Banner[]>(() => {
       list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: 'No report yet',
         body: `Nothing has sealed for this cohort.${range && !refreshBlock.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
     }
+    if (listIncomplete.value) list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-list-incomplete', title: 'The report list couldn’t be read completely',
+      body: 'A report may exist that isn’t listed here. Try again in a moment.' })
   }
   return list
 })
@@ -65,10 +69,18 @@ const exportNote = computed(() => {
   if (current.kind !== 'placeholder') return null
   return {
     protocol_not_frozen: 'Nothing to export until the protocol is frozen.', failed: 'Nothing to export: no sealed report.',
-    building: 'Export opens when the report seals.', no_report: 'Nothing to export yet.',
+    building: 'Export opens when the report seals.', no_report: 'Nothing to export yet.', list_incomplete: 'Nothing to export yet.',
   }[current.placeholder]
 })
 
+function openMeasure(id: string, element: HTMLElement) {
+  opener.value = element
+  selected.value = id
+}
+async function retryList() {
+  if (props.reloadDiscovery) await props.reloadDiscovery()
+  else await report.reload()
+}
 async function downloadJson() {
   const result = await report.collectExport()
   if (!result || !sealed.value) return
@@ -155,6 +167,9 @@ async function copyReference() {
     <div v-if="view.kind === 'error'">
       <UiButton variant="outline" class="h-9 rounded-xl" @click="report.reload()">Try again</UiButton>
     </div>
+    <div v-if="listIncomplete">
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-list-retry" @click="retryList()">Try again</UiButton>
+    </div>
 
     <section v-if="showsGrid" class="space-y-3" aria-labelledby="baseline-matrix-heading">
       <div class="flex flex-col gap-2 lg:flex-row lg:items-end lg:justify-between">
@@ -169,7 +184,7 @@ async function copyReference() {
         :measures="grouped.measures"
         :placeholder="placeholderView?.placeholder ?? null"
         :selected="selected"
-        @open="selected = $event"
+        @open="openMeasure"
       />
       <p v-if="sealed && audit !== null" class="font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-legacy">
         Legacy Independent history with unverifiable provenance: {{ audit }}. Kept out of every cell.
@@ -181,6 +196,6 @@ async function copyReference() {
 
     <LearnMeasurementReportVersionsPanel v-if="showsGrid" :manifest="sealed?.manifest ?? null" :grant="placeholderView?.placeholder === 'protocol_not_frozen' ? null : grant" :cells="cells" />
 
-    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" />
+    <LearnMeasurementReportCellDrawer v-model:open="drawerOpen" :measure="selectedMeasure" :return-to="opener" />
   </div>
 </template>

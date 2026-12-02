@@ -7,7 +7,7 @@ const { columns, measures, placeholder = null, selected = null } = defineProps<{
   placeholder?: PlaceholderKind | null
   selected?: string | null
 }>()
-const emit = defineEmits<{ open: [id: string] }>()
+const emit = defineEmits<{ open: [id: string, element: HTMLElement] }>()
 const tab = ref<PopulationKey>('today')
 
 const tileId = (population: PopulationKey, metric: MetricKey, horizon: number) => `${population}|${metric}|${horizon}`
@@ -49,7 +49,7 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
               v-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"
               :selected="selected === tileId(population.key, metric, horizon)"
-              @open="emit('open', tileId(population.key, metric, horizon))"
+              @open="emit('open', tileId(population.key, metric, horizon), $event)"
             />
             <div v-else class="flex h-full min-h-28 rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">No cell published for this measure.</div>
           </div>
@@ -75,7 +75,7 @@ const rowLabel = (metric: MetricKey, horizon: number) => ({ name: METRICS[metric
               v-else-if="measures.get(tileId(population.key, metric, horizon))"
               :measure="measures.get(tileId(population.key, metric, horizon))!"
               :selected="selected === tileId(population.key, metric, horizon)"
-              @open="emit('open', tileId(population.key, metric, horizon))"
+              @open="emit('open', tileId(population.key, metric, horizon), $event)"
             />
             <div v-else class="rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">No cell published for this measure.</div>
           </div>

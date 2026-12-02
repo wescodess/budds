@@ -19,7 +19,7 @@ export type PopulationAdmission = LearnReportPopulationAdmission[number]
 export type RequestArgs = { viewerGrantId: DiscoveredGrant['viewerGrantId'], idempotencyKey: string, enrollmentStartAt: number, enrollmentEndAt: number, cutoff: number }
 
 export interface ReportTransport {
-  readManifest: (reportRunId: RunSummary['reportRunId']) => Promise<LearnV2Report>
+  readManifest: (reportRunId: RunSummary['reportRunId'], exactRun?: boolean) => Promise<LearnV2Report>
   readCells: (reportRunId: RunSummary['reportRunId'], cursor: string | null) => Promise<LearnV2ReportCells>
   request: (args: RequestArgs) => Promise<LearnV2ReportRequest>
   download: (reportRunId: RunSummary['reportRunId'], cursor: string | null) => Promise<LearnV2AggregateExport>
@@ -41,7 +41,7 @@ export const METRICS = {
 export const ROWS: readonly (readonly [MetricKey, Horizon])[] = [['vlg', 7], ['vlg', 30], ['fm', 7], ['fm', 30]]
 
 export type Tone = 'success' | 'warning' | 'destructive' | 'muted'
-export type StatusKey = ReportCell['status'] | 'suppressed' | 'withheld_population' | 'unreported' | 'building' | 'no_report' | 'report_failed'
+export type StatusKey = ReportCell['status'] | 'suppressed' | 'withheld_population' | 'unreported' | 'building' | 'no_report' | 'list_incomplete' | 'report_failed'
 export const STATUS: Record<StatusKey, { label: string, tone: Tone, icon: Component, plain: string }> = {
   observed_complete: { label: 'Complete coverage', tone: 'success', icon: Check, plain: 'Every eligible outcome was observed. This describes what happened; it is not a pass.' },
   partial_observed: { label: 'Partial', tone: 'warning', icon: CircleDashed, plain: 'Some eligible outcomes are missing. The observed value covers only the people who were checked.' },
@@ -55,10 +55,11 @@ export const STATUS: Record<StatusKey, { label: string, tone: Tone, icon: Compon
   unknown_source_coverage: { label: 'Source coverage unknown', tone: 'warning', icon: TriangleAlert, plain: 'Source records may be incomplete, so the population is unknown.' },
   quarantined: { label: 'Quarantined', tone: 'destructive', icon: TriangleAlert, plain: 'The items or scorer were quarantined. Results are withheld.' },
   suppressed: { label: 'Under 5 learners', tone: 'muted', icon: Lock, plain: 'Fewer than five learners, so the value is withheld to protect them.' },
-  withheld_population: { label: 'Withheld', tone: 'muted', icon: Lock, plain: 'Nothing is published for this population. It has fewer than five learners, or none.' },
+  withheld_population: { label: 'Withheld', tone: 'muted', icon: Lock, plain: 'Not published for this report.' },
   unreported: { label: 'Not reported', tone: 'muted', icon: Info, plain: 'This report was sealed before population status was recorded. Refresh to see whether this population was admitted or withheld.' },
   building: { label: 'Building', tone: 'warning', icon: RefreshCw, plain: 'Waiting for the first report to seal.' },
   no_report: { label: 'No report yet', tone: 'muted', icon: Clock, plain: 'Nothing has sealed for this cohort.' },
+  list_incomplete: { label: 'Unconfirmed', tone: 'muted', icon: Info, plain: 'The report list couldn’t be read completely.' },
   report_failed: { label: 'Not available', tone: 'destructive', icon: TriangleAlert, plain: 'No sealed report to show.' },
 }
 
@@ -66,7 +67,7 @@ export const TONE: Record<Tone, { icon: string, border: string, text: string }> 
   success: { icon: 'text-green-700 dark:text-green-400', border: 'border-success/40', text: 'text-foreground' },
   warning: { icon: 'text-warning', border: 'border-warning/50', text: 'text-foreground' },
   destructive: { icon: 'text-destructive', border: 'border-destructive/50', text: 'text-foreground' },
-  muted: { icon: 'text-muted-foreground', border: 'border-border', text: 'text-muted-foreground' },
+  muted: { icon: 'text-muted-foreground', border: 'border-border', text: 'text-foreground' },
 }
 
 export const REASON: Record<string, string> = {
@@ -200,7 +201,7 @@ export function shortDigest(value: string) {
   return match ? `${match[1]}${match[2]}…${match[3]}` : value
 }
 
-export type PlaceholderKind = 'protocol_not_frozen' | 'failed' | 'building' | 'no_report'
+export type PlaceholderKind = 'protocol_not_frozen' | 'failed' | 'building' | 'no_report' | 'list_incomplete'
 export function placeholderOf(manifest: UnavailableManifest): PlaceholderKind {
   if (manifest.status === 'failed') return 'failed'
   if (manifest.status === 'disabled' || manifest.reasonCodes.includes('protocol_not_frozen')) return 'protocol_not_frozen'
@@ -212,6 +213,7 @@ export const PLACEHOLDER_TILE: Record<PlaceholderKind, { status: StatusKey, note
   failed: { status: 'report_failed', note: 'No sealed report' },
   building: { status: 'building', note: 'Waiting to seal' },
   no_report: { status: 'no_report', note: 'Nothing sealed yet' },
+  list_incomplete: { status: 'list_incomplete', note: 'Report list incomplete' },
 }
 
 export function legacyAudit(cells: readonly ReportCell[]) {

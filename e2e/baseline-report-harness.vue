@@ -24,7 +24,7 @@ const failed = ref<string | null>(null)
 
 const FULL = admission('published', 'not_admitted', 'not_admitted')
 const sealed = { reportRunId: 'run_sealed' }
-type Run = { manifest: LearnV2Report, cells?: ReturnType<typeof SCENARIOS.complete> }
+type Run = { manifest: LearnV2Report, exact?: LearnV2Report, cells?: ReturnType<typeof SCENARIOS.complete> }
 const building: Run = { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() }
 const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<string, Run | Error>, ready: string }> = {
   'complete': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
@@ -35,7 +35,7 @@ const fixtures: Record<State, { discovery: LearnV2ReportDiscovery, runs: Record<
   'protocol': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) } }, ready: '[data-placeholder=protocol_not_frozen]' },
   'failed': { discovery: discovery({ reportRunId: 'run_x' }), runs: { run_x: { manifest: failedReceipt() } }, ready: '[data-placeholder=failed]' },
   'no-report': { discovery: discovery(), runs: {}, ready: '[data-placeholder=no_report]' },
-  'building': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_sealed: building, run_next: building }, ready: '[data-view=sealed]' },
+  'building': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_sealed: building, run_next: { ...building, exact: unavailableManifest('building', ['report_building']) } }, ready: '[data-view=sealed]' },
   'building-first': { discovery: discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs: { run_next: { manifest: unavailableManifest('building', ['report_building']) } }, ready: '[data-placeholder=building]' },
   'denied': { discovery: discovery(sealed), runs: { run_sealed: new Error('Learn access denied') }, ready: '[data-view=denied]' },
   'refresh-declined': { discovery: discovery(sealed), runs: { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }, ready: '[data-view=sealed]' },
@@ -52,7 +52,7 @@ const read = (id: string) => {
 }
 const pageAt = (id: string, cursor: string | null) => cellPages(id, read(id).cells ?? [])[cursor === null ? 0 : Number(cursor) / 8]!
 const transport: ReportTransport = {
-  readManifest: async id => state === 'loading' ? new Promise(() => {}) : read(id).manifest,
+  readManifest: async (id, exactRun) => state === 'loading' ? new Promise(() => {}) : (exactRun && read(id).exact) || read(id).manifest,
   readCells: async (id, cursor) => read(id).manifest.status === 'sealed' ? pageAt(id, cursor) : read(id).manifest,
   request: async () => ({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] }),
   download: async (id, cursor) => aggregatePage(read(id).manifest, pageAt(id, cursor)),

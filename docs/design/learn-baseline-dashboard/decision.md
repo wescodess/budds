@@ -89,3 +89,19 @@ Resolve these against the real report API before building:
 **Reason:** the final report contract (#616) returns a single `report_unavailable` receipt, with no population admission, for every terminal failure. That includes runs with no eligible population and runs invalidated after sealing. The dashboard cannot know which case applies.
 
 **Change:** the approved "No eligible population" and "stale" report states are not built. Both show the single unavailable state: the "Not available" chip in every tile and the banner "This report isn’t available". The banner gives no reason, because the server does not supply one. Cells inside a sealed report keep their own no-eligible-population status.
+
+### 2026-12-01: signed-in visitors without a grant get a 404 (provisional)
+
+**Status:** provisional. Auto-accepted under the owner's standing instruction of 2026-12-01. The owner confirms it before anything reaches `main`.
+
+**Reason:** the approved denied state would tell any signed-in learner that an internal report route exists. Discovery returns no grant for them, so the page has nothing to deny yet.
+
+**Change:** a signed-in visitor whose discovery returns no current grant gets the app's 404, the same as with reports off. The approved denied state ("You don’t have access to this report", pointing to the project owner) is kept for denials that come back from audited reads, such as a grant revoked while the page is open.
+
+### 2026-12-01: withheld populations and an incomplete report list (provisional)
+
+**Status:** provisional, on the same basis as the entry above.
+
+**Reason:** publication can withhold a population of five or more learners when its groups or outcome subsets fail disclosure, so the withheld column can't claim the population is small or empty. Discovery can also stop at its read budget (`isComplete: false`) and return no run even when one exists, so "No report yet" would overstate what the API says.
+
+**Change:** the withheld column reads "Not published for this report." When discovery is incomplete and returns no run, every tile shows an "Unconfirmed" chip with "Report list incomplete", the banner reads "The report list couldn’t be read completely" with "A report may exist that isn’t listed here. Try again in a moment.", a Try again button reads discovery again, and Refresh stays off with "Refresh waits until the report list is read in full."

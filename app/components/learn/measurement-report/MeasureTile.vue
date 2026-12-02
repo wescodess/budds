@@ -6,7 +6,7 @@ const { measure, selected = false } = defineProps<{
   measure: MeasureView
   selected?: boolean
 }>()
-defineEmits<{ open: [] }>()
+defineEmits<{ open: [element: HTMLElement] }>()
 
 const main = computed(() => measure.strata[0]!)
 const counts = computed(() => denominator(main.value.cell))
@@ -31,7 +31,7 @@ function line(stratum: StratumView) {
     :data-testid="`baseline-tile-${measure.population}-${measure.metric}-${measure.horizon}`"
     :class="['flex h-full w-full flex-col gap-3 rounded-xl border bg-card p-4 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
              selected ? 'border-primary ring-[3px] ring-ring/30' : 'border-border']"
-    @click="$emit('open')"
+    @click="$emit('open', $event.currentTarget as HTMLElement)"
   >
     <span class="sr-only">{{ label }}:</span>
     <span class="flex w-full items-start justify-between gap-2">

@@ -19,6 +19,10 @@ vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal
   const original = await importOriginal<typeof import('~~/shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, reports: true } }
 })
+vi.mock('~/components/learn/measurement-report/useReportViewer', async () => {
+  const { computed } = await import('vue')
+  return { useReportViewer: () => ({ identity: computed(() => 'project-owner') }) }
+})
 
 const VIEWER = { tokenIdentifier: 'https://report.example|project-owner', subject: 'project-owner' }
 const OWNER = 'https://learner.example|learner-1'
@@ -66,17 +70,19 @@ async function seed(options: { learners?: number, grant?: boolean } = {}) {
   const viewer = t.withIdentity(VIEWER)
   server.client = viewer
   server.t = t
-  async function settle(reportRunId: Id<'learnMeasurementReportRuns'>) {
-    for (let attempt = 0; attempt < 600; attempt++) {
+  async function settle(reportRunId: Id<'learnMeasurementReportRuns'>, fake = false) {
+    const deadline = performance.now() + SETTLE_MS
+    while (performance.now() < deadline) {
       const run = (await t.run((ctx: any) => ctx.db.get(reportRunId)))!
       if (run.status !== 'building') return run
-      await new Promise(resolve => setTimeout(resolve, 20))
+      if (fake) await vi.advanceTimersByTimeAsync(100)
+      else await new Promise(resolve => setTimeout(resolve, 20))
     }
     throw new Error('Report build did not settle')
   }
-  async function sealed(idempotencyKey = 'baseline-dashboard-seed-0001') {
+  async function sealed(idempotencyKey = 'baseline-dashboard-seed-0001', cutoff = REPORT_NOW) {
     const result = await viewer.mutation(api.learnV2MeasurementReports.requestReport, { version: 'learn-v2.measurement-report-query.v1', viewerGrantId: grantId!,
-      idempotencyKey, enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END, cutoff: REPORT_NOW })
+      idempotencyKey, enrollmentStartAt: REPORT_START, enrollmentEndAt: REPORT_END, cutoff })
     if (result.status !== 'requested') throw new Error(JSON.stringify(result))
     expect(await settle(result.reportRunId)).toMatchObject({ status: 'sealed' })
     return result.reportRunId
@@ -84,12 +90,13 @@ async function seed(options: { learners?: number, grant?: boolean } = {}) {
   return { t, viewer, grantId, sealed, settle }
 }
 
+const SETTLE_MS = 60_000
 async function until(check: () => boolean, fake = false) {
-  for (let attempt = 0; attempt < 300; attempt++) {
+  const deadline = performance.now() + SETTLE_MS
+  while (performance.now() < deadline) {
     await flushPromises()
     if (check()) return
-    if (fake) await flushPromises()
-    else await new Promise(resolve => setTimeout(resolve, 10))
+    if (!fake) await new Promise(resolve => setTimeout(resolve, 10))
   }
   throw new Error('Page did not settle')
 }
@@ -150,7 +157,7 @@ describe('Baseline report against the registered report endpoints', () => {
     for (const entry of manifest.populationAdmission) {
       const column = page.find(`[data-testid="baseline-matrix"] [data-testid="baseline-population-${entry.population}-${entry.status}"]`)
       if (entry.status === 'published') expect(page.find(`[data-testid="baseline-tile-${entry.population}-vlg-7"]`).exists()).toBe(true)
-      else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admitted${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNothing is published for this population. It has fewer than five learners, or none.')
+      else expect(column.text()).toBe(entry.status === 'not_admitted' ? `Not admitted${entry.population === 'canvas' ? 'Canvas' : 'Today with Canvas check'} joins only after owner approval.` : 'WithheldNot published for this report.')
     }
     expect(manifest.populationAdmission.map((entry: { status: string }) => entry.status)).toEqual(['published', 'withheld', expect.stringMatching(/withheld|not_admitted/)])
     expect(page.get('[data-testid="baseline-provenance-note"]').text()).toContain('Evidence provenance unknown')
@@ -188,6 +195,25 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
   }, 120_000)
 
+  it('shows the unavailable state, not a build, when the latest run was invalidated and the server falls back to an older seal', async () => {
+    const f = await seed({ learners: 5 })
+    const first = await f.sealed()
+    vi.setSystemTime(REPORT_NOW + 60_000)
+    const latest = await f.sealed('baseline-dashboard-seed-0002', REPORT_NOW + 60_000)
+    await f.t.run((ctx: any) => ctx.db.patch(latest, { codeVersion: 'learn-v2.report-code.c6.2.v5' }))
+    expect(await discover()).toMatchObject({ grants: [{ latestRun: { reportRunId: latest } }] })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: latest }))
+      .toMatchObject({ status: 'sealed', reportRunId: first })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: latest, exactRun: true }))
+      .toEqual({ version, status: 'failed', reasonCodes: ['report_unavailable'] })
+    const page = await mountPage()
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(page.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(page.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(page.get('[data-testid="baseline-refresh"]').text()).toBe('Refresh')
+  }, 180_000)
+
   it('discovers a grant with no run, refreshes from enrollableFrom exactly and shows the sealed manifest', async () => {
     const f = await seed({ learners: 5 })
     const found = await discover()
@@ -209,11 +235,7 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(run).toMatchObject({ enrollmentStartAt: enrollableFrom, enrollmentEndAt: REPORT_NOW, cutoff: REPORT_NOW })
     expect(await discover()).toMatchObject({ grants: [{ latestRun: { reportRunId: run._id, enrollmentStartAt: enrollableFrom } }] })
 
-    for (let step = 0; step < 200; step++) {
-      await vi.advanceTimersByTimeAsync(100)
-      if ((await f.t.run((ctx: any) => ctx.db.get(run._id))).status !== 'building') break
-    }
-    expect(await f.t.run((ctx: any) => ctx.db.get(run._id))).toMatchObject({ status: 'sealed' })
+    expect(await f.settle(run._id, true)).toMatchObject({ status: 'sealed' })
     await vi.advanceTimersByTimeAsync(15_000)
     await until(() => page.get('[data-testid="baseline-report"]').attributes('data-view') === 'sealed', true)
     const manifest = await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: run._id })
@@ -253,12 +275,7 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(JSON.parse(await created[0]!.text())).toMatchObject({ manifest: { reportRunId: first, query: { cutoff: REPORT_NOW } } })
     vi.restoreAllMocks()
 
-    for (let step = 0; step < 200; step++) {
-      await vi.advanceTimersByTimeAsync(100)
-      const run = await f.t.run((ctx: any) => ctx.db.get(next._id))
-      if (run.status !== 'building') break
-    }
-    expect(await f.t.run((ctx: any) => ctx.db.get(next._id))).toMatchObject({ status: 'sealed' })
+    expect(await f.settle(next._id, true)).toMatchObject({ status: 'sealed' })
     await vi.advanceTimersByTimeAsync(15_000)
     await until(() => page.find('[data-testid="baseline-meta"]').exists() && page.get('[data-testid="baseline-meta"]').text().includes('00:01 UTC'), true)
     expect(page.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)

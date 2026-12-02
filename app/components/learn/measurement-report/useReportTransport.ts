@@ -17,7 +17,7 @@ export function useReportTransport(): ReportTransport {
   const request = command(useConvexMutation(api.learnV2MeasurementReports.requestReport))
   const download = command(useConvexMutation(api.learnV2MeasurementReports.downloadReportPage))
   return {
-    readManifest: reportRunId => manifest({ version, reportRunId }),
+    readManifest: (reportRunId, exactRun) => manifest({ version, reportRunId, ...(exactRun ? { exactRun } : {}) }),
     readCells: (reportRunId, cursor) => cells({ version, reportRunId, cursor }),
     request: args => request({ version: LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, ...args }),
     download: (reportRunId, cursor) => download({ version, reportRunId, cursor }),

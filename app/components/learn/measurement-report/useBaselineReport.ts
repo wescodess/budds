@@ -17,6 +17,7 @@ type BuildingRun = { reportRunId: string, cutoff: number }
 
 const POLL_MS = 15_000
 const MAX_RANGE_MS = 90 * 86_400_000
+const MAX_TIMER = 2_147_483_647
 const isDenied = (error: unknown) => error instanceof Error && /access denied/i.test(error.message)
 
 export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefined>, transport: ReportTransport,
@@ -24,6 +25,8 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   const now = options.now ?? (() => Date.now())
   const grant = computed(() => discovery.value?.status === 'available' ? discovery.value.grants[0] ?? null : null)
   const latestRun = computed(() => grant.value?.latestRun ?? null)
+  const listComplete = computed(() => discovery.value?.isComplete !== false)
+  const clock = ref(now())
   const view = shallowRef<ReportView>({ kind: 'loading' })
   const notice = ref<RefreshNotice | null>(null)
   const announcement = ref('')
@@ -34,6 +37,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   const denied = ref(false)
   let load = 0
   let poll: ReturnType<typeof setTimeout> | undefined
+  let boundary: ReturnType<typeof setTimeout> | undefined
 
   const building = computed(() => pending.value ?? buildingRun.value)
 
@@ -56,12 +60,20 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
   }
   async function resolve(): Promise<{ view: ReportView, building: BuildingRun | null }> {
     const latest = latestRun.value
-    if (!latest) return { view: { kind: 'placeholder', placeholder: pending.value ? 'building' : 'no_report', manifest: null, run: null }, building: null }
+    if (!latest) {
+      const placeholder = pending.value ? 'building' : listComplete.value ? 'no_report' : 'list_incomplete'
+      return { view: { kind: 'placeholder', placeholder, manifest: null, run: null }, building: null }
+    }
     const manifest = await transport.readManifest(latest.reportRunId)
     const current = { reportRunId: latest.reportRunId, cutoff: latest.cutoff }
-    if (manifest.status === 'sealed') {
-      return { view: await sealedView(manifest, latest), building: manifest.reportRunId === latest.reportRunId ? null : current }
+    if (manifest.status === 'sealed' && manifest.reportRunId !== latest.reportRunId) {
+      const exact = await transport.readManifest(latest.reportRunId, true)
+      if (exact.status === 'building') return { view: await sealedView(manifest, latest), building: current }
+      if (exact.status !== 'sealed') return { view: { kind: 'placeholder', placeholder: placeholderOf(exact), manifest: exact, run: latest }, building: null }
+      if (exact.reportRunId === latest.reportRunId) return { view: await sealedView(exact, latest), building: null }
+      return { view: { kind: 'placeholder', placeholder: 'failed', manifest: null, run: latest }, building: null }
     }
+    if (manifest.status === 'sealed') return { view: await sealedView(manifest, latest), building: null }
     return { view: { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run: latest }, building: manifest.status === 'building' ? current : null }
   }
 
@@ -72,6 +84,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     try {
       const next = await resolve()
       if (token !== load) return
+      clock.value = now()
       view.value = next.view
       buildingRun.value = next.building
       if (pending.value && latestRun.value?.reportRunId === pending.value.reportRunId && !next.building) pending.value = null
@@ -86,7 +99,17 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     }
   }
 
-  const target = computed(() => grant.value ? JSON.stringify([grant.value.viewerGrantId, latestRun.value?.reportRunId ?? null]) : null)
+  function clear() {
+    load++
+    view.value = { kind: 'loading' }
+    notice.value = null
+    pending.value = null
+    buildingRun.value = null
+    denied.value = false
+  }
+
+  const target = computed(() => grant.value ? JSON.stringify([grant.value.viewerGrantId, latestRun.value?.reportRunId ?? null, listComplete.value]) : null)
+  watch(() => grant.value?.viewerGrantId ?? null, clear)
   watch(target, value => { if (value) void reload() }, { immediate: true })
 
   watch(building, value => {
@@ -99,7 +122,7 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     }
     poll = setTimeout(tick, POLL_MS)
   })
-  onScopeDispose(() => clearTimeout(poll))
+  onScopeDispose(() => { clearTimeout(poll); clearTimeout(boundary) })
 
   const displayedRange = computed(() => {
     const current = view.value
@@ -113,29 +136,47 @@ export function useBaselineReport(discovery: Ref<ReportDiscovery | null | undefi
     const from = grant.value.enrollableFrom
     const shown = displayedRange.value
     if (shown) return { start: Math.max(shown.start, from), end: shown.end }
-    return { start: from, end: Math.min(from + MAX_RANGE_MS, now()) }
+    return { start: from, end: Math.min(from + MAX_RANGE_MS, clock.value) }
   }
 
   const refreshBlock = computed<string | null>(() => {
     if (denied.value || !grant.value) return 'Refresh needs a viewer grant.'
     if (view.value.kind === 'placeholder' && view.value.placeholder === 'protocol_not_frozen') return 'Nothing to refresh until the protocol is frozen.'
+    if (view.value.kind === 'placeholder' && view.value.placeholder === 'list_incomplete') return 'Refresh waits until the report list is read in full.'
     if (building.value || requesting.value) return null
     const range = refreshRange()!
     if (!displayedRange.value && range.end <= range.start) return `Refresh opens after ${formatDateTime(range.start)}.`
-    if (range.end > now()) return `Refresh opens after enrollment ends on ${new Date(range.end).toISOString().slice(0, 10)}.`
+    if (range.end > clock.value) return `Refresh opens after enrollment ends on ${new Date(range.end).toISOString().slice(0, 10)}.`
     if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
     return null
   })
   const canRefresh = computed(() => !refreshBlock.value && !building.value && !requesting.value && view.value.kind !== 'loading')
   const canExport = computed(() => view.value.kind === 'sealed' && !exporting.value)
 
+  const opensAt = computed(() => {
+    if (!grant.value) return null
+    const shown = displayedRange.value
+    const next = shown ? shown.end : grant.value.enrollableFrom + 1
+    return next > clock.value ? next : null
+  })
+  function scheduleOpening(value: number | null) {
+    clearTimeout(boundary)
+    if (value === null) return
+    boundary = setTimeout(() => {
+      clock.value = now()
+      if (opensAt.value === value) scheduleOpening(value)
+    }, Math.min(Math.max(value - now(), 0), MAX_TIMER))
+  }
+  watch(opensAt, scheduleOpening, { immediate: true })
+
   async function refresh() {
+    const cutoff = now()
+    clock.value = cutoff
     const range = refreshRange()
     if (!canRefresh.value || !grant.value || !range) return
     requesting.value = true
     notice.value = null
     try {
-      const cutoff = now()
       const result = await transport.request({ viewerGrantId: grant.value.viewerGrantId, idempotencyKey: `baseline-refresh-${crypto.randomUUID()}`,
         enrollmentStartAt: range.start, enrollmentEndAt: range.end, cutoff })
       if (result.status === 'requested') {
