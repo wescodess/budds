@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed } from './learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, ownerHasPilotSpace } from './learnV2PilotBoundary'
 import { LearnTeachingUnavailableError, LearnAccessError, LearnBlueprintAuthorityError } from '../../shared/learn-v2-errors'
 import { ConvexError, v } from 'convex/values'
 import { inspectLearnHelpForAudioJob } from './learnV2HelpAdmission'
@@ -171,9 +171,12 @@ export async function assertAudioTeaching(ctx: ReadCtx, overview: Doc<'audioOver
   await assertTeachingInputs(ctx, overview.userId, [{ kind: 'audio_overview', id: overview._id }], record)
 }
 
-export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOverviewJobs'>, session = false) {
-  const task = await ctx.db.get(job.taskId)
-  if (task?.userId === job.userId && task.audioOverviewRequest) {
+export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOverviewJobs'>,
+  { session = false, task: loadedTask }: { session?: boolean, task?: Doc<'tasks'> | null } = {}) {
+  const hasPilot = await ownerHasPilotSpace(ctx, job.userId)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !hasPilot) return
+  const task = loadedTask === undefined ? await ctx.db.get(job.taskId) : loadedTask
+  if (hasPilot && task?.userId === job.userId && task.audioOverviewRequest) {
     await assertPilotGenerationAllowed(ctx, task.audioOverviewRequest.documents.map(({ documentId }) => ({ table: 'documents', id: documentId })), job.userId)
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return

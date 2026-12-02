@@ -8,6 +8,7 @@ import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
+import { PILOT_STIMULUS_VERIFICATION_GRACE_MS } from './lib/learnV2PilotStimulusExposure'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -174,7 +175,9 @@ export const applyDelayedCheckWork = internalMutation({
           : await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
         if (result === SEPARATION_VERIFICATION_INCOMPLETE) {
           if (work.kind === 'open') await ctx.db.patch(work._id, { lastProcessedGeneration: work.lastProcessedGeneration, lastProcessedAt: work.lastProcessedAt })
-          await waitForDomain(ctx, work)
+          const deadline = opportunity?.purpose.kind === 'measurement_delayed' && !opportunity.deliveryGrantId
+            ? opportunity.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS : Infinity
+          await waitForDomain(ctx, work, Date.now() < deadline ? deadline : Infinity)
           return null
         }
         const current = opportunity ? await ctx.db.get(opportunity._id) : null

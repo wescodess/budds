@@ -180,8 +180,8 @@ export const request = mutation({
       if (!equalConstantTime(existing.capabilityHash, verifiedCapabilityHash)) {
         throw new Error('Idempotency capability mismatch')
       }
-      await assertAudioJobSources(ctx, existing, true)
       const task = await ctx.db.get(existing.taskId)
+      await assertAudioJobSources(ctx, existing, { session: true, task })
       if (!task) throw new Error('Existing audio overview task is unavailable')
       const frozen = task.audioOverviewRequest
       const requestedIds = args.scope.mode === 'explicit'
@@ -332,8 +332,8 @@ export const adoptLegacyRequest = mutation({
       if (existing.userId !== userId || !equalConstantTime(existing.capabilityHash, verifiedCapabilityHash)) {
         throw new Error('Legacy audio overview job not found')
       }
-      await assertAudioJobSources(ctx, existing, true)
       const task = await ctx.db.get(existing.taskId)
+      await assertAudioJobSources(ctx, existing, { session: true, task })
       const quotaDate = task?.audioOverviewRequest?.quotaDate ?? new Date().toISOString().slice(0, 10)
       const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
       const used = user?.audioOverviewQuota?.date === quotaDate ? user.audioOverviewQuota.count : 0
@@ -404,8 +404,8 @@ export const claimProviderBudget = mutation({
   },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     if (!task || task.status === 'failed' || task.status === 'cancelled'
       || job.status === 'failed' || job.status === 'cancelled') {
       return { allowed: false as const, cancelled: true as const }
@@ -481,8 +481,8 @@ export const getStepContext = query({
   args: { jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()), sceneId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     if (!task || task.userId !== job.userId || task.folderId !== job.folderId || !task.audioOverviewRequest) {
       throw new Error('Audio overview task is unavailable')
     }
@@ -540,8 +540,8 @@ export const beginScriptGeneration = mutation({
   args: { jobId: v.id('audioOverviewJobs'), capability: v.string() },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     if (!isActiveTask(task) || job.status === 'cancelled') return { proceed: false as const, cancelled: true as const }
     if (job.totalTurns !== undefined) return { proceed: false as const, completed: true as const }
     if (job.scriptAttemptId) return { proceed: false as const, ambiguous: true as const }
@@ -664,8 +664,8 @@ export const completeVerifiedTurn = internalMutation({
   handler: async (ctx, args) => {
     validateTiming(args.durationMs, args.wordTimings)
     const job = await requireCapability(ctx, args.jobId, args.capability)
-    await assertAudioJobSources(ctx, job)
     const task = await ctx.db.get(job.taskId)
+    await assertAudioJobSources(ctx, job, { task })
     const turn = await ctx.db
       .query('audioOverviewJobTurns')
       .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id).eq('order', args.turnOrder))

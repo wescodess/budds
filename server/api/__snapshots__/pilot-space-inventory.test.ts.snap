@@ -104,7 +104,7 @@ audioOverviewUploads
   reserveVerifiedAbort [shared guard]: claimId -> audioOverviewUploadClaims, userId -> identifier or key
 
 audioOverviewV2
-  appendAlignmentSegments [shared guard]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs, segments.utteranceId -> audioOverviewUtterances
+  appendAlignmentSegments [specific authority]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs, segments.utteranceId -> audioOverviewUtterances
   completeAlignment [shared guard]: alignmentId -> audioOverviewAlignments, jobId -> audioOverviewJobs
   createPlan [shared guard]: claims.claimId -> identifier or key, jobId -> audioOverviewJobs, manifest.entries.displayReference -> identifier or key, manifest.entries.documentId -> documents, manifest.entries.objectKey -> identifier or key, manifest.entries.sourceId -> documents, manifest.entries.sourceId -> folders, manifest.entries.sourceId -> learnSourceSnapshots, outline.plannedSourceIds -> identifier or key, scenes.sceneId -> audioOverviewScenes, scenes.utterances.claimIds -> identifier or key, scenes.utterances.verification.utteranceId -> identifier or key
   deleteEpisodeBatch [shared guard]: overviewId -> audioOverviews, userId -> identifier or key

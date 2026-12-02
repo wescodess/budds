@@ -207,6 +207,73 @@ test.each(['ordinary first', 'pilot first'] as const)('matching instructional ca
   expect(await f.t.run(ctx => ctx.db.get(pilotCaseId))).toBeNull()
 })
 
+test('ungranted ordinary cases with the same stimulus do not prevent pilot enrollment', async () => {
+  const f = await pilot()
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary stimulus variants' })
+  const { title, ...question } = renderEqualGroupsQuiz()
+  const prompt = f.members[0]!.prompt
+  await f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title,
+    questions: Array.from({ length: 9 }, (_, order) => ({ ...question, order, question: prompt, correctAnswer: `Variant ${order}` })) })
+  const { scenarioFingerprint } = await normalizedInstructionalCaseFingerprints(prompt, 'Variant 0')
+  const cases = await f.t.run(ctx => ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', undefined).eq('scenarioFingerprint', scenarioFingerprint)).take(10))
+  expect(cases).toHaveLength(9)
+  await f.reserve()
+  await f.publish()
+  await expect(f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' }))
+    .resolves.toMatchObject({ status: 'admitted' })
+})
+
+test.each(['enrollment', 'delayed closure'] as const)('incomplete legacy novelty verification settles as a system loss during %s', async stage => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  let delayedId: Id<'learnAssessmentOpportunities'> | undefined
+  if (stage === 'delayed closure') {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const { assessmentOpportunityId } = await openTodayCold(f)
+    await materialize()
+    const delayed = await f.t.run(async ctx => {
+      const cold = (await ctx.db.get(assessmentOpportunityId))!
+      return (await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+        q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique())!
+    })
+    delayedId = delayed._id
+    vi.setSystemTime(delayed.closeAt)
+  }
+  const label = stage === 'enrollment' ? 'A' : 'B'
+  const form = f.members.find(member => member.formLabel === label)!
+  const { scenarioFingerprint } = await normalizedInstructionalCaseFingerprints(form.prompt, form.referenceSolution)
+  await f.t.run(async ctx => {
+    const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: now }
+    const insertCase = (caseKey: string, scenario: string) => ctx.db.insert('learnAssessmentCases', { ...base, caseKey,
+      scenarioFingerprint: scenario, solutionFingerprint: caseKey, identityPolicyVersion: 'fixture', usageClass: 'unknown' })
+    const unrelated = await insertCase('unrelated', 'unrelated')
+    for (let i = 0; i < 33; i++) await ctx.db.insert('learnAssessmentExposures', { ...base, caseId: unrelated,
+      purpose: 'practice', status: 'known', projectionDigest: 'fixture', deliveryReceiptHash: `legacy-unrelated-${i}`,
+      serverTime: now, policyVersion: 'fixture', provenanceVersion: 'fixture' })
+    for (let i = 0; i < 65; i++) await insertCase(`legacy-variant-${i}`, scenarioFingerprint)
+  })
+  const fifteenMinutes = 15 * 60_000
+  if (stage === 'enrollment') {
+    const enroll = () => f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
+    await expect(enroll()).resolves.toMatchObject({ status: 'not_admitted', assignmentId: null, reasonCodes: ['verification_incomplete'] })
+    vi.setSystemTime(Date.now() + fifteenMinutes)
+    const excluded = await enroll()
+    expect(excluded).toMatchObject({ status: 'not_admitted', assignmentId: expect.any(String), reasonCodes: ['evidence_unavailable'] })
+    expect(await enroll()).toEqual(excluded)
+  } else {
+    const before = await f.t.run(ctx => ctx.db.get(delayedId!))
+    await expect(materialize()).resolves.toMatchObject({ status: 'verification_incomplete', complete: false })
+    expect(await f.t.run(ctx => ctx.db.get(delayedId!))).toEqual(before)
+    vi.setSystemTime(Date.now() + fifteenMinutes)
+    await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
+    expect(await f.t.run(ctx => ctx.db.get(delayedId!))).toMatchObject({ phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'system_due_work_late' })
+  }
+})
+
 test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot validation and publication',
   'pilot publication between ordinary validation and publication', 'ordinary exposure before pilot admission',
   'legacy ordinary exposure before pilot admission', 'ordinary exposure before delayed readiness',
@@ -275,20 +342,15 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
     await publishOrdinary()
     await publishDeliveryTeaching(ordinary)
     const { assessmentOpportunityId } = await openTodayCold({ ...ordinary, begun }, ordinary.graph.studySessionId, false)
-    const { history, caseId, fingerprint } = await f.t.run(async ctx => {
+    const { exposure, caseId } = await f.t.run(async ctx => {
       const check = (await ctx.db.get(assessmentOpportunityId))!
       if (check.assessmentPins.kind !== 'measurement') throw new Error('Expected ordinary measurement check')
-      const caseId = check.assessmentPins.itemPins.caseId
-      const studyCase = (await ctx.db.get(caseId))!
-      const history = (await ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
-      return { history, caseId, fingerprint: studyCase.scenarioFingerprint }
+      const exposure = (await ctx.db.get(check.deliveryGrantId!))!
+      return { exposure, caseId: check.assessmentPins.itemPins.caseId }
     })
-    expect(history).toEqual({ _id: expect.any(String), _creationTime: expect.any(Number), userId,
-      stimulusHash: await measurementDigest(['learn-v2.pilot-stimulus.v1', userId, fingerprint]) })
-    const authorizationId = await authorizeExport(f.owner)
-    expect((await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learnPilotStimulusExposures', authorizationId,
-      paginationOpts: { cursor: null, numItems: 1 } })).page).toEqual([{ _id: history._id, _creationTime: history._creationTime, stimulusHash: history.stimulusHash }])
-    if (order === 'legacy ordinary exposure before pilot admission') await f.t.run(ctx => ctx.db.delete(history._id))
+    expect(exposure).toMatchObject({ userId, caseId, status: 'granted', stimulusHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) })
+    expect(await f.owner.query(api.dataExport.getExportMetadata, {})).not.toHaveProperty('pilotCollections')
+    if (order === 'legacy ordinary exposure before pilot admission') await f.t.run(ctx => ctx.db.patch(exposure._id, { stimulusHash: undefined }))
     await f.publish()
     expect(await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
       familyId: f.begun.familyId, entryPoint: 'today' })).toMatchObject({ status: 'not_admitted', reasonCodes: expect.arrayContaining(['novel_item_unavailable']) })

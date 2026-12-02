@@ -1,7 +1,7 @@
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
-import { pilotGrantStimulusReason, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
+import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, pilotGrantStimulusReason, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -136,7 +136,11 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   }
   if (through < row.openAt || observedAt < row.openAt) return
   const stimulusReason = await pilotGrantStimulusReason(ctx, row)
-  if (stimulusReason === SEPARATION_VERIFICATION_INCOMPLETE) return stimulusReason
+  if (stimulusReason === SEPARATION_VERIFICATION_INCOMPLETE) {
+    if (observedAt < row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS) return stimulusReason
+    await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE })
+    return
+  }
   if (observedAt >= row.closeAt) {
     if (stimulusReason) {
       await updateOpportunity(ctx, assignment, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: stimulusReason })

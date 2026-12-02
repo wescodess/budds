@@ -1,13 +1,12 @@
 import { normalizedInstructionalCaseFingerprint, pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
-import { pilotGrantStimulusReason, retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
+import { pilotGrantStimulusReason, retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import { blockDelayedPilotInventory, closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
-import { getLearnV2EntitledUser } from './learnV2Access'
 import { ZodError } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -160,12 +159,12 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
     prompt: prompts[0]!.content!, declaredStimulus: null, instructions: 'Respond to the check.', responseSpec, projectionDigest: pins.promptDigest }
 }
 
-async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, expectedRevision: number) {
+async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, expectedRevision: number, studyCase: Doc<'learnAssessmentCases'> | null) {
   if (row.phase !== 'ready' || row.submissionId) return 'assessment_unavailable'
   if (row.revision !== expectedRevision) return 'revision_conflict'
   if (row.assessmentPins.kind === 'measurement') {
     return await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
-      ?? await pilotGrantStimulusReason(ctx, row)
+      ?? await pilotGrantStimulusReason(ctx, row, studyCase)
   }
   return null
 }
@@ -173,9 +172,9 @@ async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'lea
 export async function readLearnAssessmentGrantReason(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow, expectedRevision: number) {
   ctx = measurementReadContext(ctx, userId)
   const authority = await deliveryAuthority(ctx, userId, id, flow)
-  if (authority.reasonCode) return authority.reasonCode
+  if (authority.reasonCode !== null) return authority.reasonCode
   if (!await assessmentProjection(ctx, userId, authority.row)) return 'evidence_unavailable'
-  return await assessmentGrantReason(ctx, userId, authority.row, expectedRevision)
+  return await assessmentGrantReason(ctx, userId, authority.row, expectedRevision, authority.studyCase)
 }
 
 export async function grantLearnAssessmentDeliveryForOwner(
@@ -206,16 +205,15 @@ export async function grantLearnAssessmentDeliveryForOwner(
   }
   if (row.deliveryGrantId && row.phase === 'test_open') return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted',
     assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
-  const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
+  const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision, authority.studyCase)
   if (reason) {
     if (reason === 'novel_item_unavailable' && authority.assignment?.status === 'admitted') await blockDelayedPilotInventory(ctx, authority.assignment, row)
     return unavailable(reason)
   }
   const pins = row.assessmentPins
   const now = Date.now()
-  const owner = await getLearnV2EntitledUser(ctx, userId)
-  const scenarioFingerprint = authority.studyCase?.scenarioFingerprint
-    ?? (pins.kind === 'session_application' ? await normalizedInstructionalCaseFingerprint(projection.prompt) : undefined)
+  const scenarioFingerprint = authority.studyCase?.scenarioFingerprint ?? await normalizedInstructionalCaseFingerprint(projection.prompt)
+  const stimulusHash = await stimulusExposureHash(userId, scenarioFingerprint)
   ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
@@ -229,7 +227,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
       : { caseId: pins.caseId, projectionDigest: pins.promptDigest }),
     purpose: row.purpose.kind === 'measurement_cold' ? 'cold_measurement' : row.purpose.kind === 'measurement_delayed' ? 'delayed_measurement'
       : row.purpose.kind === 'retained_transfer' ? 'retained_check' : row.purpose.kind === 'calibration' ? 'calibration' : 'practice',
-    status: 'granted', deliveryReceiptHash: await privacyDigest([command, row._id]),
+    status: 'granted', stimulusHash, deliveryReceiptHash: await privacyDigest([command, row._id]),
     policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, provenanceVersion: provenance(flow),
   })
   await ctx.db.patch(row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
@@ -240,7 +238,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
     deliveryGrantId, revision: row.revision + 1, phase: 'test_open' as const }
   await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
-  await retainPilotStimulusExposure(ctx, userId, caseId, { allowMissingCase: !hasStoredPilotScope(row), scenarioFingerprint, owner: owner ?? undefined })
+  if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, caseId, stimulusHash)
   return result
 }
 

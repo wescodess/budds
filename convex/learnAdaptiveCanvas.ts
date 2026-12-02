@@ -1376,13 +1376,13 @@ export const submitCanvasResponse = pilotMutation({
   args: { threadId: v.id('learningThreads'), activityId: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedRevision: v.number(), response: v.string(), confidence: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await acceptCanvasSubmission(ctx, args)
-    await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }, { table: 'studySessions', id: args.studySessionId }])
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')
     const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`
     return await executeAdaptiveThreadCommand(ctx, {
       threadId: args.threadId, expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey,
       commandName: 'submitCanvasResponse',
+      ordinaryTargets: [{ table: 'learningThreads', id: args.threadId }, { table: 'studySessions', id: args.studySessionId }],
       payload: { activityId: args.activityId, studySessionId: String(args.studySessionId), expectedSessionRevision: args.expectedSessionRevision, responseHash, confidence: args.confidence },
       apply: async (commandCtx, thread, userId) => {
         const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)

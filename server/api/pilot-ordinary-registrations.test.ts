@@ -12,6 +12,8 @@ import schema from '../../convex/schema'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
+import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canvas'
+import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 import registrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-registrations.json'
 import golden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-registrations.json'
 import fallbacks from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-scope-fallbacks.json'
@@ -31,8 +33,23 @@ type Registration = { isPublic: boolean, isQuery?: boolean, isMutation?: boolean
 type ExpectedResult = { sha256: string, status: 'ok' | 'error' } & Reads
 const setups: Setup[] = ['no pilot', 'another owner', 'same owner']
 const pinned = golden.endpoints as Record<string, ExpectedResult>
-const needsScope = new Set([...fallbacks.indexedSelection, ...fallbacks.legacyParent])
+const completedPaths = new Set(golden.completedPaths)
+const needsScope = new Set([...fallbacks.indexedSelection, ...fallbacks.capabilityScope, ...fallbacks.legacyParent])
 const earlyRefusals = new Set(fallbacks.earlyRefusal)
+const audioWorkflow = new Set([
+  'audioOverviewJobs:admitTeachingHelp', 'audioOverviewJobs:adoptLegacyRequest', 'audioOverviewJobs:beginScriptGeneration',
+  'audioOverviewJobs:claimProviderBudget', 'audioOverviewJobs:fail', 'audioOverviewJobs:getAlignmentContext', 'audioOverviewJobs:getStepContext',
+  'audioOverviewJobs:releaseScriptGeneration', 'audioOverviewJobs:request', 'audioOverviewJobs:setProgress',
+  'audioOverviewV2:appendAlignmentSegments', 'audioOverviewV2:completeAlignment', 'audioOverviewV2:createPlan',
+  'audioOverviewV2:failAlignment', 'audioOverviewV2:getForWorkflow', 'audioOverviewV2:listAlignmentSegments',
+  'audioOverviewV2:publishFinalArtifact', 'audioOverviewV2:recordSceneEvaluation',
+])
+const adaptiveWorkflow = new Set(['learnAdaptive:inspectContributionSource', 'learnAdaptive:listResumeCandidates',
+  'learnAdaptive:listThreadContributions', 'learnAdaptive:listThreadHistory', 'learnAdaptive:recordContribution'])
+const canvasWorkflow = new Set(['learnAdaptiveCanvas:attachReadySession', 'learnAdaptiveCanvas:getCanvas',
+  'learnAdaptiveCanvas:getCanvasDelivery', 'learnAdaptiveCanvas:submitCanvasResponse',
+  'learnV2SessionContent:startStudySession'])
+const successfulWorkflows = new Set([...audioWorkflow, ...adaptiveWorkflow, ...canvasWorkflow, 'audioOverviewInterjectionsV2:publish'])
 
 async function fixture(ctx: MutationCtx, audioFileId: Id<'_storage'>) {
   const f = await seedMeasurementStorage(ctx, userId)
@@ -86,6 +103,114 @@ async function setUpPilot(t: Test, setup: Setup) {
       await ctx.db.patch(user._id, { hasPilotAuthority: true })
     }
   })
+}
+
+async function audioWorkflowArguments(t: Test, ids: Record<string, string>, name: string) {
+  const idempotencyKey = 'teaching_audio_job'
+  const secret = 'ordinary-parity-fixture'
+  vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', secret)
+  vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000001')
+  const capability = await deriveAudioOverviewJobCapability(secret, userId, idempotencyKey)
+  const jobId = ids.audioOverviewJobs as Id<'audioOverviewJobs'>
+  return await t.run(async ctx => {
+    const job = (await ctx.db.get(jobId))!
+    const task = (await ctx.db.get(job.taskId))!
+    const active = ['beginScriptGeneration', 'claimProviderBudget', 'createPlan', 'fail', 'recordSceneEvaluation', 'setProgress'].includes(name)
+    await ctx.db.patch(jobId, { capabilityHash: createHash('sha256').update(capability).digest('base64url'),
+      ...(active ? { status: 'running', stage: 'preparing' } : {}), ...(name === 'releaseScriptGeneration' ? { scriptAttemptId: 'script-fixture' } : {}) })
+    if (active) await ctx.db.patch(task._id, { status: 'running' })
+    const common = { jobId, taskId: task._id, capability, idempotencyKey }
+    if (name === 'getAlignmentContext') {
+      await ctx.db.insert('audioOverviewJobTurns', { jobId, taskId: task._id, userId, order: 0, speaker: 'host_a', text: 'Fixture narration',
+        status: 'ready', audioFileId: await ctx.storage.store(new Blob(['fixture audio'])), durationMs: 1000, updatedAt: now })
+      return { ...common, turnOrder: 0 }
+    }
+    if (name === 'claimProviderBudget') return { ...common, kind: 'entailment-fallback' }
+    if (name === 'releaseScriptGeneration') return { ...common, attemptId: 'script-fixture' }
+    if (name === 'createPlan') return { ...common, planFingerprint: 'a'.repeat(64) }
+    if (name === 'recordSceneEvaluation') {
+      const scene = (await ctx.db.query('audioOverviewScenes').withIndex('by_jobId_and_order', q => q.eq('jobId', jobId)).first())!
+      await ctx.db.patch(scene._id, { status: 'pending', currentAttempt: 0 })
+      return { ...common, sceneId: scene._id, attempt: 1, passed: true,
+        artifact: { objectKey: `audio-overviews/jobs/${jobId}/scene.pcm`, checksumSha256: 'a'.repeat(64), byteLength: 48000,
+          contentType: 'audio/pcm', container: 'pcm', sampleRateHz: 24000, channelCount: 1, bitsPerSample: 16, durationMs: 1000 },
+        checks: { claimsSupported: true, scriptedSpeakerPairValid: true, audioProfileMatches: true,
+          speakerCountEvidence: 'not_measured', speakerConsistencyEvidence: 'not_measured', durationWithinTolerance: true,
+          silenceWithinTolerance: true, clippingWithinTolerance: true, truncationFree: true, tempoWithinTolerance: true, directionsNotSpoken: true } }
+    }
+    if (['appendAlignmentSegments', 'completeAlignment', 'failAlignment', 'listAlignmentSegments', 'publishFinalArtifact'].includes(name)) {
+      const artifactId = ids.audioOverviewAudioArtifacts as Id<'audioOverviewAudioArtifacts'>
+      const final = (await ctx.db.get(artifactId))!
+      const alignmentId = await ctx.db.insert('audioOverviewAlignments', { userId, jobId, artifactId, episodeId: final.episodeId,
+        status: 'pending', segmentCount: 0, createdAt: now, updatedAt: now })
+      if (name === 'publishFinalArtifact') {
+        const objectKey = `audio-overviews/jobs/${jobId}/final.wav`
+        await ctx.db.patch(artifactId, { objectKey })
+        return { ...common, alignment: {}, artifact: { objectKey, checksumSha256: final.checksumSha256, byteLength: final.byteLength,
+          contentType: 'audio/wav', container: 'wav', sampleRateHz: 24000, channelCount: 1, bitsPerSample: 16, durationMs: final.durationMs } }
+      }
+      const utterance = (await ctx.db.query('audioOverviewUtterances').withIndex('by_jobId', q => q.eq('jobId', jobId)).first())!
+      const segment = { utteranceId: utterance._id, wordIndex: 0, word: 'Explain', startMs: 0, endMs: 500 }
+      if (name === 'appendAlignmentSegments') return { ...common, alignmentId, segments: [segment] }
+      if (name === 'completeAlignment' || name === 'listAlignmentSegments') {
+        await ctx.db.insert('audioOverviewAlignmentSegments', { ...segment, userId, jobId, alignmentId, episodeId: final.episodeId,
+          sceneId: utterance.sceneId, createdAt: now })
+        await ctx.db.patch(alignmentId, { segmentCount: 1 })
+      }
+      return { ...common, alignmentId }
+    }
+    if (name !== 'request') return common
+    const roomId = await ctx.db.insert('audioOverviewRooms', { userId, title: 'Ordinary audio room', folderId: job.folderId, createdAt: now, updatedAt: now })
+    const hostNames = { hostA: 'Alex', hostB: 'Casey' }
+    const request = { ...task.audioOverviewRequest!, roomId, hostNames }
+    await ctx.db.patch(task._id, { audioOverviewRequest: request })
+    await ctx.db.patch(jobId, { roomId })
+    return { ...common, roomId, scope: request.scope,
+      preferences: request.preferences, voiceProfile: request.voiceProfile, hostNames }
+  }) satisfies Record<string, Value | undefined>
+}
+
+async function audioInterjectionPublishArguments(t: Test, ids: Record<string, string>) {
+  const interjectionId = ids.audioOverviewInterjectionsV2 as Id<'audioOverviewInterjectionsV2'>
+  const orchestrationToken = 'ordinary-parity-audio-worker-fixture'
+  vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN', orchestrationToken)
+  return await t.run(async ctx => {
+    const interjection = (await ctx.db.get(interjectionId))!
+    await ctx.db.patch(interjectionId, { status: 'rendering', renderAttemptedAt: now, artifactId: undefined })
+    await ctx.db.delete(interjection.artifactId!)
+    return { interjectionId, orchestrationToken,
+      artifact: { objectKey: `audio-overviews/jobs/${interjection.jobId}/interjections/${interjectionId}.wav`,
+        checksumSha256: 'a'.repeat(64), byteLength: 48_044, contentType: 'audio/wav', durationMs: 1000 } }
+  })
+}
+
+async function adaptiveWorkflowArguments(t: Test, owner: Owner, ids: Record<string, string>, name: string) {
+  await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  const draft = await owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, { need: 'Understand photosynthesis',
+    outcome: 'Explain it', intent: 'understand', availableTime: '25', sourceScope: { kind: 'none' }, idempotencyKey: 'ordinary-parity-draft' })
+  if (draft.kind !== 'created') throw new Error('Expected ordinary draft')
+  const threadId = draft.thread.id
+  const source = { feature: 'chat' as const, id: ids.messages! }
+  if (name === 'listThreadHistory') return { cursor: null }
+  if (name !== 'recordContribution') return { threadId, source }
+  const inspection = await owner.query(api.learnAdaptive.inspectContributionSource, { source })
+  expect(inspection).toMatchObject({ status: 'available', revision: expect.stringMatching(/^sha256:/u) })
+  return { threadId, source: { ...source, revision: inspection.revision! }, contributionKind: 'context', classification: 'non_factual', metadata: {} }
+}
+
+async function canvasWorkflowArguments(t: Test, owner: Owner, name: string) {
+  await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  const { studySessionId } = await t.run(ctx => seedOrdinaryCanvas(ctx, userId))
+  const attach = { studySessionId, expectedSessionRevision: 2, idempotencyKey: 'ordinary-canvas-attach' }
+  if (name === 'attachReadySession') return attach
+  const start = { studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'ordinary-canvas-start' }
+  if (name === 'startStudySession') return start
+  const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, attach)
+  if (attached.kind !== 'attached') throw new Error('Expected an attached ordinary lesson')
+  if (name !== 'submitCanvasResponse') return { threadId: attached.threadId }
+  await owner.mutation(api.learnV2SessionContent.startStudySession, start)
+  return { studySessionId, threadId: attached.threadId, activityId: attached.activityId, expectedSessionRevision: 3, expectedRevision: 2,
+    response: 'Earth attracts the apple.', confidence: 4 }
 }
 
 function argumentsFor(validator: Validator, ids: Record<string, string>, common: Record<string, Value>, overrides: Record<string, Value>, path = ''): Value {
@@ -171,9 +296,11 @@ test('the pinned results cover the ordinary registration inventory', () => {
   expect(endpoints.map(({ endpoint }) => endpoint).sort()).toEqual(Object.keys(pinned).sort())
   expect([...needsScope].every(endpoint => pinned[endpoint]?.status === 'ok')).toBe(true)
   expect([...earlyRefusals].every(endpoint => pinned[endpoint]?.status === 'error')).toBe(true)
+  expect([...completedPaths].every(endpoint => pinned[endpoint]?.status === 'ok')).toBe(true)
+  expect([...successfulWorkflows].every(endpoint => completedPaths.has(endpoint))).toBe(true)
 })
 
-test.each(endpoints)('$endpoint matches the pinned ordinary result', async ({ module, name, endpoint }) => {
+test.each(endpoints.map(registration => [registration.endpoint, registration] as const))('%s matches the pinned ordinary result', async (_, { module, name, endpoint }) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
   vi.spyOn(Math, 'random').mockReturnValue(0.25)
@@ -201,10 +328,20 @@ test.each(endpoints)('$endpoint matches the pinned ordinary result', async ({ mo
     if (module === 'learnV2Assistance' && (name === 'admitHelp' || name === 'deliverHelp'))
       overrides.scope = { references: [{ kind: 'folder', id: ids.folders! }] }
     if (module === 'dataExport' && name !== 'authorizePersonalExport') overrides.authorizationId = await authorizeExport(owner)
+    if (audioWorkflow.has(endpoint)) Object.assign(overrides, await audioWorkflowArguments(t, ids, name))
+    if (endpoint === 'audioOverviewInterjectionsV2:publish') Object.assign(overrides, await audioInterjectionPublishArguments(t, ids))
+    if (adaptiveWorkflow.has(endpoint)) Object.assign(overrides, await adaptiveWorkflowArguments(t, owner, ids, name))
+    if (canvasWorkflow.has(endpoint)) Object.assign(overrides, await canvasWorkflowArguments(t, owner, name))
     const args = argumentsFor(JSON.parse(registered.exportArgs()) as Validator, ids, common, overrides)
     reads.ranges = 0
     reads.rows = 0
     const result = await invoke(owner, endpoint, registered, args, reads)
+    if (completedPaths.has(endpoint)) {
+      expect(result.status, setup).toBe('ok')
+      if (endpoint === 'documents:deleteDocument')
+        expect(await t.run(ctx => ctx.db.get(ids.documents as Id<'documents'>)), setup).toBeNull()
+      else expect(result.value, setup).not.toBeNull()
+    }
     const digest = createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')
     expect(result.status, setup).toBe(expected.status)
     expect(digest, setup).toBe(expected.sha256)

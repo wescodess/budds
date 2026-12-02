@@ -1,4 +1,4 @@
-import { isRetiringPilot, isRetiringPilotTarget, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, isRetiringPilot, isRetiringPilotTarget, withPilotMembership, type PilotTarget } from './lib/learnV2PilotBoundary'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -72,6 +72,7 @@ type CommandInput<T> = {
   idempotencyKey: string
   commandName: string
   payload: Record<string, unknown>
+  ordinaryTargets?: PilotTarget[]
   allowNoop?: boolean
   returnBlockedWhenDeleting?: boolean
   replayExpiredResult?: (ctx: MutationCtx, receipt: Doc<'learnActivityCommandReceipts'>, userId: string) => Promise<AdaptiveResult<T> | null>
@@ -92,6 +93,7 @@ export class AdaptiveCommandRejection extends Error {
 
 export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: CommandInput<T>): Promise<AdaptiveResult<T>> {
   const userId = await requireAdaptiveMutationAccess(ctx)
+  if (input.ordinaryTargets) await assertPilotGenerationAllowed(ctx, input.ordinaryTargets, userId)
   const prepared = await prepareAdaptiveCommand({
     userId, commandName: input.commandName, targetId: String(input.threadId), expectedRevision: input.expectedRevision,
     idempotencyKey: input.idempotencyKey, payload: input.payload,

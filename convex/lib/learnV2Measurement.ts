@@ -33,7 +33,7 @@ import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
-import { pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
+import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -411,9 +411,18 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     const reason = await measurementItemReason(ctx, userId, parsed.data, scope, protocol.scoringBinding)
     if (reason) reasons.add(reason)
     if (await measurementCaseExposed(ctx, userId, parsed.data.caseId)) reasons.add('novel_item_unavailable')
-    else if (pilotSpaceId && caseRow) {
+    else if (pilot && caseRow) {
       const exposure = await pilotStimulusExposureStatus(ctx, userId, caseRow.scenarioFingerprint)
-      if (exposure === 'incomplete') return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
+      if (exposure === 'incomplete') {
+        const now = Date.now()
+        const deadline = pilot.noveltyVerificationDeadline ?? Math.min(now + PILOT_STIMULUS_VERIFICATION_GRACE_MS, protocol.enrollmentEndAt)
+        if (now < deadline) {
+          if (pilot.noveltyVerificationDeadline === undefined) await ctx.db.patch(pilot.markerId, { noveltyVerificationDeadline: deadline })
+          return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: [SEPARATION_VERIFICATION_INCOMPLETE] }
+        }
+        reasons.add('evidence_unavailable')
+        break
+      }
       if (exposure === 'exposed') reasons.add('novel_item_unavailable')
     }
     pins.push(parsed.data)

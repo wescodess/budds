@@ -1,8 +1,8 @@
 import { z } from 'zod'
 import { ConvexError } from 'convex/values'
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
-import { retainPilotStimulusExposure } from './learnV2PilotStimulusExposure'
+import { retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireOwnedResponseTarget } from './learnV2PublicAccess'
 import { resolveAssessmentDisclosureContext, canReadSourceEvidence } from './learnV2AssessmentDisclosure'
@@ -572,10 +572,11 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     const row = authority.row
     writing = true
     ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
-    await retainPilotStimulusExposure(ctx, userId, proof.caseId)
+    const stimulusHash = await stimulusExposureHash(userId, proof.bound.cases[0]!.scenarioFingerprint)
+    if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, proof.caseId, stimulusHash)
     const exposureId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
-      caseId: proof.caseId, purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
+      caseId: proof.caseId, stimulusHash, purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
       deliveryReceiptHash: await privacyDigest([policy, authority.response._id, 'prompt']), policyVersion: policy, provenanceVersion: policy })
     const responseSlotId = await ctx.db.insert('learnResponseSlots', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       scopeKind: 'v2', learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,

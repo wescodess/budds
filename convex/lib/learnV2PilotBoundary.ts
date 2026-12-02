@@ -289,6 +289,13 @@ export async function assertPilotGenerationAllowed(ctx: GuardCtx, targets: Itera
   if (await isPilotTarget(ctx, targets, userId)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
 }
 
+export async function assertNoPilotMembership(ctx: ReadCtx, userId: string, targets: Iterable<PilotTarget>) {
+  const marker = await ownerPilotMarkerForObservedScope(ctx, userId)
+  if (!marker) return
+  const { members, complete } = await indexedPilotMembers(ctx, marker, targets, { stopAtFirst: true })
+  if (members.size || !complete) throw new ConvexError({ code: PILOT_GENERATION_OFF })
+}
+
 export async function assertInternalPilotGenerationAllowed(ctx: GuardCtx, targets: Iterable<PilotTarget>, userId?: string) {
   userId ??= (await ctx.auth?.getUserIdentity())?.tokenIdentifier
   if (userId) return await assertPilotGenerationAllowed(ctx, targets, userId)
@@ -395,7 +402,7 @@ export async function readPilotSpace(ctx: ReadCtx, userId: string, voidId: Id<'l
   if (space?.userId !== userId || space.folderId !== marker.folderId || space.status === 'archived') return null
   const folder = await ctx.db.get(marker.folderId)
   if (folder?.userId !== userId || folder.parentId !== undefined) return null
-  return { space, folder, objectiveId: marker.objectiveId, markerId: marker._id }
+  return { space, folder, objectiveId: marker.objectiveId, markerId: marker._id, noveltyVerificationDeadline: marker.noveltyVerificationDeadline }
 }
 
 export async function pilotSessionSpace(ctx: ReadCtx, session: Pick<Doc<'studySessions'>, 'studyPlanRevisionId' | 'userId' | 'primaryObjectiveId'>) {

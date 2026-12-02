@@ -153,6 +153,8 @@ Each call reads one table page with up to 8 returned rows, a 9-row scan ceiling,
 
 Keep a completion record with the marker ID, deployment and commit, UTC completion time, table names and indexes, pages and rows checked per table, and totals for `unresolvedRows`, `classicOrForeignRows`, `chatSources`, `contributionSources`, `cleanupReferences`, `savedScopes`, and `extraObjectives`. Record `next: null`, confirm consecutive coverage from table index `0` through `tableCount - 1`, and record zero for every total. A match or incomplete record holds activation until the scope is resolved and checked again.
 
+Pilot novelty uses the learner's existing exposure rows across ordinary and pilot scope. New grants have a private stimulus index key on the existing exposure row. Older grants resolve through their stored case IDs. Only pilot exposures create the separate hash history that survives retirement and appears in personal export. Ordinary grants keep the `dev` export collections. Verify that known exposure blocks admission or delayed delivery as an inventory loss, and that an incomplete legacy lookup remains retryable until the enrollment or delayed verification deadline. Persistent verification failure settles as system-side unavailability.
+
 ## Pending owner work before collection
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.

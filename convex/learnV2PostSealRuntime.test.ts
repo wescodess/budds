@@ -142,7 +142,16 @@ test.each(['score_first', 'practice_first', 'concurrent'] as const)('public seal
     expect(await f.read()).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: { tier: 'T0' }, practice: null })
     expect(await f.prepare()).toMatchObject({ status: 'available', practice: { revision: 1 } })
   } else if (order === 'practice_first') {
-    expect(await f.prepare()).toMatchObject({ status: 'available', feedback: null, lesson: null, practice: { revision: 1 } })
+    const exportBefore = await f.owner.query(api.dataExport.getExportMetadata, {})
+    const practice = await f.owner.mutation(async ctx => {
+      const result = await ctx.runMutation(api.learnV2PostSealTeaching.openPractice, f.reference)
+      const metrics = await ctx.meta.getTransactionMetrics()
+      expect({ ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used })
+        .toEqual({ ranges: 141, rows: 152, writes: 6 })
+      return result
+    })
+    expect(practice).toMatchObject({ status: 'available', feedback: null, lesson: null, practice: { revision: 1 } })
+    expect(await f.owner.query(api.dataExport.getExportMetadata, {})).toEqual(exportBefore)
     expect(await f.score()).toMatchObject({ status: 'scored' })
   } else await Promise.all([f.prepare(), f.score()])
   expect(await f.read()).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: { tier: 'T0' }, practice: { revision: 1 } })

@@ -250,6 +250,7 @@ export const assessmentOpportunityFields = {
 }
 export const assessmentExposureFields = {
   ...base, caseId: v.optional(v.id('learnAssessmentCases')), itemId: v.optional(v.id('learnMeasurementItems')),
+  stimulusHash: v.optional(v.string()),
   itemRevision: v.optional(v.number()), familyId: v.optional(v.id('learnMeasurementFamilies')), formLabel: v.optional(v.string()),
   learningVoidId: v.optional(v.id('learningVoids')), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')),
   objectiveId: v.optional(v.id('learnObjectives')), studySessionId: v.optional(v.id('studySessions')),

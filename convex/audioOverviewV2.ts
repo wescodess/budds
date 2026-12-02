@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import { assertNoPilotMembership, assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -6,7 +6,7 @@ import { assertAudioJobSources, assertAudioTeaching, publishTeaching } from './l
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, mutation, pilotMutation, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { mainUtteranceVerificationId } from '../shared/audio-overview-grounding'
@@ -1387,7 +1387,7 @@ export const publishFinalArtifact = mutation({
   },
 })
 
-export const appendAlignmentSegments = mutation({
+export const appendAlignmentSegments = pilotMutation({
   args: {
     jobId: v.id('audioOverviewJobs'),
     capability: v.string(),
@@ -1405,6 +1405,8 @@ export const appendAlignmentSegments = mutation({
     if (args.segments.length < 1 || args.segments.length > MAX_ALIGNMENT_SEGMENTS_PER_BATCH) {
       throw new Error('Invalid alignment segment batch size')
     }
+    await assertNoPilotMembership(ctx, job.userId, [{ table: 'audioOverviewJobs', id: job._id }, { table: 'audioOverviewAlignments', id: alignment._id },
+      ...args.segments.map(({ utteranceId }) => ({ table: 'audioOverviewUtterances', id: utteranceId }))])
     const artifact = await ctx.db.get(alignment.artifactId)
     if (!artifact) throw new Error('Alignment artifact is unavailable')
 

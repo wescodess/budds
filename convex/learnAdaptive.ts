@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed, outsidePilotSpace, ownerPilotMarker, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, outsidePilotSpace, ownerPilotMarkerForObservedScope, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
 import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -1326,7 +1326,7 @@ export const listResumeCandidates = query({
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return []
-    const pilot = await ownerPilotMarker(ctx, userId)
+    const pilot = await ownerPilotMarkerForObservedScope(ctx, userId)
     const pilotVoid = pilot?.learningVoidId
     const recent = ctx.db.query('learningThreads')
     const recentThreads = pilotVoid ? await takeWithoutLegacyPilotRows(recent.withIndex('by_owner_pilot_updatedAt', q =>
@@ -1416,7 +1416,7 @@ export const listThreadHistory = query({
   returns: v.object({ page: v.array(v.object({ threadId: v.id('learningThreads'), outcome: v.string(), lifecycle: adaptiveLifecycle, updatedAt: v.number() })), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+    const pilotVoid = (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId
     const paging = pilotPartitionPage(args.cursor, !!pilotVoid)
     const history = ctx.db.query('learningThreads')
     const result = await (paging.partitioned ? history.withIndex('by_owner_pilot_updatedAt', q => q.eq('userId', userId).eq('pilotScoped', undefined))

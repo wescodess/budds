@@ -47,6 +47,7 @@ export default defineSchema({
     objectiveId: v.optional(v.id('learnObjectives')),
     creationKey: v.optional(v.string()),
     evidenceWithdrawnAt: v.optional(v.number()),
+    noveltyVerificationDeadline: v.optional(v.number()),
     evidenceWithdrawal: v.optional(v.object({
       cursor: v.union(v.string(), v.null()),
       updatedAt: v.number(),
@@ -2068,6 +2069,7 @@ export default defineSchema({
     .index('by_inFlight', ['inFlight']),
   learnAssessmentExposures: defineTable(measurementStorage.assessmentExposureValidator)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_stimulusHash_and_caseId', ['userId', 'stimulusHash', 'caseId'])
     .index('by_userId_and_assignmentId_and_purpose_and_status_and_serverTime', ['userId', 'assignmentId', 'purpose', 'status', 'serverTime'])
     .index('by_userId_and_practiceHelp_responseSlotId', ['userId', 'practiceHelp.responseSlotId'])
     .index('by_userId_and_practiceHelp_practiceBindingId', ['userId', 'practiceHelp.practiceBindingId'])

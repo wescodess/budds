@@ -52,6 +52,9 @@ describe('meaningful resume projection', () => {
       const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
       const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot', pilotScoped: true,
         status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+      await ctx.db.patch(user._id, { hasPilotAuthority: true })
       return await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
     })
     const partitioned = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: null })
@@ -60,7 +63,11 @@ describe('meaningful resume projection', () => {
     const second = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: first.continueCursor })
     expect([...first.page, ...second.page].map(item => item.threadId)).toEqual([...ids].reverse().filter(id => id !== ids[8]))
     expect(second.isDone).toBe(true)
-    await t.run(ctx => ctx.db.delete(markerId))
+    await t.run(async ctx => {
+      await ctx.db.delete(markerId)
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique())!
+      await ctx.db.patch(user._id, { hasPilotAuthority: undefined })
+    })
     expect(await owner.query(api.learnAdaptive.listThreadHistory, { cursor: partitioned.continueCursor })).toMatchObject({ page: second.page, isDone: true })
     expect(await other.query(api.learnAdaptive.listThreadHistory, { cursor: null })).toMatchObject({ page: [], isDone: true })
     await owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })

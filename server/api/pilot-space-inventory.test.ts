@@ -22,6 +22,7 @@ const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnAc
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
   audioOverviewInterjectionsV2: ['expireStaleAttempt'],
+  audioOverviewV2: ['appendAlignmentSegments'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
