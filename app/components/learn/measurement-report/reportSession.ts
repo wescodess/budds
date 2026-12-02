@@ -66,7 +66,7 @@ const BUILD_STATES: readonly DecisionManifest[] = ['building', 'fallback_buildin
 
 class Stopped extends Error {}
 class TimedOut extends Error {}
-class SealGone extends Error {}
+type CycleFacts = { building: boolean, refused: string[] }
 
 function cancellation() {
   let cancel: () => void = () => {}
@@ -146,7 +146,9 @@ export function createReportSession(deps: ReportSessionDeps) {
   let exportToken = 0
   let exactPending = false
   let running: Promise<void> | null = null
+  let cycle = -1
   let again = false
+  let discovering = 0
   let superseded = cancellation()
 
   function invalidate() {
@@ -292,6 +294,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (next === previous) return
       invalidate()
       state.readFailed = false
+      queueMicrotask(() => { if (!discovering) void load() })
     }, { flush: 'sync' })
     return {
       grant, latestRun, target, targetRange, inputs, decision, announcement, view, building, refreshRange, refreshBlock, canRefresh, settledSeal, canExport,
@@ -408,6 +411,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const requestId = state.request?.id ?? null
     const before = grant.value?.viewerGrantId
     let found: ReportDiscovery
+    discovering++
     try {
       found = await bounded(deps.discover(), false)
     } catch (error) {
@@ -415,6 +419,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (ordinal !== discoverySequence) return 'superseded'
       if (!refuse(error)) commit(() => { state.discoveryErrored = true })
       return alive ? 'current' : 'ended'
+    } finally {
+      discovering--
     }
     if (!alive) return 'ended'
     if (ordinal !== discoverySequence) return 'superseded'
@@ -469,32 +475,31 @@ export function createReportSession(deps: ReportSessionDeps) {
       return { status: 'unknown', seal: null, errored: true }
     }
   }
-  async function readTarget(reportRunId: string, at: number, exact: Exact | null, probe: { building: boolean }): Promise<{ read: TargetRead, terminal: boolean }> {
+  async function readTarget(reportRunId: string, at: number, exact: Exact | null, facts: CycleFacts): Promise<{ read: TargetRead, terminal: boolean }> {
     const manifest = exact?.seal ?? await readManifest(reportRunId as RunId, at)
-    if (manifest.status === 'building') probe.building = true
+    if (manifest.status === 'building') confirmBuild(reportRunId, facts)
     if (manifest.status !== 'sealed') return placeholderRead(reportRunId, manifest)
     let kind: DecisionManifest = 'seal'
     let seal: SealedManifest = manifest
     if (manifest.reportRunId !== reportRunId) {
       const own = exact ?? await readExact(reportRunId, at)
-      if (own.status === 'building') probe.building = true
+      if (own.status === 'building') confirmBuild(reportRunId, facts)
       if (!exact && own.seal) seal = own.seal
       else kind = fallbackOf(own.status)
     }
     const cells = await readCells(seal, at)
     if (Array.isArray(cells)) return { read: { target: reportRunId, state: kind, seal, receipt: null, cells }, terminal: false }
+    refuseSeal(seal.reportRunId, facts)
     const fresh = await readManifest(reportRunId as RunId, at)
+    if (fresh.status === 'building') confirmBuild(reportRunId, facts)
     if (fresh.status !== 'sealed') return placeholderRead(reportRunId, fresh)
     if (fresh.reportRunId === seal.reportRunId) throw new Error('Report page unavailable')
-    try {
-      const resolved = await readCells(fresh, at)
-      if (!Array.isArray(resolved)) throw new SealGone()
-      const resolvedKind = fresh.reportRunId === reportRunId ? 'seal' : kind
-      return { read: { target: reportRunId, state: resolvedKind, seal: fresh, receipt: null, cells: resolved }, terminal: false }
-    } catch (error) {
-      if (error instanceof Stopped || refusalOf(error)) throw error
-      throw new SealGone()
+    const resolved = await readCells(fresh, at)
+    if (!Array.isArray(resolved)) {
+      refuseSeal(fresh.reportRunId, facts)
+      throw new Error('Report page unavailable')
     }
+    return { read: { target: reportRunId, state: fresh.reportRunId === reportRunId ? 'seal' : kind, seal: fresh, receipt: null, cells: resolved }, terminal: false }
   }
 
   async function readReplacedExact(request: ReportRequest, at: number) {
@@ -514,54 +519,84 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
   }
 
+  function buildFor(reportRunId: string, seal: SealedManifest | null): BuildingRun {
+    const latest = latestRun.value
+    return { reportRunId, cutoff: latest?.reportRunId === reportRunId ? latest.cutoff : seal?.query.cutoff ?? state.clock }
+  }
+  function recordFacts(reportRunId: string | null, facts: CycleFacts) {
+    if (state.read.seal && facts.refused.includes(state.read.seal.reportRunId)) {
+      state.read = { target: state.read.target, state: 'reading', seal: null, receipt: null, cells: null }
+    }
+    if (!facts.building || !reportRunId || reportRunId !== target.value) return
+    const read = state.read
+    if (read.target !== reportRunId || !BUILD_STATES.includes(read.state)) {
+      const range = targetRange.value
+      const reusable = !!read.seal && !!read.cells && (read.target === reportRunId
+        || (!!range && read.seal.query.enrollmentStartAt === range.start && read.seal.query.enrollmentEndAt === range.end))
+      state.read = reusable
+        ? { ...read, target: reportRunId, state: 'fallback_building', receipt: null }
+        : { target: reportRunId, state: 'building', seal: null, receipt: null, cells: null }
+    }
+    if (reportRunId !== state.request?.id) state.watched = reportRunId
+    state.build = buildFor(reportRunId, state.read.seal)
+  }
+  function confirmBuild(reportRunId: string, facts: CycleFacts) {
+    facts.building = true
+    if (owns()) commit(() => recordFacts(reportRunId, { building: true, refused: [] }))
+  }
+  function refuseSeal(reportRunId: string, facts: CycleFacts) {
+    facts.refused.push(reportRunId)
+    if (owns()) commit(() => recordFacts(null, { building: false, refused: [reportRunId] }))
+  }
+
   async function loadOnce() {
     const at = generation
+    cycle = at
     const request = state.request
     const reportRunId = target.value
+    const facts: CycleFacts = { building: false, refused: [] }
     try {
       const pending = request && inFlight(request.exact)
       if (pending && reportRunId !== request.id) void readReplacedExact(request, at)
       const exact = pending && reportRunId === request.id ? await readExact(request.id, at) : null
+      if (request && exact?.status === 'building') confirmBuild(request.id, facts)
       let read = NO_READ
       let terminal = false
       let failed = false
-      let gone = false
-      const probe = { building: exact?.status === 'building' }
       if (reportRunId) {
         const known = request && reportRunId === request.id ? exact ?? { status: request.exact, seal: null, errored: false } : null
         try {
-          ({ read, terminal } = await readTarget(reportRunId, at, known, probe))
+          ({ read, terminal } = await readTarget(reportRunId, at, known, facts))
         } catch (error) {
           if (error instanceof Stopped || refusalOf(error)) throw error
           failed = true
-          gone = error instanceof SealGone
         }
       }
       guard(at)
       commit(() => {
         state.clock = serverNow()
-        state.failures = !probe.building && (failed || read.state === 'fallback_unknown') ? state.failures + 1 : 0
+        state.failures = !facts.building && (failed || read.state === 'fallback_unknown') ? state.failures + 1 : 0
         const current = state.request
         const settledByReceipt = terminal && !!request && reportRunId === request.id && inFlight(exact?.status ?? request.exact)
         const status = settledByReceipt ? 'unavailable' : exact?.status
         if (status && current && current.id === request!.id && (!failed || inFlight(status))) state.request = { ...current, exact: status }
         state.readFailed = failed
-        if (gone) state.read = { target: reportRunId, state: 'reading', seal: null, receipt: null, cells: null }
-        if (failed) return
+        if (failed) return recordFacts(reportRunId, facts)
         const carried = state.build !== null || state.watched !== null
         state.read = read
         const buildingTarget = BUILD_STATES.includes(read.state)
         if (reportRunId && reportRunId !== request?.id && (buildingTarget || (read.state === 'fallback_unknown' && carried))) state.watched = reportRunId
         else if (state.watched !== reportRunId) state.watched = null
-        const latest = latestRun.value
-        if (buildingTarget) state.build = { reportRunId: reportRunId!, cutoff: latest?.reportRunId === reportRunId ? latest.cutoff : read.seal?.query.cutoff ?? state.clock }
+        if (buildingTarget) state.build = buildFor(reportRunId!, read.seal)
         else if (read.state !== 'fallback_unknown') state.build = null
       })
     } catch (error) {
-      if (error instanceof Stopped || !alive || at !== generation) return
+      if (!alive) return
+      if (error instanceof Stopped || at !== generation) return
       if (!refuse(error)) commit(() => {
         state.readFailed = true
-        state.failures++
+        if (!facts.building) state.failures++
+        recordFacts(reportRunId, facts)
       })
     }
   }
@@ -569,7 +604,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   function load(): Promise<void> {
     if (!deps.transport || !alive || !grant.value) return Promise.resolve()
     if (running) {
-      again = true
+      if (cycle !== generation) again = true
       return running
     }
     stopPoll()
@@ -655,8 +690,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   async function protocolUnfrozen(enrollmentStartAt: number) {
-    const before = target.value
-    if (await rediscover() === 'current' && target.value !== before) void load()
+    await rediscover()
     const current = grant.value
     return !current || current.enrollableFrom > enrollmentStartAt
   }
@@ -752,6 +786,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     get alive() { return alive },
     get activeTimers() { return [expiryTimer, pollTimer, openingTimer].filter(timer => timer !== undefined).length },
     get reading() { return running !== null },
+    get busy() { return running !== null || discovering > 0 || state.requesting || exactPending },
+    get polling() { return pollTimer !== undefined },
     grant: grant as ComputedRef<DiscoveredGrant | null>,
     latestRun,
     target,

@@ -139,26 +139,35 @@ export function groupMeasures(cells: readonly ReportCell[]) {
     measure.strata.push({ key, ...strataLabel(cell), cell, learnerCell: learner.get(key) ?? null })
     measures.set(id, measure)
   }
-  const duplicates = (strata: StratumView[]) => {
-    const seen = new Map<string, number>()
-    for (const stratum of strata) seen.set(stratum.label, (seen.get(stratum.label) ?? 0) + 1)
-    return strata.filter(stratum => (seen.get(stratum.label) ?? 0) > 1)
-  }
   for (const measure of measures.values()) {
     measure.strata.sort((a, b) => rank(a.cell) - rank(b.cell) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
-    for (const stratum of duplicates(measure.strata)) {
-      const extra = [stratum.cell.stratum.observedModel, stratum.cell.stratum.entryPoint, stratum.cell.stratum.depth].filter(Boolean).join(' · ')
-      stratum.label = `${stratum.label} (${extra})`
-      stratum.short = `${stratum.short} · ${stratum.cell.stratum.observedModel ?? stratum.cell.stratum.depth}`
-    }
-    for (const stratum of duplicates(measure.strata)) {
-      const digest = stratum.cell.stratum.configurationDigest
-      if (!digest) continue
-      stratum.label = `${stratum.label} · ${shortDigest(digest)}`
-      stratum.short = `${stratum.short} · ${shortDigest(digest)}`
-    }
+    distinguish(measure.strata, 'label')
+    distinguish(measure.strata, 'short')
   }
   return { measures, unlinked }
+}
+const DISTINGUISHING: ((cell: ReportCell) => string | null)[] = [
+  cell => cell.stratum.observedModel,
+  cell => cell.stratum.observedUpstream,
+  cell => cell.stratum.entryPoint,
+  cell => cell.stratum.depth,
+  cell => cell.stratum.configurationDigest && shortDigest(cell.stratum.configurationDigest),
+  cell => cell.stratum.familyValidationStatus.replaceAll('_', ' '),
+]
+function distinguish(strata: StratumView[], field: 'label' | 'short') {
+  const groups = new Map<string, StratumView[]>()
+  for (const stratum of strata) groups.set(stratum[field], [...groups.get(stratum[field]) ?? [], stratum])
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const extra = (picks: typeof DISTINGUISHING, stratum: StratumView) => picks.map(pick => pick(stratum.cell) ?? '—').join(' · ')
+    const picks: typeof DISTINGUISHING = []
+    for (const pick of DISTINGUISHING.filter(pick => new Set(group.map(stratum => pick(stratum.cell))).size > 1)) {
+      picks.push(pick)
+      if (new Set(group.map(stratum => extra(picks, stratum))).size === group.length) break
+    }
+    if (!picks.length) continue
+    for (const stratum of group) stratum[field] = field === 'label' ? `${stratum.label} (${extra(picks, stratum)})` : `${stratum.short} · ${extra(picks, stratum)}`
+  }
 }
 const rank = (cell: ReportCell) => (cell.stratum.scoringKind === 'deterministic' ? 0 : 1) + (cell.stratum.responseKind === 'keyed' ? 0 : 2)
 

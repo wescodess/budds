@@ -242,3 +242,9 @@ Resolve these against the real report API before building:
 **Status:** provisional, on the same basis as the entries above. No new visual treatment.
 
 **Change:** the drawer's existing Scorer row adds "configuration" and the short configuration digest to its text. When two strata would otherwise share a tile label and drawer heading, the short digest is appended to both so they stay distinct. A Refresh that hangs twice also restores Copy along with Refresh and Export.
+
+### 2026-12-02: distinct stratum labels and retry focus (provisional)
+
+**Status:** provisional, on the same basis as the entries above. Text only; no new visual treatment.
+
+**Change:** tile labels and drawer headings are made unique separately. When strata would share a label, the label adds only the published fields that tell them apart, in this order, until each is unique: observed model, observed upstream, entry point, depth, short configuration digest, family status. Drawer headings show them in parentheses; tile labels join them with " · ". Labels that are already distinct are unchanged, and this replaces the digest-only rule above. When a "Try again" button removes itself during a retry, focus moves to the report heading.

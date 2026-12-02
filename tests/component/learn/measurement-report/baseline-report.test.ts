@@ -905,7 +905,7 @@ describe('Baseline report: one load and poll driver', () => {
     const before = api.readManifest.mock.calls.length
     const session = reports().session.value!
     await Promise.all([session.load(), session.load(), session.load()])
-    expect(api.readManifest.mock.calls.length - before).toBe(4)
+    expect(api.readManifest.mock.calls.length - before).toBe(2)
     wrapper.unmount()
     expect(session.alive).toBe(false)
     expect(session.activeTimers).toBe(0)
@@ -2719,6 +2719,89 @@ describe('Baseline report: strata that differ only by scorer configuration', () 
   })
 })
 
+describe('Baseline report: round 18 regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const previous = () => sealedManifest('run_sealed', { populationAdmission: FULL })
+  const ownSeal = (id: string) => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+
+  it('moves focus to the report heading when Try again removes itself during a stalled-build retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: BUILDING, exact: BUILDING } }
+    const { wrapper, api } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    const original = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async () => { throw refused('report_operational_failure') })
+    for (let poll = 0; poll < STALL_AFTER; poll++) await vi.advanceTimersByTimeAsync(15_000)
+    const retry = wrapper.get('[data-testid="baseline-error-retry"]')
+    ;(retry.element as HTMLElement).focus()
+    expect(document.activeElement).toBe(retry.element)
+    api.readManifest.mockImplementation(original)
+    await retry.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    wrapper.unmount()
+  })
+
+  it('regression: reads the reconciled target when a twice-hung Refresh moved it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: ownSeal('run_other'), cells: SCENARIOS.complete() } }
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    api.request.mockImplementation(() => new Promise(() => {}))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    await vi.advanceTimersByTimeAsync(2 * READ_DEADLINE_MS)
+    expect(reports().session.value!.target.value).toBe('run_other')
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(text(wrapper, 'baseline-banner-notice')).toContain('Refresh didn’t start')
+    wrapper.unmount()
+  })
+
+  it('regression: records a build the exact read confirmed even when the first fallback page throws', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const api = transport(runs)
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementationOnce(async () => { throw refused('report_operational_failure') })
+    const { wrapper, reports, discover } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), api)
+    api.readCells.mockImplementation(cells)
+    const session = reports().session.value!
+    expect(session.state.failures).toBe(0)
+    expect(session.state.build).toEqual({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(session.polling).toBe(true)
+    const polls = discover.mock.calls.length
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(discover.mock.calls.length).toBe(polls + 1)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    wrapper.unmount()
+  })
+
+  it('regression: hides a refused seal at once when the follow-up manifest read throws', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: failedReceipt(), cells: SCENARIOS.partial() } }
+    const { wrapper, api, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    const manifest = api.readManifest.getMockImplementation()!
+    let ordinary = 0
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && !exactRun && ++ordinary === 2) throw refused('report_operational_failure')
+      return manifest(id, exactRun)
+    })
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => id === 'run_sealed' ? failedReceipt() as never : cells(id, cursor))
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('error')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(await reports().session.value!.copyReference(async () => {})).toBe(false)
+    wrapper.unmount()
+  })
+})
+
 function shiftedListing(reportRunId: string): LearnV2ReportDiscovery {
   const found = discovery({ reportRunId, cutoff: FIXTURE_NOW })
   return { ...found, grants: found.grants.map(grant => ({
@@ -2736,18 +2819,21 @@ function mulberry32(seed: number) {
   }
 }
 
-const SEEDS = 48
-const STEPS = 20
+const SEEDS = 64
+const STEPS = 28
 const MUTATIONS = [
   'listing', 'discovery_error', 'run_state', 'refresh', 'poll', 'list_retry', 'export',
   'hold_discover', 'hold_exact', 'hold_manifest', 'hold_cells', 'hold_download', 'release',
   'fail_exact', 'fail_manifest', 'fail_cells', 'relist_failing', 'outage',
+  'hang_discover', 'hang_exact', 'hang_manifest', 'hang_cells', 'hang_download', 'hang_request', 'fail_request',
+  'refuse_page', 'refresh_storm', 'deadline',
 ] as const
 type Mutation = typeof MUTATIONS[number]
 const effective = new Set<Mutation>()
 const TRANSITIONS = [
   'target_change_during_build', 'target_change_with_read_error', 'read_error_during_build', 'exact_seal_with_failing_ordinary',
-  'sealed_replacement_while_building', 'stalled_build', 'range_mismatch',
+  'sealed_replacement_while_building', 'stalled_build', 'range_mismatch', 'refused_seal_cleared', 'reconciled_target_read',
+  'confirmed_build_kept_through_failure',
 ] as const
 const observed = new Set<typeof TRANSITIONS[number]>()
 
@@ -2805,11 +2891,21 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
     const held: (() => void)[] = []
     const holding = new Set<string>()
     const failing = new Set<string>()
+    const hanging = new Set<string>()
+    const refusedSeals = new Set<string>()
+    const confirmedBuilds = new Set<string>()
+    let refusePage = false
+    let followup: 'throw' | 'hang' | 'ok' | null = null
     const pendingRuns = new Set<string>()
     let pendingListing = false
     const later = async <T>(kind: string, result: Promise<T>) => {
+      if (hanging.delete(kind)) {
+        effective.add(`hang_${kind}` as Mutation)
+        return new Promise<T>(() => {})
+      }
       if (failing.delete(kind)) {
         effective.add(kind === 'discover' ? 'discovery_error' : `fail_${kind}` as Mutation)
+        if (kind === 'request') throw refused('report_operational_failure')
         throw new Error('network')
       }
       if (!holding.delete(kind)) return result
@@ -2837,8 +2933,20 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
         throw new Error('Report audit unavailable')
       }
       if (pendingRuns.delete(id)) effective.add('run_state')
+      if (!exactRun && followup) {
+        const mode = followup
+        followup = null
+        effective.add('refuse_page')
+        if (mode === 'throw') throw new Error('network')
+        if (mode === 'hang') return new Promise(() => {})
+      }
       if (!exactRun && runs[id]?.ordinaryFails) throw new Error('network')
       const result = await later(exactRun ? 'exact' : 'manifest', manifestOriginal(id, exactRun))
+      if (result.status === 'building') confirmedBuilds.add(id)
+      else if (result.status !== 'sealed' || result.reportRunId === id) {
+        confirmedBuilds.delete(id)
+        if (!exactRun && result.status !== 'sealed') refusedSeals.add(id)
+      }
       const requested = reports().session.value?.state.request?.id === id
       if (exactRun && requested && result.status === 'sealed' && result.reportRunId === id && (failing.has('manifest') || runs[id]?.ordinaryFails)) {
         observed.add('exact_seal_with_failing_ordinary')
@@ -2846,11 +2954,24 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       return result
     })
     const cellsOriginal = api.readCells.getMockImplementation()!
-    api.readCells.mockImplementation((id, cursor) => later('cells', cellsOriginal(id, cursor)))
+    api.readCells.mockImplementation(async (id, cursor) => {
+      if (refusePage) {
+        refusePage = false
+        refusedSeals.add(id)
+        followup = (['throw', 'hang', 'ok'] as const)[pick(3)]!
+        return failedReceipt() as never
+      }
+      const page = await later('cells', cellsOriginal(id, cursor))
+      if ('status' in page) refusedSeals.add(id)
+      else if (page.isDone) refusedSeals.delete(id)
+      return page
+    })
+    const requestOriginal = api.request.getMockImplementation()!
+    api.request.mockImplementation(args => later('request', requestOriginal(args)))
     const downloadOriginal = api.download.getMockImplementation()!
     api.download.mockImplementation((id, cursor) => later('download', downloadOriginal(id, cursor)))
 
-    let trace: { session: unknown, poll: boolean, target: string | null, confirmed: string | null, notice: unknown } | null = null
+    let trace: { session: unknown, poll: boolean, target: string | null, confirmed: string | null, notice: unknown, sealed: string | null } | null = null
     const check = () => {
       const session = reports().session.value
       if (!session) {
@@ -2882,6 +3003,7 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       }
       let confirmed = same ? trace!.confirmed : null
       if (same && session.state.notice !== trace!.notice && session.state.notice?.title === 'Export stopped') confirmed = null
+      if (same && trace!.sealed && refusedSeals.has(trace!.sealed)) confirmed = null
       if (current.kind === 'sealed') confirmed = `${current.manifest.query.enrollmentStartAt}:${current.manifest.query.enrollmentEndAt}`
       if (current.kind === 'placeholder') confirmed = null
       const range = session.targetRange.value
@@ -2895,12 +3017,26 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       if (current.kind === 'sealed' && range && carried.target !== session.target.value) {
         expect([current.manifest.query.enrollmentStartAt, current.manifest.query.enrollmentEndAt]).toEqual([range.start, range.end])
       }
-      if (current.kind === 'loading') expect(session.reading).toBe(true)
+      const recovery = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry'].some(id => wrapper.find(`[data-testid="${id}"]`).exists())
+        || wrapper.find('[data-testid="baseline-refresh"]').attributes('disabled') === undefined
+      if (current.kind === 'loading' || session.building.value) expect(session.busy || session.polling || recovery).toBe(true)
+      if (current.kind === 'sealed') expect(refusedSeals.has(current.manifest.reportRunId)).toBe(false)
+      if (current.kind !== 'sealed') {
+        expect(session.settledSeal.value).toBe(false)
+        expect(session.canExport.value).toBe(false)
+      }
+      if (same && trace!.sealed && refusedSeals.has(trace!.sealed) && current.kind !== 'sealed') observed.add('refused_seal_cleared')
+      const watchedTarget = session.target.value
+      if (watchedTarget && confirmedBuilds.has(watchedTarget) && !stalled) {
+        expect(session.building.value).not.toBeNull()
+        if (session.state.readFailed) observed.add('confirmed_build_kept_through_failure')
+      }
       if (current.kind === 'placeholder') {
         expect(session.decision.value.announcement).not.toBe(ANNOUNCEMENTS.building)
         expect(text(wrapper, 'baseline-live')).not.toContain('stays visible')
       }
-      trace = { session, poll: session.decision.value.poll, target: session.target.value, confirmed, notice: session.state.notice }
+      trace = { session, poll: session.decision.value.poll, target: session.target.value, confirmed, notice: session.state.notice,
+        sealed: current.kind === 'sealed' ? current.manifest.reportRunId : null }
       const decision = session.decision.value
       const root = wrapper.find('[data-testid="baseline-report"]')
       if (!root.exists()) return
@@ -2956,7 +3092,33 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
           break
         }
         case 'release': if (held.length) held.splice(pick(held.length), 1)[0]!(); break
-        case 'fail_exact': case 'fail_manifest': case 'fail_cells': failing.add(mutation.slice('fail_'.length)); break
+        case 'fail_exact': case 'fail_manifest': case 'fail_cells': case 'fail_request': failing.add(mutation.slice('fail_'.length)); break
+        case 'hang_discover': case 'hang_exact': case 'hang_manifest': case 'hang_cells': case 'hang_download': case 'hang_request':
+          hanging.add(mutation.slice('hang_'.length))
+          break
+        case 'refuse_page': {
+          refusePage = true
+          void reports().session.value?.retryList()
+          break
+        }
+        case 'deadline': await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS); break
+        case 'refresh_storm': {
+          const refresh = wrapper.find('[data-testid="baseline-refresh"]')
+          if (!refresh.exists() || refresh.attributes('disabled') !== undefined) break
+          hanging.add('request')
+          const before = reports().session.value?.target.value
+          await refresh.trigger('click')
+          await flushPromises()
+          hanging.add('request')
+          const id = before === 'run_next' ? 'run_other' : 'run_next'
+          runs[id] = states(id)[pick(6)]!
+          setFound(discovery({ reportRunId: id, cutoff: FIXTURE_NOW }))
+          await vi.advanceTimersByTimeAsync(2 * READ_DEADLINE_MS)
+          effective.add('refresh_storm')
+          const after = reports().session.value
+          if (after && after.target.value !== before && after.view.value.kind !== 'loading') observed.add('reconciled_target_read')
+          break
+        }
         case 'outage': {
           down = true
           for (let poll = 0; poll < STALL_AFTER; poll++) await vi.advanceTimersByTimeAsync(15_000)
@@ -2975,10 +3137,13 @@ describe('Baseline report: outputs are a pure function of stored inputs', () => 
       }
       await flushPromises()
       check()
-      if (['refresh', 'poll', 'list_retry', 'export', 'release', 'relist_failing'].includes(mutation) && snapshot() !== before) effective.add(mutation)
+      if (['refresh', 'poll', 'list_retry', 'export', 'release', 'relist_failing', 'deadline'].includes(mutation) && snapshot() !== before) effective.add(mutation)
     }
     holding.clear()
     failing.clear()
+    hanging.clear()
+    refusePage = false
+    followup = null
     while (held.length) {
       held.splice(pick(held.length), 1)[0]!()
       await flushPromises()
