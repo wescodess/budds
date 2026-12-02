@@ -1214,6 +1214,7 @@ learnMeasurementFamilies [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
   objectiveId -> learnObjectives
+  pilotSpaceId -> learningVoids
   validationId -> learnMeasurementValidations
 learnMeasurementItems [owner]
   blueprintRevisionId -> learnBlueprintRevisions

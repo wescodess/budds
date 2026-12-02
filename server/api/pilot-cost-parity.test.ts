@@ -218,6 +218,12 @@ async function pointerWorkload(t: Test, owner: Owner) {
       q.eq('userId', canvasIdentity.tokenIdentifier).eq('delayedCheckId', state.position.delayedCheckId)).unique())
     expect(state.position).toEqual({ closeAt: position?.closeAt, delayedCheckId: position?.delayedCheckId, learningVoidId: position?.learningVoidId })
     const devCursor = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position }))}`
+    const unmeasuredOwner = t.withIdentity(canvasIdentity)
+    await expect(unmeasuredOwner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: devCursor }))
+      .resolves.toEqual({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [], isDone: false, continueCursor: null })
+    const restarted = await unmeasuredOwner.query(api.learnV2Today.getCheckPointers, { pointerVersion })
+    expect(restarted.checks).toEqual(first.checks)
+    await expect(unmeasuredOwner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: restarted.continueCursor! })).resolves.toEqual(second)
     return [{ ...first, continueCursor: devCursor }, second]
   }
 }
@@ -488,8 +494,12 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
       baseReads = (devGolden.reads as Record<string, ReadCounts>)[endpoint]!
     }
     const pilotReads = condition === 'same owner' ? ownPilotReads : undefined
-    expect(reads.ranges, `${condition} ranges`).toBeLessThanOrEqual(baseReads.ranges + (pilotReads?.ranges ?? 0))
-    expect(reads.rows, `${condition} rows`).toBeLessThanOrEqual(baseReads.rows + (pilotReads?.rows ?? 0))
+    const additionalReads = { ranges: Math.max(0, reads.ranges - baseReads.ranges), rows: Math.max(0, reads.rows - baseReads.rows) }
+    if (!branchOnly && condition === 'no pilot') expect(additionalReads, 'additional reads over pinned dev').toEqual({ ranges: 0, rows: 0 })
+    else {
+      expect(additionalReads.ranges, `${condition} additional ranges`).toBeLessThanOrEqual(pilotReads?.ranges ?? 0)
+      expect(additionalReads.rows, `${condition} additional rows`).toBeLessThanOrEqual(pilotReads?.rows ?? 0)
+    }
     results.set(condition, result)
   }
 }, 45_000)

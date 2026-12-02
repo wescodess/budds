@@ -1,5 +1,5 @@
 import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
-import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
+import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { hasStoredPilotScope, PILOT_SPACE_TITLE, potentiallyDeliverablePilot, retiringPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
@@ -209,6 +209,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
       || opportunity.contextPins.kind === 'session' && opportunity.contextPins.studySessionId !== session._id
       || session.assessmentPurpose !== undefined && opportunity.purpose.kind !== session.assessmentPurpose
       || session.placementKind === 'retained_review' && !['retained_transfer', 'measurement_delayed'].includes(opportunity.purpose.kind)) return blocked('pins_mismatch')
+    if (await pilotCheckSeparationStatus(ctx, userId, opportunity) === 'incomplete') return blocked(SEPARATION_VERIFICATION_INCOMPLETE)
     return await assessmentState(ctx, userId, opportunity)
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment || !await measurementCatalogEnabled(ctx, userId)) return { kind: 'ordinary' }
@@ -264,12 +265,18 @@ export async function prepareTodayAssessment(ctx: MutationCtx, userId: string, s
     const prepared = await prepareCanvasSessionForOwner(ctx, { studySessionId: session._id, expectedSessionRevision: session.revision,
       idempotencyKey: `today_canvas_${(await privacyDigest([session._id, entryPoint])).slice(7)}` }, entryPoint)
     if (prepared.kind === 'prepared') return await resolveTodayAssessment(ctx, userId, (await ctx.db.get(session._id))!)
+    if (prepared.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE)
+      return { kind: 'blocked' as const, reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null }
     const current = await resolveTodayAssessment(ctx, userId, session)
     if (current.kind !== 'unprepared') return current
     if (TRANSIENT_TODAY_CHECK_REASONS.has(prepared.reasonCode)) return { kind: 'ordinary' as const }
     await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: session._id, entryPoint, ...checkSurface, ...familyId,
       exclusionReason: prepared.reasonCode })
-  } else await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: session._id, entryPoint, ...checkSurface, ...familyId })
+  } else {
+    const enrolled = await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: session._id, entryPoint, ...checkSurface, ...familyId })
+    if (enrolled.reasonCodes.includes(SEPARATION_VERIFICATION_INCOMPLETE))
+      return { kind: 'blocked' as const, reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null }
+  }
   const prepared = await resolveTodayAssessment(ctx, userId, session)
   if (prepared.kind !== 'unprepared') return prepared
   return todayCanvasChecksEnabled() ? { kind: 'ordinary' as const }
@@ -619,6 +626,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
     const now = Date.now()
     const pilotEvidenceCtx = marker && !pilotHidden ? createArtifactLineageReadContext(ctx).ctx : ctx
     const candidates: Candidate[] = []
+    let verificationIncomplete = false
     for (const session of sessions) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
         const check = await ctx.db.get(session.assessmentOpportunityId)
@@ -648,8 +656,14 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       if (inPilot) {
         const content = await currentTodayContent(ctx, userId, session, plan, blueprint)
         const testOnly = isTestOnlyMeasurementSession(session)
-        if (!content || !testOnly && !await isPilotLessonEvidenceReady(pilotEvidenceCtx, userId, content, voidRow._id)) continue
+        if (!content) continue
+        if (!testOnly) {
+          const evidence = await pilotLessonEvidenceStatus(pilotEvidenceCtx, userId, content, voidRow._id)
+          if (evidence === 'incomplete') verificationIncomplete = true
+          if (evidence !== 'available') continue
+        }
         const { assessment } = await resolveTodayLesson(ctx, userId, session)
+        if (assessment.kind === 'blocked' && assessment.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) verificationIncomplete = true
         if (assessment.kind === 'blocked' || testOnly && assessment.kind !== 'check') continue
         pilot = { content, assessment }
       }
@@ -665,7 +679,10 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       const timezone = row.session.timezone ?? row.plan.timezone ?? 'UTC'
       return localDateAt(row.session.scheduledStartAt, timezone) === localDateAt(now, timezone)
     })
-    if (!selectable.length) return { status: 'empty' as const, nextScheduledAt }
+    if (!selectable.length) {
+      if (verificationIncomplete) return { status: 'blocked' as const, reason: SEPARATION_VERIFICATION_INCOMPLETE, canRetryGeneration: false, nextScheduledAt }
+      return { status: 'empty' as const, nextScheduledAt }
+    }
     selectable.sort((a, b) => rank(a.session, a.record, now) - rank(b.session, b.record, now) || a.session.scheduledStartAt - b.session.scheduledStartAt || String(a.session._id).localeCompare(String(b.session._id)))
     const candidate = selectable[0]!
     if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') return {

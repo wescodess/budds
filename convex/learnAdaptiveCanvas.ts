@@ -151,8 +151,10 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const item = await ctx.db.get(member.pins.itemId)
     if (!item || item.responseSpec.kind !== 'bounded_rubric' || !assessmentPrimitive(item.prompt).ok) return canvasUnavailable('response_format_unavailable')
   }
+  const proofs = pilotTeaching && content.pilotSpaceId === learningVoid._id ? await readPilotSessionProofs(ctx, userId, content) : null
+  if (proofs === 'incomplete') return canvasUnavailable(SEPARATION_VERIFICATION_INCOMPLETE)
   const teachingAdmitted = pilotTeaching
-    ? content.pilotSpaceId === learningVoid._id && Boolean(await readPilotSessionProofs(ctx, userId, content))
+    ? !!proofs
     : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: content.providerModel ?? '', now,
       activityContractVersion: 'learn-adaptive.activity-contract.v1', evaluationContractVersion: 'learn-adaptive.evaluation.v1',
       learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed
@@ -172,7 +174,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const binding = await bindLearnDelayedCheck(ctx, assignment, opportunity, undefined, { providerModel,
       pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' })
     if (binding.kind !== 'ready') {
-      if (binding.reasonCode === 'system_check_capacity') return canvasUnavailable(binding.reasonCode)
+      if (binding.reasonCode === 'system_check_capacity' || binding.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return canvasUnavailable(binding.reasonCode)
       throw new LearnScoringInputError(`Learn Canvas preparation unavailable: ${binding.reasonCode}`)
     }
     const bound = (await ctx.db.get(opportunity._id))!

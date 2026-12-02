@@ -199,6 +199,7 @@ const coverage = {
       invalidatedAt: 'Revocation marker is checked separately from the immutable pin.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       reasonCode: 'Lifecycle diagnostics are separate from immutable content.',
+      pilotSpaceId: 'Family authority is verified against the live Void.',
       pilotReserve: 'Selects the optional form before staging. Published form membership is validated separately.',
     },
   },

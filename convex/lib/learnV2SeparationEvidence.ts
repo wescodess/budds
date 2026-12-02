@@ -118,7 +118,7 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
   const spec = await ctx.db.get(item.scoringSpecId)
   const pilot = await readPilotSpace(ctx, userId, item.learningVoidId)
   if (pilot?.objectiveId !== item.objectiveId || caseRow.pilotSpaceId !== item.learningVoidId) return null
-  if (!family || !spec?.payload || !spec.referenceSolution || !spec.derivation || !available(family, userId) || !available(spec, userId)
+  if (!family || family.pilotSpaceId !== caseRow.pilotSpaceId || !spec?.payload || !spec.referenceSolution || !spec.derivation || !available(family, userId) || !available(spec, userId)
     || family.coreFormCount !== 3 || family.totalFormCount < 3 || family.totalFormCount > SEPARATION_LIMITS.checks
     || family.pilotReserve !== (family.totalFormCount === 4)
     || family.revision !== item.familyRevision || spec.revision !== item.scoringSpecRevision || spec.itemId !== item._id

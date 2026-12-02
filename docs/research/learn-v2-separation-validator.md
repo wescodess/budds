@@ -38,6 +38,8 @@ Ordinary deletion and redaction sweeps use the same code as `dev`. Retirement cl
 
 The second writer records the exact teaching-lineage/check-item pairs in the same transaction as publication or reservation. A pair pins the teaching payload, lineage, source manifest and complete lesson projection. It also pins the check case, family, item, scoring revision, validation and support evidence, plus the complete compared inventory. Catalogue history and current source authority must agree. Retry can reuse canonical cases from a stale family lease. Staging validates all item and scoring-spec write sizes before inserting any member.
 
+Case fingerprints and family keys are reusable within the publisher's partition. Ordinary publication uses the owner's ordinary partition, and pilot publication uses the exact pilot Void. Lineage bindings, origins and pinned sources must resolve within that partition. Source identities use the exact Void, and snapshot revisions use that identity.
+
 Direct lesson delivery and post-seal feedback, practice, hints and citation reads require a current publication for every block and an exact pair for every reserved form, including an unused reserve. A missing pair, withdrawn source or retired form denies delivery. The prompt and saved receipt use the canonical assessment authority during normal delivery. Owner-visible teaching payloads carry no private proof, item key or private source locator.
 
 | Comparison or projection | Bound |
@@ -51,7 +53,7 @@ Direct lesson delivery and post-seal feedback, practice, hints and citation read
 
 An internal command records withdrawal on the exact proof and schedules bounded, resumable closure. Each check in the pilot relies on the complete pair inventory, including the optional reserve. The worker closes pending, open and sealed checks that depend on that inventory as `evidence_unavailable`. Expiry checks separation before classifying a missed window. A sealed check keeps the learner's saved receipt and withholds its prompt and score projection when separation is unavailable.
 
-A verification cutoff returns `verification_incomplete`. Answer submission keeps the check open and leaves the command key available for retry. Due work keeps its pending state and resumes from the unfinished opportunity or assignment.
+A verification cutoff returns `verification_incomplete`. Canvas and Today stop before enrollment or instruction, and post-seal readers withhold unverified content for that request. Pilot family validation keeps its checkpoint for retry. Answer submission keeps the check open and leaves the command key available for retry. Due work keeps its pending state and resumes from the unfinished opportunity or assignment.
 
 Report normalization records `evidence_unavailable` on withdrawn episode and first-check outcomes before the closure worker runs. Reports pinned before evidence withdrawal or retirement become stale. Today selects ordinary candidates through scheduler and objective ranges. It verifies current proof coverage before ranking a pilot lesson. During retirement, Today selects pointers through the ordinary index partition, checks untagged historical candidates within a shared budget, and revalidates saved references before returning a continuation. When the legacy scan reaches its budget, Today returns verified pointers and pages through the unfinished discovery from the prior position.
 

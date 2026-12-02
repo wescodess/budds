@@ -1,4 +1,4 @@
-import { isRetiringPilotTarget, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import { isDedicatedLearnCheck } from './lib/learnV2FixedChecks'
 import { internalAction, internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
@@ -162,7 +162,7 @@ export const recordExternalChange = internalMutation({ args: { calendarConnectio
   const providerUpdatedAt = args.providerUpdatedAt ?? Date.now()
   if ((projection.lastProviderUpdatedAt ?? 0) >= providerUpdatedAt) return null
   const session = await ctx.db.get(projection.studySessionId)
-  if (!session || session.userId !== connection.userId) return null
+  if (!session || session.userId !== connection.userId || session.pilotScoped) return null
   if (isDedicatedLearnCheck(session)) return null
   if (args.kind === 'moved' && (args.proposedStartAt === undefined || args.proposedEndAt === undefined || args.proposedEndAt <= args.proposedStartAt)) return null
   const authoritativeEnd = session.scheduledEndAt ?? session.scheduledStartAt + 30 * 60_000
@@ -286,13 +286,8 @@ export const renewWatch = internalAction({ args: { userId: v.string(), calendarC
 
 export const expireProposals = internalMutation({ args: {}, handler: async ctx => {
   const rows = await ctx.db.query('calendarReconciliationProposals').withIndex('by_status_and_expiresAt', q => q.eq('status', 'open').lt('expiresAt', Date.now())).take(100)
-  let expired = 0
-  for (const row of rows) {
-    if (await isRetiringPilotTarget(ctx, row.userId, { table: 'calendarReconciliationProposals', id: row._id })) continue
-    await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
-    expired++
-  }
-  return expired
+  for (const row of rows) await ctx.db.patch(row._id, { status: 'expired', resolvedAt: Date.now(), updatedAt: Date.now() })
+  return rows.length
 } })
 
 export const purgeWebhookReceipts = internalMutation({ args: {}, handler: async ctx => {

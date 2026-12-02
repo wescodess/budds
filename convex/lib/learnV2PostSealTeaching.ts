@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { ConvexError } from 'convex/values'
 import { withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -9,7 +10,7 @@ import { learnCheckUsesCanvasSurface } from './learnV2DelayedDelivery'
 import { normalizedInstructionalCaseFingerprints, readPilotSessionProofs, resolveArtifactLineageForOwner } from './learnV2ArtifactLineage'
 import { measurementItemAdapters } from './learnV2MeasurementItems'
 import { EQUAL_GROUPS_RENDERER, isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { compareLearnSeparation, type SeparationComparison } from './learnV2SeparationPolicy'
+import { compareLearnSeparation, SEPARATION_VERIFICATION_INCOMPLETE, type SeparationComparison } from './learnV2SeparationPolicy'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, canonicalPrivacyJson, sourceBodyAvailable } from './learnV2ResponsePrivacy'
@@ -58,6 +59,7 @@ class PostSealUnavailable extends Error {
 function deny(reason: Reason = 'disclosure_unknown'): never { throw new PostSealUnavailable(reason) }
 function validationReason(error: unknown): Reason {
   if (error instanceof PostSealUnavailable) return error.reason
+  if (error instanceof ConvexError && error.data === SEPARATION_VERIFICATION_INCOMPLETE) return SEPARATION_VERIFICATION_INCOMPLETE
   if (error instanceof z.ZodError || error instanceof LearnInputValidationError) return 'disclosure_unknown'
   throw error
 }
@@ -192,8 +194,9 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
     q.eq('artifact.kind', 'session_block').eq('artifact.id', blockId).eq('nextId', undefined)).take(2)
   if (lineages.length !== 1) deny()
   const lineage = lineages[0]!
+  if (lineage.pilotSpaceId !== content.pilotSpaceId) deny()
   const bound = await resolveArtifactLineageForOwner(ctx, userId, { reference: {
-    artifact: { kind: 'session_block', id: blockId }, key: lineage.key, revision: lineage.revision, payloadDigest: lineage.payloadDigest } })
+    artifact: { kind: 'session_block', id: blockId }, key: lineage.key, revision: lineage.revision, payloadDigest: lineage.payloadDigest } }, content.pilotSpaceId !== undefined)
   if (bound.status !== 'bound' || bound.classification !== 'teaching' || !bound.instructionalRegistered
     || bound.cases.length !== 1 || bound.cases.some(value => value.usageClass !== 'instructional')) deny()
   const checkCaseId = authority.row.assessmentPins.kind === 'measurement' ? authority.row.assessmentPins.itemPins.caseId : authority.row.assessmentPins.caseId
@@ -203,7 +206,7 @@ async function blockAuthority(ctx: ReadCtx, userId: string, authority: Authority
   const candidate = bound.cases[0]!
   const checkValidation = checkCase?.identityValidationId ? await ctx.db.get(checkCase.identityValidationId) : null
   const preparation = bound.validation.preparation
-  if (!checkCase || checkCase.userId !== userId || !checkValidation || checkValidation.userId !== userId
+  if (!checkCase || checkCase.userId !== userId || checkCase.pilotSpaceId !== content.pilotSpaceId || !checkValidation || checkValidation.userId !== userId
     || checkValidation.subject.kind !== 'case' || checkValidation.subject.caseId !== checkCaseId
     || checkValidation.check !== 'same_case_novelty' || checkValidation.decision !== 'pass'
     || checkValidation.evidenceStatus !== 'available' || checkValidation.invalidatedAt !== undefined
@@ -250,6 +253,7 @@ async function equalGroupsCaseProof(ctx: ReadCtx, userId: string, authority: Aut
   if (pins.kind !== 'measurement' || teaching.bound.originLineageIds.length) deny()
   if (teaching.content.pilotSpaceId !== authority.row.learningVoidId) deny()
   const proof = await readPilotSessionProofs(ctx, userId, teaching.content)
+  if (proof === 'incomplete') deny(SEPARATION_VERIFICATION_INCOMPLETE)
   const check = proof?.checks.find(entry => entry.caseRow._id === teaching.checkCaseId)
   if (!proof || !check || !proof.session.blocks.some(block => block._id === teaching.block._id)
     || check.pins.itemId !== pins.itemPins.itemId || check.pins.itemRevision !== pins.itemPins.itemRevision
@@ -306,8 +310,8 @@ async function separateCaseProof(ctx: ReadCtx, userId: string, authority: Author
   const deliveredIdentities = await Promise.all(texts.map(text => normalizedInstructionalCaseFingerprints(text, text)))
   if (!checkCase || checkCase.userId !== userId || checkCase.scenarioFingerprint !== checkIdentity.scenarioFingerprint
     || deliveredIdentities.some(identity => [checkCase.scenarioFingerprint, checkCase.solutionFingerprint].includes(identity.scenarioFingerprint))) deny()
-  const cases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint', q =>
-    q.eq('userId', userId).eq('scenarioFingerprint', candidateIdentity.scenarioFingerprint)).take(2)
+  const cases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', undefined).eq('scenarioFingerprint', candidateIdentity.scenarioFingerprint)).take(2)
   if (cases.length !== 1) deny()
   const candidate = cases[0]!
   const validation = candidate.identityValidationId ? await ctx.db.get(candidate.identityValidationId) : null
@@ -682,7 +686,9 @@ export async function readPostSealTeachingForOwner(ctx: ReadCtx, userId: string,
 export async function readPostSealCitationForOwner(ctx: QueryCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, sourceRef: string): Promise<PostSealCitationSource> {
   ctx = measurementReadContext(ctx, userId)
   const teaching = await readPostSealTeachingForOwner(ctx, userId, id)
-  if (teaching.status !== 'available' || !sourceRef.length || sourceRef.length > 200) return unavailablePostSealCitation()
+  if (teaching.status !== 'available') return unavailablePostSealCitation(teaching.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE
+    ? SEPARATION_VERIFICATION_INCOMPLETE : 'unavailable')
+  if (!sourceRef.length || sourceRef.length > 200) return unavailablePostSealCitation()
   const cited = [teaching.feedback, teaching.lesson].find(content => content?.citations.some(citation => citation.sourceRef === sourceRef))
   if (!cited) return unavailablePostSealCitation()
   const authority = await checkAuthority(ctx, userId, id)

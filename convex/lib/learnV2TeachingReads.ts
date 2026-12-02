@@ -89,7 +89,7 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
 
       const contextual = Boolean(owner && await hasOpenLearnHelp(ctx, owner))
       let authorization = await request(ctx, args, 'query_read_admission', contextual)
-      const admission = LEARN_MEASUREMENT_CAPABILITIES.responses && authorization.userId && authorization.input
+      const admission = contextual && authorization.userId && authorization.input
         ? await inspectLearnHelpForOwner(ctx, authorization.userId, authorization.input, authorization.baselineSessionContent)
         : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
       if (admission.status === 'denied') reject(admission)
@@ -108,7 +108,7 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
     const owner = await getOptionalAuthUserId(ctx)
     const contextual = Boolean(owner && await hasOpenLearnHelp(ctx, owner))
     let authorization = await request(ctx, args, key, contextual)
-    const admission = LEARN_MEASUREMENT_CAPABILITIES.responses && authorization.userId && authorization.input
+    const admission = contextual && authorization.userId && authorization.input
       ? await admitLearnHelpForOwner(ctx, authorization.userId, authorization.input, false, authorization.baselineSessionContent)
       : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
     if (admission.status === 'denied') return { admission, value: null }
@@ -116,7 +116,7 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
     if (content(result) && !contextual) authorization = await request(ctx, args, key)
     const { userId, input } = authorization
     if (content(result) && !isCurrentTeachingReadScope(authorization.scope)) return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null }
-    if (delivery && content(result) && LEARN_MEASUREMENT_CAPABILITIES.responses && userId && input) {
+    if (contextual && delivery && content(result) && userId && input) {
       const delivered = await admitLearnHelpForOwner(ctx, userId, input, true, authorization.baselineSessionContent)
       if (delivered.status === 'denied') return { admission: delivered, value: null }
       return { admission: delivered, value: result }

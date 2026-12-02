@@ -320,6 +320,9 @@ const secondaryRetirementFixtures = {
   learnMeasurementAssignments: [
     { path: 'anchorEventId', target: 'learnResponses', values: { anchorKind: 'sealed_cold' } },
   ],
+  learnMeasurementFamilies: [
+    { path: 'pilotSpaceId', target: 'learningVoids' },
+  ],
   learnMeasurementReportRows: [
     { path: 'snapshot.learningVoidId', target: 'learningVoids' },
   ],
@@ -493,6 +496,49 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
     expect(await t.run(ctx => ctx.db.get(taskId))).toBeNull()
     expect(await t.run(ctx => ctx.db.get(retained))).toMatchObject({ taskId })
     expect(await read('documents')).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
+  }
+  finally { vi.useRealTimers() }
+})
+
+test('activation checks pending document cleanup after deletion and failed ingestion', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const pilotOwner = 'https://inventory.example|pilot-with-ordinary-cleanup'
+    const otherOwner = 'https://inventory.example|ordinary-cleanup'
+    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, pilotOwner, Date.now()))
+    for (const userId of [pilotOwner, otherOwner]) {
+      const owner = t.withIdentity({ tokenIdentifier: userId })
+      const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary cleanup' })
+      const id = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'ordinary.txt', text: 'Ordinary content' })
+      await t.run(ctx => ctx.db.patch(id, { r2Key: 'ordinary-cleanup-fixture' }))
+      await owner.mutation(api.documents.deleteDocument, { id })
+      await t.run(async ctx => {
+        expect(await ctx.db.get(id)).toBeNull()
+        const rows = await ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', userId)).take(3)
+        expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({ documentId: id, kind: 'r2', ordinaryDocument: true })]))
+        if (userId === otherOwner) for (const row of rows) await ctx.db.patch(row._id, { ordinaryDocument: undefined })
+      })
+    }
+    const owner = t.withIdentity({ tokenIdentifier: pilotOwner })
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Failed ingestion' })
+    const failedId = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'failed.txt', text: 'Ordinary content' })
+    await t.run(ctx => ctx.db.patch(failedId, { status: 'failed' }))
+    await t.mutation(internal.documents.enqueueFailedDocumentCleanup, { userId: pilotOwner, documentId: failedId,
+      retryR2: true, retryAiSearch: false, r2Key: 'failed-ingestion-cleanup-fixture',
+    })
+    await t.mutation(internal.documents.removeFailedDocument, { id: failedId })
+    expect(await t.run(ctx => ctx.db.get(failedId))).toBeNull()
+    const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'pendingCleanup')
+    const inventory = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+    expect(await inventory()).toMatchObject({ unresolvedRows: 0, matches: { cleanupReferences: 0 } })
+    await t.run(async ctx => {
+      const row = (await ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', pilotOwner)).first())!
+      await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'documents', rowId: row.documentId, deleted: false })
+    })
+    const flagged = await inventory()
+    expect(flagged.unresolvedRows).toBe(0)
+    expect(flagged.matches.cleanupReferences).toBeGreaterThan(0)
   }
   finally { vi.useRealTimers() }
 })

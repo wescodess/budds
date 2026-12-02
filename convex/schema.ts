@@ -1437,6 +1437,7 @@ export default defineSchema({
     userId: v.string(),
     pilotRetirementId: v.optional(v.id('learnPilotFolderTombstones')),
     documentId: v.string(),
+    ordinaryDocument: v.optional(v.literal(true)),
     r2Key: v.optional(v.string()),
     audioArtifactId: v.optional(v.id('audioOverviewAudioArtifacts')),
     learningThreadArtifactId: v.optional(v.id('learningThreadArtifacts')),
@@ -1997,6 +1998,7 @@ export default defineSchema({
   learnMeasurementFamilies: defineTable(measurementStorage.measurementFamilyValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_familyKey_and_revision', ['userId', 'familyKey', 'revision'])
+    .index('by_userId_and_pilotSpaceId_and_familyKey_and_revision', ['userId', 'pilotSpaceId', 'familyKey', 'revision'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_blueprintRevisionId_and_objectiveId', ['userId', 'blueprintRevisionId', 'objectiveId']),
   learnMeasurementValidations: defineTable(measurementStorage.measurementValidationFields)
@@ -2117,6 +2119,9 @@ export default defineSchema({
     .index('by_userId_and_caseKey', ['userId', 'caseKey'])
     .index('by_userId_and_scenarioFingerprint', ['userId', 'scenarioFingerprint'])
     .index('by_userId_and_scenarioFingerprint_and_solutionFingerprint', ['userId', 'scenarioFingerprint', 'solutionFingerprint'])
+    .index('by_userId_and_pilotSpaceId_and_scenarioFingerprint', ['userId', 'pilotSpaceId', 'scenarioFingerprint'])
+    .index('by_userId_and_pilotSpaceId_and_solutionFingerprint', ['userId', 'pilotSpaceId', 'solutionFingerprint'])
+    .index('by_userId_pilotSpaceId_scenarioFingerprint_solutionFingerprint', ['userId', 'pilotSpaceId', 'scenarioFingerprint', 'solutionFingerprint'])
     .index('by_userId_and_solutionFingerprint', ['userId', 'solutionFingerprint']),
   learnAssessmentCatalogs: defineTable(measurementStorage.assessmentCatalogFields)
     .index('by_userId', ['userId']),

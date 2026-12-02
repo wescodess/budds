@@ -14,9 +14,9 @@ import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
 import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
-import { instructionalReservationSemanticAdapter } from './lib/learnV2ArtifactLineage'
+import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import {
-  EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck, renderEqualGroupsSession,
+  EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck, renderEqualGroupsQuiz, renderEqualGroupsSession,
 } from './lib/learnV2EqualGroupsPack'
 import { compareLearnSeparation, SEPARATION_POLICY, type SeparationCheck, type SeparationSource } from './lib/learnV2SeparationPolicy'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
@@ -168,6 +168,163 @@ test('reserve first publishes exact proofs for the whole pack lesson and opens i
   expect(await f.practiceBindings()).toHaveLength(1)
   expect(await f.proofs()).toEqual(proofs)
   expect(fetch).not.toHaveBeenCalled()
+})
+
+test.each(['ordinary first', 'pilot first'] as const)('matching instructional cases stay in their publication scope with %s', async order => {
+  const f = await pilot()
+  const folderId = await f.owner.mutation(api.folders.createFolder, { name: 'Ordinary practice' })
+  const { title, ...question } = renderEqualGroupsQuiz()
+  const publishQuiz = () => f.owner.mutation(api.quizzes.createWithQuestions, { folderId, title, questions: [question] })
+  await f.reserve()
+  const quiz = order === 'ordinary first' ? await publishQuiz() : null
+  const contentId = await f.publish()
+  const { quizId } = quiz ?? await publishQuiz()
+  const pins = await normalizedInstructionalCaseFingerprints(question.question, question.correctAnswer)
+  const { ordinaryCaseId, pilotCaseId } = await f.t.run(async ctx => {
+    const cases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
+      q.eq('userId', userId).eq('scenarioFingerprint', pins.scenarioFingerprint).eq('solutionFingerprint', pins.solutionFingerprint)).take(3)
+    expect(cases).toHaveLength(2)
+    const ordinaryCase = cases.find(row => row.pilotSpaceId === undefined)!
+    const pilotCase = cases.find(row => row.pilotSpaceId === f.graph.learningVoidId)!
+    const quizQuestion = (await ctx.db.query('quizQuestions').withIndex('by_quizId', q => q.eq('quizId', quizId)).unique())!
+    const block = (await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', contentId).eq('order', 6)).unique())!
+    for (const [caseRow, artifact] of [[ordinaryCase, { kind: 'quiz_question', id: quizQuestion._id }],
+      [pilotCase, { kind: 'session_block', id: block._id }]] as const) {
+      const link = (await ctx.db.query('learnArtifactCaseBindings').withIndex('by_userId_and_caseId', q =>
+        q.eq('userId', userId).eq('caseId', caseRow._id)).unique())!
+      expect(await ctx.db.get(link.lineageId)).toMatchObject({ artifact, key: 'whole' })
+    }
+    return { ordinaryCaseId: ordinaryCase._id, pilotCaseId: pilotCase._id }
+  })
+  const readQuiz = () => f.owner.query(api.quizzes.getWithQuestions, { id: quizId })
+  const before = await readQuiz()
+  expect(before).toMatchObject({ quiz: { title }, questions: [{ question: question.question }] })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await readQuiz()).toEqual(before)
+  expect(await f.t.run(ctx => ctx.db.get(ordinaryCaseId))).not.toBeNull()
+  expect(await f.t.run(ctx => ctx.db.get(pilotCaseId))).toBeNull()
+})
+
+test.each(['ordinary first', 'pilot first'] as const)('matching form stimuli, solutions, and family keys stay scoped with %s', async order => {
+  const ordinaryFixture = (test?: Pilot['t']) => prepareMeasurementFamilyFixture(numericBinding, {
+    identity, test, fixtureKey: 'ordinary-shared-form', adapters: false,
+  })
+  const beginOrdinary = ({ t, graph, descriptor }: Awaited<ReturnType<typeof ordinaryFixture>>) => t.mutation(commands.beginFamilyGeneration, {
+    tokenIdentifier: userId, studySessionId: graph.studySessionId, expectedSessionRevision: 1, familyKey: 'synthetic.family.v1',
+    revision: 1, coreFormCount: 3, equivalenceVersion: 'equivalence.v1',
+    equivalenceDescriptorJson: JSON.stringify({ ...descriptor, thresholdVersion: numericBinding.thresholdVersion }),
+    idempotencyKey: 'ordinary-shared-family',
+  })
+  const earlier = order === 'ordinary first' ? await ordinaryFixture() : null
+  const earlierJob = earlier && await beginOrdinary(earlier)
+  const f = await pilot(false, 'ABC', false, earlier ? { test: earlier.t } : {})
+  const ordinary = earlier ?? await ordinaryFixture(f.t)
+  const family = (await f.t.run(ctx => ctx.db.get(f.begun.familyId)))!
+  const begun = earlierJob ?? await beginOrdinary(ordinary)
+  expect(await f.t.run(ctx => ctx.db.get(begun.familyId))).toMatchObject({ familyKey: family.familyKey, revision: family.revision })
+  const compare = measurementItemAdapters.compare
+  vi.spyOn(measurementItemAdapters, 'compare').mockImplementation(async input =>
+    input.separation ? await compare(input) : { decision: 'pass', coverage: 'complete' })
+  vi.spyOn(measurementItemAdapters, 'generate').mockResolvedValue({
+    generatorVersion: ordinary.generated.generatorVersion,
+    members: f.members.map(member => ({ ...member, claims: member.claims.map(claim => ({ ...claim, supports: [ordinary.graph.support] })) })),
+  })
+  const publishOrdinary = async () => {
+    const args = { tokenIdentifier: userId, jobId: begun.jobId, leaseToken: begun.leaseToken!, expectedRevision: begun.revision }
+    const staged = await f.t.mutation(commands.generateFamilyCandidates, args)
+    if (!('revision' in staged)) throw new Error(JSON.stringify(staged))
+    const validated = await f.t.mutation(commands.validateFamily, { ...args, expectedRevision: staged.revision })
+    if (!('revision' in validated)) throw new Error(JSON.stringify(validated))
+    expect(await f.t.mutation(commands.publishFamily, { ...args, expectedRevision: validated.revision })).toMatchObject({ status: 'published' })
+  }
+  if (order === 'ordinary first') await publishOrdinary()
+  await f.reserve()
+  if (order === 'pilot first') await publishOrdinary()
+  const readItems = (familyId: Id<'learnMeasurementFamilies'>) => f.t.run(ctx => ctx.db.query('learnMeasurementItems')
+    .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', familyId).eq('familyRevision', family.revision)).take(4))
+  const [ordinaryItems, pilotItems] = await Promise.all([readItems(begun.familyId), readItems(f.begun.familyId)])
+  expect(ordinaryItems).toHaveLength(3)
+  expect(pilotItems.map(item => [item.formLabel, item.prompt, item.learningVoidId])).toEqual(
+    ordinaryItems.map(item => [item.formLabel, item.prompt, f.graph.learningVoidId]))
+  for (const [index, item] of ordinaryItems.entries()) {
+    const pilotItem = pilotItems[index]!
+    expect(item.caseId).not.toBe(pilotItem.caseId)
+    const [regular, reserved] = await f.t.run(async ctx => Promise.all([ctx.db.get(item.caseId), ctx.db.get(pilotItem.caseId)]))
+    expect(regular).not.toHaveProperty('pilotSpaceId')
+    expect(reserved).toMatchObject({ pilotSpaceId: f.graph.learningVoidId,
+      scenarioFingerprint: regular!.scenarioFingerprint, solutionFingerprint: regular!.solutionFingerprint })
+  }
+  const getOrdinary = () => f.t.query(commands.getValidatedFamily, { tokenIdentifier: userId, familyId: begun.familyId })
+  const before = await getOrdinary()
+  expect(before.members).toHaveLength(3)
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await readItems(begun.familyId)).toEqual(ordinaryItems)
+  expect(await readItems(f.begun.familyId)).toEqual([])
+  expect(await getOrdinary()).toEqual(before)
+})
+
+test('registered source reuse keeps URL identities and snapshot revisions in their Void', async () => {
+  const f = await pilot()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'ordinary-source-reuse', adapters: false })
+  const url = 'https://example.com/same-source'
+  const externalKey = await measurementDigest({ sourceUrl: url })
+  await f.t.run(async ctx => {
+    await ctx.db.patch(ordinary.graph.blueprintRevisionId, { status: 'draft' })
+    await ctx.db.patch(f.graph.sourceIdentityId, { externalKey })
+  })
+  const register = (graph: typeof f.graph, idempotencyKey: string) => f.owner.mutation(api.learnV2Sources.registerCandidate, {
+    learningVoidId: graph.learningVoidId, blueprintRevisionId: graph.blueprintRevisionId, url,
+    expectedVoidRevision: 2, expectedBlueprintRecordRevision: 1, idempotencyKey,
+  })
+  const first = await register(ordinary.graph, 'ordinary-source-reuse-first')
+  await expect(register(f.graph, 'pilot-source-reuse-refused')).rejects.toThrow('pilot_space_generation_off')
+  const second = await register(ordinary.graph, 'ordinary-source-reuse-second')
+  const [a, b] = await f.t.run(ctx => Promise.all([ctx.db.get(first.sourceSnapshotId), ctx.db.get(second.sourceSnapshotId)]))
+  expect(a).toMatchObject({ learningVoidId: ordinary.graph.learningVoidId, revision: 1 })
+  expect(b).toMatchObject({ sourceIdentityId: a!.sourceIdentityId, learningVoidId: ordinary.graph.learningVoidId, revision: 2 })
+  expect(a!.sourceIdentityId).not.toBe(f.graph.sourceIdentityId)
+})
+
+test('identical source snapshots cannot supply teaching across publication scopes', async () => {
+  const f = await pilot()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'ordinary-matching-source', adapters: false })
+  await f.reserve()
+  const links = await f.t.run(async ctx => {
+    const { _id: _identityId, _creationTime: _identityTime, ...source } = (await ctx.db.get(f.graph.sourceIdentityId))!
+    const { _id: _snapshotId, _creationTime: _snapshotTime, ...snapshot } = (await ctx.db.get(f.graph.sourceSnapshotId))!
+    const { _id: _excerptId, _creationTime: _excerptTime, ...excerpt } = (await ctx.db.get(f.graph.sourceExcerptId))!
+    await ctx.db.replace(ordinary.graph.sourceIdentityId, { ...source, learningVoidId: ordinary.graph.learningVoidId })
+    await ctx.db.replace(ordinary.graph.sourceSnapshotId, { ...snapshot, sourceIdentityId: ordinary.graph.sourceIdentityId,
+      learningVoidId: ordinary.graph.learningVoidId, blueprintRevisionId: ordinary.graph.blueprintRevisionId })
+    await ctx.db.replace(ordinary.graph.sourceExcerptId, { ...excerpt, sourceSnapshotId: ordinary.graph.sourceSnapshotId })
+    const pilot = (await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
+      q.eq('userId', userId).eq('objectiveId', f.graph.objectiveId)).unique())!
+    const regular = (await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
+      q.eq('userId', userId).eq('objectiveId', ordinary.graph.objectiveId)).unique())!
+    await ctx.db.patch(pilot._id, { sourceSnapshotId: ordinary.graph.sourceSnapshotId })
+    await ctx.db.patch(regular._id, { sourceSnapshotId: f.graph.sourceSnapshotId })
+    return { pilot, regular }
+  })
+  await expect(f.publish()).rejects.toThrow('comparison_coverage_unknown')
+  await expect(publishDeliveryTeaching({ t: f.t, graph: { ...ordinary.graph, sourceSnapshotId: f.graph.sourceSnapshotId,
+    sourceExcerptId: f.graph.sourceExcerptId } })).rejects.toThrow('evidence_unavailable')
+  await f.t.run(async ctx => {
+    await ctx.db.patch(links.pilot._id, { sourceSnapshotId: f.graph.sourceSnapshotId })
+    await ctx.db.patch(links.regular._id, { sourceSnapshotId: ordinary.graph.sourceSnapshotId })
+  })
+  const pilotContent = await f.publish()
+  const ordinaryContent = await publishDeliveryTeaching(ordinary)
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  await f.t.run(async ctx => {
+    expect(await ctx.db.get(pilotContent)).toBeNull()
+    expect(await ctx.db.get(f.graph.sourceSnapshotId)).toBeNull()
+    expect(await ctx.db.get(ordinaryContent)).toMatchObject({ status: 'published' })
+    expect(await ctx.db.get(ordinary.graph.sourceSnapshotId)).toMatchObject({ status: 'user_accepted' })
+  })
 })
 
 test('retiring and reprovisioning a pilot preserves stimulus novelty until account deletion', async () => {
@@ -359,6 +516,38 @@ test('Canvas refuses a grant after withdrawal from a prepared lesson', async () 
   expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: canvas.threadId }))
     .toMatchObject({ status: 'blocked', responsePrompt: null })
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
+
+test('Canvas and Today leave enrollment retryable when lesson proof discovery is incomplete', async () => {
+  const f = await pilot(true, 'ABCD')
+  policy.pointers = true
+  await f.t.run(async ctx => {
+    const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
+  })
+  await f.reserve()
+  await f.publish()
+  const surplus = await f.t.run(async ctx => {
+    const { _id, _creationTime, ...sample } = (await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', f.graph.learningVoidId).eq('usageClass', 'measurement_reserved')).first())!
+    return await ctx.db.insert('learnAssessmentCases', { ...sample, caseKey: 'surplus-proof-case' })
+  })
+  const request = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2 }
+  const prepareCanvas = () => f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, { ...request,
+    idempotencyKey: 'pilot_proof_budget_canvas_prepare' })
+  const startToday = () => f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+    ...request, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: 'pilot_proof_budget_today_start',
+  })
+  expect(await prepareCanvas()).toMatchObject({ kind: 'not_admitted', reasonCode: 'verification_incomplete' })
+  expect(await startToday()).toMatchObject({ status: 'assessment', assessment: { kind: 'blocked', reasonCode: 'verification_incomplete' }, deliveryGrant: null })
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'blocked', reason: 'verification_incomplete' })
+  await f.t.run(async ctx => {
+    expect(await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId', q => q.eq('userId', userId)).first()).toBeNull()
+    expect(await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first()).toBeNull()
+    expect(await ctx.db.get(f.graph.studySessionId)).toMatchObject({ status: 'ready', revision: 2 })
+    await ctx.db.delete(surplus)
+  })
+  expect(await startToday()).toMatchObject({ status: 'assessment', assessment: { kind: 'check' } })
 })
 
 test('Today pointer continuations omit the pilot check record and skip retiring candidates', async () => {
@@ -617,21 +806,24 @@ test('a fresh family revision reserves the same cases after lesson publication s
   expect(fetch).not.toHaveBeenCalled()
 })
 
-test('oversized stored items quarantine the family when the typed comparison exhausts its read budget', async () => {
+test('pilot validation remains retryable when the comparison exhausts its read budget', async () => {
   const f = await pilot(false, 'ABCD')
   const staged = await f.stage()
-  await f.t.run(async ctx => {
+  const items = await f.t.run(async ctx => {
     const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId', q => q.eq('userId', userId)).take(4)
     expect(items).toHaveLength(4)
     for (const item of items) await ctx.db.patch(item._id, { inputDigest: 'x'.repeat(800 * 1024) })
+    return items
   })
-  expect(await f.t.mutation(commands.validateFamily, staged)).toEqual({ status: 'quarantined', reasonCode: 'comparison_coverage_unknown' })
+  expect(await f.t.mutation(commands.validateFamily, staged)).toEqual({ status: 'verification_incomplete', reasonCode: 'verification_incomplete' })
   const job = await f.t.run(ctx => ctx.db.get(f.begun.jobId))
-  expect(job).toMatchObject({ status: 'blocked', terminalReason: 'comparison_coverage_unknown' })
-  expect(job).not.toHaveProperty('checkpoint')
-  expect(job).not.toHaveProperty('leaseToken')
+  expect(job).toMatchObject({ status: 'running', checkpoint: 'family_validation_pending', leaseToken: staged.leaseToken, revision: staged.expectedRevision })
   expect(await f.proofs()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementValidations').take(1))).toEqual([])
+  await f.t.run(async ctx => {
+    for (const item of items) await ctx.db.patch(item._id, { inputDigest: item.inputDigest })
+  })
+  expect(await f.t.mutation(commands.validateFamily, staged)).toMatchObject({ status: 'validated' })
 })
 
 test('a staged row exceeding the write cap blocks generation before it writes any cases or items', async () => {

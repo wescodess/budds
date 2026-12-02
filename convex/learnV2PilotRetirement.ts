@@ -55,7 +55,7 @@ const inventoryCursor = v.object({ markerId: v.id('learnPilotFolderTombstones'),
   rowId: v.string(), fingerprint: v.string(), offset: v.number(), sliceSize: v.number(), linked: v.boolean(), unresolved: v.boolean(), ignoredMissing: v.boolean() })
 class InventoryReadLimit extends Error {}
 
-type InventoryTarget = PilotTarget & { requiredId?: true, owner?: string }
+type InventoryTarget = PilotTarget & { requiredId?: true, owner?: string, ordinary?: true }
 type InventoryScope = { userId: string, learningVoidId?: Id<'learningVoids'> }
 type InventoryClock = { anchorKind: string, anchorEventId: string } | null
 
@@ -71,8 +71,18 @@ function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSav
     const ingestionTask = references.find(target => target.table === 'tasks' && target.id === taskId)
     if (ingestionTask) ingestionTask.owner = userId
   }
-  const encoded = table === 'pendingCleanup' ? pendingCleanupReference(row) : null
-  return encoded ? references.map(target => target.table === encoded.table && target.id === encoded.id ? { ...target, requiredId: true } : target) : references
+  if (table === 'pendingCleanup') {
+    const { documentId, userId, ordinaryDocument, pilotRetirementId } = row as Doc<'pendingCleanup'>
+    const encoded = pendingCleanupReference(row)
+    for (const target of references) {
+      if (encoded && target.table === encoded.table && target.id === encoded.id) target.requiredId = true
+      if (!encoded && !pilotRetirementId && target.table === 'documents' && target.id === documentId) {
+        target.owner = userId
+        target.ordinary = ordinaryDocument
+      }
+    }
+  }
+  return references
 }
 
 function membershipTarget(ctx: QueryCtx | MutationCtx, { table, rowId }: Doc<'learnPilotRetirementRows'>) {
@@ -135,7 +145,7 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     return marker === null
   }
   const resolve = async (targets: InventoryTarget[]) => {
-    const queued = new Map<Id<TableNames>, { table: TableNames, owner?: string }>()
+    const queued = new Map<Id<TableNames>, { table: TableNames, owner?: string, ordinary?: true }>()
     let linked = false
     let complete = true
     const enqueue = (references: InventoryTarget[]) => {
@@ -148,10 +158,11 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
         const pending = queued.get(id)
         if (pending) {
           if (pending.owner !== target.owner) pending.owner = undefined
+          if (!target.ordinary) pending.ordinary = undefined
           continue
         }
         if (queued.size >= inventoryLinksPerRow) { complete = false; continue }
-        queued.set(id, { table, owner: target.owner })
+        queued.set(id, { table, owner: target.owner, ordinary: target.ordinary })
       }
     }
     enqueue(targets)
@@ -163,10 +174,11 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
       else enqueue(references)
     }
     for (const id of missing) {
-      const owner = queued.get(id)?.owner
+      const { owner, ordinary } = queued.get(id)!
+      if (ordinary) continue
       if (linked || !owner || !await ordinaryOwner(owner)) { complete = false; break }
     }
-    return { linked, complete, ignoredMissing: complete && missing.length > 0 }
+    return { linked, complete, ignoredMissing: complete && missing.some(id => !queued.get(id)?.ordinary) }
   }
   const readAssignment = async (id: Id<'learnMeasurementAssignments'>) =>
     await readStoredTarget(id, 'learnMeasurementAssignments') as Doc<'learnMeasurementAssignments'> | null | undefined
@@ -267,7 +279,7 @@ export const readActivationInventoryPage = internalQuery({
     const membershipPage = table === 'learnPilotRetirementRows'
       ? await ctx.db.query(table).withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).paginate(bounds) : null
     const page = membershipPage ?? await ctx.db.query(table).paginate(bounds)
-    const { referencesExist, enrollmentAnchorsMatch, resolve } = inventoryResolver(ctx, markerId, new Set(roots.keys()), page.page)
+    const { referencesExist, enrollmentAnchorsMatch, resolve } = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = membershipPage?.page.filter(entry => !membershipTarget(ctx, entry)).length ?? 0

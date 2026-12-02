@@ -4,13 +4,13 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
-import { normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
+import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 
 export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.enrollment || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return
@@ -21,7 +21,9 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const existing = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
     q.eq('userId', userId).eq('contextPins.studySessionId', session._id)).take(2)
   if (existing.length) throw new Error('Learn application is already bound')
-  const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
+  const { scope, plan, learningVoid } = await sessionMeasurementScope(ctx, userId, session)
+  const pilotSpaceId = hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined
+  if (content.pilotSpaceId !== pilotSpaceId) throw new Error('Learn application evidence unavailable')
   if (!await isLearnV2ContentEvidenceReady(ctx, userId, content, scope.learningVoidId)) return
   if (session.status !== 'in_progress' || session.startedSessionContentId !== content._id || !content.inputDigest || !content.generatorVersion) throw new Error('Learn application evidence unavailable')
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
@@ -30,8 +32,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
   const rubric = JSON.parse(content.assessmentRubricSnapshot) as { version: string }
   const prompt = prompts[0]!.content!
   const fingerprints = await normalizedInstructionalCaseFingerprints(prompt, equalGroupsTeachingSolution(content.generatorVersion, prompt))
-  const cases = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_scenarioFingerprint_and_solutionFingerprint', q =>
-    q.eq('userId', userId).eq('scenarioFingerprint', fingerprints.scenarioFingerprint).eq('solutionFingerprint', fingerprints.solutionFingerprint)).take(2)
+  const cases = await assessmentCasesForPair(ctx, userId, fingerprints, pilotSpaceId)
   const caseRow = cases[0]
   if (cases.length !== 1 || !caseRow || caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined) throw new Error('Learn application case unavailable')
   const { registry } = await getLearnMeasurementScorer()

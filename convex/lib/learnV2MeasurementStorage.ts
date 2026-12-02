@@ -131,7 +131,7 @@ export const assessmentCaseFields = {
 }
 export const measurementFamilyFields = {
   ...base, ...capability, ...evidenceState, familyKey: v.string(), revision: v.number(), recordRevision: v.number(),
-  pilotReserve: v.optional(v.boolean()),
+  pilotSpaceId: v.optional(v.id('learningVoids')), pilotReserve: v.optional(v.boolean()),
   equivalenceVersion: v.string(), equivalenceDescriptor: v.object({ operation: v.string(), contentCoverage: v.string(), transferDemand: v.string(), responseModality: v.string(), scoreScale: v.literal('percent_0_100'), criteriaDigest: v.string(), thresholdVersion: v.string(), rationale: v.string(), difficultyPrior: v.string() }),
   coreFormCount: v.union(v.literal(2), v.literal(3)), totalFormCount: v.number(),
   validationId: v.optional(v.id('learnMeasurementValidations')), validationArtifactDigest: v.string(),

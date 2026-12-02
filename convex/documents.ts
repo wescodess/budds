@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
@@ -456,11 +456,13 @@ export const enqueueFailedDocumentCleanup = internalMutation({
   handler: async (ctx, args) => {
     let r2Enqueued = false;
     let aiSearchEnqueued = false;
+    const ordinaryDocument = ctx.db.normalizeId("documents", args.documentId) ? true : undefined;
 
     if (args.retryR2 && args.r2Key) {
       await ctx.db.insert("pendingCleanup", {
         userId: args.userId,
         documentId: args.documentId,
+        ordinaryDocument,
         r2Key: args.r2Key,
         kind: "r2",
         attempts: 0,
@@ -472,6 +474,7 @@ export const enqueueFailedDocumentCleanup = internalMutation({
       await ctx.db.insert("pendingCleanup", {
         userId: args.userId,
         documentId: args.documentId,
+        ordinaryDocument,
         r2Key: args.r2Key,
         kind: "ai-search",
         attempts: 0,
@@ -521,14 +524,15 @@ export const deleteDocument = mutation({
       throw new Error("Document not found");
     }
 
+    const folder = await ctx.db.get(doc.folderId);
     const { r2Enqueued, aiSearchEnqueued } = await enqueueDocumentCleanup(ctx, {
       userId,
       documentId: String(doc._id),
       status: doc.status,
       r2Key: doc.r2Key,
+      ordinaryDocument: folder?.userId === userId && !hasStoredPilotScope(folder) && !hasStoredPilotScope(doc) ? true : undefined,
     });
 
-    const folder = await ctx.db.get(doc.folderId);
     if (folder) {
       await ctx.db.patch(doc.folderId, {
         documentCount: Math.max(0, folder.documentCount - 1),
