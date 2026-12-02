@@ -8,7 +8,7 @@ import { LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest } from './learnV2P
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
-import { hasTodayReadRoom, observeTodayShutdown, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
+import { hasTodayReadRoom, readTodayAdmissionInventory, readTodayPreparationRows, readTodayTeachingScope, todayAdmissionEnabled, usesTodayAdmission } from './learnV2TodayAdmission'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
@@ -400,7 +400,6 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
 
 async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
-  if (!readOnly && isMutationContext(ctx)) await observeTodayShutdown(ctx)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return ordinary
   const now = Date.now()
   const request = parsePublicLearnRequest(admitHelpSchema, input)

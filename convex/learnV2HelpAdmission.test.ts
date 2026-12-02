@@ -81,6 +81,7 @@ describe('registered server-derived help admission', () => {
 
   test('the 501st conversation message defers help admission and delivery without writing exposure', async () => {
     const s = await fixture(true, true)
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'message-fixture-secret')
     const id = await s.owner.mutation(api.conversations.createConversation, { folderId: s.f.folderId, title: 'Long conversation' })
     for (let index = 0; index < 501; index++) {
       await s.owner.mutation(api.messages.appendMessage, { conversationId: id, role: 'user', content: 'Learner question' })

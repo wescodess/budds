@@ -5,7 +5,6 @@ import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../serv
 import { LearnInputValidationError, LearnScoringProtocolError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
-import { observeTodayShutdown } from './lib/learnV2TodayAdmission'
 import { defineTeachingMutation } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
@@ -1141,7 +1140,6 @@ const masterySubmission = budgetLearnMutation('learnV2Mastery:acceptMasteryWithi
 export const acceptMasteryWithinBudget = internalMutation({ ...masterySubmission.internal, returns: responseReceiptValidator })
 
 export async function acceptMasterySubmissionForOwner(ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptMasterySubmission): Promise<LearnResponseReceipt> {
-  await observeTodayShutdown(ctx)
   return await masterySubmission.public.handler(ctx, { tokenIdentifier, ...input })
 }
 

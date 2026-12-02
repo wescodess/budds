@@ -191,9 +191,9 @@ export async function patchLearnSession(ctx: MutationCtx, id: Id<'studySessions'
   }
 }
 
-export async function deleteLearnSession(ctx: MutationCtx, id: Id<'studySessions'>) {
+export async function deleteLearnSession(ctx: MutationCtx, id: Id<'studySessions'>, owner?: string) {
   const state = await compactSession(ctx, id)
-  if (state) await ctx.db.delete(state._id)
+  if (state && (owner === undefined || state.userId === owner)) await ctx.db.delete(state._id)
   await ctx.db.delete(id)
   clearReadSessionState(ctx, id)
   transactionLegacyReads.get(ctx.meta)?.sessions.delete(id)

@@ -1936,6 +1936,8 @@ export default defineSchema({
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
     resumedAfterShutdown: v.optional(v.literal(true)) }),
+  learnMeasurementTodayCoverage: defineTable({ startedAt: v.number(), endsAt: v.number(), allGatesOn: v.boolean(),
+    protocolDigest: v.optional(v.string()) }).index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_entryPoint_and_status', ['userId', 'flow', 'entryPoint', 'status'])

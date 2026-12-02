@@ -375,7 +375,7 @@ export const updateDocumentStatus = internalMutation({
     if (args.contentHash !== undefined) patch.contentHash = args.contentHash;
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if (args.status !== "success" || args.sourceRevision !== undefined || args.contentHash !== undefined || args.r2Key !== undefined) {
       const current = await ctx.db.get(args.id);
       if (current?.status === "success" && (args.status !== "success"
         || args.sourceRevision !== undefined && args.sourceRevision !== current.sourceRevision

@@ -62,7 +62,8 @@ export async function enqueueLearnOpportunityEdges(ctx: MutationCtx, row: Doc<'l
   if (!learnDueWorkEnabled() || !row.assignmentId) return
   for (const kind of ['open', 'close'] as const) await enqueueLearnDueWork(ctx, {
     userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: row.assignmentId,
-    assessmentOpportunityId: row._id, key: `${row._id}:${kind}`, kind, dueAt: kind === 'open' ? row.openAt : row.closeAt,
+    assessmentOpportunityId: row._id, key: `${row._id}:${kind}`,
+    kind: kind === 'close' && row.todayAdmission !== undefined ? 'today_close' : kind, dueAt: kind === 'open' ? row.openAt : row.closeAt,
   })
 }
 

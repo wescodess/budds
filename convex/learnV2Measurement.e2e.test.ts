@@ -122,6 +122,14 @@ async function cohort(route: ProofRoute) {
       }
       await submitMeasurement(f, opportunity, horizon === 7 ? f.scenario.day7 : f.scenario.day30, setVerdict)
     }
+    if (route !== 'canvas' && horizon === 7) await first.t.run(async ctx => {
+      const assignment = await ctx.db.get(original.assignmentId!)
+      if (assignment?.status !== 'admitted') throw new Error('Expected a coverage protocol')
+      // The journey jumps to the deadline. The coverage regressions drive each scheduled sample.
+      await ctx.db.insert('learnMeasurementTodayCoverage', {
+        startedAt: original.openAt, endsAt: original.closeAt, allGatesOn: true, protocolDigest: assignment.windowPolicyDigest,
+      })
+    })
     await advanceProofClock(first.t, original.closeAt + 1)
   }
   return learners
@@ -457,7 +465,7 @@ test('all measurement tables remain enumerated for export and bounded account de
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
   const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact)/u.test(table))
-  const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability']
+  const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability', 'learnMeasurementTodayCoverage']
   expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, ...globalMeasurementTables].sort())
   for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)

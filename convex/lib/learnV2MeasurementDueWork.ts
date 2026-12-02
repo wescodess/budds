@@ -21,12 +21,12 @@ import { isFrozenTodayCanvasAssignment } from '../../shared/learn-v2-today-check
 import { learnMeasurementEventInputSchema, LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION } from '../../shared/learn-adaptive-events'
 import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
+import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, LEARN_DUE_WORK_LEASE_MS, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
-  freezeTodayWindow, observeTodayShutdown, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
+  freezeTodayWindow, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
@@ -68,7 +68,6 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   if (row.userId !== userId || !await usesTodayAdmission(ctx, row) || Date.now() < row.closeAt) return false
   if (row.phase === 'abandoned' && row.reasonCode === 'missed_window' && row.todayAdmission === 'closed') return true
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
-  await observeTodayShutdown(ctx)
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
   let reasonCode: string
@@ -203,12 +202,13 @@ export async function retryTodayAdmissionForOwner(ctx: MutationCtx, userId: stri
   await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, head, Date.now())
 }
 
-export async function reconcileTodayAdmissions(ctx: MutationCtx, userId: string, inventory?: Awaited<ReturnType<typeof readTodayAdmissionInventory>>) {
+export async function reconcileTodayAdmissions(ctx: MutationCtx, userId: string, inventory?: Awaited<ReturnType<typeof readTodayAdmissionInventory>>, afterRevision = 0) {
   if (!todayAdmissionEnabled()) return
-  const { live, limited } = inventory ?? await readTodayAdmissionInventory(ctx, userId)
-  if (limited) return
+  const { live, limited, lastRevision } = inventory ?? await readTodayAdmissionInventory(ctx, userId)
+  if (limited && !inventory) return
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   for (const entry of ledger?.entries ?? []) {
+    if (entry.revision <= afterRevision || entry.revision > lastRevision) continue
     if (live.some(value => value.entry.opportunityId === entry.opportunityId)) continue
     const row = await ctx.db.get(entry.opportunityId)
     if (row?.userId === userId && row.assignmentId === entry.assignmentId) {
@@ -236,7 +236,8 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
     await ctx.db.patch(row._id, { todayAdmission: 'queued' })
     row = { ...row, todayAdmission: 'queued' }
   }
-  const held = (await readTodayAdmissionLedger(ctx, row.userId))?.entries.length ?? 0
+  const ledger = await readTodayAdmissionLedger(ctx, row.userId)
+  const held = ledger?.entries.length ?? 0
   if (held > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
   const block = async (reasonCode: string, waiting = false) => {
     const savedBlocker = todaySystemMissingForBlocker(reasonCode) ? null : todaySystemMissingForBlocker(row.reasonCode)
@@ -251,11 +252,24 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
     await block(LEARN_TODAY_SYSTEM_MISSING.capacity, true)
     return
   }
-  if (held + others.open.length >= LEARN_HELP_LIMITS.openOpportunities) {
-    const inventory = await readTodayAdmissionInventory(ctx, row.userId)
-    if (inventory.limited) throwLearnReadBudgetExceeded()
-    if (inventory.live.length + others.open.length >= LEARN_HELP_LIMITS.openOpportunities) await block(LEARN_TODAY_SYSTEM_MISSING.capacity, true)
-    else await reconcileTodayAdmissions(ctx, row.userId, inventory)
+  if (ledger && (held >= MAX_TODAY_ADMISSIONS || held + others.open.length >= LEARN_HELP_LIMITS.openOpportunities)) {
+    const authorityDigest = await todayCapacityAuthorityDigest(ctx, ledger, observedAt)
+    const previous = ledger.capacityVerification
+    const resumable = previous?.ledgerRevision === ledger.revision && previous.authorityDigest === authorityDigest
+      && observedAt >= previous.startedAt && observedAt - previous.startedAt <= LEARN_DUE_WORK_LEASE_MS
+    const afterRevision = resumable ? previous.afterRevision : 0
+    const inventory = await readTodayAdmissionInventory(ctx, row.userId, { afterRevision, at: observedAt })
+    const checked = ledger.entries.filter(entry => entry.revision > afterRevision && entry.revision <= inventory.lastRevision)
+    if (inventory.live.length !== checked.length) {
+      await reconcileTodayAdmissions(ctx, row.userId, inventory, afterRevision)
+      return
+    }
+    if (inventory.limited && inventory.lastRevision === afterRevision) throwLearnReadBudgetExceeded()
+    if (inventory.lastRevision > afterRevision) await transitionTodayAdmission(ctx, row.userId, { kind: 'capacity_verification', verification: {
+      ledgerRevision: ledger.revision, authorityDigest, afterRevision: inventory.lastRevision, startedAt: resumable ? previous.startedAt : observedAt,
+    } })
+    if (inventory.limited) await wakeTodayAdmission(ctx, row.userId)
+    else await block(LEARN_TODAY_SYSTEM_MISSING.capacity, true)
     return
   }
   const { head, complete } = await readTodayQueueHead(ctx, row.userId, observedAt)

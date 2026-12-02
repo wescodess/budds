@@ -420,6 +420,7 @@ test('later grants and scores preserve unknown historical eligibility instead of
 
 test('responses-off due work keeps its original opportunity-fact shape without captured eligibility state', async () => {
   const f = await journey(false)
+  await f.t.run(ctx => ctx.db.patch(f.original._id, { todayAdmission: undefined }))
   policy.responses = false
   vi.setSystemTime(f.original.openAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })

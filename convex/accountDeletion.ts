@@ -15,6 +15,7 @@ import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
 import { releaseLearnCheckForDeletion } from './lib/learnV2DelayedDelivery'
+import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
@@ -92,7 +93,7 @@ const DIRECT_PHASES = {
 // leaves V2 rows reachable while the account tombstone is active.
 const RESPONSE_DELETE_ORDER = ['learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnResponseBodies', 'learnScoringExecutions', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnAssessmentExposures'] as const
 const RESPONSE_DELETE_TABLES = new Set<string>(RESPONSE_DELETE_ORDER)
-const LEARN_V2_DELETE_ORDER = ['learnMeasurementReportAccessAudits', ...RESPONSE_DELETE_ORDER, ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => !RESPONSE_DELETE_TABLES.has(table)), ...ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, 'calendarWebhookReceipts', 'calendarWatchChannels', 'calendarReconciliationProposals', 'learnFolderSourceManifestEntries', 'learnFolderSourceManifestFolders', 'learnFolderSourceManifests', 'learnSourceFetchLeases', 'learnSourceFetchRateEvents', 'learnMasteryScoringRateEvents', 'learnSourceCommandReceipts', 'learnLifecycleReceipts', 'learnPlanAuditEvents', 'learnPlanCommandReceipts', 'learnClaimSupports', 'sessionContentClaims', 'sessionContentBlocks', 'sessionContent', 'studySessionRetrievalObjectives', 'calendarProjections', 'learnSessionStates', 'studySessions', 'studyPlanRevisions', 'studyPlans', 'masteryAttempts', 'masteryRecords', 'learnObjectiveSources', 'learnSourceExcerpts', 'learnSourceSnapshots', 'learnObjectivePrerequisites', 'learnObjectives', 'learnMilestones', 'learnBlueprintRevisions', 'learnBlueprints', 'searchReservations', 'searchQuotaBuckets', 'learnJobs', 'reminderPolicies', 'learnSourceIdentities', 'learningVoids'] as const
+const LEARN_V2_DELETE_ORDER = ['learnMeasurementReportAccessAudits', ...RESPONSE_DELETE_ORDER, ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => !RESPONSE_DELETE_TABLES.has(table)), ...ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, 'calendarWebhookReceipts', 'calendarWatchChannels', 'calendarReconciliationProposals', 'learnFolderSourceManifestEntries', 'learnFolderSourceManifestFolders', 'learnFolderSourceManifests', 'learnSourceFetchLeases', 'learnSourceFetchRateEvents', 'learnMasteryScoringRateEvents', 'learnSourceCommandReceipts', 'learnLifecycleReceipts', 'learnPlanAuditEvents', 'learnPlanCommandReceipts', 'learnClaimSupports', 'sessionContentClaims', 'sessionContentBlocks', 'sessionContent', 'studySessionRetrievalObjectives', 'calendarProjections', 'studySessions', 'studyPlanRevisions', 'studyPlans', 'masteryAttempts', 'masteryRecords', 'learnObjectiveSources', 'learnSourceExcerpts', 'learnSourceSnapshots', 'learnObjectivePrerequisites', 'learnObjectives', 'learnMilestones', 'learnBlueprintRevisions', 'learnBlueprints', 'searchReservations', 'searchQuotaBuckets', 'learnJobs', 'reminderPolicies', 'learnSourceIdentities', 'learningVoids'] as const
 type LearnV2Table = typeof LEARN_V2_DELETE_ORDER[number]
 
 export function backoffMs(attempts: number): number {
@@ -352,6 +353,15 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
 }
 
 async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationCtx, table: TableName, userId: string) {
+  if (table === 'studySessions') {
+    const sessions = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+    for (const session of sessions) {
+      if (session.hasCompactState) await deleteLearnSession(ctx, session._id, userId)
+      else await ctx.db.delete(session._id)
+    }
+    if (sessions.length) return sessions.length
+    return await deleteRows(ctx, await ctx.db.query('learnSessionStates').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
+  }
   if (table === 'learnAssessmentOpportunities') {
     const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     for (const row of rows) await releaseLearnCheckForDeletion(ctx, userId, row, 'account_deleted')

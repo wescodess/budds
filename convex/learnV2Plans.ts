@@ -339,15 +339,21 @@ const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinB
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markStudySessionMissed', args)
     const session = await getLearnSession(ctx, args.studySessionId); if (!session || session.userId !== userId) throw new Error('Study Session not found')
     const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
-    const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    const fixed = isStoredDedicatedLearnCheck(session)
+    const legacy = !LEARN_MEASUREMENT_CAPABILITIES.responses && !fixed
+    if (!legacy) {
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    }
     const planRoot = await ctx.db.get(plan.studyPlanId)
     if (!planRoot || planRoot.userId !== userId) throw new Error('Study-plan revision is not current')
     const carried = isLearnCanvasColdContinuation(session) && session.carriedPlanRevisionId === planRoot.activeRevisionId
       && session.status === 'in_progress' && await hasLearnReflowPlanAuthority(ctx, userId, plan)
     if (planRoot.activeRevisionId !== plan._id && !carried
-      && !(isStoredDedicatedLearnCheck(session) && await hasLearnReflowPlanAuthority(ctx, userId, plan))) throw new Error('Study-plan revision is not current')
+      && !(fixed && await hasLearnReflowPlanAuthority(ctx, userId, plan))) throw new Error('Study-plan revision is not current')
+    if (legacy) {
+      const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
+    }
     const learningVoid = await requireLiveVoid(ctx, userId, plan.learningVoidId); const now = Date.now()
-    const fixed = isStoredDedicatedLearnCheck(session)
     const opportunity = fixed ? await ctx.db.get(session.assessmentOpportunityId!) : null
     const assignment = opportunity?.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
     const unavailable = async () => {

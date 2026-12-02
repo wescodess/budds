@@ -253,6 +253,9 @@ export const assessmentOpportunityFields = {
 
 export const todayAdmissionLedgerFields = {
   ...base, revision: v.number(),
+  capacityVerification: v.optional(v.object({
+    ledgerRevision: v.number(), authorityDigest: v.string(), afterRevision: v.number(), startedAt: v.number(),
+  })),
   entries: v.array(v.object({
     opportunityId: v.id('learnAssessmentOpportunities'), assignmentId: v.id('learnMeasurementAssignments'),
     authorityId: v.id('learnMeasurementTodayAuthorities'), authorityRevision: v.number(), revision: v.number(),

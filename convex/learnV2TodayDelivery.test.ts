@@ -1733,7 +1733,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(checked.value).toMatchObject({ status: 'disabled', scheduledLearners: 0 })
-  expect(checked.metrics.databaseQueries.used).toBe(3)
+  expect(checked.metrics.databaseQueries.used).toBe(2)
   expect(checked.metrics.documentsWritten.used).toBe(0)
   expect(checked.metrics.functionsScheduled.used).toBe(0)
   expect(await f.opportunities()).toEqual(before)
@@ -1743,7 +1743,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(stopped.value).toMatchObject({ status: 'disabled', processed: 0 })
-  expect(stopped.metrics.databaseQueries.used).toBe(1)
+  expect(stopped.metrics.databaseQueries.used).toBe(0)
   expect(stopped.metrics.documentsWritten.used).toBe(0)
   expect(stopped.metrics.functionsScheduled.used).toBe(0)
   const worker = makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:processDelayedCheckWork')
@@ -1754,7 +1754,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     await enqueueLearnDueWork(ctx, { userId, key: 'disabled', kind: 'owner', dueAt: Date.now() })
     return ctx.meta.getTransactionMetrics()
   })
-  expect(durable.databaseQueries.used).toBe(3)
+  expect(durable.databaseQueries.used).toBe(1)
   expect(durable.documentsWritten.used).toBe(0)
   expect(durable.functionsScheduled.used).toBe(0)
 })

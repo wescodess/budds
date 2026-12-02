@@ -29,7 +29,7 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
-import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, observeTodayShutdown, readTodayAdmissionInventory, readTodayPreparationRows,
+import { hasTodayReadRoom, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayPreparationRows,
   todayAdmissionEnabled, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceeded, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 
@@ -531,13 +531,7 @@ const checkPresentation = budgetLearnMutation('learnV2Today:recordPresentationWi
   },
 }, { status: 'unavailable' as const })
 export const recordPresentationWithinBudget = internalMutation({ ...checkPresentation.internal, returns: presentationStatus })
-export const recordCheckPresentation = mutation({
-  args: checkPresentation.public.args, returns: presentationStatus,
-  handler: async (ctx, args) => {
-    await observeTodayShutdown(ctx)
-    return await checkPresentation.public.handler(ctx, args)
-  },
-})
+export const recordCheckPresentation = mutation({ ...checkPresentation.public, returns: presentationStatus })
 
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
