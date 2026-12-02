@@ -8,6 +8,7 @@ import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { observeTodayShutdown } from './lib/learnV2TodayAdmission'
+import { budgetLearnMutation, isLearnReadBudgetExceeded, learnReadContext } from './lib/learnV2AuthorityReads'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -77,13 +78,15 @@ export const continueDelayedCheckSweep = internalMutation({
   },
 })
 
-export const retryTodayCheckAdmission = internalMutation({
-  args: { userId: v.string() }, returns: v.null(),
+const retryAdmission = budgetLearnMutation('learnV2MeasurementDueWork:retryAdmissionWithinBudget', {
+  args: { userId: v.string() },
   handler: async (ctx, { userId }) => {
     await retryTodayAdmissionForOwner(ctx, userId)
     return null
   },
-})
+}, null)
+export const retryAdmissionWithinBudget = internalMutation({ ...retryAdmission.internal, returns: v.null() })
+export const retryTodayCheckAdmission = internalMutation({ ...retryAdmission.public, returns: v.null() })
 
 async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, closeAt: number) {
   const domainChecks = Math.min((work.domainChecks ?? 0) + 1, 7)
@@ -130,6 +133,10 @@ export const processDelayedCheckWork = internalMutation({
     }
     try { await ctx.runMutation(applyWork, input) }
     catch (error) {
+      if (isLearnReadBudgetExceeded(error)) {
+        await waitForDomain(ctx, work, Number.POSITIVE_INFINITY)
+        return null
+      }
       const job = work.kind === 'open' && work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
       await recordFault(ctx, work, input.recovering === true, errorClass(error), job?.scheduledTime)
     }
@@ -140,6 +147,7 @@ export const processDelayedCheckWork = internalMutation({
 export const applyDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
   handler: async (ctx, input): Promise<null> => {
+    ctx = learnReadContext(ctx)
     if (!learnDueWorkEnabled()) return null
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
@@ -178,7 +186,7 @@ export const applyDelayedCheckWork = internalMutation({
   },
 })
 
-export const materializeDelayedCheckEligibility = internalMutation({
+const materializeDue = budgetLearnMutation('learnV2MeasurementDueWork:materializeEligibilityWithinBudget', {
   args: { userId: v.string(), cursor: v.optional(v.union(v.string(), v.null())), through: v.optional(v.number()), expectedSequence: v.optional(v.number()), coverageComplete: v.optional(v.boolean()), fromCron: v.optional(v.boolean()) },
   handler: async (ctx, input) => {
     if (input.fromCron && !learnDueWorkEnabled()) return { status: 'disabled' as const, cursor: null, processed: 0, sequence: 0, complete: false }
@@ -193,7 +201,9 @@ export const materializeDelayedCheckEligibility = internalMutation({
     if (result.cursor) await ctx.scheduler.runAfter(0, continuation, { userId: input.userId, cursor: result.cursor, through, expectedSequence: result.sequence, coverageComplete: result.coverageComplete, ...(input.fromCron ? { fromCron: true } : {}) })
     return result
   },
-})
+}, { status: 'unavailable' as const, cursor: null, processed: 0, sequence: 0, complete: false })
+export const materializeEligibilityWithinBudget = internalMutation(materializeDue.internal)
+export const materializeDelayedCheckEligibility = internalMutation(materializeDue.public)
 
 const faultState = v.union(v.literal('parked'), v.literal('terminal'))
 const OPERATOR_PAGE = 100

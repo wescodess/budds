@@ -5,7 +5,9 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
-import { query, mutation } from './_generated/server'
+import { internalMutation, query, mutation } from './_generated/server'
+import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -139,7 +141,7 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
   if (roots.length > 1) throw new Error('Learn V2 study plan identity is ambiguous')
   const root = roots[0]
   const enabled = LEARN_MEASUREMENT_CAPABILITIES.responses
-  if (!root) return { root: null, preview: null, accepted: null, sessions: [], brokenCarries: false, ...(enabled ? { fixedChecks: [] } : {}) }
+  if (!root) return { root: null, preview: null, accepted: null, sessions: [], brokenCarries: false, incomplete: undefined, ...(enabled ? { fixedChecks: [] } : {}) }
   let preview: Doc<'studyPlanRevisions'> | null = null
   let accepted: Doc<'studyPlanRevisions'> | null = null
   const compact = enabled && summaryOnly ? resolveLearnPlanLineage(root) : null
@@ -163,11 +165,13 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
   const activeId = lineage?.activeId ?? accepted?._id
   const sessions = activeId ? await readLearnOrdinaryPlanSessions(ctx, userId, activeId, MAX_SESSIONS) : []
   if (sessions.length > MAX_SESSIONS) throw new Error('Learn V2 sessions exceed their bounded contract')
-  const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy) : []
-  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy) : { sessions: [], skipped: false }
+  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy) : { sessions: [], skipped: false, readLimited: false }
+  const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy, summaryOnly ? 2 : 0) : { checks: [], complete: true }
+  const incomplete = carried.readLimited || !fixed.complete
   return { root: projectFields(planRootSummary.fields, root), preview: preview ? projectPlan(preview, true) : null,
     accepted: accepted ? projectPlan(accepted, true) : null, sessions: [...sessions, ...carried.sessions].map(row => projectFields(sessionSummary.fields, row)),
-    brokenCarries: carried.skipped, ...(enabled ? { fixedChecks: fixed.map(row => ({ ...projectFields(sessionSummary.fields, row),
+    brokenCarries: carried.skipped, ...(incomplete ? { incomplete: true as const } : {}),
+    ...(enabled ? { fixedChecks: fixed.checks.map(row => ({ ...projectFields(sessionSummary.fields, row),
       assessmentPurpose: row.assessmentPurpose === 'measurement_cold' ? 'measurement_cold' as const : 'measurement_delayed' as const,
       assessmentOpportunityId: row.assessmentOpportunityId! })) } : {}) }
 }
@@ -189,7 +193,7 @@ async function blueprintGenerationProjection(ctx: Parameters<typeof requireLearn
   }
 }
 
-function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCounts: Awaited<ReturnType<typeof sourceProjection>>, plan: Pick<Awaited<ReturnType<typeof planProjection>>, 'preview' | 'sessions'>): Infer<typeof nextActionValidator> {
+function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCounts: Awaited<ReturnType<typeof sourceProjection>>, plan: Pick<Awaited<ReturnType<typeof planProjection>>, 'preview' | 'sessions' | 'incomplete'>): Infer<typeof nextActionValidator> {
   if (voidRow.status === 'draft' || voidRow.status === 'sourcing') return 'source_selection'
   if (voidRow.status === 'source_review' && sourceCounts.counts.accepted === 0) return 'source_review'
   if (voidRow.status === 'source_review') return 'blueprint_generation'
@@ -197,7 +201,10 @@ function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCoun
   if (voidRow.status === 'calibration') return 'calibration'
   if (voidRow.status === 'plan_review' && !plan.preview) return 'plan_preview'
   if (voidRow.status === 'plan_review') return 'plan_acceptance'
-  if (voidRow.status === 'scheduled' || voidRow.status === 'active') return plan.sessions.some(row => row.status === 'in_progress') ? 'mastery' : 'study_session'
+  if (voidRow.status === 'scheduled' || voidRow.status === 'active') {
+    if (plan.sessions.some(row => row.status === 'in_progress')) return 'mastery'
+    return plan.incomplete ? 'needs_attention' : 'study_session'
+  }
   return voidRow.status
 }
 
@@ -208,13 +215,14 @@ async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], use
     : await planProjection(ctx, userId, voidRow)
   if (!projection) throw new Error('Learn V2 plan scope is unavailable')
   const { brokenCarries, ...plan } = projection
-  if (requireBrokenCarry && !brokenCarries) return null
-  const sources = await sourceProjection(ctx, userId, blueprint, brokenCarries)
+  const metadataOnly = brokenCarries || plan.incomplete
+  if (requireBrokenCarry && !metadataOnly) return null
+  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly)
   const generation = await blueprintGenerationProjection(ctx, userId, blueprint)
   const metadata = { folder: { _id: folder._id, name: folder.name }, learningVoid: projectFields(voidSummary.fields, voidRow),
     currentBlueprint: blueprint ? projectFields(blueprintSummary.fields, blueprint) : null, generation,
     nextAction: nextAction(voidRow, blueprint, sources, plan), sources, plan }
-  if (brokenCarries) return { ...metadata, map: null, calibration: { attempts: [], items: [], completed: false }, mastery: [] }
+  if (metadataOnly) return { ...metadata, map: null, calibration: { attempts: [], items: [], completed: false }, mastery: [] }
   const map = await mapProjection(ctx, userId, blueprint)
   const calibrationAttempts = blueprint ? await ctx.db.query('masteryAttempts').withIndex('by_userId_and_blueprintRevisionId_and_kind', q =>
     q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('kind', 'calibration')).take(8) : []
@@ -258,15 +266,15 @@ const journeyValidator = v.object({
   map: v.union(mapSummary, v.null()), calibration: v.object({ attempts: v.array(attemptSummary), completed: v.boolean(),
     items: v.array(v.object({ objectiveId: v.id('learnObjectives'), title: v.string(), capability: v.string(), prompt: v.union(v.string(), v.null()), assessment: v.union(assessmentDeliveryValidator, v.null()) })) }),
   plan: v.object({ root: v.union(planRootSummary, v.null()), preview: v.union(planSummary, v.null()), accepted: v.union(planSummary, v.null()), sessions: v.array(sessionSummary),
-    fixedChecks: v.optional(v.array(fixedCheckSummary)) }),
+    fixedChecks: v.optional(v.array(fixedCheckSummary)), incomplete: v.optional(v.literal(true)) }),
   mastery: v.array(v.object({ objectiveId: v.id('learnObjectives'), record: v.union(masterySummary, v.null()), attempts: v.array(attemptSummary) })),
 })
 
 export const listHub = query({
   args: {},
-  returns: v.object({ items: v.array(v.object({ _id: v.id('learningVoids'), title: v.string(), status: voidSummary.fields.status,
+  returns: v.object({ status: v.optional(v.literal('unavailable')), items: v.array(v.object({ _id: v.id('learningVoids'), title: v.string(), status: voidSummary.fields.status,
     revision: v.number(), folderId: v.id('folders'), blueprintRevisionId: v.union(v.id('learnBlueprintRevisions'), v.null()), nextAction: nextActionValidator, nextScheduledAt: v.union(v.number(), v.null()) })) }),
-  handler: async (ctx) => {
+  handler: async (ctx) => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireLearnV2QueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const rows = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(MAX_VOIDS + 1)
@@ -279,10 +287,10 @@ export const listHub = query({
       const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true)
       const plan = await planProjection(ctx, userId, row, true)
       const scheduled = [...plan.sessions, ...(plan.fixedChecks ?? [])]
-      items.push({ _id: row._id, title: row.title, status: row.status, revision: row.revision, folderId: row.folderId, blueprintRevisionId: blueprint?._id ?? null, nextAction: nextAction(row, blueprint, sources, plan), nextScheduledAt: scheduled.filter(session => session.status === 'planned' || session.status === 'ready').map(session => session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null })
+      items.push({ _id: row._id, title: row.title, status: row.status, revision: row.revision, folderId: row.folderId, blueprintRevisionId: blueprint?._id ?? null, nextAction: nextAction(row, blueprint, sources, plan), nextScheduledAt: plan.incomplete ? null : scheduled.filter(session => session.status === 'planned' || session.status === 'ready').map(session => session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null })
     }
     return { items }
-  },
+  }, { items: [], status: 'unavailable' as const }),
 })
 
 async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?: Id<'learningVoids'> | null, requireBrokenCarry = false) {
@@ -311,8 +319,12 @@ const getMissionTeaching = defineTeachingRead({
   handler: (ctx, args) => mission(ctx, args.learningVoidId),
   metadataFallback: (ctx, args) => mission(ctx, args.learningVoidId, true),
 }, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)) })
-export const getMission = query(getMissionTeaching.query)
-export const getMissionDelivery = mutation(getMissionTeaching.delivery)
+const missionUnavailable = { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }, value: null } as const
+const missionDelivery = budgetLearnMutation('learnV2Journey:deliverMissionWithinBudget', getMissionTeaching.delivery, missionUnavailable)
+export const getMission = query({ ...getMissionTeaching.query,
+  handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getMissionTeaching.query.handler(ctx, args), null) })
+export const deliverMissionWithinBudget = internalMutation({ ...getMissionTeaching.delivery, ...missionDelivery.internal })
+export const getMissionDelivery = mutation({ ...getMissionTeaching.delivery, ...missionDelivery.public })
 
 const getCurrentMissionTeaching = defineTeachingRead({
   name: 'learnV2Journey.getCurrentMission',
@@ -325,8 +337,11 @@ const getCurrentMissionTeaching = defineTeachingRead({
   handler: ctx => mission(ctx),
   metadataFallback: ctx => mission(ctx, undefined, true),
 }, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)) })
-export const getCurrentMission = query(getCurrentMissionTeaching.query)
-export const getCurrentMissionDelivery = mutation(getCurrentMissionTeaching.delivery)
+const currentDelivery = budgetLearnMutation('learnV2Journey:deliverCurrentMissionWithinBudget', getCurrentMissionTeaching.delivery, missionUnavailable)
+export const getCurrentMission = query({ ...getCurrentMissionTeaching.query,
+  handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getCurrentMissionTeaching.query.handler(ctx, args), null) })
+export const deliverCurrentMissionWithinBudget = internalMutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.internal })
+export const getCurrentMissionDelivery = mutation({ ...getCurrentMissionTeaching.delivery, ...currentDelivery.public })
 
 /** A bounded, owner-scoped session handoff. Routes use this instead of
  * reconstructing authoritative revisions from content fragments. */
@@ -336,7 +351,7 @@ export const getSessionCandidate = query({
     scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()),
     objective: v.object({ title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.union(v.number(), v.null()) }),
     plan: v.object({ recordRevision: v.number() }), blueprint: v.object({ recordRevision: v.number() }), content: v.union(v.object({ revision: v.number() }), v.null()) }), v.null()),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args) => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireLearnV2QueryAccess(ctx)
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
     if (!owned) return null
@@ -368,5 +383,5 @@ export const getSessionCandidate = query({
       && (session.status !== 'in_progress'
         || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision)
     return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes ?? null }, plan: { recordRevision: plan.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: contentIsPinned ? { revision: content.revision } : null }
-  },
+  }, null),
 })

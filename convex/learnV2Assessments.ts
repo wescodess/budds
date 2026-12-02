@@ -1,5 +1,7 @@
-import { query, mutation } from './_generated/server'
+import { internalMutation, query, mutation } from './_generated/server'
 import { requireAuth } from './lib/auth'
+import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
+import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import {
   assessmentReferenceArgs, assessmentReferenceSchema, assessmentDeliveryValidator, assessmentStateValidator,
   grantAssessmentDeliveryArgs, grantAssessmentDeliverySchema, grantAssessmentDeliveryValidator,
@@ -24,39 +26,42 @@ export const getFeatureReadiness = query({
   },
 })
 
-export const grantAssessmentDelivery = mutation({
-  args: grantAssessmentDeliveryArgs, returns: grantAssessmentDeliveryValidator,
+const assessmentUnavailable = { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: ['assessment_unavailable'] }
+const grantAssessment = budgetLearnMutation('learnV2Assessments:grantWithinBudget', {
+  args: grantAssessmentDeliveryArgs,
   handler: async (ctx, args): Promise<LearnV2DeliveryGrant> => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(grantAssessmentDeliverySchema, args)
     return await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId,
       expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' })
   },
-})
+}, assessmentUnavailable)
+export const grantWithinBudget = internalMutation({ ...grantAssessment.internal, returns: grantAssessmentDeliveryValidator })
+export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, returns: grantAssessmentDeliveryValidator })
 
 export const getAssessment = query({
   args: assessmentReferenceArgs, returns: assessmentDeliveryValidator,
-  handler: async (ctx, args): Promise<LearnV2AssessmentDelivery> => {
+  handler: (ctx, args): Promise<LearnV2AssessmentDelivery> => withLearnReadBudget(ctx, async ctx => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(assessmentReferenceSchema, args)
     return await readLearnAssessmentForOwner(ctx, userId, request.assessmentOpportunityId, 'today')
-  },
+  }, assessmentUnavailable),
 })
 
 export const getAssessmentState = query({
   args: assessmentReferenceArgs, returns: assessmentStateValidator,
-  handler: async (ctx, args): Promise<LearnV2AssessmentState> => {
+  handler: (ctx, args): Promise<LearnV2AssessmentState> => withLearnReadBudget(ctx, async ctx => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(assessmentReferenceSchema, args)
     return await readLearnAssessmentStateForOwner(ctx, userId, request.assessmentOpportunityId, 'today')
-  },
+  }, assessmentUnavailable),
 })
 
 export const getPostSealTeaching = query({
   args: postSealTeachingArgs, returns: postSealTeachingValidator,
-  handler: async (ctx, args): Promise<LearnV2PostSealTeaching> => {
+  handler: (ctx, args): Promise<LearnV2PostSealTeaching> => withLearnReadBudget(ctx, async ctx => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(postSealTeachingReferenceSchema, args)
     return await readPostSealTeachingForOwner(ctx, userId, request.assessmentOpportunityId)
-  },
+  }, { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, status: 'unavailable', reasonCode: 'unavailable' } as const),
 })

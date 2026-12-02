@@ -1,4 +1,4 @@
-import { getLearnSession } from './lib/learnV2SessionStates'
+import { getLearnSession, insertLearnSession } from './lib/learnV2SessionStates'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { makeFunctionReference } from 'convex/server'
 import { api, internal } from './_generated/api'
@@ -66,7 +66,7 @@ async function journey(reserve: boolean, shared?: Awaited<ReturnType<typeof asse
       endpoints: { available: [{ provider: 'Synthetic Provider', model: 'synthetic/model', selected: true }] }, pipeline: [] } }))))
   for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
   if (capacity) await f.t.run(async ctx => {
-    for (let index = 0; index < 128; index++) await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId,
+    for (let index = 0; index < 128; index++) await insertLearnSession(ctx, { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId,
       primaryObjectiveId: f.graph.objectiveId, status: 'completed', revision: 1, scheduledStartAt: Date.now(),
       schedulerVersion: 'learn-v2.delayed-delivery.v1', assessmentPurpose: 'measurement_delayed' })
   })

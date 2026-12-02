@@ -7,14 +7,14 @@ import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnRe
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
-import { LearnAuthorityReadLimit } from './lib/learnV2AuthorityReads'
+import { budgetLearnMutation, LearnAuthorityReadLimit } from './lib/learnV2AuthorityReads'
 import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
 import { v, type Infer } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
-import { mutation, query, type MutationCtx } from './_generated/server'
+import { internalMutation, mutation, query, type MutationCtx } from './_generated/server'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { LEARN_V2_SCHEDULER_VERSION, rescheduleStudySessions, scheduleStudyPlan, type SchedulingPriority, type StudyPlanSchedulingInput } from '../shared/learn-v2-scheduling'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -37,6 +37,7 @@ const schedulingReceipt = v.object({
   voidStatus: v.optional(v.literal('scheduled')), sessionCount: v.optional(v.number()), missedSessionIds: v.optional(v.array(v.id('studySessions'))),
   successorPlanRevisionId: v.optional(v.id('studyPlanRevisions')), changedSessionIds: v.optional(v.array(v.string())), preservedSessionIds: v.optional(v.array(v.string())),
 })
+const schedulingUnavailable: Infer<typeof schedulingReceipt> = { status: 'unavailable', reasonCode: 'evidence_unavailable' }
 const schedulingReceiptSchema = z.union([
   z.object({ status: z.literal('unavailable'), reasonCode: z.literal('evidence_unavailable') }),
   z.object({ _id: learnIdSchema<'studyPlanRevisions'>(), status: z.literal('draft'), revision: z.number().int().positive(), recordRevision: z.number().int().positive(),
@@ -262,9 +263,8 @@ async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVo
     details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt }, nowUtcMs: now })
 }
 
-export const markExpiredSessionsMissed = mutation({
+const bulkExpiry = budgetLearnMutation('learnV2Plans:markExpiredWithinBudget', {
   args: { learningVoidId: v.id('learningVoids'), idempotencyKey: v.string() },
-  returns: schedulingReceipt,
   handler: async (ctx, args) => {
     assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
@@ -281,10 +281,17 @@ export const markExpiredSessionsMissed = mutation({
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
     const lineage = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnPlanLineage(ctx, plans[0]!, revision) : null
     const legacy = legacyLearnSessionReads(ctx)
-    const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy) : []
-    const carries = lineage ? await readLearnExpiringCarries(ctx, userId, lineage, now, legacy) : []
-    const carriedIds = new Set(carries.map(row => row._id))
-    const sessions = [...new Map([...currentSessions, ...fixed, ...carries].map(row => [row._id, row])).values()]
+    const carries = lineage ? await readLearnExpiringCarries(ctx, userId, lineage, now, legacy) : { sessions: [], complete: true }
+    const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy) : { checks: [], complete: true }
+    if (!carries.complete || !fixed.complete) {
+      if (lineage) {
+        await promoteReadLearnLegacySessions(ctx, userId, lineage.revisions)
+        if (lineage.legacyParentRevisionId) await checkpointLearnPlanLineage(ctx, plans[0]!, lineage)
+      }
+      return schedulingUnavailable
+    }
+    const carriedIds = new Set(carries.sessions.map(row => row._id))
+    const sessions = [...new Map([...currentSessions, ...fixed.checks, ...carries.sessions].map(row => [row._id, row])).values()]
     for (const session of sessions) {
       if (carriedIds.has(session._id)) {
         await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
@@ -315,16 +322,16 @@ export const markExpiredSessionsMissed = mutation({
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
     }
-    if (lineage && legacy.remaining === 0) await promoteReadLearnLegacySessions(ctx, userId, lineage.revisions)
     const response = { missedSessionIds }
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markExpiredSessionsMissed', requestFingerprint, response, nowUtcMs: now })
     return response
   },
-})
+}, schedulingUnavailable)
+export const markExpiredWithinBudget = internalMutation({ ...bulkExpiry.internal, returns: schedulingReceipt })
+export const markExpiredSessionsMissed = mutation({ ...bulkExpiry.public, returns: schedulingReceipt })
 
-export const markStudySessionMissed = mutation({
+const sessionExpiry = budgetLearnMutation('learnV2Plans:markSessionMissedWithinBudget', {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },
-  returns: schedulingReceipt,
   handler: async (ctx, args) => {
     assertPositiveInteger(args.expectedSessionRevision, 'Expected Study Session revision'); assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markStudySessionMissed', args)
@@ -368,11 +375,12 @@ export const markStudySessionMissed = mutation({
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
     return response
   },
-})
+}, schedulingUnavailable)
+export const markSessionMissedWithinBudget = internalMutation({ ...sessionExpiry.internal, returns: schedulingReceipt })
+export const markStudySessionMissed = mutation({ ...sessionExpiry.public, returns: schedulingReceipt })
 
-export const reflowFutureIncomplete = mutation({
+const reflow = budgetLearnMutation('learnV2Plans:reflowWithinBudget', {
   args: { studyPlanRevisionId: v.id('studyPlanRevisions'), expectedPlanRecordRevision: v.number(), idempotencyKey: v.string() },
-  returns: schedulingReceipt,
   handler: async (ctx, args): Promise<Infer<typeof schedulingReceipt>> => {
     assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
@@ -384,17 +392,17 @@ export const reflowFutureIncomplete = mutation({
     if (plan.recordRevision !== args.expectedPlanRecordRevision || !['accepted', 'active'].includes(plan.status)) throw new Error('Study-plan revision conflict')
     const planRoot = await ctx.db.get(plan.studyPlanId)
     if (!planRoot || planRoot.userId !== userId || planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
-    const unavailable = { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const }
+    const unavailable = schedulingUnavailable
     const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
     if (!storedInput) return unavailable
     await requireLearnActiveWorkPlan(ctx, userId, plan)
-    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS)
-    if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
     const lineage = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnPlanLineage(ctx, planRoot, plan) : null
     if (lineage?.legacyParentRevisionId || lineage && planRoot.reflowAuthority?.legacyParentRevisionId) {
       await checkpointLearnPlanLineage(ctx, planRoot, lineage)
       return unavailable
     }
+    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS)
+    if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
     const evictedPin = lineage ? evictedLearnReflowPin(lineage) : undefined
     const legacy = legacyLearnSessionReads(ctx)
     const sessions: Doc<'studySessions'>[] = []
@@ -416,10 +424,10 @@ export const reflowFutureIncomplete = mutation({
       return unavailable
     }
     const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy) : null
-    if (carried?.readLimited || evictedPin && carried?.livePlanIds.has(evictedPin)) return unavailable
-    const fixed = LEARN_MEASUREMENT_CAPABILITIES.responses ? await readLearnFixedPlanChecks(ctx, userId, lineage ?? plan, legacy) : []
-    if (lineage && legacy.remaining === 0) {
-      await promoteReadLearnLegacySessions(ctx, userId, lineage.revisions)
+    if (evictedPin && carried?.livePlanIds.has(evictedPin)) return unavailable
+    const fixed = await readLearnFixedPlanChecks(ctx, userId, lineage ?? plan, legacy)
+    if (carried?.readLimited || !fixed.complete || legacy.incomplete > 0) {
+      if (lineage) await promoteReadLearnLegacySessions(ctx, userId, lineage.revisions)
       return unavailable
     }
     sessions.push(...(carried?.sessions ?? []))
@@ -479,12 +487,14 @@ export const reflowFutureIncomplete = mutation({
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId, lineage), updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
-      preservedSessionIds: [...reflow.preservedSessionIds, ...fixed.map(row => String(row._id))], recordRevision: 1 }
+      preservedSessionIds: [...reflow.preservedSessionIds, ...fixed.checks.map(row => String(row._id))], recordRevision: 1 }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted', details: { ...response, parentRevisionId: plan._id }, nowUtcMs: now })
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'reflowFutureIncomplete', requestFingerprint, response, nowUtcMs: now })
     return response
   },
-})
+}, schedulingUnavailable)
+export const reflowWithinBudget = internalMutation({ ...reflow.internal, returns: schedulingReceipt })
+export const reflowFutureIncomplete = mutation({ ...reflow.public, returns: schedulingReceipt })
 
 export const getPlanPreview = query({
   args: { studyPlanRevisionId: v.id('studyPlanRevisions') },

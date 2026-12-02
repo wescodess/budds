@@ -2,6 +2,7 @@ import { getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { hasTodayReadRoom } from './learnV2AuthorityReads'
 
 export const LEARN_DELAYED_DELIVERY_VERSION = 'learn-v2.delayed-delivery.v1'
 export const MAX_LEGACY_FIXED_SESSION_READS = 4
@@ -11,7 +12,7 @@ type ReadCtx = QueryCtx | MutationCtx
 type Session = Doc<'studySessions'>
 type SessionFields = Omit<Session, '_id' | '_creationTime' | 'hasCompactState'>
 type Range = AsyncIterable<Session>
-type LegacyReads = { remaining: number, sessions: Map<Session['_id'], Session>, fixedInventory?: boolean, compactOrdinaryInventory?: boolean }
+type LegacyReads = { remaining: number, incomplete: number, sessions: Map<Session['_id'], Session>, fixedInventory?: boolean, compactOrdinaryInventory?: boolean }
 
 function bounded(value: string | undefined, limit = 128) {
   return value !== undefined && value.length <= limit ? value : undefined
@@ -47,7 +48,7 @@ const transactionStates = new WeakMap<ReadCtx['meta'], Map<Session['_id'], Promi
 export function legacyLearnSessionReads(ctx: ReadCtx): LegacyReads {
   const existing = transactionLegacyReads.get(ctx.meta)
   if (existing) return existing
-  const legacy = { remaining: MAX_LEGACY_FIXED_SESSION_READS, sessions: new Map<Session['_id'], Session>() }
+  const legacy = { remaining: MAX_LEGACY_FIXED_SESSION_READS, incomplete: 0, sessions: new Map<Session['_id'], Session>() }
   transactionLegacyReads.set(ctx.meta, legacy)
   return legacy
 }
@@ -86,7 +87,7 @@ export async function getLearnSession(ctx: ReadCtx, id: Id<'studySessions'>, leg
   const cached = legacy?.sessions.get(id)
   if (cached) return cached
   if (legacy) {
-    if (legacy.remaining <= 0 || !await reserveLegacySessionRead(ctx)) return null
+    if (!await canReadLegacySession(ctx, legacy)) return null
     legacy.remaining--
   }
   const row = await ctx.db.get(id)
@@ -96,14 +97,19 @@ export async function getLearnSession(ctx: ReadCtx, id: Id<'studySessions'>, leg
 }
 
 async function reserveLegacySessionRead(ctx: ReadCtx) {
-  const { bytesRead, documentsRead } = await ctx.meta.getTransactionMetrics()
-  return bytesRead.remaining >= 2 * FULL_SESSION_BYTES && documentsRead.remaining > 1
+  return await hasTodayReadRoom(ctx, 1, FULL_SESSION_BYTES)
 }
 
-export async function* readLegacyLearnSessionRange(ctx: ReadCtx, range: Range, legacy: LegacyReads) {
+async function canReadLegacySession(ctx: ReadCtx, legacy: LegacyReads, reserve = 0) {
+  if (legacy.remaining > reserve && await reserveLegacySessionRead(ctx)) return true
+  legacy.incomplete++
+  return false
+}
+
+export async function* readLegacyLearnSessionRange(ctx: ReadCtx, range: Range, legacy: LegacyReads, reserve = 0) {
   const rows = range[Symbol.asyncIterator]()
   try {
-    while (legacy.remaining > 0 && await reserveLegacySessionRead(ctx)) {
+    while (await canReadLegacySession(ctx, legacy, reserve)) {
       const next = await rows.next()
       if (next.done) return
       legacy.remaining--
@@ -122,9 +128,9 @@ export async function hasCompactOrdinarySessions(ctx: ReadCtx, userId: string) {
   return reads.compactOrdinaryInventory
 }
 
-export async function hasLegacyFixedSessionInventory(ctx: ReadCtx, userId: string, legacy: LegacyReads) {
+export async function hasLegacyFixedSessionInventory(ctx: ReadCtx, userId: string, legacy: LegacyReads, reserve = 0) {
   if (legacy.fixedInventory !== undefined) return legacy.fixedInventory
-  if (legacy.remaining <= 0 || !await reserveLegacySessionRead(ctx)) return false
+  if (!await canReadLegacySession(ctx, legacy, reserve)) return false
   const row = await ctx.db.query('studySessions').withIndex('by_user_compact_scheduler', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).first()
   if (row) {

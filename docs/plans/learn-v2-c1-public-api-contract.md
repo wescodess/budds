@@ -136,6 +136,10 @@ Call the mutation after the actionable row renders in the visible, foreground To
 
 The frozen protocol digest includes `todayPresentation: { version: 'learn-v2.today-presentation.v1', minimumPlayableMs }`. The proposed default is 24 hours. A learner miss requires first presentation plus that much continuous playability in the admission's availability generation through the original closing boundary. In-window authority loss takes precedence over a presentation or grant. A confirmed opening blocker such as family retirement keeps its own system-missing reason on the terminal fact. Both report sources retain it. The same close decision serves due work, bulk expiry, and explicit session expiry. No historical measurement data is backfilled.
 
+A response refusal affects the closing disposition only after the learner reaches a valid delivery step. A request before start and before the prompt grant leaves the admission outcome unchanged.
+
+When native read capacity is exhausted, `listHub` can return `{ status: 'unavailable', items: [] }`. An incomplete legacy plan scan can return a Hub item with `nextAction: 'needs_attention'` and `nextScheduledAt: null`, or a metadata-only Mission with `plan.incomplete: true`. A verified in-progress carry retains `mastery`.
+
 ### #587 additive Canvas timing and practice reference
 
 With responses and `todayCanvasChecks` enabled, only checks with purpose

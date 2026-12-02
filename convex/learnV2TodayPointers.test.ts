@@ -1,4 +1,4 @@
-import { getLearnSession } from './lib/learnV2SessionStates'
+import { getLearnSession, insertLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
 import { makeFunctionReference } from 'convex/server'
 import { getDocumentSize } from 'convex/values'
@@ -2769,6 +2769,45 @@ async function presentedTodayCheck() {
   })).toEqual({ status: 'recorded' })
   return { f, check: checks[0]! }
 }
+
+test('an answer attempted before start does not excuse a presented Today check', async () => {
+  const { f, check } = await presentedTodayCheck()
+  const row = (await f.t.run(ctx => ctx.db.get(check._id)))!
+  expect(row.phase).toBe('ready')
+  if (row.contextPins.kind !== 'session' || !row.contextPins.canvas) throw new Error('Expected Canvas binding')
+  const { activityId } = row.contextPins.canvas
+  const activity = (await f.t.run(ctx => ctx.db.get(activityId)))!
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+    threadId: row.contextPins.canvas.threadId, activityId: activity.activityId, studySessionId: row.contextPins.studySessionId,
+    expectedRevision: row.contextPins.canvas.threadRevision, expectedSessionRevision: row.contextPins.sessionRevision,
+    idempotencyKey: 'answer_before_today_start_12345', response: 'An early answer.', confidence: 3,
+  })).toMatchObject({ kind: 'rejected' })
+  vi.setSystemTime(check.closeAt)
+  await f.t.mutation(due, { userId, through: Date.now() })
+  const expired = await f.t.run(ctx => ctx.db.get(check._id))
+  expect(expired?.todaySystemRefusal).toBeUndefined()
+  expect(expired?.todayWindowOutcome).toEqual({ closedAt: check.closeAt, reasonCode: 'missed_window' })
+})
+
+test.each(['opportunity', 'assignment'] as const)('Today leaves out a session linked to a foreign %s', async foreign => {
+  const { f, check } = await presentedTodayCheck()
+  const before = await f.owner.query(api.learnV2Today.getToday, {})
+  await f.t.run(async ctx => {
+    const { _id: _opportunityId, _creationTime: _opportunityTime, ...row } = (await ctx.db.get(check._id))!
+    if (row.contextPins.kind !== 'session') throw new Error('Expected session pins')
+    const { _id: _assignmentId, _creationTime: _assignmentTime, ...assignment } = (await ctx.db.get(row.assignmentId!))!
+    if (assignment.status !== 'admitted') throw new Error('Expected admitted assignment')
+    const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...assignment, userId: 'foreign-today',
+      flow: 'v2_canvas', entryPoint: 'canvas', checkSurface: undefined, assignmentKey: 'foreign-today-assignment' })
+    const { _id: _sessionId, _creationTime: _time, hasCompactState: _compact, ...session } =
+      (await getLearnSession(ctx, row.contextPins.studySessionId))!
+    const assessmentOpportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...row,
+      userId: foreign === 'opportunity' ? 'foreign-today' : userId, assignmentId, todayAdmission: undefined,
+      delayedCheckId: 'foreign-today-opportunity', contextPins: { ...row.contextPins, canvas: undefined, checkSurface: undefined } })
+    await insertLearnSession(ctx, { ...session, assessmentOpportunityId, status: 'blocked', auditReasonCode: 'foreign-today-canary' })
+  })
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toEqual(before)
+})
 
 test('denied help receipts do not prevent a presented Today check from sealing and surviving expiry', async () => {
   const { f, check } = await presentedTodayCheck()

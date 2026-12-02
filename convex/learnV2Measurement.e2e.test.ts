@@ -457,7 +457,8 @@ test('all measurement tables remain enumerated for export and bounded account de
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
   const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact)/u.test(table))
-  expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, 'learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits'].sort())
+  const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability']
+  expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, ...globalMeasurementTables].sort())
   for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)
     expect(['metadata_only', 'owner_response', 'withheld']).toContain(entry.export)

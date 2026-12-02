@@ -196,7 +196,7 @@ Discovery, presentation acknowledgment, lesson gating, prompt delivery and expir
 
 With native transaction limits enabled, the eight-admission fixture used 1,598,416 bytes, 284 documents and 373 read ranges. With nineteen plan snapshots of about 920 KB each, `getCheckPointers` used 999,038 bytes, 65 documents and 84 ranges. `attachReadySession` used 1,073,382 bytes, 118 documents and 98 ranges in the same fixture. The reflow proof holds at most 32 ancestor pins, about 4.1 KiB with 64-byte IDs.
 
-The compact metadata ceilings above cover the new admission records. The existing ordinary lesson, historical Canvas receipt, and accepted response recovery paths can add separate reads. Ordinary or legacy documents at arbitrary schema-valid sizes, and production latency and concurrency, require additional activation proof. A promotion batch schedules its continuation before any opening if more due opportunities remain. This preserves priority across batches and keeps future opportunities out of the deadline lookup.
+The compact metadata ceilings above cover the admission records. The ordinary lesson, historical Canvas receipt, and accepted response recovery paths can add separate reads. The Round 4 fixture below exercises maximum-width ordinary and fixed sessions. Production latency and concurrency require activation proof. A promotion batch schedules its continuation before any opening if more due opportunities remain. This preserves priority across batches and keeps future opportunities out of the deadline lookup.
 
 ## #599 item 3 carried sessions
 
@@ -227,7 +227,7 @@ The compatibility path covers at most four full fixed or carried session reads p
 
 A plan without compact lineage can resolve up to 32 verified parent links. When a wide history needs more than one transaction, reflow saves the verified portion on the root and returns a recoverable result. Retrying resumes at the next parent. Reflow advances the plan after the proof is complete. Reflow preserves a live carry's source pin until the carry ends. Bulk expiry and addressed expiry can close an overdue carry on a superseded plan and release its pin. An unsubmitted expired application closes without a learner miss. Legacy fixed-check expiry verifies the assignment owner before classifying the flow. Reflow uses the scheduler's validation for stored availability, including overlapping windows.
 
-Response history ranges exclude denied help before applying the 64-exposure bound. A system refusal on a presented check records the first refusal time and reason. If the check remains unanswered at close, its disposition is `system_today_response_refused_v1`. The close writer freezes the terminal reason at the deadline. When a registered authority withdrawal arrives after the deadline and the close writer is pending, the withdrawal transaction freezes the closing decision before changing the authority. Evidence and disclosure may be withdrawn afterwards while the opportunity's recorded outcome stays fixed.
+Response history ranges exclude denied help before applying the 64-exposure bound. A system refusal on a presented check records the first refusal time and reason once the check has started or the prompt grant has been recorded. If the check remains unanswered at close, its disposition is `system_today_response_refused_v1`. The close writer freezes the terminal reason at the deadline. When a registered authority withdrawal arrives after the deadline and the close writer is pending, the withdrawal transaction freezes the closing decision before changing the authority. Evidence and disclosure may be withdrawn afterwards while the opportunity's recorded outcome stays fixed.
 
 The native-limit fixture exercises 128 fixed checks, 32 historical revisions, near-990 KiB session and plan documents, and 15 carried applications that pass identity and plan pin validation before failing the rubric digest. It uses 32 countable sessions for the Hub and Mission reads, then exercises reflow at 600 ordinary sessions. The earlier 31-plan Hub inventory and the oversized carried block and claim regressions also remain in the focused suites. These fixtures cover the registered paths with native transaction limits enabled. Deployed contention and production activation remain unverified.
 
@@ -239,3 +239,37 @@ The native-limit fixture exercises 128 fixed checks, 32 historical revisions, ne
 | Bulk expiry with 128 fixed checks | 2,219,620 | 493 | 329 |
 | Compact reflow with 600 ordinary sessions and 32 ancestors | 3,435,252 | 740 | 51 |
 | First compatibility reflow through a wide parent-linked history | 14,216,863 | 23 | 26 |
+
+### Stage A round 4
+
+The merge includes #616 at `c9af82ac` and #630. The report access, revocation and export paths use the changes from `dev` alongside the Today ledger and carried-session authority.
+
+Hub, Mission, Today, Canvas attachment, carry reads, admission, expiry and reflow share the native transaction read meter. The guard checks bytes, documents and index ranges before each point read or bounded batch. When a batch can exceed the remaining allowance, it advances one row at a time. The guard leaves at least 1 MiB and one document and index range available. Query results signal an incomplete inventory when the guard stops a scan. A mutation returns its unavailable result after Convex rolls back any writes from that operation. Expiry retries a close if it lacks read capacity to verify the deadline state.
+
+The legacy allowance stays at four full documents. Hub reserves two for carry discovery across its plan list. A verified carry can still select `mastery`. If inventory is incomplete and no verified session is in progress, Hub uses `needs_attention` and omits a scheduling estimate. Mission can return the available metadata with `plan.incomplete: true`. A foreign opportunity or assignment cannot enter Today ranking through an inconsistent session link.
+
+The registered fixture uses 600 ordinary sessions, including 599 near 990 KiB, 128 fixed sessions, 32 historical revisions and 15 deliberately broken carries. The original documents for the seeded fixed sessions and historical revisions reach approximately 990 KiB. Whole-inventory paths return recoverable results when they reach the transaction budget. Addressed reads and replays can still complete. The preparation and admission controls include fifteen wide point reads in the parent transaction. This verifies that the guard shares those reads with the registered mutations.
+
+| Registered path | Bytes read | Documents read | Read ranges |
+| --- | ---: | ---: | ---: |
+| Hub | 15,218,833 | 22 | 10 |
+| Mission | 15,338,376 | 67 | 57 |
+| Mission delivery | 15,352,023 | 73 | 63 |
+| Current Mission | 15,339,014 | 69 | 59 |
+| Current Mission delivery | 15,352,661 | 75 | 65 |
+| Today | 14,200,531 | 16 | 10 |
+| Today pointers | 2,100,669 | 42 | 67 |
+| Carry candidate | 2,059,071 | 37 | 29 |
+| Carry content and delivery, each | 1,100,820 | 36 | 38 |
+| Canvas read and delivery, each | 2,093,683 | 40 | 40 |
+| Canvas start | 2,061,594 | 38 | 31 |
+| Canvas attachment | 2,081,869 | 41 | 39 |
+| Canvas attachment with a two-document limit | 251 | 1 | 2 |
+| Canvas discovery | 44,980 | 18 | 5 |
+| Assessment state | 1,034,845 | 13 | 15 |
+| Study start, Canvas preparation, assessment grant, presentation, and due work, each with prior reads | 15,213,665 | 15 | 15 |
+| Addressed expiry | 2,044,653 | 11 | 11 |
+| Bulk expiry | 15,219,037 | 20 | 10 |
+| Reflow | 15,220,212 | 21 | 12 |
+
+The measurements use Convex test limits of 16 MiB, 32,000 documents and 4,096 index ranges. Production contention and activation remain unverified.

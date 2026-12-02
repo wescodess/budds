@@ -5,6 +5,7 @@ import { isKnownAiGatewayFailure,
 import { LearnFolderEvidenceError, retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import { LearnSessionContentInputError, LearnBlueprintAuthorityError, LearnInputValidationError } from '../shared/learn-v2-errors'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
+import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { lessonBaselineSessionContent, lessonTeachingScope } from './lib/learnV2LessonDisclosure'
 import { v } from "convex/values";
@@ -1426,7 +1427,7 @@ export const retrySessionContentGeneration = mutation({
   },
 });
 
-export const startStudySession = mutation({
+const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBudget', {
   args: {
     studySessionId: v.id("studySessions"),
     expectedSessionRevision: v.number(),
@@ -1640,7 +1641,9 @@ export const startStudySession = mutation({
     });
     return response;
   },
-});
+}, { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const });
+export const startStudyWithinBudget = internalMutation(studyStart.internal);
+export const startStudySession = mutation(studyStart.public);
 
 export const recordMeaningfulActivityStarted = mutation({
   args: {
@@ -1796,15 +1799,15 @@ function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionCont
 
 export const getSessionContent = query({
   args: getSessionContentRead.query.args,
-  handler: async (ctx, args) => {
+  handler: (ctx, args) => withLearnReadBudget(ctx, async ctx => {
     const gate = await todayContentGate(ctx, args.studySessionId, false);
     if (gate.kind === 'withheld') return gate.value;
     const content = await getSessionContentRead.query.handler(ctx, args);
     return gate.kind === 'teach' ? todayTeachingProjection(content) : content;
-  },
+  }, null),
 });
 
-export const getSessionContentDelivery = mutation({
+const studyDelivery = budgetLearnMutation('learnV2SessionContent:deliverStudyWithinBudget', {
   args: getSessionContentRead.delivery.args,
   handler: async (ctx, args) => {
     const gate = await todayContentGate(ctx, args.studySessionId, true);
@@ -1816,4 +1819,6 @@ export const getSessionContentDelivery = mutation({
     if (result.admission.status !== 'denied' && result.value) await recordTodayInstruction(ctx, gate.userId, gate.content, gate.assessment);
     return { admission: result.admission, value: todayTeachingProjection(result.value) };
   },
-});
+}, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null });
+export const deliverStudyWithinBudget = internalMutation(studyDelivery.internal);
+export const getSessionContentDelivery = mutation(studyDelivery.public);

@@ -1551,19 +1551,21 @@ test('Today rolls back instead of returning a blocked assessment with a successf
   expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toMatchObject({ status: 'ready', revision: 2 })
 })
 
-test.each(['grant', 'accept'] as const)('native read exhaustion aborts %s instead of becoming unavailable or invalid payload', async phase => {
+test.each(['grant', 'accept'] as const)('native read exhaustion in %s leaves the opportunity and exposure history intact', async phase => {
   const f = await fixture({ inventory: { claims: 32, supports: 2, sources: 64 } })
   await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
   if (phase === 'accept') await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)
   const opportunity = await f.cold()
   const exposures = await f.exposures()
-  await expect(f.owner.mutation(async ctx => phase === 'grant'
+  const attempt = f.owner.mutation(async ctx => phase === 'grant'
     ? await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
       assessmentOpportunityId: opportunity._id, expectedRevision: opportunity.revision, idempotencyKey: 'budget_exhaustion_grant_1234567890' },
     { transactionLimits: { databaseQueries: 180 } })
     : await ctx.runMutation(api.learnV2Mastery.acceptMasterySubmission, { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
       idempotencyKey: 'budget_exhaustion_accept_1234567890', response: { target: { assessmentOpportunityId: opportunity._id }, expectedRevision: opportunity.revision,
-        payload: { kind: 'numeric', value: 0, unit: 'members' } } } }, { transactionLimits: { databaseQueries: 180 } }))).rejects.toThrow('Too many index ranges')
+        payload: { kind: 'numeric', value: 0, unit: 'members' } } } }, { transactionLimits: { databaseQueries: 180 } }))
+  if (phase === 'grant') await expect(attempt).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['assessment_unavailable'] })
+  else await expect(attempt).rejects.toThrow('Too many index ranges')
   expect(await f.exposures()).toEqual(exposures)
   expect(await f.cold()).toEqual(opportunity)
   expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])

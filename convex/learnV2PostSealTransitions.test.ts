@@ -1,6 +1,6 @@
 import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
-import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
 import type { Id } from './_generated/dataModel'
@@ -1559,6 +1559,28 @@ async function startedCarry() {
   return { ...f, session, application, planned, planId }
 }
 
+test.each([true, false])('Hub reserves legacy reads for a carry when its binding is valid=%s', async valid => {
+  const f = await startedCarry()
+  const { _id, _creationTime, hasCompactState: _compact, ...legacyCarry } = f.session
+  const { _id: _planned, _creationTime: _time, ...planned } = f.planned
+  await f.t.run(async ctx => {
+    const state = (await ctx.db.query('learnSessionStates').withIndex('by_session', q => q.eq('sessionId', _id)).unique())!
+    await ctx.db.delete(state._id)
+    await ctx.db.replace(_id, legacyCarry)
+    if (!valid) {
+      if (f.application.assessmentPins.kind !== 'session_application') throw new Error('Expected application pins')
+      await ctx.db.patch(f.application._id, { assessmentPins: { ...f.application.assessmentPins, rubricDigest: 'broken-legacy-carry' } })
+    }
+    for (let index = 0; index < 4; index++) await ctx.db.insert('studySessions', {
+      ...planned, status: 'ready', assessmentOpportunityId: f.row._id, assessmentPurpose: 'measurement_cold',
+      schedulerVersion: 'learn-v2.delayed-delivery.v1', placementId: `legacy-fixed-${index}`,
+    })
+  })
+  expect(await f.owner.query(api.learnV2Journey.listHub, {})).toMatchObject({
+    items: [{ _id: f.graph.learningVoidId, nextAction: valid ? 'mastery' : 'needs_attention', nextScheduledAt: null }],
+  })
+})
+
 test.each(['plan_pin', 'deleted_source', 'rubric_digest', 'deleted_plan'] as const)('Hub and reflow reject a carried application with %s', async failure => {
   const f = await startedCarry()
   await f.t.run(async ctx => {
@@ -1863,7 +1885,7 @@ test.each(['blocks', 'claims'] as const)('large carried %s stay within native li
   }
 }, 120_000)
 
-test('registered session paths stay bounded with maximum fixed inventory and wide carried rows', async () => {
+async function maximumSessionInventory() {
   const f = await startedCarry()
   policy.todayCanvas = true
   const userId = deliveryIdentity.tokenIdentifier
@@ -1913,6 +1935,11 @@ test('registered session paths stay bounded with maximum fixed inventory and wid
     }
   })
   for (const id of [f.session._id, coldPins.studySessionId]) await f.t.run(ctx => ctx.db.patch(id, { auditReasonCode: wide }))
+  return { f, userId, wide, session, planned, coldPins, head, fixedIds, brokenIds }
+}
+
+test('registered session paths stay bounded with maximum fixed inventory and wide carried rows', async () => {
+  const { f, wide, session, planned, coldPins, head, fixedIds, brokenIds } = await maximumSessionInventory()
   await f.t.run(async ctx => {
     for (let i = 0; i < 30; i++) await ctx.db.insert('studySessions', { ...planned, studyPlanRevisionId: head,
       status: 'completed', placementId: `completed-wide-session-${i}` })
@@ -2016,3 +2043,185 @@ test('registered session paths stay bounded with maximum fixed inventory and wid
     console.info('wide-session-native-budget', endpoint, metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used)
   }
 }, 180_000)
+
+const readBudgetCases = [
+  'Hub', 'Mission', 'Mission delivery', 'Current Mission', 'Current Mission delivery', 'Today', 'Today pointers',
+  'Carry candidate', 'Carry content', 'Carry delivery', 'Study start', 'Canvas', 'Canvas delivery', 'Canvas preparation', 'Canvas start', 'Canvas attachment',
+  'Canvas attachment with exhausted document budget', 'Canvas discovery', 'Assessment state', 'Assessment grant',
+  'Admission', 'Due work', 'Single expiry', 'Bulk expiry', 'Reflow',
+] as const
+
+describe('registered endpoints with wide ordinary and fixed sessions', () => {
+  let inventory: Awaited<ReturnType<typeof maximumSessionInventory>> | undefined
+  let manifest: typeof ADAPTIVE_V2_PILOT_MANIFEST
+  let activePolicy: typeof policy
+  let now: number
+  let ordinaryIds: Id<'studySessions'>[] = []
+
+  beforeAll(async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
+    vi.spyOn(instructionalReservationSemanticAdapter, 'compare').mockResolvedValue({ decision: 'pass', coverage: 'complete' })
+    const data = inventory = await maximumSessionInventory()
+    const { f, planned, head, wide } = data
+    manifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
+    activePolicy = { ...policy }
+    now = Date.now()
+    for (let start = 0; start < 599; start += 8) await f.t.run(async ctx => {
+      for (let i = start; i < Math.min(start + 8, 599); i++) {
+        const id = await ctx.db.insert('studySessions', { ...planned, studyPlanRevisionId: head,
+          status: 'ready', placementId: `wide-ordinary-${i}`, auditReasonCode: wide })
+        if (i < 15) ordinaryIds.push(id)
+      }
+    })
+  }, 180_000)
+
+  beforeEach(() => {
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, structuredClone(manifest))
+    Object.assign(policy, activePolicy)
+    vi.setSystemTime(now)
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+    vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+  })
+  afterAll(() => {
+    inventory = undefined
+    ordinaryIds = []
+  })
+
+  test.each(readBudgetCases)('%s observes the transaction read budget', async endpoint => {
+    const { f, userId, head, coldPins, session, brokenIds } = inventory!
+    const scope = { learningVoidId: f.graph.learningVoidId }
+    const sessionArgs = { studySessionId: f.session._id }
+    const canvas = { threadId: f.attached.threadId, checkReference: f.row.delayedCheckId }
+    const attachment = { studySessionId: coldPins.studySessionId, expectedSessionRevision: coldPins.sessionRevision,
+      idempotencyKey: 'today_surface_post_seal_attach_12345' }
+    const check = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: f.row._id }
+    const unavailable = { status: 'unavailable', reasonCode: 'evidence_unavailable' }
+    const denied = { admission: { status: 'denied', reasonCode: 'unavailable' }, value: null }
+    const canvasUnavailable = { kind: 'not_admitted', reasonCode: 'assessment_unavailable' }
+    if (endpoint === 'Single expiry' || endpoint === 'Bulk expiry') vi.setSystemTime(f.session.scheduledEndAt! + 1)
+
+    const cases = {
+      Hub: () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Journey.listHub, {}), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      Mission: () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Journey.getMission, scope), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Mission delivery': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnV2Journey.getMissionDelivery, { ...scope, idempotencyKey: 'wide_ordinary_mission_12345' }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Current Mission': () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Journey.getCurrentMission, {}), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Current Mission delivery': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnV2Journey.getCurrentMissionDelivery, { idempotencyKey: 'wide_ordinary_current_mission_12345' }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      Today: () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Today.getToday, {}), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Today pointers': () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Today.getCheckPointers, {}), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Carry candidate': () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Journey.getSessionCandidate, { ...scope, ...sessionArgs }), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Carry content': () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2SessionContent.getSessionContent, sessionArgs), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Carry delivery': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnV2SessionContent.getSessionContentDelivery, { ...sessionArgs, idempotencyKey: 'wide_ordinary_carry_12345' }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Study start': () => f.owner.mutation(async ctx => {
+        for (const id of ordinaryIds) await ctx.db.get(id)
+        return { value: await ctx.runMutation(api.learnV2SessionContent.startStudySession, { ...sessionArgs, expectedSessionRevision: session.revision,
+          expectedContentRevision: 1, idempotencyKey: 'wide_ordinary_start_study_12345' }), metrics: await ctx.meta.getTransactionMetrics() }
+      }),
+      Canvas: () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnAdaptiveCanvas.getCanvas, canvas), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Canvas delivery': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...canvas, idempotencyKey: 'wide_ordinary_canvas_12345' }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Canvas preparation': () => f.owner.mutation(async ctx => {
+        for (const id of ordinaryIds) await ctx.db.get(id)
+        return { value: await ctx.runMutation(api.learnAdaptiveCanvas.prepareCanvasSession, { ...attachment, idempotencyKey: 'wide_ordinary_prepare_canvas_12345' }),
+          metrics: await ctx.meta.getTransactionMetrics() }
+      }),
+      'Canvas start': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnAdaptiveCanvas.startCanvasSession, { ...sessionArgs, expectedSessionRevision: 2,
+          expectedContentRevision: 1, idempotencyKey: 'started_carry_boundary_12345' }), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Canvas attachment': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnAdaptiveCanvas.attachReadySession, attachment), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Canvas attachment with exhausted document budget': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnAdaptiveCanvas.attachReadySession, attachment, { transactionLimits: { documentsRead: 2 } }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Canvas discovery': () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks, {}), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Assessment state': () => f.owner.query(async ctx => ({
+        value: await ctx.runQuery(api.learnV2Assessments.getAssessmentState, check), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Assessment grant': () => f.owner.mutation(async ctx => {
+        for (const id of ordinaryIds) await ctx.db.get(id)
+        return { value: await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, { ...check, expectedRevision: f.row.revision,
+          idempotencyKey: 'wide_ordinary_assessment_grant_12345' }), metrics: await ctx.meta.getTransactionMetrics() }
+      }),
+      Admission: () => f.owner.mutation(async ctx => {
+        for (const id of ordinaryIds) await ctx.db.get(id)
+        return { value: await ctx.runMutation(api.learnV2Today.recordCheckPresentation, { assessmentOpportunityId: f.row._id, ledgerRevision: 1 }),
+          metrics: await ctx.meta.getTransactionMetrics() }
+      }),
+      'Due work': () => f.t.mutation(async ctx => {
+        for (const id of ordinaryIds) await ctx.db.get(id)
+        return { value: await ctx.runMutation(materializeDue, { userId, through: Date.now() }), metrics: await ctx.meta.getTransactionMetrics() }
+      }),
+      'Single expiry': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: brokenIds[0]!,
+          expectedSessionRevision: session.revision, idempotencyKey: 'wide_ordinary_addressed_expiry_12345' }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      'Bulk expiry': () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, { ...scope, idempotencyKey: 'wide_ordinary_bulk_expiry_12345' }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+      Reflow: () => f.owner.mutation(async ctx => ({
+        value: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+          expectedPlanRecordRevision: 1, idempotencyKey: 'wide_ordinary_reflow_12345' }), metrics: await ctx.meta.getTransactionMetrics(),
+      })),
+    }
+    const expected = {
+      Hub: { status: 'unavailable', items: [] }, Mission: null, 'Mission delivery': denied,
+      'Current Mission': null, 'Current Mission delivery': denied,
+      Today: { status: 'blocked', reason: 'today_candidate_limit' }, 'Today pointers': { status: 'available' },
+      'Carry candidate': { status: 'in_progress' }, 'Carry content': { _id: f.contentId },
+      'Carry delivery': { value: { _id: f.contentId } }, 'Study start': unavailable,
+      Canvas: { checkReceipt: { reference: f.row.delayedCheckId } },
+      'Canvas delivery': { value: { checkReceipt: { reference: f.row.delayedCheckId } } },
+      'Canvas start': { kind: 'attached', replayed: true }, 'Canvas preparation': canvasUnavailable, 'Canvas attachment': { kind: 'attached' },
+      'Canvas attachment with exhausted document budget': canvasUnavailable,
+      'Canvas discovery': { status: 'available' }, 'Assessment state': { status: 'unavailable', reasonCodes: ['flow_mismatch'] },
+      'Assessment grant': { status: 'unavailable', reasonCodes: ['assessment_unavailable'] }, Admission: { status: 'unavailable' },
+      'Due work': { status: 'unavailable', complete: false }, 'Single expiry': unavailable, 'Bulk expiry': unavailable, Reflow: unavailable,
+    }
+    const { value, metrics } = await cases[endpoint]()
+    if (expected[endpoint] === null) expect(value).toBeNull()
+    else expect(value).toMatchObject(expected[endpoint]!)
+    const { bytesRead, documentsRead, databaseQueries, documentsWritten } = metrics
+    expect(bytesRead.remaining).toBeGreaterThan(0)
+    expect(documentsRead.remaining).toBeGreaterThan(0)
+    expect(databaseQueries.remaining).toBeGreaterThan(0)
+    if (endpoint === 'Canvas attachment with exhausted document budget') expect(documentsRead.used).toBeLessThan(2)
+    if (['Study start', 'Canvas preparation', 'Admission', 'Assessment grant', 'Due work', 'Bulk expiry', 'Reflow'].includes(endpoint))
+      expect(documentsWritten.used).toBe(0)
+    console.info('wide-ordinary-native-budget', endpoint, bytesRead.used, documentsRead.used, databaseQueries.used)
+  }, 30_000)
+})
