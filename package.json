@@ -107,8 +107,7 @@
     "auditConfig": {
       "ignoreGhsas": [
         "GHSA-gcqx-w48m-w2h4",
-        "GHSA-fc5q-39xc-vjpf",
-        "GHSA-25mm-r35j-6hgm"
+        "GHSA-fc5q-39xc-vjpf"
       ]
     },
     "overrides": {
@@ -137,7 +136,8 @@
       "valibot": "1.4.2",
       "ws": "8.23.0",
       "terser@>=5 <5.51.3": "5.51.3",
-      "node-forge@<1.4.4": "1.4.4"
+      "node-forge@<1.4.4": "1.4.4",
+      "@mapbox/node-pre-gyp>tar": "8.0.5"
     },
     "patchedDependencies": {
       "nuxt-convex@0.0.6": "patches/nuxt-convex@0.0.6.patch",
