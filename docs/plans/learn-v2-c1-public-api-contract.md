@@ -323,7 +323,19 @@ Public operational outcomes reflect current configuration, command state and acc
 | `unavailable` with `protocol_not_frozen` or `roster_capacity_exceeded` on request | The requested times and the approved configuration determine whether the service can start a build. |
 | `unavailable` with `idempotency_conflict` or `refresh_inventory_overflow` on request | Request keys and run or replay-key inventory determine command admission before source reads. See the viewer-grant residuals below. |
 | `unavailable` with `audited_access_required` | Enabled legacy queries cannot record access audits. |
-| Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. |
+| Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. Each is thrown as a `ConvexError` with a structured code (below). |
+
+Report endpoints and discovery throw errors as `ConvexError` with `data: { code, message }`. Production redacts error messages, so clients classify by `data.code` only and never by message text.
+
+| `data.code` | Meaning | Client handling |
+| --- | --- | --- |
+| `report_access_denied` | The caller has no live grant for the run or request. | Terminal: end the report session and show the denied state. |
+| `report_unauthenticated` | No authenticated identity. | Terminal: end the report session without storing a denial. |
+| `report_account_deletion` | The caller's account deletion is in progress. | Terminal: end the report session without storing a denial. |
+| `report_invalid_request` | Input failed request validation. | Not a refusal. |
+| `report_operational_failure` | Audit store unavailable or an unexpected handler error. Details are not exposed. | Retryable. |
+
+Any other error, or one without a recognized code, is a retryable operational failure. Unexpected handler errors are never reported as access denied. [C1.4 #614](https://github.com/wescodess/budds/issues/614)
 
 Direct personal export returns an empty terminal page for report runs, cached source rows and cells before querying those collections. The ZIP includes empty arrays for those entries. Owner watermark metadata retains the identity, sequence, source version and history coverage without timestamps. Owner facts remain available through their existing allowlist. This applies with reports enabled, disabled or rolled back. It deliberately removes metadata that the previous off-state export exposed, since report row order and watermark updates can depend on another learner. [C4 off-state parity](../qa/c4-off-parity.md#c14-personal-export)
 

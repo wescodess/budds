@@ -134,7 +134,10 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
             <template v-if="measure.metric === 'vlg'">
               <section class="space-y-2 border-t border-border pt-4">
                 <h4 class="text-sm font-medium">Attrition by starting band</h4>
-                <div v-if="bandRows(stratum.cell)" class="overflow-x-auto">
+                <div
+                  v-if="bandRows(stratum.cell)" class="overflow-x-auto rounded-md focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  tabindex="0" role="region" aria-label="Attrition by starting band" data-testid="baseline-drawer-band-scroll"
+                >
                   <table class="w-full min-w-[320px] text-sm">
                     <thead>
                       <tr class="border-b border-border text-left font-inter text-xs font-medium text-muted-foreground">

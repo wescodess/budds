@@ -34,7 +34,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { requireAuth } from './lib/auth'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
-import { deniedReportAccess, reportAccessError, writeReportAccessAudit, REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, type ReportAccessAction } from './lib/learnV2MeasurementReportAudit'
+import { deniedReportAccess, reportAccessError, reportOperationalFailure, writeReportAccessAudit, REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, type ReportAccessAction } from './lib/learnV2MeasurementReportAudit'
 
 const unavailable = (status: 'disabled' | 'unavailable' | 'building', reason: LearnV2ReportOperationalReason) => ({ version, status, reasonCodes: status === 'disabled' ? [reason, 'protocol_not_frozen' as const] : [reason] })
 const failedReceipt: Extract<LearnV2Report, { status: 'failed' }> = { version, status: 'failed', reasonCodes: [REPORT_FAILURE_REASON] }
@@ -112,7 +112,7 @@ async function auditedAccess<T extends ReportAccessResult>(ctx: MutationCtx, act
   const { result } = completed
   const reportRunId = 'reportRunId' in result ? result.reportRunId : 'manifest' in result ? result.manifest.reportRunId : completed.reportRunId
   try { await writeReportAccessAudit(ctx, completed.userId, reportRunId, action, 'status' in result ? result.status : 'read') }
-  catch { console.info({ status: 'failed' }); throw new Error('Report audit unavailable') }
+  catch { console.info({ status: 'failed' }); throw reportOperationalFailure('Report audit unavailable') }
   return result
 }
 async function requestWithAudit(ctx: MutationCtx, args: ReturnType<typeof requestReportSchema.parse>, authenticated: boolean, action: 'request' | 'refresh'): Promise<LearnV2ReportRequest> {
@@ -220,7 +220,7 @@ async function latestDiscoverableRun(candidates: AsyncIterable<Doc<'learnMeasure
 export const discoverReports = mutation({
   args: reportDiscoveryArgs, returns: reportDiscoveryValidator,
   handler: async (ctx): Promise<LearnV2ReportDiscovery> => {
-    const userId = await requireAuth(ctx)
+    const userId = await requireAuth(ctx).catch((error: unknown) => { throw reportAccessError(error) })
     if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return { version, status: 'disabled', grants: [], isComplete: true }
     const candidates = await ctx.db.query('learnMeasurementReportViewerGrants')
       .withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'active').gt('expiresAt', Date.now()))

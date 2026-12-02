@@ -1,7 +1,7 @@
 import { computed, ref, type ComputedRef, type Ref } from 'vue'
 import { installedTokenClaims, type ConvexTokenClaims } from '~/utils/convex-token'
 
-export type ReportAuthority = { principal: string, expiresAt: number }
+export type ReportAuthority = { principal: string, expiresAt: number, issuedAt?: number | null }
 export type ReportViewer = {
   authority: ComputedRef<ReportAuthority | null>
   account: ComputedRef<string | null>
@@ -22,7 +22,7 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     const id = account.value
     const token = convexToken.value
     if (!id || !convexReady.value || !convexAuthenticated.value || !token || token.subject !== id) return null
-    return { principal: id, expiresAt: token.expiresAt }
+    return { principal: id, expiresAt: token.expiresAt, issuedAt: token.issuedAt }
   })
 
   const mismatch = computed(() => {
@@ -35,7 +35,7 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     const expected = authority.value
     const live = installedTokenClaims(client)
     if (!expected || !live || live.subject !== expected.principal || live.expiresAt <= Date.now()) return null
-    return { principal: expected.principal, expiresAt: live.expiresAt }
+    return { principal: expected.principal, expiresAt: live.expiresAt, issuedAt: live.issuedAt }
   }
 
   return { authority, account, mismatch, current }

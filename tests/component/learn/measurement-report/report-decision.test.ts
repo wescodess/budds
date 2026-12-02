@@ -21,8 +21,9 @@ function reachable(input: DecisionInput) {
 
 const combinations: DecisionInput[] = []
 for (const authority of AUTHORITIES) for (const gate of GATES) for (const discovery of DISCOVERIES)
-  for (const requested of REQUESTED) for (const manifest of MANIFESTS) for (const readFailed of [false, true]) for (const watching of [false, true]) {
-    const input = { authority, gate, discovery, requested, manifest, readFailed, watching }
+  for (const requested of REQUESTED) for (const manifest of MANIFESTS) for (const readFailed of [false, true]) for (const watching of [false, true])
+  for (const stalled of [false, true]) {
+    const input = { authority, gate, discovery, requested, manifest, readFailed, watching, stalled }
     if (reachable(input)) combinations.push(input)
   }
 
@@ -39,8 +40,10 @@ function plain(input: DecisionInput): Expected {
   switch (input.manifest) {
     case 'seal': return { ...idle, view: 'report', reportable: true, announcement: watchEnd(input, true) }
     case 'fallback_ended': return { ...idle, view: 'report', latestUnavailable: true, reportable: true, announcement: watchEnd(input, false) }
-    case 'fallback_building':
-    case 'fallback_unknown': return { ...idle, view: 'building_over_seal', poll: true }
+    case 'fallback_building': return { ...idle, view: 'building_over_seal', poll: true }
+    case 'fallback_unknown': return input.watching
+      ? { ...idle, view: 'building_over_seal', poll: true }
+      : { ...idle, view: 'report_unconfirmed', reportable: true }
     case 'building': return { ...idle, view: 'building_placeholder', poll: true }
     case 'unavailable': return { ...idle, view: listUnknown(input.discovery) ? 'incomplete_list' : 'unavailable', announcement: watchEnd(input, false) }
     case 'protocol': return { ...idle, view: 'protocol', announcement: watchEnd(input, false) }
@@ -85,7 +88,7 @@ const ROWS: Row[] = [
   },
   {
     name: 'a finished request replaced by a building run settles and keeps the build state',
-    when: i => i.discovery === 'run_other' && ['building', 'fallback_building', 'fallback_unknown'].includes(i.manifest),
+    when: i => i.discovery === 'run_other' && ['building', 'fallback_building'].includes(i.manifest),
     then: i => ({ ...plain({ ...i, watching: false }), settle: true, announcement: null }),
   },
   {
@@ -95,7 +98,7 @@ const ROWS: Row[] = [
   },
   {
     name: 'a finished request whose ordinary read still shows a build keeps polling',
-    when: i => ['building', 'fallback_building', 'fallback_unknown'].includes(i.manifest),
+    when: i => ['building', 'fallback_building'].includes(i.manifest),
     then: i => ({ ...plain({ ...i, watching: false }), announcement: null }),
   },
   {
@@ -110,15 +113,18 @@ const ROWS: Row[] = [
   },
 ]
 
+const STALLED = 'a stalled build stops polling and shows the retry state'
 function expected(input: DecisionInput): Decision & { row: string } {
   const row = ROWS.find(candidate => candidate.when(input))!
   const { reportable, ...rest } = row.then(input)
-  return { ...rest, exportable: reportable && input.gate === 'none', row: row.name }
+  const result = { ...rest, exportable: reportable && input.gate === 'none', row: row.name }
+  if (!input.stalled || !result.poll) return result
+  return { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null, row: STALLED }
 }
 
 describe('resolveReportView decision table', () => {
   it('covers a known number of reachable combinations', () => {
-    expect(combinations.length).toBe(2664)
+    expect(combinations.length).toBe(5328)
   })
 
   it.each(combinations.map(input => [JSON.stringify(input), input] as const))('%s', (_name, input) => {
@@ -128,7 +134,7 @@ describe('resolveReportView decision table', () => {
 
   it('uses every rule row', () => {
     const used = new Set(combinations.map(input => expected(input).row))
-    expect([...used].sort()).toEqual(ROWS.map(row => row.name).sort())
+    expect([...used].sort()).toEqual([...ROWS.map(row => row.name), STALLED].sort())
   })
 })
 
@@ -161,9 +167,10 @@ describe('resolveReportView properties', () => {
   })
 
   it('gates Refresh while any run known to be building is shown or pending', () => {
-    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live')) {
-      const shownBuilding = ['building', 'fallback_building', 'fallback_unknown'].includes(input.manifest)
-      const pendingBuild = (input.requested === 'building' || input.requested === 'unknown') && input.manifest !== 'seal' && input.manifest !== 'protocol'
+    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && !input.stalled)) {
+      const pending = input.requested === 'building' || input.requested === 'unknown'
+      const shownBuilding = ['building', 'fallback_building'].includes(input.manifest) || (input.manifest === 'fallback_unknown' && input.watching)
+      const pendingBuild = pending && input.manifest !== 'seal' && input.manifest !== 'protocol'
       if (shownBuilding || pendingBuild) {
         expect(decision.poll).toBe(true)
         expect(decision.exportable).toBe(false)
@@ -191,8 +198,30 @@ describe('resolveReportView properties', () => {
     }
   })
 
+  it('never polls once reads have stalled, and shows the retry state instead of a build', () => {
+    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.stalled)) {
+      expect(decision.poll).toBe(false)
+      const unstalled = resolveReportView({ ...input, stalled: false })
+      expect(decision).toEqual(unstalled.poll ? { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null } : unstalled)
+    }
+  })
+
+  it('never shows an unconfirmed run as building or blocks Export without a confirmed build', () => {
+    const unconfirmed = results.filter(({ input }) => input.authority === 'live' && input.manifest === 'fallback_unknown' && !input.watching
+      && input.requested !== 'building' && input.requested !== 'unknown')
+    expect(unconfirmed.length).toBeGreaterThan(0)
+    for (const { input, decision } of unconfirmed) {
+      expect(decision.poll).toBe(false)
+      expect(['building_over_seal', 'building_placeholder']).not.toContain(decision.view)
+      if (input.discovery !== 'run_other') {
+        expect(decision.view).toBe('report_unconfirmed')
+        expect(decision.exportable).toBe(input.gate === 'none')
+      }
+    }
+  })
+
   it('never lets a read error end a known build, enable Refresh or settle a request', () => {
-    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.readFailed)) {
+    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.readFailed && !input.stalled)) {
       const withoutError = resolveReportView({ ...input, readFailed: false })
       if (withoutError.poll) expect(decision).toEqual(withoutError)
       if (decision.view === 'error') {
@@ -214,7 +243,7 @@ describe('resolveReportView properties', () => {
 
   it('enables Export and Copy only on a settled report without a pending Refresh command', () => {
     for (const { input, decision } of results.filter(({ decision }) => decision.exportable)) {
-      expect(decision.view).toBe('report')
+      expect(['report', 'report_unconfirmed']).toContain(decision.view)
       expect(input.gate).toBe('none')
       expect(input.authority).toBe('live')
       expect(decision.poll).toBe(false)

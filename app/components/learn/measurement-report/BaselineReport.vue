@@ -2,7 +2,7 @@
 import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
-  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, shortDigest,
+  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns,
   type PopulationKey, type Tone,
 } from './model'
 import type { ReportSession, ReportView } from './reportSession'
@@ -37,6 +37,14 @@ watch(selectedMeasure, (measure) => { if (selected.value && !measure) session?.s
 const visible = (element: HTMLElement | null | undefined): element is HTMLElement => !!element?.isConnected
   && (element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0)
 const returnFocus = () => visible(opener.value) ? opener.value : heading.value
+const exportTrigger = useTemplateRef<{ $el: HTMLButtonElement }>('exportTrigger')
+const refreshButton = useTemplateRef<{ $el: HTMLButtonElement }>('refreshButton')
+function exportMenuClosed(event: Event) {
+  if (!exportTrigger.value?.$el.disabled) return
+  event.preventDefault()
+  const refresh = refreshButton.value?.$el
+  ;(refresh && !refresh.disabled ? refresh : heading.value)?.focus()
+}
 const openableIn = (population: PopulationKey) => !!sealed.value
   && columns.value.find(column => column.population === population)?.kind === 'published'
   && [...grouped.value.measures.values()].some(measure => measure.population === population)
@@ -53,6 +61,10 @@ const banners = computed<Banner[]>(() => {
   if (building.value) {
     list.push({ tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: 'Building a new report',
       body: `Started with cutoff ${formatDateTime(building.value.cutoff)}. ${sealed.value ? 'The sealed report below stays unchanged until the new one seals.' : 'Results appear here when it seals.'}` })
+  }
+  if (current.kind === 'sealed' && current.latestUnconfirmed) {
+    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: 'The latest report’s status couldn’t be confirmed',
+      body: 'An earlier sealed report for this range is shown instead. Try again in a moment.' })
   }
   if (current.kind === 'sealed' && current.latestUnavailable) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: 'The latest report run isn’t available',
@@ -114,13 +126,7 @@ async function downloadJson() {
   result.delivered()
 }
 async function copyReference() {
-  if (!sealed.value || !session) return
-  const digest = shortDigest(sealed.value.manifest.provenance.inputDigest)
-  try {
-    if (await session.copyReference(text => navigator.clipboard.writeText(text))) session.announce(`Copied report reference ${digest}.`)
-  } catch {
-    session.announce('Couldn’t copy the report reference.')
-  }
+  await session?.copyReference(text => navigator.clipboard.writeText(text))
 }
 </script>
 
@@ -150,12 +156,12 @@ async function copyReference() {
         <div class="flex shrink-0 items-center gap-2">
           <UiDropdownMenu>
             <UiDropdownMenuTrigger as-child :disabled="!canExport">
-              <UiButton variant="outline" class="h-9 gap-2 rounded-xl" :disabled="!canExport" data-testid="baseline-export">
+              <UiButton ref="exportTrigger" variant="outline" class="h-9 gap-2 rounded-xl" :disabled="!canExport" data-testid="baseline-export">
                 <Download class="size-4" aria-hidden="true" />
                 {{ exporting ? 'Exporting…' : 'Export' }}
               </UiButton>
             </UiDropdownMenuTrigger>
-            <UiDropdownMenuContent align="end" class="w-72 rounded-xl p-1">
+            <UiDropdownMenuContent align="end" class="w-72 rounded-xl p-1" @close-auto-focus="exportMenuClosed">
               <UiDropdownMenuItem class="flex flex-col items-start rounded-lg px-3 py-2" data-testid="baseline-export-json" @select="downloadJson">
                 <span class="text-sm font-medium">Download aggregate JSON</span>
                 <span class="font-inter text-xs font-medium text-muted-foreground">Safe manifest and every cell page. No learner rows.</span>
@@ -166,7 +172,7 @@ async function copyReference() {
               </UiDropdownMenuItem>
             </UiDropdownMenuContent>
           </UiDropdownMenu>
-          <UiButton class="h-9 gap-2 rounded-xl" :disabled="!canRefresh" :aria-describedby="refreshBlock && showsRefreshNote ? 'baseline-refresh-note' : undefined" data-testid="baseline-refresh" @click="session?.refresh()">
+          <UiButton ref="refreshButton" class="h-9 gap-2 rounded-xl" :disabled="!canRefresh" :aria-describedby="refreshBlock && showsRefreshNote ? 'baseline-refresh-note' : undefined" data-testid="baseline-refresh" @click="session?.refresh()">
             <RefreshCw :class="['size-4', building || requesting ? 'animate-spin motion-reduce:animate-none' : '']" aria-hidden="true" />
             {{ building || requesting ? 'Building…' : 'Refresh' }}
           </UiButton>
@@ -185,10 +191,13 @@ async function copyReference() {
     <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" />
     <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
-      <UiButton variant="outline" class="h-9 rounded-xl" @click="session?.load()">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-error-retry" @click="session?.retryList()">Try again</UiButton>
     </div>
     <div v-if="listIncomplete">
       <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-list-retry" @click="session?.retryList()">Try again</UiButton>
+    </div>
+    <div v-if="sealed?.latestUnconfirmed">
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-unconfirmed-retry" @click="session?.retryList()">Try again</UiButton>
     </div>
 
     <section v-if="showsGrid" class="space-y-3" aria-labelledby="baseline-matrix-heading">

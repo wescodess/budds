@@ -5,7 +5,7 @@ export type DecisionRequested = 'none' | 'building' | 'sealed' | 'unavailable' |
 export type DecisionManifest =
   | 'seal' | 'fallback_building' | 'fallback_unknown' | 'fallback_ended' | 'building' | 'unavailable' | 'protocol' | 'reading' | 'none'
 export type DecisionView =
-  | 'report' | 'building_over_seal' | 'building_placeholder' | 'incomplete_list' | 'unavailable' | 'protocol' | 'no_report'
+  | 'report' | 'report_unconfirmed' | 'building_over_seal' | 'building_placeholder' | 'incomplete_list' | 'unavailable' | 'protocol' | 'no_report'
   | 'denied' | 'mismatch' | 'error' | 'loading'
 
 export type DecisionInput = {
@@ -16,6 +16,7 @@ export type DecisionInput = {
   manifest: DecisionManifest
   readFailed: boolean
   watching: boolean
+  stalled: boolean
 }
 
 export type Decision = {
@@ -36,14 +37,15 @@ export const ANNOUNCEMENTS = {
 } as const
 
 const BUILDING_VIEWS: readonly DecisionView[] = ['building_over_seal', 'building_placeholder']
+const REPORT_VIEWS: readonly DecisionView[] = ['report', 'report_unconfirmed']
 
-function shown(manifest: DecisionManifest, discovery: DecisionDiscovery, readFailed: boolean): Pick<Decision, 'view' | 'latestUnavailable'> {
+function shown(manifest: DecisionManifest, discovery: DecisionDiscovery, readFailed: boolean, buildKnown: boolean): Pick<Decision, 'view' | 'latestUnavailable'> {
   if (readFailed && (manifest === 'reading' || manifest === 'none')) return { view: 'error', latestUnavailable: false }
   switch (manifest) {
     case 'seal': return { view: 'report', latestUnavailable: false }
     case 'fallback_ended': return { view: 'report', latestUnavailable: true }
-    case 'fallback_building':
-    case 'fallback_unknown': return { view: 'building_over_seal', latestUnavailable: false }
+    case 'fallback_building': return { view: 'building_over_seal', latestUnavailable: false }
+    case 'fallback_unknown': return { view: buildKnown ? 'building_over_seal' : 'report_unconfirmed', latestUnavailable: false }
     case 'building': return { view: 'building_placeholder', latestUnavailable: false }
     case 'unavailable': return { view: discovery === 'incomplete' || discovery === 'errored' ? 'incomplete_list' : 'unavailable', latestUnavailable: false }
     case 'protocol': return { view: 'protocol', latestUnavailable: false }
@@ -59,7 +61,7 @@ function finish(input: DecisionInput, decision: Omit<Decision, 'poll' | 'exporta
   return {
     ...decision,
     poll: BUILDING_VIEWS.includes(decision.view),
-    exportable: decision.view === 'report' && input.gate === 'none',
+    exportable: REPORT_VIEWS.includes(decision.view) && input.gate === 'none',
   }
 }
 
@@ -67,8 +69,13 @@ export function resolveReportView(input: DecisionInput): Decision {
   const idle = { latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null }
   if (input.authority === 'mismatch') return { ...idle, view: 'mismatch' }
   if (input.authority === 'denied') return { ...idle, view: 'denied' }
+  const decision = resolveLive(input)
+  return input.stalled && decision.poll ? { ...idle, view: 'error' } : decision
+}
 
-  const base = shown(input.manifest, input.discovery, input.readFailed)
+function resolveLive(input: DecisionInput): Decision {
+  const pending = input.requested === 'building' || input.requested === 'unknown'
+  const base = shown(input.manifest, input.discovery, input.readFailed, pending || input.watching)
   const ownsTarget = input.discovery !== 'run_other'
   const waiting = base.view === 'loading' || base.view === 'error'
   const unsettled = BUILDING_VIEWS.includes(base.view) || waiting
@@ -81,7 +88,7 @@ export function resolveReportView(input: DecisionInput): Decision {
 
   if (!ownsTarget && input.manifest === 'seal') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.displaced })
 
-  if (input.requested === 'building' || input.requested === 'unknown') {
+  if (pending) {
     if (ownsTarget && input.manifest === 'seal') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.sealed })
     if (input.manifest === 'protocol') return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.ended })
     const overSeal = ['seal', 'fallback_building', 'fallback_unknown', 'fallback_ended'].includes(input.manifest)
@@ -104,6 +111,6 @@ export function resolveReportView(input: DecisionInput): Decision {
 
 export function screenFor(authority: DecisionAuthority, session: string): string {
   return authority === 'live' ? session : resolveReportView({
-    authority, gate: 'none', discovery: 'run', requested: 'none', manifest: 'none', readFailed: false, watching: false,
+    authority, gate: 'none', discovery: 'run', requested: 'none', manifest: 'none', readFailed: false, watching: false, stalled: false,
   }).view
 }

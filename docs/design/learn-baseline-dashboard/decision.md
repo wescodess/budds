@@ -203,3 +203,24 @@ Resolve these against the real report API before building:
 - A seal confirmed by the exact read of a requested run is shown from that read. A failed ordinary read can no longer hide it.
 - A terminal receipt from the ordinary read settles a Refresh when the exact read keeps failing. A failed cell page stays a retryable error.
 - Refusals from the report endpoints end the report session. "Learn access denied" shows the denied state. "Unauthenticated" and "Account deletion is in progress" return to the neutral loading state with no report shown. No other copy is added.
+
+### 2026-12-02: stalled reads, page receipts, server-anchored cutoff and menu focus (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Change:**
+- After five consecutive failed reads, automatic polling stops and the existing "The report didn’t load" state shows. Its "Try again" re-reads the list and the report, and polling resumes while a build is still known.
+- A Refresh that another run replaced reads that run without waiting for the original run’s own read.
+- A cell page that returns a receipt is checked against a fresh manifest read. If the run is still sealed, it is a retryable error; otherwise the honest unavailable, protocol or building state shows.
+- A sealed report is read and exported up to the page count the report contract allows. An export with no final page downloads nothing and shows "Export failed".
+- The Refresh cutoff is the browser clock, capped at the server time estimated from the signed sign-in token’s issue time. When the server refuses a Refresh as protocol-not-frozen but the grant shows the protocol was frozen before the range starts, the notice says "Refresh didn’t start" with "The report couldn’t start. Try again in a moment." **New copy, provisional.**
+- When a download disables the Export button, focus moves to Refresh, or to the report heading when Refresh is unavailable.
+
+### 2026-12-02: unconfirmed runs, refusal codes and keyboard scrolling (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Change:**
+- When an earlier seal is readable but the newer run's status can't be read, the seal shows without a building banner. Export and Refresh stay available, a muted note reads "The latest report’s status couldn’t be confirmed" with "An earlier sealed report for this range is shown instead. Try again in a moment.", and a "Try again" action re-reads. **New title copy, provisional.** The body joins existing sentences. A build is shown only when a Refresh is pending or a read has confirmed it. A confirmed build keeps its own run and cutoff in the banner until a newly listed run has been read.
+- Refusals are classified by the server's structured error code, not message text. A copy of the report reference completes its announcement only while the same seal is still settled.
+- The drawer's band table can be scrolled by keyboard: its scroll area is a named, focusable region.

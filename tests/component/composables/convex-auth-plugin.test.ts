@@ -47,7 +47,7 @@ describe('Convex auth plugin token claims', () => {
     install(jwt('user-b', now + 2 * HOUR))
     await configs[0]!.fetchToken({ forceRefreshToken: true })
     await tick()
-    expect(provide.convexToken.value).toEqual({ subject: 'user-b', expiresAt: Math.floor((now + 2 * HOUR) / 1000) * 1000 })
+    expect(provide.convexToken.value).toEqual({ subject: 'user-b', expiresAt: Math.floor((now + 2 * HOUR) / 1000) * 1000, issuedAt: null })
   })
 
   it('keeps the installed expiry when a refresh fetches a token the client does not install', async () => {

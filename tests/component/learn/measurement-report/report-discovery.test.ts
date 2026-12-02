@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ConvexError } from 'convex/values'
 import { defineComponent, h, isRef, nextTick, ref, type Ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
@@ -49,7 +50,7 @@ mockNuxtImport('useConvexMutation', () => (reference: never) => ({
     const name = getFunctionName(reference)
     const principal = auth.subject
     server.calls.push({ name, principal })
-    if (server.deny) throw new Error('Learn access denied')
+    if (server.deny) throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' })
     if (name.endsWith('readReportManifest')) return sealed
     const page = pages[args.cursor ? Number(args.cursor) / 8 : 0]!
     if (name.endsWith('readReportCells')) return page
@@ -341,9 +342,13 @@ describe('Baseline report exports stop when the viewer changes', () => {
 
 describe('Convex token claims', () => {
   const encode = (value: unknown) => btoa(JSON.stringify(value)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')
-  it('reads the subject and expiry of a token without trusting anything else', async () => {
+  it('reads the subject, expiry and issue time of a token without trusting anything else', async () => {
     const { convexTokenClaims } = await import('~/utils/convex-token')
-    expect(convexTokenClaims(`h.${encode({ sub: 'user-1', exp: 1_800_000_000 })}.s`)).toEqual({ subject: 'user-1', expiresAt: 1_800_000_000_000 })
+    expect(convexTokenClaims(`h.${encode({ sub: 'user-1', exp: 1_800_000_000 })}.s`)).toEqual({ subject: 'user-1', expiresAt: 1_800_000_000_000, issuedAt: null })
+    expect(convexTokenClaims(`h.${encode({ sub: 'user-1', exp: 1_800_000_000, iat: 1_799_999_100 })}.s`))
+      .toEqual({ subject: 'user-1', expiresAt: 1_800_000_000_000, issuedAt: 1_799_999_100_000 })
+    expect(convexTokenClaims(`h.${encode({ sub: 'user-1', exp: 1_800_000_000, iat: 1_800_000_001 })}.s`)?.issuedAt).toBeNull()
+    expect(convexTokenClaims(`h.${encode({ sub: 'user-1', exp: 1_800_000_000, iat: '1799999100' })}.s`)?.issuedAt).toBeNull()
     expect(convexTokenClaims(`h.${encode({ sub: '', exp: 1 })}.s`)).toBeNull()
     expect(convexTokenClaims(`h.${encode({ sub: 'user-1' })}.s`)).toBeNull()
     expect(convexTokenClaims('not-a-token')).toBeNull()
