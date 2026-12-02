@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   BAND_LABELS, DISPOSITION_ORDER, METRICS, POPULATIONS, REASON, STATUS,
-  denominator, formatRange, formatValue, isValued, share, statusKey,
+  denominator, formatRange, formatValue, isValued, share, shortDigest, statusKey,
   type MeasureView, type ReportCell, type StratumView,
 } from './model'
 
@@ -57,7 +57,8 @@ function forms(cell: ReportCell) {
 function quality(stratum: StratumView) {
   const cell = stratum.cell
   const stratumInfo = cell.stratum
-  const scorer = [stratum.label, stratumInfo.observedModel ? `(${stratumInfo.observedModel})` : '', `· family ${stratumInfo.familyValidationStatus.replaceAll('_', ' ')}`].filter(Boolean).join(' ')
+  const scorer = [stratum.label, stratumInfo.observedModel ? `(${stratumInfo.observedModel})` : '', `· family ${stratumInfo.familyValidationStatus.replaceAll('_', ' ')}`,
+    stratumInfo.configurationDigest ? `· configuration ${shortDigest(stratumInfo.configurationDigest)}` : ''].filter(Boolean).join(' ')
   const source = cell.sourceAccounting
   const instrumentation = cell.instrumentation
   const sensitivity = cell.sensitivity?.excludingFlagged

@@ -469,13 +469,15 @@ export function createReportSession(deps: ReportSessionDeps) {
       return { status: 'unknown', seal: null, errored: true }
     }
   }
-  async function readTarget(reportRunId: string, at: number, exact: Exact | null): Promise<{ read: TargetRead, terminal: boolean }> {
+  async function readTarget(reportRunId: string, at: number, exact: Exact | null, probe: { building: boolean }): Promise<{ read: TargetRead, terminal: boolean }> {
     const manifest = exact?.seal ?? await readManifest(reportRunId as RunId, at)
+    if (manifest.status === 'building') probe.building = true
     if (manifest.status !== 'sealed') return placeholderRead(reportRunId, manifest)
     let kind: DecisionManifest = 'seal'
     let seal: SealedManifest = manifest
     if (manifest.reportRunId !== reportRunId) {
       const own = exact ?? await readExact(reportRunId, at)
+      if (own.status === 'building') probe.building = true
       if (!exact && own.seal) seal = own.seal
       else kind = fallbackOf(own.status)
     }
@@ -524,10 +526,11 @@ export function createReportSession(deps: ReportSessionDeps) {
       let terminal = false
       let failed = false
       let gone = false
+      const probe = { building: exact?.status === 'building' }
       if (reportRunId) {
         const known = request && reportRunId === request.id ? exact ?? { status: request.exact, seal: null, errored: false } : null
         try {
-          ({ read, terminal } = await readTarget(reportRunId, at, known))
+          ({ read, terminal } = await readTarget(reportRunId, at, known, probe))
         } catch (error) {
           if (error instanceof Stopped || refusalOf(error)) throw error
           failed = true
@@ -537,7 +540,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       guard(at)
       commit(() => {
         state.clock = serverNow()
-        state.failures = failed || read.state === 'fallback_unknown' ? state.failures + 1 : 0
+        state.failures = !probe.building && (failed || read.state === 'fallback_unknown') ? state.failures + 1 : 0
         const current = state.request
         const settledByReceipt = terminal && !!request && reportRunId === request.id && inFlight(exact?.status ?? request.exact)
         const status = settledByReceipt ? 'unavailable' : exact?.status

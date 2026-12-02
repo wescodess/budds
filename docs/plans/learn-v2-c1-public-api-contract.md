@@ -325,7 +325,7 @@ Public operational outcomes reflect current configuration, command state and acc
 | `unavailable` with `audited_access_required` | Enabled legacy queries cannot record access audits. |
 | Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. Each is thrown as a `ConvexError` with a structured code (below). |
 
-Report endpoints and discovery throw errors as `ConvexError` with `data: { code, message }`. Production redacts error messages, so clients classify by `data.code` only and never by message text.
+Report endpoints and discovery throw errors as `ConvexError` with `data: { code, message }`, including while reports are off, when they otherwise return their disabled receipts. Production redacts error messages, so clients classify by `data.code` only and never by message text.
 
 | `data.code` | Meaning | Client handling |
 | --- | --- | --- |

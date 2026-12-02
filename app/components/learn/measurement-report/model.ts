@@ -139,15 +139,23 @@ export function groupMeasures(cells: readonly ReportCell[]) {
     measure.strata.push({ key, ...strataLabel(cell), cell, learnerCell: learner.get(key) ?? null })
     measures.set(id, measure)
   }
+  const duplicates = (strata: StratumView[]) => {
+    const seen = new Map<string, number>()
+    for (const stratum of strata) seen.set(stratum.label, (seen.get(stratum.label) ?? 0) + 1)
+    return strata.filter(stratum => (seen.get(stratum.label) ?? 0) > 1)
+  }
   for (const measure of measures.values()) {
     measure.strata.sort((a, b) => rank(a.cell) - rank(b.cell) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
-    const seen = new Map<string, number>()
-    for (const stratum of measure.strata) seen.set(stratum.label, (seen.get(stratum.label) ?? 0) + 1)
-    for (const stratum of measure.strata) {
-      if ((seen.get(stratum.label) ?? 0) < 2) continue
+    for (const stratum of duplicates(measure.strata)) {
       const extra = [stratum.cell.stratum.observedModel, stratum.cell.stratum.entryPoint, stratum.cell.stratum.depth].filter(Boolean).join(' · ')
       stratum.label = `${stratum.label} (${extra})`
       stratum.short = `${stratum.short} · ${stratum.cell.stratum.observedModel ?? stratum.cell.stratum.depth}`
+    }
+    for (const stratum of duplicates(measure.strata)) {
+      const digest = stratum.cell.stratum.configurationDigest
+      if (!digest) continue
+      stratum.label = `${stratum.label} · ${shortDigest(digest)}`
+      stratum.short = `${stratum.short} · ${shortDigest(digest)}`
     }
   }
   return { measures, unlinked }

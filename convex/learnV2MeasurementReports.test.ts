@@ -688,6 +688,27 @@ describe('viewer grants and current revocation', () => {
     expect(JSON.stringify(await exportPages())).toBe(JSON.stringify(rolledBack))
   })
 
+  test('off-state report handlers keep their disabled receipts and throw coded refusals', async () => {
+    const f = await fixture()
+    const reportRunId = await f.begin()
+    await f.complete(reportRunId)
+    capabilities.reports = false
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string } }) => error.data?.code ?? null)
+    const foreign = f.t.withIdentity(FOREIGN)
+    for (const caller of [foreign, f.t]) {
+      const expected = caller === f.t ? 'report_unauthenticated' : 'report_access_denied'
+      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBe(expected)
+      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }))).toBe(expected)
+      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId, cursor: null }))).toBe(expected)
+      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.requestReport, f.request))).toBe(expected)
+    }
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))
+      .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
+    expect(await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, f.request)).toMatchObject({ status: 'disabled' })
+    expect(log).not.toHaveBeenCalled()
+  })
+
   test('discovery inherits signed-in ownership and hides grant and run metadata while reports are off', async () => {
     const f = await fixture()
     const runId = await f.begin()

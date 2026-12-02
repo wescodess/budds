@@ -188,14 +188,17 @@ async function begin(ctx: MutationCtx, request: ReturnType<typeof requestReportS
   await scheduleReportStep(ctx, reportRunId, 'pinning')
   return { version, status: 'requested', reportRunId }
 }
+async function coded<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read() } catch (error) { throw reportAccessError(error) }
+}
 export const requestReport = mutation({
   args: requestReportArgs, returns: requestReportValidator,
   handler: async (ctx, args): Promise<LearnV2ReportRequest> => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return coded(async () => {
       const request = parsePublicLearnRequest(requestReportSchema, args)
       await requireOwnedReportGrant(ctx, request.viewerGrantId)
       return unavailable('disabled', 'disabled')
-    }
+    })
     return requestWithAudit(ctx, args, true, 'request')
   },
 })
@@ -728,7 +731,7 @@ export const exportAggregateReport = query({
 })
 export const readReportManifest = mutation({
   args: reportManifestArgs, returns: reportValidator, handler: async (ctx, args): Promise<LearnV2Report> => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return manifestFor(ctx, parsePublicLearnRequest(reportManifestSchema, args).reportRunId)
+    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return coded(() => manifestFor(ctx, parsePublicLearnRequest(reportManifestSchema, args).reportRunId))
     return auditedAccess(ctx, 'manifest', async () => {
       const { reportRunId, exactRun } = parsePublicLearnRequest(reportManifestSchema, args)
       const authorized = await requireReportRun(ctx, reportRunId)
@@ -738,10 +741,10 @@ export const readReportManifest = mutation({
 })
 export const readReportCells = mutation({
   args: reportPageArgs, returns: reportCellsValidator, handler: async (ctx, args): Promise<LearnV2ReportCells> => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return coded(() => {
       const request = parsePublicLearnRequest(reportPageSchema, args)
       return cellsFor(ctx, request.reportRunId, request.cursor)
-    }
+    })
     return auditedAccess(ctx, 'page', async () => {
       const { reportRunId, cursor } = parsePublicLearnRequest(reportPageSchema, args)
       const { run } = await requireReportRun(ctx, reportRunId)
@@ -750,7 +753,7 @@ export const readReportCells = mutation({
   },
 })
 async function auditedExport(ctx: MutationCtx, args: ReturnType<typeof reportPageSchema.parse>, action: 'export' | 'download'): Promise<LearnV2AggregateExport> {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return exportFor(ctx, parsePublicLearnRequest(reportPageSchema, args))
+  if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return coded(() => exportFor(ctx, parsePublicLearnRequest(reportPageSchema, args)))
   return auditedAccess(ctx, action, async () => {
     const request = parsePublicLearnRequest(reportPageSchema, args)
     const { run } = await requireReportRun(ctx, request.reportRunId)

@@ -2643,7 +2643,7 @@ describe('Baseline report: round 17 page refusals, carried builds, hung commands
 
   it('recovers the page when a Refresh hangs twice', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
+    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
     api.request.mockImplementation(() => new Promise(() => {}))
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
@@ -2652,6 +2652,33 @@ describe('Baseline report: round 17 page refusals, carried builds, hung commands
     expect(text(wrapper, 'baseline-banner-notice')).toBe('Refresh didn’t startThe request failed. Try again in a moment.')
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(await reports().session.value!.copyReference(async () => {})).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['a pending Refresh', true],
+    ['a watched build', false],
+  ] as const)('keeps %s confirmed by its exact read while paging the fallback seal keeps failing', async (_name, requested) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound, discover, reports } = await mount(requested ? discovery(sealedRun()) : discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    if (requested) {
+      setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+      await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+      await flushPromises()
+    }
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementation(async (id, cursor) => {
+      if (id === 'run_sealed') throw refused('report_operational_failure')
+      return cells(id, cursor)
+    })
+    for (let poll = 0; poll < 2 * STALL_AFTER; poll++) await vi.advanceTimersByTimeAsync(15_000)
+    expect(reports().session.value!.state.failures).toBe(0)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    const polls = discover.mock.calls.length
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(discover.mock.calls.length).toBe(polls + 1)
     wrapper.unmount()
   })
 
@@ -2668,6 +2695,26 @@ describe('Baseline report: round 17 page refusals, carried builds, hung commands
     expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
     expect(reports().session.value!.state.exporting).toBe(false)
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: strata that differ only by scorer configuration', () => {
+  it('tells the strata apart by configuration digest in tiles, drawer headings and scorer details', async () => {
+    const cells = SCENARIOS.complete()
+    const twins = cells.filter(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === 7 && cell.stratum.responseKind === 'keyed')
+      .map(cell => ({ ...cell, stratum: { ...cell.stratum, configurationDigest: `sha256:${'c'.repeat(60)}d00d` } }))
+    const { wrapper } = await mount(discovery(sealedRun()), { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: [...cells, ...twins] } })
+    const tile = wrapper.get('[data-testid="baseline-tile-today-vlg-7"]')
+    expect(tile.text()).toContain('sha256:aaaa…aaaa')
+    expect(tile.text()).toContain('sha256:cccc…d00d')
+    await tile.trigger('click')
+    await flushPromises()
+    const drawer = document.querySelector('[data-testid="baseline-drawer"]') as HTMLElement
+    const headings = [...drawer.querySelectorAll('h3')].map(heading => heading.textContent)
+    expect(new Set(headings).size).toBe(headings.length)
+    expect(drawer.textContent).toContain('configuration sha256:cccc…d00d')
+    expect(drawer.textContent).toContain('configuration sha256:aaaa…aaaa')
     wrapper.unmount()
   })
 })

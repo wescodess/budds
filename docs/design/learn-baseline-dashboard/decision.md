@@ -236,3 +236,9 @@ Resolve these against the real report API before building:
 - Repeated exact-read failures behind a readable fallback count toward the five-failure stall.
 - Copy and download announcements are dropped once a different seal is shown.
 - A build stays known while any authoritative response confirms it, including a manifest that still says building, so failures only count toward the stall while they leave the build unconfirmed. When the run that replaced a pending Refresh ends, the Refresh settles as "The refresh didn’t finish." whatever the original run is doing.
+
+### 2026-12-02: scorer configuration in the drawer (provisional)
+
+**Status:** provisional, on the same basis as the entries above. No new visual treatment.
+
+**Change:** the drawer's existing Scorer row adds "configuration" and the short configuration digest to its text. When two strata would otherwise share a tile label and drawer heading, the short digest is appended to both so they stay distinct. A Refresh that hangs twice also restores Copy along with Refresh and Export.
