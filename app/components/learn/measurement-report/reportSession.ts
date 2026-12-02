@@ -16,7 +16,7 @@ export type ReportView =
 
 export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
-export type SessionEnd = 'authority' | 'expired' | 'restored' | 'grant_changed' | 'denied' | 'closed'
+export type SessionEnd = 'authority' | 'expired' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
 type BuildingRun = { reportRunId: string, cutoff: number }
 
 export type ReportSessionDeps = {
@@ -103,16 +103,17 @@ export function createReportSession(deps: ReportSessionDeps) {
       return null
     })
     const canRefresh = computed(() => !refreshBlock.value && !building.value && !state.requesting && state.view.kind !== 'loading')
-    const canExport = computed(() => state.view.kind === 'sealed' && !building.value && !state.requesting && !state.exporting)
+    const settledSeal = computed(() => state.view.kind === 'sealed' && !building.value && !state.requesting)
+    const canExport = computed(() => settledSeal.value && !state.exporting)
     const opensAt = computed(() => {
       if (!grant.value) return null
       const next = displayedRange.value ? displayedRange.value.end : grant.value.enrollableFrom + 1
       return next > state.clock ? next : null
     })
     watch(opensAt, scheduleOpening)
-    return { grant, latestRun, listComplete, building, refreshRange, refreshBlock, canRefresh, canExport }
+    return { grant, latestRun, listComplete, building, refreshRange, refreshBlock, canRefresh, settledSeal, canExport }
   })!
-  const { grant, latestRun, listComplete, building, refreshRange, refreshBlock, canRefresh, canExport } = computeds
+  const { grant, latestRun, listComplete, building, refreshRange, refreshBlock, canRefresh, settledSeal, canExport } = computeds
 
   const deadline = () => Math.min(tokenExpiresAt, grant.value?.expiresAt ?? Number.POSITIVE_INFINITY)
   function owns() {
@@ -314,6 +315,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const range = refreshRange.value
     const target = grant.value
     if (!canRefresh.value || !target || !range || !deps.transport) return
+    if (exportJob) exportJob.cancelled = true
     state.requesting = true
     state.notice = null
     try {
@@ -355,7 +357,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const job = { seal: seal.reportRunId as string, cancelled: false }
     exportJob = job
     state.exporting = true
-    const live = () => !job.cancelled && owns() && state.view.kind === 'sealed' && state.view.manifest.reportRunId === job.seal
+    const live = () => !job.cancelled && owns() && settledSeal.value && state.view.kind === 'sealed' && state.view.manifest.reportRunId === job.seal
     try {
       const pages = []
       let manifest = null
@@ -399,6 +401,18 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
   }
 
+  async function copyReference(write: (text: string) => Promise<void>) {
+    const view = state.view
+    if (view.kind !== 'sealed' || !settledSeal.value || !owns()) return false
+    const { reportRunId, query, provenance } = view.manifest
+    await write(`Report ${reportRunId} · cutoff ${new Date(query.cutoff).toISOString()} · input ${provenance.inputDigest}`)
+    return alive && state.view.kind === 'sealed' && state.view.manifest.reportRunId === reportRunId
+  }
+
+  function verify() {
+    if (commit(() => { state.clock = now() })) armExpiry()
+  }
+
   function select(id: string | null) {
     if (alive) state.selected = id
   }
@@ -421,6 +435,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     building,
     canRefresh,
     canExport,
+    settledSeal,
     refreshBlock,
     refreshRange,
     start,
@@ -428,6 +443,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     refresh,
     retryList,
     collectExport,
+    copyReference,
+    verify,
     select,
     announce,
     renew,

@@ -16,7 +16,7 @@ function focusClose(event: Event) {
 }
 function focusOpener(event: Event) {
   const target = returnFocus?.()
-  if (!target?.isConnected) return
+  if (!target?.isConnected || (target.checkVisibility && !target.checkVisibility())) return
   event.preventDefault()
   target.focus()
 }

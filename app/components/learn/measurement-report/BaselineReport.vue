@@ -34,7 +34,9 @@ const columns = computed(() => populationColumns(cells.value, admission.value))
 const audit = computed(() => legacyAudit(cells.value))
 const selectedMeasure = computed(() => selected.value ? grouped.value.measures.get(selected.value) ?? null : null)
 watch(selectedMeasure, (measure) => { if (selected.value && !measure) session?.select(null) })
-const returnFocus = () => opener.value?.isConnected ? opener.value : heading.value
+const visible = (element: HTMLElement | null | undefined): element is HTMLElement => !!element?.isConnected
+  && (element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0)
+const returnFocus = () => visible(opener.value) ? opener.value : heading.value
 const openableIn = (population: PopulationKey) => !!sealed.value
   && columns.value.find(column => column.population === population)?.kind === 'published'
   && [...grouped.value.measures.values()].some(measure => measure.population === population)
@@ -113,10 +115,9 @@ async function downloadJson() {
 }
 async function copyReference() {
   if (!sealed.value || !session) return
-  const { reportRunId, query, provenance } = sealed.value.manifest
+  const digest = shortDigest(sealed.value.manifest.provenance.inputDigest)
   try {
-    await navigator.clipboard.writeText(`Report ${reportRunId} · cutoff ${new Date(query.cutoff).toISOString()} · input ${provenance.inputDigest}`)
-    session.announce(`Copied report reference ${shortDigest(provenance.inputDigest)}.`)
+    if (await session.copyReference(text => navigator.clipboard.writeText(text))) session.announce(`Copied report reference ${digest}.`)
   } catch {
     session.announce('Couldn’t copy the report reference.')
   }

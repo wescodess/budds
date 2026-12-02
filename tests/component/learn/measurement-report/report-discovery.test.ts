@@ -9,13 +9,22 @@ import { SidebarProvider } from '~/components/ui/sidebar'
 import SidebarItem from '~/components/learn/measurement-report/SidebarItem.vue'
 import type { ConvexTokenClaims } from '~/utils/convex-token'
 
-type Session = { user: Ref<{ id: string } | null>, loggedIn: Ref<boolean>, ready: Ref<boolean> }
-const auth = vi.hoisted(() => ({ session: null as unknown as Session, subject: null as string | null }))
+type Session = { user: Ref<{ id: string } | null>, loggedIn: Ref<boolean>, ready: Ref<boolean>, fetchSession: () => Promise<void> }
+const auth = vi.hoisted(() => ({
+  session: null as unknown as Session,
+  installed: null as { subject: string, expiresAt: number } | null,
+  get subject() { return this.installed?.subject ?? null },
+}))
 const server = vi.hoisted(() => ({
   discover: (async () => null) as (principal: string | null) => Promise<unknown>,
   download: null as null | ((principal: string | null) => Promise<void>),
+  fetchSession: null as null | (() => Promise<void>),
+  reauthenticate: null as null | (() => Promise<{ subject: string, expiresAt: number } | null>),
+  deny: false,
   calls: [] as { name: string, principal: string | null }[],
 }))
+const jwt = (claims: { subject: string, expiresAt: number }) =>
+  ['header', btoa(JSON.stringify({ sub: claims.subject, exp: claims.expiresAt / 1000 })).replace(/=+$/, ''), 'signature'].join('.')
 vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
   const original = await importOriginal<typeof import('~~/shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, reports: true } }
@@ -23,11 +32,11 @@ vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
 mockNuxtImport('useUserSession', () => () => {
-  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true) }
+  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true), fetchSession: () => server.fetchSession?.() ?? Promise.resolve() }
   return auth.session
 })
 mockNuxtImport('useConvex', () => () => ({
-  getAuth: () => auth.subject ? { token: 'token', decoded: { sub: auth.subject } } : undefined,
+  getAuth: () => auth.installed ? { token: jwt(auth.installed), decoded: { sub: auth.installed.subject } } : undefined,
   mutation: (reference: never) => {
     server.calls.push({ name: getFunctionName(reference), principal: auth.subject })
     return server.discover(auth.subject)
@@ -42,6 +51,7 @@ mockNuxtImport('useConvexMutation', () => (reference: never) => ({
     const name = getFunctionName(reference)
     const principal = auth.subject
     server.calls.push({ name, principal })
+    if (server.deny) throw new Error('Learn access denied')
     if (name.endsWith('readReportManifest')) return sealed
     const page = pages[args.cursor ? Number(args.cursor) / 8 : 0]!
     if (name.endsWith('readReportCells')) return page
@@ -75,14 +85,23 @@ function authRef<T>(key: string, value: T): Ref<T> {
   useNuxtApp().provide(key, created)
   return created
 }
-const convex = { token: null as unknown as Ref<ConvexTokenClaims | null> }
-function token(subject: string | null) {
-  auth.subject = subject
-  convex.token.value = subject ? { subject, expiresAt: Date.now() + TOKEN_LIFETIME } : null
+const convex = { token: null as unknown as Ref<ConvexTokenClaims | null>, authenticated: null as unknown as Ref<boolean> }
+function install(subject: string | null, expiresAt = Date.now() + TOKEN_LIFETIME) {
+  auth.installed = subject ? { subject, expiresAt: Math.floor(expiresAt / 1000) * 1000 } : null
+  return auth.installed
+}
+function token(subject: string | null, expiresAt?: number) {
+  convex.token.value = install(subject, expiresAt)
 }
 function session(id: string | null) {
   auth.session.user.value = id ? { id } : null
   auth.session.loggedIn.value = !!id
+}
+function deferred<T = void>() {
+  let resolve: (value: T) => void = () => {}
+  let reject: (error: unknown) => void = () => {}
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 function signIn(id: string) {
   token(id)
@@ -122,10 +141,17 @@ async function startExport(page: Awaited<ReturnType<typeof mountPage>>['page']) 
 const status = (page: Awaited<ReturnType<typeof mountPage>>['page']) => page.get('[data-testid="baseline-report-page"]').attributes('data-report-status')
 
 beforeEach(() => {
-  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true) }
+  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true), fetchSession: () => server.fetchSession?.() ?? Promise.resolve() }
   authRef('convexAuthReady', true)
-  authRef('convexAuthenticated', true)
+  convex.authenticated = authRef('convexAuthenticated', true)
   convex.token = authRef<ConvexTokenClaims | null>('convexToken', null)
+  if (!('$convexReauthenticate' in useNuxtApp())) {
+    useNuxtApp().provide('convexReauthenticate', () => server.reauthenticate?.() ?? Promise.resolve(convex.token.value))
+  }
+  useState('learn-report-denied-account').value = null
+  server.fetchSession = null
+  server.reauthenticate = null
+  server.deny = false
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(FIXTURE_NOW)
   server.calls.splice(0)
@@ -333,5 +359,150 @@ describe('Convex token claims', () => {
     expect(convexTokenClaims(`h.${encode({ sub: '', exp: 1 })}.s`)).toBeNull()
     expect(convexTokenClaims(`h.${encode({ sub: 'user-1' })}.s`)).toBeNull()
     expect(convexTokenClaims('not-a-token')).toBeNull()
+  })
+
+  it.each([
+    ['two segments', `h.${encode({ sub: 'user-1', exp: 1_800_000_000 })}`],
+    ['four segments', `h.${encode({ sub: 'user-1', exp: 1_800_000_000 })}.s.x`],
+    ['an empty header', `.${encode({ sub: 'user-1', exp: 1_800_000_000 })}.s`],
+    ['an empty signature', `h.${encode({ sub: 'user-1', exp: 1_800_000_000 })}.`],
+    ['a zero expiry', `h.${encode({ sub: 'user-1', exp: 0 })}.s`],
+    ['a negative expiry', `h.${encode({ sub: 'user-1', exp: -5 })}.s`],
+    ['a string expiry', `h.${encode({ sub: 'user-1', exp: '1800000000' })}.s`],
+    ['an overflowing expiry', `h.${encode({ sub: 'user-1', exp: 1e308 })}.s`],
+    ['a non-JSON payload', 'h.bm90LWpzb24.s'],
+    ['no token', null],
+  ] as const)('fails closed on %s', async (_name, value) => {
+    const { convexTokenClaims } = await import('~/utils/convex-token')
+    expect(convexTokenClaims(value)).toBeNull()
+  })
+})
+
+describe('Baseline report restore from the back/forward cache', () => {
+  async function cachedThenSwitched() {
+    const first = nextUser()
+    const second = nextUser()
+    server.discover = async principal => principal === first ? grantFor() : empty()
+    signIn(first)
+    const { page, sidebar } = await mountPage()
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    window.dispatchEvent(new Event('pagehide'))
+    await settle()
+    expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    const before = server.calls.length
+    return { first, second, page, sidebar, before }
+  }
+
+  it('refetches the session and token before reopening after another tab switched accounts', async () => {
+    const { first, second, page, sidebar, before } = await cachedThenSwitched()
+    const network = deferred()
+    server.fetchSession = () => network.promise.then(() => session(second))
+    server.reauthenticate = async () => {
+      token(second)
+      return convex.token.value
+    }
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await settle()
+    expect(status(page)).toBe('waiting')
+    expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    expect(server.calls.slice(before)).toHaveLength(0)
+
+    network.resolve()
+    await settle()
+    expect(server.calls.slice(before).filter(call => call.principal === first)).toHaveLength(0)
+    expect(calls(second, 'discoverReports').length).toBeGreaterThan(0)
+    expect(calls(second, 'readReportManifest')).toHaveLength(0)
+    expect(status(page)).toBe('not_found')
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+  })
+
+  it('keeps the neutral shell while offline and reopens once confirmation succeeds online', async () => {
+    const { first, page, before } = await cachedThenSwitched()
+    server.fetchSession = async () => { throw new Error('offline') }
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await settle()
+    expect(status(page)).toBe('waiting')
+    expect(page.find('[data-testid="baseline-report-pending"]').exists()).toBe(true)
+    expect(server.calls.slice(before)).toHaveLength(0)
+
+    server.fetchSession = async () => session(first)
+    window.dispatchEvent(new Event('online'))
+    await settle()
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+  })
+})
+
+describe('Baseline report authority follows the installed Convex credential', () => {
+  it('ends the session when a refresh installs a token for another subject before claims are republished', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    const other = nextUser()
+    signIn(user)
+    const { page } = await mountPage()
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    const before = server.calls.length
+    install(other)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    expect(server.calls.slice(before)).toHaveLength(0)
+  })
+
+  it('ends the session when the installed token for the same subject has already expired', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    signIn(user)
+    const { page } = await mountPage()
+    install(user, FIXTURE_NOW - 1_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(page.find('[data-testid="baseline-report"]').exists()).toBe(false)
+  })
+
+  it('keeps the session when the installed token for the same subject has a later expiry', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    signIn(user)
+    const { page } = await mountPage()
+    install(user, FIXTURE_NOW + 2 * TOKEN_LIFETIME)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+  })
+})
+
+describe('Baseline report denial is shared and keyed to the account', () => {
+  it('hides the sidebar link as soon as the page receives an audited denial', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    signIn(user)
+    server.deny = true
+    const { page, sidebar } = await mountPage()
+    expect(status(page)).toBe('denied')
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+  })
+
+  it('keeps the denial through a Convex credential drop for the same account and clears it for another account', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    signIn(user)
+    server.deny = true
+    const { page, sidebar } = await mountPage()
+    expect(status(page)).toBe('denied')
+    const before = server.calls.length
+
+    convex.authenticated.value = false
+    await settle()
+    convex.authenticated.value = true
+    await settle()
+    expect(status(page)).toBe('denied')
+    expect(server.calls.slice(before)).toHaveLength(0)
+
+    server.deny = false
+    signIn(nextUser())
+    await settle()
+    expect(status(page)).toBe('active')
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
   })
 })

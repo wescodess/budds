@@ -41,10 +41,14 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
   const fixture = { found }
   const discover = vi.fn(async () => fixture.found)
   const authority = ref<ReportAuthority | null>(options.authority === undefined ? VIEWER : options.authority)
+  const revalidate = vi.fn(async () => true)
   const viewer = {
     authority: computed(() => authority.value),
+    account: computed(() => authority.value?.principal ?? null),
     current: () => authority.value && authority.value.expiresAt > Date.now() ? authority.value : null,
+    revalidate,
   }
+  useState('learn-report-denied-account').value = null
   let reports: ReportSessions | null = null
   const Host = defineComponent({
     setup() {
@@ -55,7 +59,7 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
   const wrapper = await mountSuspended(Host, { attachTo: document.body })
   await flushPromises()
   return {
-    wrapper, api, discover, authority,
+    wrapper, api, discover, authority, revalidate,
     setFound: (next: LearnV2ReportDiscovery) => { fixture.found = next },
     reports: () => reports!,
   }
@@ -946,5 +950,139 @@ describe('Baseline report: drawer and hints follow the report', () => {
     const sealed = await mount(discovery(sealedRun()), sealedRuns())
     expect(sealed.wrapper.get('[data-testid="baseline-provenance-note"]').classes()).toContain('text-foreground')
     sealed.wrapper.unmount()
+  })
+})
+
+describe('Baseline report: suspension, restore and resume', () => {
+  it('clears report content on pagehide and reopens only after fresh confirmation on restore', async () => {
+    const { wrapper, reports, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns())
+    const first = reports().session.value!
+    window.dispatchEvent(new Event('pagehide'))
+    await flushPromises()
+    expect(first.alive).toBe(false)
+    expect(first.activeTimers).toBe(0)
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+
+    const confirmation = deferred<boolean>()
+    revalidate.mockImplementationOnce(() => confirmation.promise)
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await flushPromises()
+    expect(revalidate).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    expect(discover).toHaveBeenCalledTimes(1)
+    confirmation.resolve(true)
+    await flushPromises()
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    wrapper.unmount()
+  })
+
+  it('stays on the neutral shell while restore confirmation fails offline, then retries when back online', async () => {
+    const { wrapper, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns())
+    revalidate.mockResolvedValueOnce(false)
+    window.dispatchEvent(new Event('pagehide'))
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    expect(wrapper.find('[data-testid="baseline-report-pending"]').exists()).toBe(true)
+    expect(discover).toHaveBeenCalledTimes(1)
+    window.dispatchEvent(new Event('online'))
+    await flushPromises()
+    expect(revalidate).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    wrapper.unmount()
+  })
+
+  it('checks grant expiry explicitly when the tab becomes visible again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const expiring = { ...discovery(sealedRun()), grants: discovery(sealedRun()).grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, reports, setFound } = await mount(expiring, sealedRuns(), () => Date.now())
+    const session = reports().session.value!
+    setFound(empty())
+    vi.setSystemTime(FIXTURE_NOW + 60_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(session.alive).toBe(false)
+    expect(session.activeTimers).toBe(0)
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: Refresh policy covers exports and copy', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('cancels an export in progress when Refresh starts, even if the seal stays the same', async () => {
+    const { created, clicks } = exportSpies()
+    const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
+    const page = deferred()
+    const original = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (id, cursor) => {
+      await page.promise
+      return original(id, cursor)
+    })
+    api.request.mockResolvedValueOnce({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] } as never)
+    await startExport(wrapper)
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    page.resolve()
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+    expect(clicks).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not copy the report reference while a Refresh command is pending', async () => {
+    const writes: string[] = []
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (value: string) => { writes.push(value) } } })
+    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const request = deferred<never>()
+    api.request.mockReturnValueOnce(request.promise)
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const session = reports().session.value!
+    expect(await session.copyReference(async (value) => { writes.push(value) })).toBe(false)
+    expect(writes).toHaveLength(0)
+    request.resolve({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] } as never)
+    await flushPromises()
+    expect(await session.copyReference(async (value) => { writes.push(value) })).toBe(true)
+    expect(writes).toEqual([expect.stringMatching(/^Report run_sealed · cutoff /)])
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: drawer focus and denial scope', () => {
+  it('focuses the heading when the opening tile is hidden by the time the drawer closes', async () => {
+    const { wrapper } = await mount(discovery(sealedRun()), { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells: SCENARIOS.partial() } })
+    await wrapper.get('[data-testid="baseline-matrix"] [data-testid="baseline-tile-today-fm-7"]').trigger('click')
+    await flushPromises()
+    ;(wrapper.get('[data-testid="baseline-matrix"]').element as HTMLElement).style.display = 'none'
+    document.querySelector('[data-testid="baseline-drawer"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(document.querySelector('[data-testid="baseline-drawer"]')).toBeNull()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    wrapper.unmount()
+  })
+
+  it('keeps a denial through a credential drop for the same account and clears it on an account change', async () => {
+    const { wrapper, api, authority, discover } = await mount(discovery(sealedRun()), { run_sealed: new Error('Learn access denied') })
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    authority.value = null
+    await flushPromises()
+    authority.value = VIEWER
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    expect(discover).toHaveBeenCalledTimes(1)
+    api.readManifest.mockResolvedValue(sealedManifest('run_sealed', { populationAdmission: FULL }) as never)
+    api.readCells.mockImplementation(async (_id, cursor) => cellPages('run_sealed', SCENARIOS.complete())[cursor ? Number(cursor) / 8 : 0]! as never)
+    authority.value = { principal: 'viewer-b', expiresAt: Number.MAX_SAFE_INTEGER }
+    await flushPromises()
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    wrapper.unmount()
   })
 })

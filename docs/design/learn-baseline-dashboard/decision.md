@@ -130,3 +130,12 @@ Resolve these against the real report API before building:
 - An audited denial from any report command ends the session and shows the approved denied state until the signed-in account changes.
 - Export is disabled while a Refresh command is pending as well as while a new report builds.
 - The mobile "Open a cell for its denominators." hint follows the active population tab.
+
+### 2026-12-01: suspension, restore and shared denial (provisional)
+
+**Status:** provisional, on the same basis as the entries above.
+
+**Change:**
+- Leaving the page (`pagehide`) clears all report content. A restore from the back/forward cache shows only the neutral loading shell until the session and a fresh Convex token are confirmed over the network. While offline it stays on that shell and retries when the browser is back online.
+- An audited denial on the page hides the sidebar's Baseline report link at once. The denied state is kept for the signed-in account through a temporary Convex credential drop and clears only when another account signs in.
+- Copy report reference follows the Export rule: it is unavailable while a Refresh is pending or a new report builds, and a Refresh that starts mid-export cancels the export.

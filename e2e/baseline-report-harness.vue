@@ -60,7 +60,7 @@ const transport: ReportTransport = {
 const authority = computed(() => ({ principal: 'fixture-viewer', expiresAt: Number.MAX_SAFE_INTEGER }))
 const reports = useReportSessions({
   full: true, enabled: true, transport, now: () => FIXTURE_NOW,
-  viewer: { authority, current: () => authority.value },
+  viewer: { authority, account: computed(() => authority.value.principal), current: () => authority.value, revalidate: async () => true },
   discover: async () => fixture.discovery,
 })
 

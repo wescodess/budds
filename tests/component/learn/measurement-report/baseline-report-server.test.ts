@@ -25,9 +25,10 @@ const OWNER = 'https://learner.example|learner-1'
 const server: { client: any, t: any } = { client: null, t: null }
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
-mockNuxtImport('useUserSession', () => () => ({ user: ref({ id: VIEWER.subject }), loggedIn: ref(true), ready: ref(true) }))
+const VIEWER_TOKEN = ['header', btoa(JSON.stringify({ sub: 'project-owner', exp: 4_000_000_000 })).replace(/=+$/, ''), 'signature'].join('.')
+mockNuxtImport('useUserSession', () => () => ({ user: ref({ id: VIEWER.subject }), loggedIn: ref(true), ready: ref(true), fetchSession: async () => {} }))
 mockNuxtImport('useConvex', () => () => ({
-  getAuth: () => ({ token: 'token', decoded: { sub: VIEWER.subject } }),
+  getAuth: () => ({ token: VIEWER_TOKEN, decoded: { sub: VIEWER.subject } }),
   mutation: (reference: FunctionReference<'mutation'>, args: unknown) => server.client.mutation(reference, args),
 }))
 mockNuxtImport('useConvexMutation', () => (reference: FunctionReference<'mutation'>) => {
@@ -119,7 +120,8 @@ const Sidebar = defineComponent({ setup: () => () => h(SidebarProvider, null, { 
 beforeEach(() => {
   authRef('convexAuthReady', true)
   authRef('convexAuthenticated', true)
-  authRef('convexToken', { subject: VIEWER.subject, expiresAt: Number.MAX_SAFE_INTEGER })
+  authRef('convexToken', { subject: VIEWER.subject, expiresAt: 4_000_000_000_000 })
+  useState('learn-report-denied-account').value = null
   LEARN_REPORT_APPROVALS.splice(0)
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(REPORT_NOW)
