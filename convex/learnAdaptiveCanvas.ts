@@ -6,7 +6,7 @@ import { MeasurementValidationError, getValidatedMeasurementFamily } from './lib
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { pilotCheckSeparationUnavailable, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
-import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, ownerHasPilotSpace } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, ownerHasPilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { v } from 'convex/values'
@@ -146,7 +146,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     const item = await ctx.db.get(member.pins.itemId)
     if (!item || item.responseSpec.kind !== 'bounded_rubric' || !assessmentPrimitive(item.prompt).ok) return canvasUnavailable('response_format_unavailable')
   }
-  const pilotTeaching = await isPilotTarget(ctx, [{ table: 'sessionContent', id: content._id }])
+  const pilotTeaching = await isPilotTarget(ctx, [{ table: 'sessionContent', id: content._id }], userId)
   const teachingAdmitted = pilotTeaching
     ? content.pilotSpaceId === learningVoid._id && Boolean(await readPilotSessionProofs(ctx, userId, content))
     : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: content.providerModel ?? '', now,
@@ -183,6 +183,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       entryPoint, exclusionReason: 'system_check_capacity' })
     return canvasUnavailable('system_check_capacity')
   }
+  if (pilotTeaching) ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   const checkSessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: revision._id,
     primaryObjectiveId: objective._id, status: 'ready', revision: session.revision, scheduledStartAt: now,
     scheduledEndAt: now + protocol.coldWindowMs, timezone, assistanceRevision: session.assistanceRevision ?? 0,
@@ -205,6 +206,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
       sourceSnapshotRevision: source.revision, sourceRecordRevision: source.recordRevision ?? 1, sourceEffectiveStatus: 'user_accepted',
       verifierVersion: support.verifierVersion, integrityState: 'accepted' })
   }
+  ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   const threadId = await ctx.db.insert('learningThreads', { userId, originalNeed: 'Complete the assigned check.', outcome: 'Assigned check',
     outcomeProvenance: 'explicit', intent: 'master', availableTime: '15', authorityKind: 'v2_mission', learningVoidId: learningVoid._id,
     sourceScope: { kind: 'none' }, evidenceState: 'ready', lifecycle: 'active', revision: 1, createdAt: now, updatedAt: now })
@@ -570,8 +572,8 @@ export const attachReadySession = pilotMutation({
       }
       return await attachAssessmentCanvas(ctx, args)
     }
-    await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: args.studySessionId }])
     const userId = await requireAdaptiveMutationAccess(ctx)
+    await assertPilotGenerationAllowed(ctx, [{ table: 'studySessions', id: args.studySessionId }], userId)
     const prepared = await prepareAdaptiveCommand({
       userId, commandName: 'attachReadySession', targetId: String(args.studySessionId),
       expectedRevision: args.expectedSessionRevision, idempotencyKey: args.idempotencyKey,
@@ -1286,7 +1288,7 @@ export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: strin
     if (scope?.opportunity.delayedCheckId !== options.checkReference) return null
   }
   if (await hasCanvasAssessment(ctx, userId, threadId)) return await loadAssessmentCanvas(ctx, userId, threadId, options)
-  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: threadId }])
+  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: threadId }], userId)
   return await loadLegacyReadyCanvas(ctx, userId, threadId, options)
 }
 
@@ -1311,7 +1313,7 @@ export const getCanvas = pilotQuery({ ...getCanvasRead.query, handler: async (ct
   if (saved) return saved
   const userId = await requireAdaptiveQueryAccess(ctx)
   if (await hasCanvasAssessment(ctx, userId, args.threadId)) return await loadReadyCanvas(ctx, userId, args.threadId, args)
-  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }])
+  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }], userId)
   return await getCanvasRead.query.handler(ctx, args)
 } })
 export const getCanvasDelivery = pilotMutation({ ...getCanvasRead.delivery, handler: async (ctx, args) => {
@@ -1324,7 +1326,7 @@ export const getCanvasDelivery = pilotMutation({ ...getCanvasRead.delivery, hand
     admission: { version: 'learn-v2.help-admission.v1' as const, status: 'ordinary' as const },
     value: await loadReadyCanvas(ctx, userId, args.threadId, args),
   }
-  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }])
+  await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreads', id: args.threadId }], userId)
   return await getCanvasRead.delivery.handler(ctx, args)
 } })
 

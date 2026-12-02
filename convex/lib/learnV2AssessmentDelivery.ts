@@ -1,4 +1,5 @@
 import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
+import { withPilotMembership } from './learnV2PilotBoundary'
 import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
@@ -201,6 +202,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   if (reason) return unavailable(reason)
   const pins = row.assessmentPins
   const now = Date.now()
+  ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
     learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,

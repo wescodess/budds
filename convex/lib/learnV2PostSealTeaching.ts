@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { withPilotMembership } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireOwnedResponseTarget } from './learnV2PublicAccess'
@@ -565,6 +566,7 @@ export async function preparePostSealPracticeForOwner(ctx: MutationCtx, userId: 
     }
     const row = authority.row
     writing = true
+    ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
     const exposureId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
       caseId: proof.caseId, purpose: 'practice', status: 'granted', projectionDigest: promptDigest,
@@ -623,6 +625,7 @@ export async function publishPostSealTeachingForOwner(ctx: MutationCtx, userId: 
       publication: await publication(teaching.payload, teaching.dependencies, teaching.validationDigest, now, postSealFeedbackCopy.version) }
     parseLearnContract(learnPostSealTeachingSourceStorageSchema, { ...postSealApplicationFields(source), sourceDependencyCount: teaching.dependencies.length, content })
     writing = true
+    ctx = await withPilotMembership(ctx, userId, source.learningVoidId)
     await writeLinks(ctx, userId, source.learningVoidId, { teachingSourceId: source._id }, teaching.dependencies, now)
     await ctx.db.patch(source._id, { sourceDependencyCount: teaching.dependencies.length, content })
     return { status: 'published' as const }
@@ -802,6 +805,7 @@ export async function authorizePostSealPracticeForOwner(ctx: MutationCtx, userId
     const now = Date.now()
     const publicationPins = await publication(payload, dependencies, validationDigest, now)
     writing = true
+    ctx = await withPilotMembership(ctx, userId, authority.row.learningVoidId)
     const authorizationId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: now, serverTime: now, learningVoidId: authority.row.learningVoidId, blueprintRevisionId: authority.row.blueprintRevisionId,
       objectiveId: authority.row.objectiveId, caseId: binding.practiceCaseId, purpose: 'practice', status: 'granted',

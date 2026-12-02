@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, outsidePilotSpace, ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -213,7 +213,7 @@ export const recordContribution = mutation({
       || (args.metadata.role !== undefined && !['background', 'practice', 'review'].includes(args.metadata.role))) return await reject('invalid_provenance')
     const source = normalizeContributionSource(ctx, args.source.feature, args.source.id)
     if (!source) return await reject('unsupported_source')
-    await assertPilotGenerationAllowed(ctx, [{ table: contributionSourceTables[source.feature], id: source.id }])
+    await assertPilotGenerationAllowed(ctx, [{ table: contributionSourceTables[source.feature], id: source.id }], userId)
     if (!/^sha256:[a-f0-9]{64}$/.test(args.source.revision)) return await reject('source_revision_changed')
     if (args.classification === 'accepted_evidence' !== Boolean(args.evidenceSnapshotId)) return await reject('invalid_provenance')
     const allowedKinds = source.feature === 'chat' || source.feature === 'quiz' || source.feature === 'flashcards'
@@ -1326,28 +1326,34 @@ export const listResumeCandidates = query({
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return []
-    const recentThreads = await ctx.db.query('learningThreads')
+    const pilot = await ownerPilotMarker(ctx, userId)
+    const pilotVoid = pilot?.learningVoidId
+    const recent = ctx.db.query('learningThreads')
       .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
-      .order('desc').take(RESUME_CANDIDATE_LIMIT)
+      .order('desc')
+    const recentThreads = await (pilotVoid ? recent.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : recent).take(RESUME_CANDIDATE_LIMIT)
     const threads = new Map(recentThreads.map(thread => [String(thread._id), thread]))
     for (const status of ['eligible', 'started', 'feedback'] as const) {
-      const activities = await ctx.db.query('learningThreadActivities')
+      const activityQuery = ctx.db.query('learningThreadActivities')
         .withIndex('by_userId_and_status_and_updatedAt', q => q.eq('userId', userId).eq('status', status))
-        .order('desc').take(RESUME_SIGNAL_LIMIT)
+        .order('desc')
+      const activities = await (pilotVoid ? activityQuery.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : activityQuery).take(RESUME_SIGNAL_LIMIT)
       for (const activity of activities) {
         const thread = await ctx.db.get(activity.threadId)
         if (thread?.userId === userId && thread.currentActivityId === activity._id) threads.set(String(thread._id), thread)
       }
     }
     for (const evidenceState of ['stale', 'invalidated', 'unavailable'] as const) {
-      const changedThreads = await ctx.db.query('learningThreads')
+      const changed = ctx.db.query('learningThreads')
         .withIndex('by_userId_and_evidenceState_and_updatedAt', q => q.eq('userId', userId).eq('evidenceState', evidenceState))
-        .order('desc').take(RESUME_SIGNAL_LIMIT)
+        .order('desc')
+      const changedThreads = await (pilotVoid ? changed.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : changed).take(RESUME_SIGNAL_LIMIT)
       for (const thread of changedThreads) threads.set(String(thread._id), thread)
     }
-    const vulnerableRecords = await ctx.db.query('masteryRecords')
+    const vulnerable = ctx.db.query('masteryRecords')
       .withIndex('by_userId_and_state_and_updatedAt', q => q.eq('userId', userId).eq('state', 'needs_review'))
-      .order('desc').take(RESUME_SIGNAL_LIMIT)
+      .order('desc')
+    const vulnerableRecords = await (pilot?.objectiveId ? vulnerable.filter(q => q.neq(q.field('objectiveId'), pilot.objectiveId)) : vulnerable).take(RESUME_SIGNAL_LIMIT)
     for (const record of vulnerableRecords) {
       const activities = await ctx.db.query('learningThreadActivities')
         .withIndex('by_userId_and_objectiveId_and_updatedAt', q => q.eq('userId', userId).eq('objectiveId', record.objectiveId))
@@ -1409,9 +1415,12 @@ export const listThreadHistory = query({
   returns: v.object({ page: v.array(v.object({ threadId: v.id('learningThreads'), outcome: v.string(), lifecycle: adaptiveLifecycle, updatedAt: v.number() })), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const result = await ctx.db.query('learningThreads')
+    const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+    const history = ctx.db.query('learningThreads')
       .withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))
-      .order('desc').paginate({ cursor: args.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
+      .order('desc')
+    const result = await (pilotVoid ? history.filter(q => q.neq(q.field('learningVoidId'), pilotVoid)) : history)
+      .paginate({ cursor: args.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
     return {
       page: (await outsidePilotSpace(ctx, 'learningThreads', result.page)).filter(thread => thread.deletionStartedAt === undefined).map(thread => ({
         threadId: thread._id,

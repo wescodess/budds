@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
@@ -96,8 +96,9 @@ export const create = mutation({
 })
 
 async function ordinaryCourses(ctx: QueryCtx, userId: string) {
-  const rows = await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').take(100)
-  return await outsidePilotSpace(ctx, 'courses', rows)
+  const marker = await ownerPilotMarker(ctx, userId)
+  const rows = ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
+  return await (marker ? rows.filter(q => q.neq(q.field('folderId'), marker.folderId)) : rows).take(100)
 }
 
 const listByUserRead = defineTeachingRead({
@@ -123,9 +124,9 @@ export const getCalendarSyncPage = internalQuery({
     cursor: v.union(v.string(), v.null()),
   },
   handler: async (ctx, args) => {
-    const result = await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', args.userId)).order('desc')
-      .paginate({ cursor: args.cursor, numItems: 25 })
-    return { ...result, page: await outsidePilotSpace(ctx, 'courses', result.page) }
+    const marker = await ownerPilotMarker(ctx, args.userId)
+    const rows = ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', args.userId)).order('desc')
+    return await (marker ? rows.filter(q => q.neq(q.field('folderId'), marker.folderId)) : rows).paginate({ cursor: args.cursor, numItems: 25 })
   },
 })
 

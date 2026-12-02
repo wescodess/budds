@@ -1,5 +1,5 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
-import { outsidePilotSpace } from './learnV2PilotBoundary'
+import { isPilotTarget, ownerPilotMarker, pilotTargets } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -10,7 +10,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { LEARN_V2_ASSISTANCE_POLICY_VERSION } from '../../shared/learn-v2-responses'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { inspectStoredMessageProof } from './learnV2MessageProvenance'
-import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema,
+import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, admitHelpSchema, helpReference,
   type LearnHelpAdmission, type LearnHelpRequest, type LearnHelpReference } from './learnV2HelpContract'
 
 type Scope = { voids: Set<string>, threads: Set<string>, folders: Set<string>, ancestors: Set<string>, sources: Set<string> }
@@ -220,7 +220,8 @@ export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string) {
 export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>): Promise<'yes' | 'no' | 'unknown'> {
   const resolver = scopeResolver(ctx, userId)
   const scope = emptyScope()
-  const collected = await collectOpenChecks(ctx, userId, Date.now(), null)
+  const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+  const collected = await collectOpenChecks(ctx, userId, Date.now(), null, opportunity.learningVoidId === pilotVoid ? undefined : pilotVoid)
   if (collected.kind === 'limit') return 'unknown'
   try {
     await resolver.learningVoid(scope, opportunity.learningVoidId)
@@ -253,13 +254,15 @@ export async function inspectLearnHelpForAudioJob(ctx: ReadCtx, job: Doc<'audioO
 
 type OpenChecks = { kind: 'limit' | 'rows', open: Doc<'learnAssessmentOpportunities'>[], future: Doc<'learnAssessmentOpportunities'>[] }
 
-async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null): Promise<OpenChecks> {
+async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, baselineSessionContent: Id<'sessionContent'> | null,
+  excludePilot?: Id<'learningVoids'>): Promise<OpenChecks> {
   const open: Doc<'learnAssessmentOpportunities'>[] = []
   const future: Doc<'learnAssessmentOpportunities'>[] = []
   for (const phase of LEARN_HELP_OPEN_PHASES) {
     const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
-    const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase_and_closeAt', q =>
-      q.eq('userId', userId).eq('phase', phase).gt('closeAt', now)).take(limit)
+    const openChecks = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase_and_closeAt', q =>
+      q.eq('userId', userId).eq('phase', phase).gt('closeAt', now))
+    const rows = await (excludePilot ? openChecks.filter(q => q.neq(q.field('learningVoidId'), excludePilot)) : openChecks).take(limit)
     const limited = rows.length === limit
     for (const row of rows) {
       if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'
@@ -291,9 +294,11 @@ export type TeachingDisclosureChecks =
 // The open checks this guard considers for a teaching read. `resolved: false` rows fail scope resolution, which denies the read.
 // `unknown` denies every read; `unscoped` means the read has no current scope, which the guard denies whatever checks are open.
 export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string, baselineSessionContent: Id<'sessionContent'> | null,
-  readScope: () => Promise<LearnHelpRequest['scope']>): Promise<TeachingDisclosureChecks> {
+  readScope: () => Promise<LearnHelpRequest['scope']>, studySessionId: Id<'studySessions'>): Promise<TeachingDisclosureChecks> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { status: 'known', checks: [] }
-  const collected = await collectOpenChecks(ctx, userId, Date.now(), baselineSessionContent)
+  const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+  const includePilot = pilotVoid && await isPilotTarget(ctx, [{ table: 'studySessions', id: studySessionId }], userId)
+  const collected = await collectOpenChecks(ctx, userId, Date.now(), baselineSessionContent, includePilot ? undefined : pilotVoid)
   if (collected.kind === 'limit') return { status: 'unknown', reasonCode: 'disclosure_unknown', open: collected.open }
   if (!collected.open.length) return { status: 'known', checks: [] }
   const request = await readScope()
@@ -327,15 +332,17 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
-  const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent)
+  const pilotVoid = (await ownerPilotMarker(ctx, userId))?.learningVoidId
+  const includePilot = pilotVoid && request.scope && await isPilotTarget(ctx,
+    request.scope.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId)
+  const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent, includePilot ? undefined : pilotVoid)
   if (collected.kind === 'limit') return deny('disclosure_unknown')
   const { open, future } = collected
   if (!open.length && !future.length) return ordinary
   if (!request.scope) {
-    const unscopedOpen = await outsidePilotSpace(ctx, 'learnAssessmentOpportunities', open)
-    if (!unscopedOpen.length) return ordinary
+    if (!open.length) return ordinary
     const scopeDigest = await privacyDigest({ kind: request.kind, scope: null })
-    for (const row of unscopedOpen) await record(row, 'disclosure_unknown', scopeDigest)
+    for (const row of open) await record(row, 'disclosure_unknown', scopeDigest)
     return deny('disclosure_unknown')
   }
   const matches: Doc<'learnAssessmentOpportunities'>[] = []

@@ -315,7 +315,7 @@ export const runThreadDeletionJob = retentionMutation({
     const job = await ctx.db.get(args.jobId)
     if (!job) return { state: 'complete' as const }
     const thread = await ctx.db.get(job.threadId)
-    if (thread?.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }))
+    if (thread?.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, thread.userId))
       return { state: 'queued' as const, phase: job.phase }
     if (job.status === 'failed') return { state: 'failed' as const, attempts: job.attempts }
 

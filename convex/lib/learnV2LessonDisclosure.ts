@@ -20,5 +20,5 @@ export async function readLessonDisclosureChecks(ctx: ReadCtx, userId: string, s
   return await readTeachingDisclosureChecks(ctx, userId, await lessonBaselineSessionContent(ctx, userId, studySessionId), async () => {
     const scope = await lessonTeachingScope(ctx, userId, studySessionId).catch(unavailableScope)
     return scope?.references.length ? scope : null
-  })
+  }, studySessionId)
 }

@@ -16,7 +16,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
   if (row.scopeKind === 'standalone') {
     const [thread, activity] = await Promise.all([ctx.db.get(row.threadId), ctx.db.get(row.activityId)])
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone'
-      || await isPilotTarget(ctx, [{ table: 'learningThreads', id: row.threadId }])
+      || await isPilotTarget(ctx, [{ table: 'learningThreads', id: row.threadId }], userId)
       || !activity || activity.userId !== userId || activity.threadId !== thread._id
       || !(await hasAdaptiveExperienceAccess(ctx, userId))) deny()
     return

@@ -1,6 +1,6 @@
 import { hasWithdrawnPilotProof } from './lib/learnV2SeparationEvidence'
 import { pilotCheckSeparationUnavailable } from './lib/learnV2ArtifactLineage'
-import { PILOT_SPACE_TITLE, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
+import { PILOT_SPACE_TITLE, ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import type { Doc, Id } from './_generated/dataModel'
 import { v } from 'convex/values'
@@ -439,35 +439,19 @@ export const getCheckPointers = query({
   },
 })
 
-async function hiddenPilotObjectives(ctx: QueryCtx, userId: string) {
-  const markers = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q =>
-    q.eq('userId', userId)).take(MAX_SESSIONS + 1)
-  if (markers.length > MAX_SESSIONS) return null
-  const hidden = new Set<Id<'learnObjectives'>>()
-  for (const marker of markers) {
-    if (marker.objectiveId && marker.learningVoidId && (marker.retirement || !LEARN_MEASUREMENT_CAPABILITIES.responses
-      || await hasWithdrawnPilotProof(ctx, userId, marker.learningVoidId))) hidden.add(marker.objectiveId)
-  }
-  return [...hidden].sort()
-}
-
-async function todaySessionsOutsideHiddenPilots(ctx: QueryCtx, userId: string, status: Doc<'studySessions'>['status'],
-  hidden: Id<'learnObjectives'>[], limit: number, dedicated = false) {
+async function todaySessionsOutsidePilot(ctx: QueryCtx, userId: string, status: Doc<'studySessions'>['status'],
+  objective: Id<'learnObjectives'>, limit: number, dedicated = false) {
   const sessions: Doc<'studySessions'>[] = []
-  let after: Id<'learnObjectives'> | undefined
-  for (const before of [...hidden, undefined]) {
+  for (const before of [true, false]) {
     const bounded = ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q => {
       const range = q.eq('userId', userId).eq('status', status)
-      if (after !== undefined && before !== undefined) return range.gt('primaryObjectiveId', after).lt('primaryObjectiveId', before)
-      if (after !== undefined) return range.gt('primaryObjectiveId', after)
-      return range.lt('primaryObjectiveId', before!)
+      return before ? range.lt('primaryObjectiveId', objective) : range.gt('primaryObjectiveId', objective)
     })
     const sessionsOfKind = LEARN_MEASUREMENT_CAPABILITIES.responses ? bounded.filter(q => dedicated
       ? q.eq(q.field('schedulerVersion'), LEARN_DELAYED_DELIVERY_VERSION)
       : q.neq(q.field('schedulerVersion'), LEARN_DELAYED_DELIVERY_VERSION)) : bounded
     sessions.push(...await sessionsOfKind.take(limit - sessions.length + 1))
     if (sessions.length > limit) break
-    after = before
   }
   return sessions
 }
@@ -475,20 +459,22 @@ async function todaySessionsOutsideHiddenPilots(ctx: QueryCtx, userId: string, s
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
 async function projectToday(ctx: QueryCtx, userId: string) {
-    const hidden = await hiddenPilotObjectives(ctx, userId)
-    if (!hidden) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
+    const marker = await ownerPilotMarker(ctx, userId)
+    const pilotHidden = !!marker && (!!marker.retirement || !LEARN_MEASUREMENT_CAPABILITIES.responses
+      || !!marker.learningVoidId && await hasWithdrawnPilotProof(ctx, userId, marker.learningVoidId))
+    const pilotObjective = marker?.objectiveId
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     let dedicatedOverflow = false
     for (const status of ACTIVE_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
-      const rows = hidden.length ? await todaySessionsOutsideHiddenPilots(ctx, userId, status, hidden, remaining)
+      const rows = pilotObjective ? await todaySessionsOutsidePilot(ctx, userId, status, pilotObjective, remaining)
         : await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining)
       if (rows.length > remaining) return { status: 'blocked' as const, reason: 'today_candidate_limit' }
       sessions.push(...rows)
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
         const remainingChecks = MAX_LEARN_DEDICATED_CHECKS - dedicated.length
-        const checks = hidden.length ? await todaySessionsOutsideHiddenPilots(ctx, userId, status, hidden, remainingChecks, true)
+        const checks = pilotObjective ? await todaySessionsOutsidePilot(ctx, userId, status, pilotObjective, remainingChecks, true)
           : await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_schedulerVersion', q =>
             q.eq('userId', userId).eq('status', status).eq('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(remainingChecks + 1)
         if (checks.length + dedicated.length > MAX_LEARN_DEDICATED_CHECKS) dedicatedOverflow = true
@@ -496,9 +482,18 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       }
     }
     if (!dedicatedOverflow) sessions.push(...dedicated.filter(isDedicatedLearnCheck))
+    if (pilotObjective && !pilotHidden) {
+      const pilotSessions: Doc<'studySessions'>[] = []
+      for (const status of ACTIVE_SESSION_STATUSES) {
+        pilotSessions.push(...await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_primaryObjectiveId', q =>
+          q.eq('userId', userId).eq('status', status).eq('primaryObjectiveId', pilotObjective)).take(MAX_SESSIONS + 1 - pilotSessions.length))
+        if (pilotSessions.length > MAX_SESSIONS) break
+      }
+      if (pilotSessions.length <= MAX_SESSIONS) sessions.push(...pilotSessions.filter(session =>
+        session.schedulerVersion !== LEARN_DELAYED_DELIVERY_VERSION || isDedicatedLearnCheck(session)))
+    }
     const now = Date.now()
     const candidates: Candidate[] = []
-    const spaces = new Map<Id<'learningVoids'>, { pilot: boolean, hidden: boolean }>()
     for (const session of sessions) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(session) && session.assessmentOpportunityId) {
         const check = await ctx.db.get(session.assessmentOpportunityId)
@@ -517,21 +512,15 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       const currentPlan = plan && root && (root.activeRevisionId === plan._id && plan.status === 'accepted'
         || await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
       if (!plan || !root || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId || !currentPlan || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id) continue
-      let state = spaces.get(voidRow._id)
-      if (!state) {
-        const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: voidRow._id })
-        state = { pilot: !!marker, hidden: !!marker && (marker.userId !== userId || !!marker.retirement
-          || !LEARN_MEASUREMENT_CAPABILITIES.responses || await hasWithdrawnPilotProof(ctx, userId, voidRow._id)) }
-        spaces.set(voidRow._id, state)
-      }
-      if (state.hidden) continue
+      const pilot = marker?.folderId === voidRow.folderId
+      if (pilot && pilotHidden) continue
       try { await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id) }
       catch (error) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnBlueprintAuthorityError)) throw error
         continue
       }
       const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
-      candidates.push({ session, plan, blueprint, objective, record, pilot: state.pilot })
+      candidates.push({ session, plan, blueprint, objective, record, pilot })
     }
     const nextScheduledAt = candidates.filter(row => row.session.status !== 'in_progress' && row.session.scheduledStartAt > now).map(row => row.session.scheduledStartAt).sort((a, b) => a - b)[0] ?? null
     const selectable = candidates.filter(row => {

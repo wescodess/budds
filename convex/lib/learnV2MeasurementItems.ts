@@ -24,7 +24,7 @@ import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { EQUAL_GROUPS_LOSS_RENDERER, EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, isEqualGroupsRenderer, renderEqualGroupsCheck } from './learnV2EqualGroupsPack'
 import { compareLearnSeparation, isPackTeaching, type SeparationComparison, type SeparationDecision, type SeparationTeaching } from './learnV2SeparationPolicy'
 import { readSeparationChecks, readSeparationSource, readStagedSeparationChecks, writeSeparationProofs } from './learnV2SeparationEvidence'
-import { isPilotTarget, pilotSessionSpace, readPilotSpace } from './learnV2PilotBoundary'
+import { isPilotTarget, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
@@ -199,7 +199,7 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
   if (!session || !await familyGenerationSession(ctx, userId, session, args.expectedSessionRevision)) fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
   const target = [{ table: 'learningVoids', id: scope.learningVoidId }]
-  const inPilot = await isPilotTarget(ctx, target)
+  const inPilot = await isPilotTarget(ctx, target, userId)
   if (inPilot && (!await pilotSessionSpace(ctx, session) || args.coreFormCount !== 3) || !inPilot && args.pilotReserve !== undefined) fail('pins_mismatch')
   parseLearnContract(z.strictObject({ familyKey: learnVersionSchema, revision: z.number().int().positive(), equivalenceVersion: learnVersionSchema,
     idempotencyKey: learnTextSchema(128) }), { familyKey: args.familyKey, revision: args.revision, equivalenceVersion: args.equivalenceVersion, idempotencyKey: args.idempotencyKey })
@@ -212,6 +212,7 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
   }
   const existing = await ctx.db.query('learnMeasurementFamilies').withIndex('by_userId_and_familyKey_and_revision', q => q.eq('userId', userId).eq('familyKey', args.familyKey).eq('revision', args.revision)).unique()
   if (existing) fail('family_revision_exists')
+  if (inPilot) ctx = await withPilotMembership(ctx, userId, scope.learningVoidId)
   const familyId = await ctx.db.insert('learnMeasurementFamilies', { ...base(userId, scope), familyKey: args.familyKey, revision: args.revision,
     ...(inPilot ? { pilotReserve: args.pilotReserve ?? false } : {}),
     recordRevision: 1, equivalenceVersion: args.equivalenceVersion, equivalenceDescriptor: descriptor, coreFormCount: args.coreFormCount,
@@ -251,11 +252,12 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
   const sources = await Promise.all(links.map(link => ctx.db.get(link.sourceSnapshotId)))
   if (sources.some(source => !source || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.evidencePurgedAt !== undefined || source.rightsStatus !== 'permitted' || source.conflictStatus !== 'clear')) fail('unmeasurable_no_t0')
-  const inPilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: family.learningVoidId }])
+  const inPilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: family.learningVoidId }], family.userId)
   const candidate = inPilot ? await equalGroupsFamilyRenderer.render(ctx, family, links)
     : await measurementItemAdapters.generate({ job, family, sources: sources as Doc<'learnSourceSnapshots'>[] })
   const generated = parseLearnContract(generationSchema, candidate, MAX_BYTES)
   const pilotSpaceId = await measurementPilotSpace(ctx, family, isEqualGroupsRenderer(generated.generatorVersion))
+  if (pilotSpaceId) ctx = await withPilotMembership(ctx, job.userId, pilotSpaceId)
   for (const member of generated.members) assertMeasurementEvidenceRows(member.claims)
   if (new Set(generated.members.map(member => member.formLabel)).size !== generated.members.length
     || generated.members.filter(member => !member.reserve).map(member => member.formLabel).sort().join('') !== 'ABC'.slice(0, family.coreFormCount)) fail('family_members_invalid')
@@ -424,7 +426,7 @@ function passed(decision: Decision) { return decision.decision === 'pass' && dec
 
 async function measurementPilotSpace(ctx: ReadCtx, family: Doc<'learnMeasurementFamilies'>, pack: boolean) {
   if (!pack) {
-    if (await isPilotTarget(ctx, [{ table: 'learningVoids', id: family.learningVoidId }])) fail('comparison_coverage_unknown')
+    if (await isPilotTarget(ctx, [{ table: 'learningVoids', id: family.learningVoidId }], family.userId)) fail('comparison_coverage_unknown')
     return undefined
   }
   const pilot = await readPilotSpace(ctx, family.userId, family.learningVoidId)
@@ -469,6 +471,7 @@ export async function validateMeasurementFamily(ctx: MutationCtx, job: Doc<'lear
   const pilotSpaceId = await measurementPilotSpace(ctx, family, loaded.members.some(({ item }) => isEqualGroupsRenderer(item.generatorVersion)))
   const compared = await corpus(ctx, job.userId, catalog, new Set(loaded.members.map(row => row.item.caseId)), pilotSpaceId)
   await compareMeasurementFamily(createArtifactLineageReadContext(ctx).ctx, catalog, family, job._id, loaded, compared, pilotSpaceId)
+  if (pilotSpaceId) ctx = await withPilotMembership(ctx, job.userId, pilotSpaceId)
   const first = loaded.members[0]!.member
   const criteria = (member: Member) => member.privateScoring.kind === 'bounded_rubric' ? member.privateScoring.criteria : { kind: member.privateScoring.kind }
   if (family.equivalenceDescriptor.responseModality !== first.responseSpec.kind
@@ -544,6 +547,7 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
     || catalog.historyCoverageWatermark !== validation.coverageWatermark) fail('catalog_revision_conflict')
   if (loaded.members.some(({ item, caseRow }) => caseRow.usageClass !== 'unknown' || caseRow.reservedAt !== undefined || item.status !== 'quarantined')) fail('case_collision')
   if (pilotSpaceId) {
+    ctx = await withPilotMembership(ctx, job.userId, pilotSpaceId)
     const bounded = createArtifactLineageReadContext(ctx).ctx
     const separation = await compareMeasurementFamily(bounded, catalog, family, job._id, loaded, compared, pilotSpaceId)
     if (!separation) fail('comparison_coverage_unknown')

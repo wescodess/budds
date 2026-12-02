@@ -32,7 +32,7 @@ async function readActivityEvidence(ctx: QueryCtx, userId: string, activityId: s
     .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', activityId))
     .unique()
   if (!activity || (expectedThreadId && activity.threadId !== expectedThreadId)) return null
-  if (!expectedThreadId) await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreadActivities', id: activity._id }])
+  if (!expectedThreadId) await assertPilotGenerationAllowed(ctx, [{ table: 'learningThreadActivities', id: activity._id }], activity.userId)
 
   const thread = await ctx.db.get(activity.threadId)
   if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return null

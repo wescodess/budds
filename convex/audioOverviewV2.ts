@@ -905,7 +905,7 @@ const getPlaybackByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || !overview.publishedAt || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
     await assertAudioTeaching(ctx, overview, false)
@@ -1008,7 +1008,7 @@ const resolveMediaByShareTokenRead = defineTeachingRead({
       || !overview.episodeId
       || !overview.finalArtifactId) return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
     await assertAudioTeaching(ctx, overview, false)
     const artifact = await ctx.db.get(overview.finalArtifactId)
     if (!isPublishedFinalArtifact(artifact)

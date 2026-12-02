@@ -19,7 +19,7 @@ import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
-import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import { assertPilotCleanupAuthority } from './lib/learnV2PilotBoundary'
 
 export { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 
@@ -885,7 +885,7 @@ export const listPendingCleanupSweep = internalQuery({
 })
 
 async function requirePendingCleanupAuthority(ctx: QueryCtx | MutationCtx, row: PendingCleanupRow) {
-  if (row.pilotRetirementId) await assertPilotGenerationAllowed(ctx, [], undefined, { markerId: row.pilotRetirementId, userId: row.userId })
+  if (row.pilotRetirementId) await assertPilotCleanupAuthority(ctx, { markerId: row.pilotRetirementId, userId: row.userId })
 }
 
 export const getPendingCleanup = internalQuery({

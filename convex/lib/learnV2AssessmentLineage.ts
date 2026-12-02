@@ -62,7 +62,7 @@ export async function assertTeachingInputs(ctx: ReadCtx, userId: string, artifac
 }
 
 export async function teachingDocuments(ctx: ReadCtx, userId: string, ids: readonly string[], record?: LearnArtifactOwnerRecord) {
-  await assertPilotGenerationAllowed(ctx, [...new Set(ids)].map(id => ({ table: 'documents', id })))
+  await assertPilotGenerationAllowed(ctx, [...new Set(ids)].map(id => ({ table: 'documents', id })), userId)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
   const documents: Doc<'documents'>[] = []
   const scope = teachingPublication(ctx).admission.ctx
@@ -105,7 +105,7 @@ export async function assertQuizTeaching(ctx: ReadCtx, userId: string, quizId: I
   return questions
 }
 export async function assertSectionTeaching(ctx: ReadCtx, section: Doc<'courseSections'>) {
-  await assertPilotBlockInputs(ctx, section.contentBlocks)
+  await assertPilotBlockInputs(ctx, section.userId, section.contentBlocks)
   if (section.contentBlocks.length) await assertTeachingInputs(ctx, section.userId, [{ kind: 'section_block', id: section._id }])
 }
 export async function assertRoomTeaching(ctx: ReadCtx, userId: string, roomId: Id<'flashcardRooms'>) {
@@ -174,7 +174,7 @@ export async function assertAudioTeaching(ctx: ReadCtx, overview: Doc<'audioOver
 export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOverviewJobs'>, session = false) {
   const task = await ctx.db.get(job.taskId)
   if (task?.userId === job.userId && task.audioOverviewRequest) {
-    await assertPilotGenerationAllowed(ctx, task.audioOverviewRequest.documents.map(({ documentId }) => ({ table: 'documents', id: documentId })))
+    await assertPilotGenerationAllowed(ctx, task.audioOverviewRequest.documents.map(({ documentId }) => ({ table: 'documents', id: documentId })), job.userId)
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
   const admission = await inspectLearnHelpForAudioJob(ctx, job)
@@ -195,13 +195,13 @@ export async function assertAudioJobSources(ctx: ReadCtx, job: Doc<'audioOvervie
 
 const blockEntityTables = { quiz: 'quizzes', flashcard: 'flashcardRooms', audio: 'audioOverviews' } as const
 
-async function assertPilotBlockInputs(ctx: ReadCtx, blocks: Doc<'courseSections'>['contentBlocks']) {
+async function assertPilotBlockInputs(ctx: ReadCtx, userId: string, blocks: Doc<'courseSections'>['contentBlocks']) {
   await assertPilotGenerationAllowed(ctx, blocks.flatMap(block =>
-    block.type !== 'text' && block.entityId ? [{ table: blockEntityTables[block.type], id: block.entityId }] : []))
+    block.type !== 'text' && block.entityId ? [{ table: blockEntityTables[block.type], id: block.entityId }] : []), userId)
 }
 
 export async function assertBlockInputs(ctx: ReadCtx, userId: string, blocks: Doc<'courseSections'>['contentBlocks']) {
-  await assertPilotBlockInputs(ctx, blocks)
+  await assertPilotBlockInputs(ctx, userId, blocks)
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
   for (const block of blocks) {
     if (!block.entityId || block.type === 'text') continue

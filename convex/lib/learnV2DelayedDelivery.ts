@@ -1,3 +1,4 @@
+import { withPilotMembership } from './learnV2PilotBoundary'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -161,6 +162,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     target = undefined
   }
   const now = Date.now()
+  ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   const sessionId = target?._id ?? await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     primaryObjectiveId: row.objectiveId, status: 'ready', revision: 1, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
     timezone, placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: VERSION })

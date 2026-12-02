@@ -409,7 +409,7 @@ export async function teachingReadScope(ctx: QueryCtx, userId: string, targets: 
       case 'session_content': {
         const row = await ctx.db.get(value.id)
         if (!row || row.userId !== userId) unavailable()
-        if (await isPilotTarget(ctx, [{ table: 'sessionContent', id: row._id }])) {
+        if (await isPilotTarget(ctx, [{ table: 'sessionContent', id: row._id }], userId)) {
           const evidence = pilotLesson && await readPilotSessionProofs(ctx, userId, row)
           if (!evidence) unavailable()
           add({ kind: 'source_snapshot', id: evidence.session.source.snapshot._id })

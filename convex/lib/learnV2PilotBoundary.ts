@@ -21,36 +21,32 @@ export async function pilotMarker(ctx: ReadCtx, root: Root) {
     : await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', root.learningVoidId)).unique()
 }
 
-async function pilotMarkersExist(ctx: ReadCtx) {
-  return await memoizedPrivacyRead(ctx, '', ['pilot-markers-exist'], async () => !!await ctx.db.query('learnPilotFolderTombstones').first())
-}
-
-async function hasLegacyPilotMarker(ctx: ReadCtx) {
-  return await memoizedPrivacyRead(ctx, '', ['legacy-pilot-markers-exist'], async () =>
-    !!await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', undefined)).first())
+export async function ownerPilotMarker(ctx: ReadCtx, userId: string) {
+  return await memoizedPrivacyRead(ctx, userId, ['pilot-owner'], async () =>
+    await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first())
 }
 
 export async function ownerHasPilotSpace(ctx: ReadCtx, userId: string) {
-  return await memoizedPrivacyRead(ctx, userId, ['pilot-scope-exists'], async () => {
-    if (!await pilotMarkersExist(ctx)) return false
-    return !!await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first()
-      || await hasLegacyPilotMarker(ctx)
-  })
+  return !!await ownerPilotMarker(ctx, userId)
+}
+
+export async function legacyPilotCourses(ctx: ReadCtx, marker: PilotMarker) {
+  return await memoizedPrivacyRead(ctx, marker.userId!, ['pilot-legacy-courses'], async () =>
+    await ctx.db.query('courses').withIndex('by_userId_and_folderId', q =>
+      q.eq('userId', marker.userId!).eq('folderId', marker.folderId)).take(2))
 }
 
 export async function pilotMarkerForOwner(ctx: ReadCtx, userId: string, root: Root) {
-  if (!await ownerHasPilotSpace(ctx, userId)) return null
-  return await memoizedPrivacyRead(ctx, userId, ['pilot-marker', root], async () => {
-    const marker = await pilotMarker(ctx, root)
-    if (marker || 'folderId' in root || !await hasLegacyPilotMarker(ctx)) return marker
-    const space = await ctx.db.get(root.learningVoidId)
-    return space?.userId === userId ? await pilotMarker(ctx, { folderId: space.folderId }) : null
-  })
+  const marker = await ownerPilotMarker(ctx, userId)
+  if (!marker) return null
+  if ('folderId' in root) return marker.folderId === root.folderId ? marker : null
+  if (marker.learningVoidId) return marker.learningVoidId === root.learningVoidId ? marker : null
+  const space = await ctx.db.get(root.learningVoidId)
+  return space?.userId === userId && space.folderId === marker.folderId ? marker : null
 }
 
-export async function isRetiringPilot(ctx: ReadCtx, root: Root, userId?: string) {
-  const marker = userId ? await pilotMarkerForOwner(ctx, userId, root) : await pilotMarker(ctx, root)
-  return !!marker && (!!marker.retirement || marker.userId === undefined)
+export async function isRetiringPilot(ctx: ReadCtx, root: Root, userId: string) {
+  return !!(await pilotMarkerForOwner(ctx, userId, root))?.retirement
 }
 
 const primary = new Set(['pilotSpaceId', 'learningVoidId', 'folderId', 'parentId', 'studyPlanRevisionId', 'studySessionId',
@@ -66,115 +62,187 @@ const primary = new Set(['pilotSpaceId', 'learningVoidId', 'folderId', 'parentId
   'helpScope.references.id', 'interjectionContext.overviewId', 'interjectionContext.interjectionId'])
 const parents = new Map([...pilotScopeFields].map(([table, fields]) => [table, fields.filter(({ path }) => primary.has(path))]))
 
-function pilotMatcher(ctx: ReadCtx, readLimit = PILOT_SCOPE_READ_LIMIT, retiringOnly = false, hasReadRoom?: () => Promise<boolean>) {
-  const documents = new Map<string, Doc<TableNames> | null>()
-  const markers = new Map<string, boolean>()
-  const owners = new Map<string, boolean>()
-  let markersExist: Promise<boolean> | undefined
+type PilotMarker = Doc<'learnPilotFolderTombstones'>
+type ScopeRow = { _id: string, userId?: unknown }
+
+function storedParents(table: string, row: unknown) {
+  return [...referenceTargets(parents.get(table) ?? [], row),
+    ...(table === 'learningThreadContributions' ? [contributionSourceReference(row)].filter(target => target !== null) : [])]
+}
+
+function rootMember(marker: PilotMarker, id: string) {
+  return id === marker.folderId || id === marker.learningVoidId || id === marker.objectiveId
+}
+
+function normalizeTarget(ctx: ReadCtx, { table, id }: PilotTarget) {
+  return table !== 'pendingCleanup' && isPilotScopedTable(table) ? ctx.db.normalizeId(table as TableNames, id) : null
+}
+
+export async function registerPilotMember(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, table: TableNames, id: string) {
+  if (await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+    q.eq('markerId', markerId).eq('rowId', id)).first()) return
+  await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
+}
+
+const membershipWriter = Symbol('pilotMembershipWriter')
+
+export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>): MutationCtx {
+  if (Reflect.get(ctx, membershipWriter) === markerId) return ctx
+  const db = new Proxy(ctx.db, {
+    get(target, key) {
+      if (key === 'insert') return async (table: TableNames, row: never) => {
+        const id = await target.insert(table, row)
+        if (isPilotScopedTable(table)) await target.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
+        return id
+      }
+      return Reflect.get(target, key)
+    },
+  })
+  return new Proxy(ctx, { get: (target, key) => key === membershipWriter ? markerId : key === 'db' ? db : Reflect.get(target, key) })
+}
+
+export async function withPilotMembership(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
+  const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId })
+  return marker && !marker.retirement ? pilotWriteContext(ctx, marker._id) : ctx
+}
+
+export async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>,
+  options: { stopAtFirst?: boolean, hasReadRoom?: () => Promise<boolean> } = {}) {
+  const members = new Set<string>()
+  const groups = new Map<string, Set<string>>()
+  for (const target of targets) {
+    const id = normalizeTarget(ctx, target)
+    if (!id) continue
+    if (rootMember(marker, id)) {
+      members.add(id)
+      if (options.stopAtFirst) return { members, complete: true, groups }
+      continue
+    }
+    const ids = groups.get(target.table) ?? new Set<string>()
+    ids.add(id)
+    groups.set(target.table, ids)
+  }
+  let remaining = PILOT_SCOPE_READ_LIMIT
+  for (const [table, wanted] of groups) {
+    const sorted = [...wanted].sort()
+    let next = 0
+    while (next < sorted.length) {
+      if (remaining-- <= 0 || options.hasReadRoom && !await options.hasReadRoom()) return { members, complete: false, groups }
+      const hit = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
+        q.eq('markerId', marker._id).eq('table', table).gte('rowId', sorted[next]!).lte('rowId', sorted.at(-1)!)).first()
+      if (!hit) break
+      while (sorted[next]! < hit.rowId) next++
+      if (sorted[next] === hit.rowId) {
+        members.add(hit.rowId)
+        if (options.stopAtFirst) return { members, complete: true, groups }
+        next++
+      }
+    }
+  }
+  return { members, complete: true, groups }
+}
+
+async function bulkHasPilotTarget(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>) {
+  const { members, complete, groups } = await indexedPilotMembers(ctx, marker, targets, { stopAtFirst: true })
+  if (members.size || !complete) return true
+  // These legacy artifacts cannot have a registered pilot writer. Their direct folder indexes are cheap to probe.
+  for (const table of ['tasks', 'documents'] as const) {
+    const wanted = groups.get(table)
+    if (!wanted) continue
+    const rows = await ctx.db.query(table).withIndex('by_userId_and_folderId', q =>
+      q.eq('userId', marker.userId!).eq('folderId', marker.folderId)).take(2)
+    if (rows.some(row => wanted.has(row._id))) return true
+  }
+  return false
+}
+
+function pilotMatcher(ctx: ReadCtx & Partial<Pick<QueryCtx, 'meta'>>, marker: PilotMarker) {
+  const documents = new Map<string, unknown>()
+  const members = new Map<string, boolean>()
+  let fullReads = 0
   return async (targets: Iterable<PilotTarget>) => {
     const seen = new Set<string>()
-    const inside = async ({ table, id }: PilotTarget, depth: number): Promise<boolean> => {
-      if (!isPilotScopedTable(table) || table === 'pendingCleanup') return false
-      const normalized = ctx.db.normalizeId(table as TableNames, id)
-      if (!normalized || seen.has(id)) return false
-      if (depth >= 16) return true
-      if (hasReadRoom && !await hasReadRoom()) return true
+    const inside = async (target: PilotTarget, depth: number): Promise<boolean> => {
+      const id = normalizeTarget(ctx, target)
+      if (!id || seen.has(id)) return false
+      if (rootMember(marker, id)) return true
+      if (depth >= 16 || documents.size + members.size >= PILOT_SCOPE_READ_LIMIT) return true
       seen.add(id)
-      if (table === 'folders' || table === 'learningVoids') {
-        if (!markers.has(id)) {
-          const marker = await pilotMarker(ctx, table === 'folders'
-            ? { folderId: normalized as Id<'folders'> }
-            : { learningVoidId: normalized as Id<'learningVoids'> })
-          markers.set(id, !!marker && (!retiringOnly || !!marker.retirement || marker.userId === undefined))
-        }
-        if (markers.get(id)) return true
-      }
+      if (!members.has(id)) members.set(id, !!await ctx.db.query('learnPilotRetirementRows')
+        .withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id).eq('rowId', id)).first())
+      if (members.get(id)) return true
       if (!documents.has(id)) {
-        if (documents.size >= readLimit) return true
-        documents.set(id, await ctx.db.get(normalized))
+        if (++fullReads > 8 || ctx.meta && (await ctx.meta.getTransactionMetrics()).bytesRead.remaining < 4 * 1024 * 1024) return false
+        const row = await ctx.db.get(id)
+        documents.set(id, row && (!('userId' in row) || row.userId === marker.userId) ? row : null)
       }
-      const row = documents.get(id)
-      if (table === 'learningThreadContributions') {
-        const source = contributionSourceReference(row)
-        if (source && await inside(source, depth + 1)) return true
-      }
-      for (const parent of referenceTargets(parents.get(table) ?? [], row))
-        if (await inside(parent, depth + 1)) return true
-      if (row && 'userId' in row && typeof row.userId === 'string') {
-        if (!owners.has(row.userId)) owners.set(row.userId, await ownerHasPilotSpace(ctx, row.userId))
-        if (!owners.get(row.userId)) return false
-      }
-      const retirement = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
-      return !!retirement && !!(await ctx.db.get(retirement.markerId))?.retirement
+      for (const parent of storedParents(target.table, documents.get(id))) if (await inside(parent, depth + 1)) return true
+      return false
     }
-    for (const target of targets) {
-      if (!await (markersExist ??= pilotMarkersExist(ctx))) return false
-      if (await inside(target, 0)) return true
-    }
+    for (const target of targets) if (await inside(target, 0)) return true
     return false
   }
 }
 
-export async function isPilotTarget(ctx: ReadCtx, targets: Iterable<PilotTarget>) {
-  return await pilotMatcher(ctx)(targets)
+type GuardCtx = ReadCtx & Partial<Pick<QueryCtx, 'auth' | 'meta'>>
+
+export async function isPilotTarget(ctx: GuardCtx, targets: Iterable<PilotTarget>, userId?: string) {
+  userId ??= (await ctx.auth?.getUserIdentity())?.tokenIdentifier
+  if (!userId) return false
+  const marker = await ownerPilotMarker(ctx, userId)
+  if (!marker) return false
+  const inputs = [...targets]
+  const direct = inputs.every(({ table }) => table === 'folders' || table === 'tasks' || table === 'documents')
+  return direct || inputs.length > 8 ? await bulkHasPilotTarget(ctx, marker, inputs) : await pilotMatcher(ctx, marker)(inputs)
 }
 
-export async function assertPilotGenerationAllowed(ctx: ReadCtx, targets: Iterable<PilotTarget>, readLimit?: number, cleanup?: CleanupAuthority) {
-  if (cleanup) {
-    const marker = await ctx.db.get(cleanup.markerId)
-    if (marker?.userId === cleanup.userId && marker.retirement) return
-    throw new Error('Pilot cleanup authority unavailable')
-  }
-  if (await pilotMatcher(ctx, readLimit)(targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
+export async function assertPilotGenerationAllowed(ctx: GuardCtx, targets: Iterable<PilotTarget>, userId?: string) {
+  if (await isPilotTarget(ctx, targets, userId)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
 }
 
-export async function assertRoutePilotGenerationAllowed(ctx: QueryCtx, inputs: PilotTarget[]) {
-  if (!inputs.length || !await pilotMarkersExist(ctx)) return
-  const hasReadRoom = async () => {
-    const { bytesRead, databaseQueries, documentsRead } = await ctx.meta.getTransactionMetrics()
-    return bytesRead.remaining >= 5 * 1024 * 1024 && databaseQueries.remaining >= 16 && documentsRead.remaining >= 16
+export async function assertInternalPilotGenerationAllowed(ctx: GuardCtx, targets: Iterable<PilotTarget>, userId?: string) {
+  userId ??= (await ctx.auth?.getUserIdentity())?.tokenIdentifier
+  if (userId) return await assertPilotGenerationAllowed(ctx, targets, userId)
+  // Scheduled work without an identity finds authority through the target, which need not exist yet.
+  for (const target of targets) {
+    const id = normalizeTarget(ctx, target)
+    if (!id) continue
+    const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
+    if (member || (target.table === 'folders' && await pilotMarker(ctx, { folderId: id as Id<'folders'> }))
+      || (target.table === 'learningVoids' && await pilotMarker(ctx, { learningVoidId: id as Id<'learningVoids'> })))
+      throw new ConvexError({ code: PILOT_GENERATION_OFF })
   }
-  let targets = inputs
-  const indexedTables = ['folders', 'tasks', 'documents'] as const
-  if (inputs.filter(({ table }) => indexedTables.some(name => name === table)).length > 8) {
-    const ids = new Map(indexedTables.map(table => [table, new Set<string>(inputs.flatMap(input => {
-      const id = input.table === table ? ctx.db.normalizeId(table, input.id) : null
-      return id ? [id] : []
-    }))]))
-    const deny = () => { throw new ConvexError({ code: PILOT_GENERATION_OFF }) }
-    // Fresh pilots have no tasks, documents or child folders. The reverse reads also cover old directly scoped rows.
-    for await (const marker of ctx.db.query('learnPilotFolderTombstones')) {
-      if (ids.get('folders')!.has(marker.folderId) || !await hasReadRoom()) deny()
-      for (const table of ['tasks', 'documents'] as const) {
-        if (!ids.get(table)!.size) continue
-        if (!await hasReadRoom()) deny()
-        for await (const row of ctx.db.query(table).withIndex('by_folderId', q => q.eq('folderId', marker.folderId))) {
-          if (ids.get(table)!.has(row._id) || !await hasReadRoom()) deny()
-        }
-      }
-    }
-    for (const table of indexedTables) {
-      const wanted = ids.get(table)!
-      if (!wanted.size) continue
-      if (!await hasReadRoom()) deny()
-      for await (const row of ctx.db.query('learnPilotRetirementRows').withIndex('by_table', q => q.eq('table', table))) {
-        if (wanted.has(row.rowId) || !await hasReadRoom()) deny()
-      }
-    }
-    targets = inputs.filter(({ table }) => !indexedTables.some(name => name === table))
-  }
-  if (await pilotMatcher(ctx, 4096, false, hasReadRoom)(targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
 }
 
-export async function outsidePilotSpace<T extends { _id: string }>(ctx: ReadCtx, table: TableNames, rows: T[], retiringOnly = false) {
+export async function assertPilotCleanupAuthority(ctx: ReadCtx, cleanup: CleanupAuthority) {
+  const marker = await ownerPilotMarker(ctx, cleanup.userId)
+  if (marker?._id !== cleanup.markerId || !marker.retirement) throw new Error('Pilot cleanup authority unavailable')
+}
+
+export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table: TableNames, rows: T[], retiringOnly = false, ownerId?: string) {
   if (!rows.length || !isPilotScopedTable(table)) return rows
-  const first = rows[0]!
-  if ('userId' in first && typeof first.userId === 'string'
-    && rows.every(row => 'userId' in row && row.userId === first.userId) && !await ownerHasPilotSpace(ctx, first.userId)) return rows
-  const inside = pilotMatcher(ctx, undefined, retiringOnly)
-  const admitted: T[] = []
-  for (const row of rows) if (!await inside([{ table, id: row._id }])) admitted.push(row)
-  return admitted
+  const owners = new Map<string, T[]>()
+  for (const row of rows) {
+    const userId = ownerId ?? (typeof row.userId === 'string' ? row.userId : undefined)
+    if (userId) {
+      const owned = owners.get(userId) ?? []
+      owned.push(row)
+      owners.set(userId, owned)
+    }
+  }
+  const excluded = new Set<string>()
+  for (const [userId, owned] of owners) {
+    const marker = await ownerPilotMarker(ctx, userId)
+    if (!marker || retiringOnly && !marker.retirement) continue
+    const scopes = owned.map(row => [{ table, id: row._id }, ...storedParents(table, row)])
+    const { members, complete, groups } = await indexedPilotMembers(ctx, marker, scopes.flat())
+    const courses = groups.get('courses')
+    if (courses?.size) for (const course of await legacyPilotCourses(ctx, marker)) if (courses.has(course._id)) members.add(course._id)
+    for (const [i, scope] of scopes.entries()) {
+      if (!complete || scope.some(target => { const id = normalizeTarget(ctx, target); return id && members.has(id) })) excluded.add(owned[i]!._id)
+    }
+  }
+  return excluded.size ? rows.filter(row => !excluded.has(row._id)) : rows
 }
 
 export async function recordPilotEvidenceChange(ctx: Pick<MutationCtx, 'db'>, userId: string) {
@@ -190,7 +258,7 @@ export async function readPilotSpace(ctx: ReadCtx, userId: string, voidId: Id<'l
   if (space?.userId !== userId || space.folderId !== marker.folderId || space.status === 'archived') return null
   const folder = await ctx.db.get(marker.folderId)
   if (folder?.userId !== userId || folder.parentId !== undefined) return null
-  return { space, folder, objectiveId: marker.objectiveId }
+  return { space, folder, objectiveId: marker.objectiveId, markerId: marker._id }
 }
 
 export async function pilotSessionSpace(ctx: ReadCtx, session: Pick<Doc<'studySessions'>, 'studyPlanRevisionId' | 'userId' | 'primaryObjectiveId'>) {

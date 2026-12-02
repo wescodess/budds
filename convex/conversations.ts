@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
 import { mutation, query } from './lib/pilotSpaceFunctions'
@@ -11,14 +11,15 @@ export const listRecentForUser = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const conversations = await ctx.db
+    const marker = await ownerPilotMarker(ctx, userId)
+    const recent = ctx.db
       .query('conversations')
       .withIndex('by_userId', (q) => q.eq('userId', userId))
       .order('desc')
-      .take(20)
+    const conversations = await (marker ? recent.filter(q => q.neq(q.field('folderId'), marker.folderId)) : recent).take(20)
 
     return await Promise.all(
-      (await outsidePilotSpace(ctx, 'conversations', conversations)).map(async (convo) => {
+      conversations.map(async (convo) => {
         const folder = await ctx.db.get(convo.folderId)
         return {
           ...convo,

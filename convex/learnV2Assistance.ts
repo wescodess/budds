@@ -22,7 +22,7 @@ async function admitScopedHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilo
   const userId = await requireAuth(ctx)
   const { pilotTarget, pilotReferences, ...request } = args
   const references = [...(request.scope?.references ?? []), ...pilotReferences ?? [], ...(pilotTarget ? [pilotTarget] : [])]
-  if (await isPilotTarget(ctx, references.flatMap(reference => [...pilotTargets(helpReference, reference)])))
+  if (await isPilotTarget(ctx, references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId))
     return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
   return await admitLearnHelpForOwner(ctx, userId, request, delivery)
 }

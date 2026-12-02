@@ -450,7 +450,7 @@ const getByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
 
@@ -497,7 +497,7 @@ const getTurnUrlsByShareTokenRead = defineTeachingRead({
       .unique()
     if (!overview || overview.status !== 'ready') return null
     if (await hasAccountDeletionTombstone(ctx, overview.userId)) return null
-    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }])
+    await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviews', id: overview._id }], overview.userId)
     const folder = await ctx.db.get(overview.folderId)
     if (!folder || folder.userId !== overview.userId) return null
 

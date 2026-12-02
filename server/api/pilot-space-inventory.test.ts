@@ -1,3 +1,4 @@
+import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { convexTest } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
 import { jsonToConvex, type JSONValue, type Value } from 'convex/values'
@@ -16,7 +17,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
-  folders: ['deleteFolder', 'resolveScope'],
+  folders: ['deleteFolder'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
@@ -31,7 +32,7 @@ const alternateAuthority = {
     'pinReportOwners', 'prepareComputedReport', 'purgeExpiredAccessAudits', 'readBuildState', 'readEvidenceLinkPage', 'readInventoryPage',
     'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
     'sealReport', 'validateEvidenceBatch'],
-  learnV2PilotRetirement: ['deleteVoid', 'resumeStale', 'runBatch'],
+  learnV2PilotRetirement: ['deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
@@ -324,7 +325,7 @@ const secondaryRetirementFixtures = {
   pendingCleanup: [
     { path: 'documentId', target: 'audioOverviewAudioArtifacts', prefix: 'audio-artifact:' },
     { path: 'documentId', target: 'audioOverviewInterjections', prefix: 'audio-interjection-turn:' },
-    { path: 'documentId', target: 'audioOverviewInterjectionsV2', prefix: 'audio-interjection:' },
+    { path: 'documentId', target: 'audioOverviewInterjectionsV2', prefix: 'audio-interjection:', fields: { r2Key: 'fixture/retirement/interjection-v2.mp3' } },
     { path: 'documentId', target: 'audioOverviewJobTurns', prefix: 'audio-job-turn:' },
     { path: 'documentId', target: 'audioOverviewUploadClaims', prefix: 'audio-upload:' },
   ],
@@ -348,12 +349,77 @@ test('the retirement classifier follows schema-declared IDs outside the primary 
   }
 })
 
+test('activation inventory covers every table and detects stored links across owners', { timeout: 30_000 }, async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const userId = 'https://inventory.example|pilot'
+  const foreign = 'https://inventory.example|foreign'
+  const { folderId, markerId, ordinaryFolderId } = await t.run(async ctx => {
+    const now = Date.now()
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
+      revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
+    const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working' })
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: 'activation-inventory' })
+    const ordinaryFolderId = await ctx.db.insert('folders', { userId: foreign, name: 'Ordinary', documentCount: 0 })
+    for (let i = 0; i < 12; i++) await ctx.db.insert('tasks', { userId: foreign, folderId: ordinaryFolderId, type: 'quiz-generation',
+      title: `Ordinary task ${i}`, status: 'pending', metadata: { payload: 'x'.repeat(600 * 1024) }, createdAt: now, updatedAt: now })
+    return { folderId, markerId, ordinaryFolderId }
+  })
+  const scan = async () => {
+    let next: { tableIndex: number, cursor: string | null } | null = { tableIndex: 0, cursor: null }
+    const rows = new Map<string, number>()
+    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0 }
+    let pages = 0
+    while (next) {
+      const page = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+      expect(page.next).not.toEqual(next)
+      expect(page.rowsChecked).toBeLessThanOrEqual(8)
+      rows.set(page.table, (rows.get(page.table) ?? 0) + page.rowsChecked)
+      for (const key of Object.keys(matches) as (keyof typeof matches)[]) matches[key] += page.matches[key]
+      next = page.next
+      if (++pages > 256) throw new Error('Inventory failed to complete')
+    }
+    return { rows, matches }
+  }
+  const clean = await scan()
+  expect([...clean.rows.keys()]).toEqual(Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table))
+  expect(clean.rows.get('tasks')).toBe(12)
+  expect(Object.values(clean.matches)).toEqual([0, 0, 0, 0, 0])
+
+  await t.run(async ctx => {
+    const conversationId = await ctx.db.insert('conversations', { userId: foreign, folderId: ordinaryFolderId, title: 'Legacy chat' })
+    const messageId = await ctx.db.insert('messages', { userId: foreign, conversationId, role: 'assistant', content: 'Legacy answer',
+      helpScope: { version: 'learn-v2.message-provenance.v1', references: [{ kind: 'folder', id: folderId }] } })
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'messages', rowId: messageId, deleted: false })
+    const threadId = await ctx.db.insert('learningThreads', { userId: foreign, authorityKind: 'standalone', originalNeed: 'Example',
+      outcome: 'Example', outcomeProvenance: 'explicit', intent: 'understand', availableTime: '15', sourceScope: { kind: 'none' }, evidenceState: 'ready',
+      lifecycle: 'active', revision: 1, createdAt: Date.now(), updatedAt: Date.now() })
+    await ctx.db.insert('learningThreadContributions', { userId: foreign, threadId, sourceFeature: 'chat', sourceIdentity: messageId,
+      sourceRevision: 'legacy', contributionKind: 'context', provenanceVersion: 'learn-adaptive.contribution.v1', provenanceKey: 'legacy',
+      classification: 'non_factual', idempotencyKeyHash: 'legacy', requestFingerprint: 'legacy', metadata: {}, sourceStatus: 'available', createdAt: Date.now() })
+    const cleanupTarget = ctx.db.normalizeId('audioOverviewInterjectionsV2', fixtureId('audioOverviewInterjectionsV2', true))!
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'audioOverviewInterjectionsV2', rowId: cleanupTarget, deleted: false })
+    await ctx.db.insert('pendingCleanup', { userId: foreign, kind: 'r2', documentId: `audio-interjection:${cleanupTarget}`, attempts: 0 })
+    await ctx.db.insert('documents', { userId: foreign, folderId, filename: 'Foreign attachment', status: 'failed', fileSize: 1 })
+    await ctx.db.patch(ordinaryFolderId, { referenceScope: { folderIds: [folderId] } })
+  })
+  expect((await scan()).matches).toEqual({ classicOrForeignRows: 1, chatSources: 1, contributionSources: 1, cleanupReferences: 1, savedScopes: 1 })
+})
+
 test('registered retirement handles every scoped table and independent secondary references', { timeout: 45_000 }, async () => {
   vi.useFakeTimers()
+  vi.stubEnv('R2_BUCKET_NAME', 'inventory-fixture')
+  vi.stubEnv('R2_ENDPOINT', 'https://inventory.example')
+  vi.stubEnv('R2_ACCESS_KEY_ID', 'fixture')
+  vi.stubEnv('R2_SECRET_ACCESS_KEY', 'fixture')
+  const send = vi.spyOn(S3Client.prototype, 'send').mockRejectedValue(new Error('Unexpected deletion attempt'))
+    .mockRejectedValueOnce(new Error('Synthetic deletion failure')).mockResolvedValueOnce({} as never)
   try {
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
     const userId = 'https://inventory.example|retirement-owner'
-    const { learningVoidId, markerId, rows, cleanup, fileId } = await t.run(async ctx => {
+    const { learningVoidId, markerId, rows, cleanup, fileId, interjectionCleanup } = await t.run(async ctx => {
       const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot folder', documentCount: 0 })
       const learningVoidId = await ctx.db.insert('learningVoids', {
         userId, folderId, title: 'Pilot Void', status: 'draft', revision: 1, createdAt: Date.now(), updatedAt: Date.now(),
@@ -402,9 +468,11 @@ test('registered retirement handles every scoped table and independent secondary
         }
       }
       const cleanup = seeded.filter(([table]) => table === 'pendingCleanup').map(([, id]) => ctx.db.normalizeId('pendingCleanup', id)!)
+      const cleanupRows = await Promise.all(cleanup.map(id => ctx.db.get(id)))
+      const interjectionCleanup = cleanupRows.find(row => row?.r2Key === 'fixture/retirement/interjection-v2.mp3')!._id
       const fileId = await ctx.storage.store(new Blob(['retirement fixture']))
       await ctx.db.patch(cleanup[0]!, { kind: 'convex-storage', fileId })
-      return { learningVoidId, markerId, rows: seeded, cleanup, fileId }
+      return { learningVoidId, markerId, rows: seeded, cleanup, fileId, interjectionCleanup }
     })
     await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
     let checkedPendingCleanup = false
@@ -416,6 +484,19 @@ test('registered retirement handles every scoped table and independent secondary
         expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
         for (const id of cleanup) expect(await t.run(ctx => ctx.db.get(id)), id).toMatchObject({ pilotRetirementId: markerId })
         await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
+        const retry = await t.run(ctx => ctx.db.get(interjectionCleanup))
+        expect(retry).toMatchObject({ attempts: 1, pilotRetirementId: markerId, r2Key: 'fixture/retirement/interjection-v2.mp3' })
+        expect(send).toHaveBeenCalledTimes(1)
+        await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId })
+        expect(await t.run(ctx => ctx.db.get(markerId))).not.toBeNull()
+        vi.setSystemTime(retry!.nextAttemptAt!)
+        await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
+        expect(send).toHaveBeenCalledTimes(2)
+        for (const [command] of send.mock.calls) {
+          expect(command).toBeInstanceOf(DeleteObjectCommand)
+          expect((command as DeleteObjectCommand).input).toEqual({ Bucket: 'inventory-fixture', Key: 'fixture/retirement/interjection-v2.mp3' })
+        }
+        expect(await t.run(ctx => ctx.db.get(interjectionCleanup))).toBeNull()
         checkedPendingCleanup = true
       }
     }
@@ -434,7 +515,7 @@ test('registered retirement handles every scoped table and independent secondary
     })
     expect(checkedPendingCleanup).toBe(true)
   }
-  finally { vi.useRealTimers() }
+  finally { send.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers() }
 })
 
 test('verification resumes through later membership slices after the parent is gone', async () => {
@@ -472,6 +553,7 @@ test('verification resumes through later membership slices after the parent is g
 test('all registered Convex generators and reads use the shared boundary or a reviewed authority path', { timeout: 45_000 }, async () => {
   const t = convexTest(schema, registrations)
   const userId = 'https://inventory.example|owner'
+  const owner = t.withIdentity({ tokenIdentifier: userId })
   await t.run(async ctx => {
     const folderId = ctx.db.normalizeId('folders', fixtureId('folders', true))!
     const learningVoidId = ctx.db.normalizeId('learningVoids', fixtureId('learningVoids', true))!
@@ -536,7 +618,11 @@ test('all registered Convex generators and reads use the shared boundary or a re
         const paths = new Set<string>()
         const input = testArguments(args, field, paths)
         if (paths.size < 2 || !paths.has(field.path)) continue
-        const invoke = 'isAction' in value ? t.action.bind(t) : 'isMutation' in value ? t.mutation.bind(t) : t.query.bind(t)
+        if (input && typeof input === 'object' && args.type === 'object') {
+          const fields = args.value as Record<string, { fieldType: ArgValidator }>
+          for (const key of ['tokenIdentifier', 'userId', 'ownerId']) if (fields[key]?.fieldType.type === 'string') Object.assign(input, { [key]: userId })
+        }
+        const invoke = 'isAction' in value ? owner.action.bind(owner) : 'isMutation' in value ? owner.mutation.bind(owner) : owner.query.bind(owner)
         await expect(invoke(makeFunctionReference(`${module}:${name}`) as never, input as never),
           `${module}.${name} ${field.path}`).rejects.toThrow('pilot_space_generation_off')
         secondaryProbes++

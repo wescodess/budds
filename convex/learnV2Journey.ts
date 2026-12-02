@@ -1,4 +1,4 @@
-import { pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarker } from './lib/learnV2PilotBoundary'
 import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -239,14 +239,9 @@ const journeyValidator = v.object({
 })
 
 async function readOrdinaryVoids(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string) {
-  const rows = []
-  let inspected = 0
-  for await (const row of ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')) {
-    if (++inspected > MAX_VOIDS * 4) throw new Error('Learn V2 Learning Void list exceeds its bounded contract')
-    if (!await pilotMarkerForOwner(ctx, userId, { learningVoidId: row._id })) rows.push(row)
-    if (rows.length > MAX_VOIDS) break
-  }
-  return rows
+  const marker = await ownerPilotMarker(ctx, userId)
+  const voids = ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).order('desc')
+  return await (marker ? voids.filter(q => q.neq(q.field('folderId'), marker.folderId)) : voids).take(MAX_VOIDS + 1)
 }
 
 export const listHub = query({

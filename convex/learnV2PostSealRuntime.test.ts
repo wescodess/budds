@@ -584,7 +584,7 @@ test.each(['preparing', 'ready'] as const)('future %s and expired check windows 
     }
   })
   expect(await f.owner.run(ctx => helpAdmission.readTeachingDisclosureChecks(ctx, deliveryIdentity.tokenIdentifier, null,
-    async () => ({ references: [{ kind: 'learning_void', id: f.graph.learningVoidId }] })))).toEqual({ status: 'known', checks: [] })
+    async () => ({ references: [{ kind: 'learning_void', id: f.graph.learningVoidId }] }), f.graph.studySessionId))).toEqual({ status: 'known', checks: [] })
   expect(await f.read()).toMatchObject({ status: 'available', feedback: { tier: 'T0' }, lesson: { tier: 'T0' }, practice: { revision: 1 } })
   expect(await f.prepare()).toMatchObject({ status: 'available', practice: { revision: 1 } })
   expect(await f.help()).toEqual(saved)

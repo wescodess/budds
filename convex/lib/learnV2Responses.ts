@@ -1,3 +1,4 @@
+import { withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationUnavailable } from './learnV2ArtifactLineage'
 import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
@@ -561,6 +562,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof ResponseRejection) && !(error instanceof z.ZodError) && !payloadError) throw error
     return await saveRejection(ctx, userId, main, request.idempotencyKey, requestDigest, error instanceof ResponseRejection ? error.code : 'invalid_payload')
   }
+  if (main.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, main.learningVoidId)
   const receiptId = await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, ...anchors(main), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
     target: targetReference(main), result: { kind: 'rejected', reasonCode: 'unavailable' }, expiresAt: now + REJECTION_RETENTION_MS })

@@ -1288,7 +1288,7 @@ async function admitInput(scope: Invocation, userId: string, input: unknown, gra
 async function admitInputGraph(scope: Invocation, userId: string, reference: LearnArtifactReference, graph: InputAdmissionGraph): Promise<AdmittedInput> {
   const version = LEARN_ARTIFACT_INPUT_ADMISSION_VERSION
   if (reference.artifact.kind === 'measurement_item' || reference.artifact.kind === 'scoring_spec') restrictedLineage()
-  await assertPilotGenerationAllowed(scope.ctx, [artifactPilotTarget(reference.artifact)])
+  await assertPilotGenerationAllowed(scope.ctx, [artifactPilotTarget(reference.artifact)], userId)
   if (reference.artifact.kind === 'session_block') {
     const block = await scope.get(reference.artifact.id)
     const content = block ? await scope.get(block.sessionContentId) : null
@@ -2018,7 +2018,7 @@ async function prepareAndRegisterBatch(scope: Invocation<MutationCtx>, userId: s
   const plannedCases = new Map<string, CasePlan>()
   for (const member of args.artifacts) {
     const personal = personalKind(member.artifact)
-    if (!pilotSpaceId) await assertPilotGenerationAllowed(ctx, [artifactPilotTarget(member.artifact)])
+    if (!pilotSpaceId) await assertPilotGenerationAllowed(ctx, [artifactPilotTarget(member.artifact)], userId)
     if (personal && member.origins.length) unavailable()
     if (member.artifact.kind === 'document' || member.artifact.kind === 'document_chunk') await personalWorkDocument(scope, userId, member.artifact.id, true)
     if (member.artifact.kind === 'document_chunk' && member.key !== LEARN_ARTIFACT_DOCUMENT_CHUNK_SET_KEY) unavailable()

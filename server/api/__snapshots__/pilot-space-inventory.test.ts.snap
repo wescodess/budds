@@ -341,7 +341,7 @@ folders
   listSubtree [shared guard]: folderId -> folders
   listTopLevelFolders [shared guard]
   renameFolder [shared guard]: id -> folders
-  resolveScope [specific authority]: fileIds -> documents, folderIds -> folders
+  resolveScope [shared guard]: fileIds -> documents, folderIds -> folders
   searchScopeItems [shared guard]: rootFolderId -> folders
   setPreferredMainPane [shared guard]: folderId -> folders
   setReferenceScope [shared guard]: folderId -> folders, scope.fileIds -> documents, scope.folderIds -> folders
@@ -634,11 +634,12 @@ learnV2MeasurementReports
 
 learnV2PilotRetirement
   deleteVoid [specific authority]: learningVoidId -> learningVoids
+  readActivationInventoryPage [specific authority]: markerId -> learnPilotFolderTombstones
   resumeStale [specific authority]
   runBatch [specific authority]: markerId -> learnPilotFolderTombstones, userId -> identifier or key
 
 learnV2PilotSpaces
-  assertActionTarget [specific authority]: targets.id -> table-discriminated scope
+  assertActionTarget [specific authority]: ownerId -> identifier or key, targets.id -> table-discriminated scope
   assertRouteTarget [specific authority]: references.id -> audioOverviewJobs, references.id -> audioOverviews, references.id -> conversations, references.id -> courses, references.id -> documents, references.id -> folders, references.id -> learnSourceSnapshots, references.id -> learningThreads, references.id -> learningVoids, targets.id -> table-discriminated scope
   closeWithdrawnChecks [specific authority]: proofId -> learnSeparationProofs
   create [specific authority]: idempotencyKey -> identifier or key

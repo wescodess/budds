@@ -26,7 +26,7 @@ export async function exportRetainedMessage(ctx: QueryCtx, userId: string, row: 
 
 export async function currentMessageSourceAccess(ctx: QueryCtx | MutationCtx, userId: string, references: MessageScopeReference[] | null | undefined) {
   if (!references?.some(reference => reference.kind === 'document') || references.length > LEARN_HELP_LIMITS.references) return false
-  if (await isPilotTarget(ctx, references.map(({ kind, id }) => ({ table: kind === 'folder' ? 'folders' : 'documents', id })))) return false
+  if (await isPilotTarget(ctx, references.map(({ kind, id }) => ({ table: kind === 'folder' ? 'folders' : 'documents', id })), userId)) return false
   ctx = responsePrivacyReadContext(ctx, userId)
   const folders = new Set<string>()
   const documents = new Set<Id<'documents'>>()

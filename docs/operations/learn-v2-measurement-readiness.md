@@ -139,13 +139,16 @@ Registered fixtures exercise these shapes and the suppressed and disabled states
 
 ## Pilot inventory before activation
 
-Before enabling each pilot, run an owner-scoped inventory using indexed pages with row and byte limits. Confirm the folder, Void, and fixed objective were provisioned together as fresh records. Follow their stored scope IDs, including secondary links from ordinary rows. Complete every page and record zero matches for these invariants before activation.
+After provisioning and before admitting learners, run the internal query `learnV2PilotRetirement:readActivationInventoryPage` in the target environment. Start with the pilot `markerId`, `tableIndex` set to `0`, and `cursor` set to `null`. Submit each returned `next` with the same marker ID until `next` is `null`. Use one deployment throughout and restart from page zero if pilot records or their references change during the run. The query confirms the owned folder, Void, fixed objective, and blueprint chain on every page. It scans scoped tables across accounts to check secondary and foreign links. It returns counts and continuation fields without returning source content.
+
+Each call reads one table page with up to 8 returned rows, a 9-row scan ceiling, and a 512 KiB scan threshold. The crossing row can add up to one Convex document of 1 MiB. Root checks read up to eight documents. Membership uses up to 512 indexed reads of compact rows and stops issuing reads at 10 MiB of total transaction reads. The crossing read can add up to 1 MiB. Record an incomplete run if a query errors or a continuation fails to advance.
 
 - No legacy assistant message in an ordinary conversation has a stored folder or document source under the pilot, including `helpScope.references` and stored audio interjection context. The registered append command checks the conversation and submitted provenance or interjection IDs before writing.
 - No classic generation rows, including tasks, conversations, courses, flashcards, quizzes, or audio overviews, are rooted in the pilot or point into it through secondary sources or destinations. The pilot has no learner notes, uploads, imported documents, or subfolders. No pending cleanup row points to such a resource, including `pendingCleanup.documentId` values encoded as `audio-interjection:<id>` for V2 audio interjections.
 - No contribution in an ordinary thread has a `sourceIdentity` under the pilot. Resolve each identity using `sourceFeature` and check chat messages, quizzes, flashcard room versions, audio overviews, and documents. Check the optional evidence snapshot separately.
+- No ordinary folder preference points to a pilot folder or document. Pilot-linked native records belong to the pilot owner and have indexed pilot membership.
 
-The inventory must finish within bounded pages before enrollment proceeds. A match or incomplete inventory holds activation until the scope is resolved and checked again.
+Keep a completion record with the marker ID, deployment and commit, UTC completion time, table names and indexes, pages and rows checked per table, and totals for `classicOrForeignRows`, `chatSources`, `contributionSources`, `cleanupReferences`, and `savedScopes`. Record `next: null`, confirm consecutive coverage from table index `0` through `tableCount - 1`, and record zero for every match total. A match or incomplete record holds activation until the scope is resolved and checked again.
 
 ## Pending owner work before collection
 

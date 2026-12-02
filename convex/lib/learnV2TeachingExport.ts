@@ -1,5 +1,4 @@
 import { publicReviewItem } from './publicReviewItem'
-import { publicTask } from './publicTask'
 import type { TableNames } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { isCurrentTeachingReadScope, teachingReadScope, type TeachingReadTarget } from './learnV2TeachingReadScope'
@@ -10,12 +9,6 @@ const copies = new Set(['courses', 'courseSections', 'quizzes', 'quizQuestions',
 
 export async function exportTeachingCopy<T extends { _id: string, _creationTime: number }>(ctx: QueryCtx, userId: string, collection: string, value: T) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return value
-  if (collection === 'tasks') {
-    const id = ctx.db.normalizeId('tasks', value._id)
-    const task = id && await ctx.db.get(id)
-    if (!task || task.userId !== userId) throw new Error('Export unavailable')
-    return { ...publicTask(ctx, task), evidenceStatus: 'evidence_unavailable' as const }
-  }
   if (!copies.has(collection)) return value
   const row = value as T & Record<string, unknown>
   const id = <Table extends TableNames>(table: Table, field = '_id') => {

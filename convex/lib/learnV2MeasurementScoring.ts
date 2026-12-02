@@ -28,7 +28,7 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
   const response = await ctx.db.get(submissionId)
   if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) throw new LearnScoringInputError('Learn scoring submission unavailable')
   if (response.scoringBinding.kind === 'model' && process.env.NODE_ENV !== 'test')
-    await assertPilotGenerationAllowed(ctx, [{ table: 'learningVoids', id: response.learningVoidId }])
+    await assertPilotGenerationAllowed(ctx, [{ table: 'learningVoids', id: response.learningVoidId }], response.userId)
   if (!response.masteryAtAcceptance) throw new LearnScoringInputError('Learn acceptance-time mastery snapshot unavailable')
   const opportunity = await ctx.db.get(response.assessmentOpportunityId)
   const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null

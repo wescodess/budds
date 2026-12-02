@@ -727,6 +727,29 @@ test('large ordinary task inputs preserve route admission when a pilot marker ex
   })).rejects.toThrow('pilot_space_generation_off')
 })
 
+test('provisioning caps active and retiring pilots per owner at one', async () => {
+  const f = await pilot()
+  const create = (idempotencyKey: string) => f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey })
+  await expect(create('equal-groups-fixture-primary')).resolves.toBe(f.graph.learningVoidId)
+  await expect(create('second-pilot-space')).rejects.toThrow('pilot_owner_limit')
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  await expect(create('equal-groups-fixture-primary')).rejects.toThrow('pilot_owner_limit')
+  await expect(create('second-pilot-space')).rejects.toThrow('pilot_owner_limit')
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  const replacement = await create('second-pilot-space')
+  expect(replacement).toBeTruthy()
+  expect(replacement).not.toBe(f.graph.learningVoidId)
+})
+
+test('the bulk guard rejects an indexed pilot thread for its owner', async () => {
+  const { f, attached } = await attachPilotCanvas()
+  const targets = []
+  for (let i = 0; i < 8; i++) targets.push({ table: 'folders', id: await f.owner.mutation(api.folders.createFolder, { name: `Ordinary ${i}` }) })
+  const args = { references: [], targets: [...targets, { table: 'learningThreads', id: attached.threadId }] }
+  await expect(f.owner.query(api.learnV2PilotSpaces.assertRouteTarget, args)).rejects.toThrow('pilot_space_generation_off')
+  await expect(f.t.withIdentity({ tokenIdentifier: 'another-owner' }).query(api.learnV2PilotSpaces.assertRouteTarget, args)).resolves.toBeNull()
+})
+
 test.each(['retired', 'withdrawn', 'disabled'] as const)('Today keeps 128 ordinary sessions when a pilot is %s', async hidden => {
   const f = await pilot()
   const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'today-ordinary', adapters: false })
@@ -736,7 +759,7 @@ test.each(['retired', 'withdrawn', 'disabled'] as const)('Today keeps 128 ordina
       studyPlanRevisionId: ordinary.graph.studyPlanRevisionId, primaryObjectiveId: ordinary.graph.objectiveId,
       status: 'planned', scheduledStartAt: now + 100 + i, revision: 1 })
   })
-  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'blocked', reason: 'today_candidate_limit' })
+  expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: ordinary.graph.studySessionId })
   if (hidden === 'retired') await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
   if (hidden === 'withdrawn') {
     await f.reserve()

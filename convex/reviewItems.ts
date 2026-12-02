@@ -9,7 +9,7 @@ import { computeSM2 } from './lib/sm2'
 import { updateStreakForActivity } from './learnProfile'
 import { getTodayInTimezone } from './lib/dates'
 import type { QueryCtx } from './_generated/server'
-import { assertPilotGenerationAllowed, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, legacyPilotCourses, ownerPilotMarker } from './lib/learnV2PilotBoundary'
 
 function getTomorrowDate(): string {
   const d = new Date()
@@ -22,9 +22,11 @@ function getTodayDate(): string {
 }
 
 async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
-  const rows = await ctx.db.query('reviewItems').withIndex('by_userId_and_nextReviewDate', q =>
-    q.eq('userId', userId).lte('nextReviewDate', getTodayDate())).take(limit)
-  return await outsidePilotSpace(ctx, 'reviewItems', rows)
+  const marker = await ownerPilotMarker(ctx, userId)
+  const courses = marker ? await legacyPilotCourses(ctx, marker) : []
+  const reviews = ctx.db.query('reviewItems').withIndex('by_userId_and_nextReviewDate', q =>
+    q.eq('userId', userId).lte('nextReviewDate', getTodayDate()))
+  return await (courses.length ? reviews.filter(q => q.and(...courses.map(course => q.neq(q.field('courseId'), course._id)))) : reviews).take(limit)
 }
 
 export const extractFromSection = internalMutation({
@@ -42,7 +44,7 @@ export const extractFromSection = internalMutation({
 
     const roomId = ctx.db.normalizeId('flashcardRooms', flashcardBlock.entityId)
     if (!roomId) return 0
-    await assertPilotGenerationAllowed(ctx, [{ table: 'flashcardRooms', id: roomId }])
+    await assertPilotGenerationAllowed(ctx, [{ table: 'flashcardRooms', id: roomId }], args.userId)
 
     const room = LEARN_MEASUREMENT_CAPABILITIES.responses ? await ctx.db.get(roomId) : null
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && (!room || room.userId !== args.userId)) return 0

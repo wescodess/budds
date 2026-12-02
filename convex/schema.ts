@@ -62,6 +62,7 @@ export default defineSchema({
     deleted: v.boolean(),
     cursor: v.optional(v.string()),
   }).index('by_markerId_and_rowId', ['markerId', 'rowId'])
+    .index('by_markerId_and_table_and_rowId', ['markerId', 'table', 'rowId'])
     .index('by_markerId_and_deleted', ['markerId', 'deleted'])
     .index('by_table', ['table'])
     .index('by_rowId', ['rowId']),

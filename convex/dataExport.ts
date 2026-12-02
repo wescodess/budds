@@ -1,6 +1,6 @@
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
-import { isLearnMeasurementCollection } from '../shared/learn-v2-measurement-storage-manifest'
+import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { mutation, query } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
@@ -10,6 +10,7 @@ import { createResponsePrivacyReadContext, RESPONSE_PRIVACY_READ_BUDGET } from '
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { personalResponsePage } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
+import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
 import { outsidePilotSpace, ownerHasPilotSpace, PILOT_SCOPE_READ_LIMIT } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
@@ -112,6 +113,13 @@ export const getUserDataPage = query({
         .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
       return { ...page, page: await Promise.all(page.page.map(row => exportRetainedMessage(ctx, userId, row))) }
     }
+    if (args.collection === 'tasks') {
+      const result = await exportOutsidePilot(boundary, 'tasks', await ctx.db.query('tasks')
+        .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      return LEARN_MEASUREMENT_CAPABILITIES.responses
+        ? { ...result, page: result.page.map(row => ({ ...publicTask(ctx, row), evidenceStatus: 'evidence_unavailable' as const })) }
+        : result
+    }
     if (args.collection === 'learningThreads') {
       const result = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('learningThreads').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
       return { ...result, page: result.page.map(exportThread) }
@@ -161,8 +169,6 @@ export const getUserDataPage = query({
         return await ctx.db.query('courseSections').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'learnProfile':
         return await ctx.db.query('learnProfile').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'tasks':
-        return await ctx.db.query('tasks').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'reviewItems':
         return await ctx.db.query('reviewItems').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'reviewSessions':
@@ -380,7 +386,7 @@ export const getUserDataPage = query({
     if (!result) throw new Error('Export unavailable')
     const page = []
     const returnedRows: (typeof result.page)[number][] = result.page
-    const rows = boundary ? await outsidePilotSpace(boundary, args.collection, returnedRows) : returnedRows
+    const rows = boundary ? await outsidePilotSpace(boundary, args.collection, returnedRows, false, userId) : returnedRows
     for (const row of rows) page.push(await exportTeachingCopy(ctx, userId, args.collection, row))
     return { ...result, page }
   },

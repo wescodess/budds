@@ -1,12 +1,12 @@
-import { v } from 'convex/values'
+import { ConvexError, v } from 'convex/values'
 import { internal } from './_generated/api'
 import { closePilotCheckForSeparation } from './lib/learnV2MeasurementDueWork'
 import { internalMutation, internalQuery, query } from './_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
-import { assertPilotGenerationAllowed, assertRoutePilotGenerationAllowed, PILOT_SPACE_TITLE, pilotMarker, pilotTargets, readPilotSpace, recordPilotEvidenceChange } from './lib/learnV2PilotBoundary'
-import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarker, pilotTargets, readPilotSpace, recordPilotEvidenceChange, registerPilotMember } from './lib/learnV2PilotBoundary'
+import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { requireAuth } from './lib/auth'
 import { helpReference } from './lib/learnV2HelpContract'
@@ -14,9 +14,10 @@ import { helpReference } from './lib/learnV2HelpContract'
 const routeTarget = v.object({ table: v.string(), id: v.string() })
 
 export const assertActionTarget = internalQuery({
-  args: { targets: v.array(routeTarget) },
+  args: { targets: v.array(routeTarget), ownerId: v.optional(v.string()), internalCall: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
-    await assertPilotGenerationAllowed(ctx, args.targets)
+    if (args.internalCall) await assertInternalPilotGenerationAllowed(ctx, args.targets, args.ownerId)
+    else await assertPilotGenerationAllowed(ctx, args.targets)
     return null
   },
 })
@@ -24,11 +25,12 @@ export const assertActionTarget = internalQuery({
 export const assertRouteTarget = query({
   args: { references: v.array(helpReference), targets: v.optional(v.array(routeTarget)) },
   handler: async (ctx, args) => {
-    await requireAuth(ctx)
-    await assertRoutePilotGenerationAllowed(ctx, [
-      ...args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]),
-      ...args.targets ?? [],
-    ])
+    const userId = await requireAuth(ctx)
+    function* targets() {
+      for (const reference of args.references) yield* pilotTargets(helpReference, reference)
+      yield* args.targets ?? []
+    }
+    await assertPilotGenerationAllowed(ctx, targets(), userId)
     return null
   },
 })
@@ -52,10 +54,11 @@ export const create = internalMutation({
     if (!await hasLearnV2Access(ctx, userId)) return null
     await requireMeasurementCapability(ctx, userId)
     if (!/^[a-zA-Z0-9_-]{8,128}$/u.test(idempotencyKey)) throw new Error('Pilot space unavailable')
-    const before = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q =>
-      q.eq('userId', userId).eq('creationKey', idempotencyKey)).take(2)
-    if (before.length > 1) throw new Error('Pilot space unavailable')
-    if (before[0]) return before[0].learningVoidId ? (await readPilotSpace(ctx, userId, before[0].learningVoidId))?.space._id ?? null : null
+    const existing = await ownerPilotMarker(ctx, userId)
+    if (existing) {
+      if (existing.retirement || existing.creationKey !== idempotencyKey) throw new ConvexError({ code: PILOT_OWNER_LIMIT })
+      return existing.learningVoidId ? (await readPilotSpace(ctx, userId, existing.learningVoidId))?.space._id ?? null : null
+    }
     const now = Date.now()
     const folderId = await ctx.db.insert('folders', { userId, name: PILOT_SPACE_TITLE, documentCount: 0, updatedAt: now })
     const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: PILOT_SPACE_TITLE,
@@ -65,7 +68,12 @@ export const create = internalMutation({
       revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
     const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working',
       assessmentContract: renderEqualGroupsSession('unused').assessmentRubric })
-    await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
+    await registerPilotMember(ctx, markerId, 'folders', folderId)
+    await registerPilotMember(ctx, markerId, 'learningVoids', learningVoidId)
+    await registerPilotMember(ctx, markerId, 'learnBlueprints', blueprintId)
+    await registerPilotMember(ctx, markerId, 'learnBlueprintRevisions', blueprintRevisionId)
+    await registerPilotMember(ctx, markerId, 'learnObjectives', objectiveId)
     return learningVoidId
   },
 })

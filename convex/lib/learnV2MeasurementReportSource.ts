@@ -1,5 +1,5 @@
 import { hasWithdrawnPilotProof } from './learnV2SeparationEvidence'
-import { isRetiringPilot, pilotMarker } from './learnV2PilotBoundary'
+import { isRetiringPilot, pilotMarkerForOwner } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import {
@@ -171,7 +171,7 @@ function slotDisposition(facts: Fact[], accepted: Awaited<ReturnType<typeof outc
 }
 async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoidId: Id<'learningVoids'>, blueprintRevisionId: Id<'learnBlueprintRevisions'>, objectiveId: Id<'learnObjectives'> }) {
   const [voidRow, blueprint, objective] = await Promise.all([ctx.db.get(row.learningVoidId), ctx.db.get(row.blueprintRevisionId), ctx.db.get(row.objectiveId)])
-  if (!voidRow || !blueprint || !objective || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }) || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+  if (!voidRow || !blueprint || !objective || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId) || voidRow.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
     || blueprint.learningVoidId !== voidRow._id || objective.blueprintRevisionId !== blueprint._id) incomplete('source_invalidated')
   const folder = await ctx.db.get(voidRow.folderId)
   if (folder?.userId !== userId) incomplete('source_invalidated')
@@ -216,7 +216,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     const coldReplacement = coldSlots.find(row => !row.opportunity.originalSlot)
     if (coldSlots.length > (cold ? 1 : 0) + (coldReplacement ? 1 : 0)) incomplete('conflicting_cold_slot')
     if (coldReplacement && coldReplacement.opportunity.replacesOpportunityId !== cold?.opportunity._id) incomplete('invalid_replacement_link')
-    const marker = await pilotMarker(ctx, { learningVoidId: assignment.learningVoidId })
+    const marker = await pilotMarkerForOwner(ctx, assignment.userId, { learningVoidId: assignment.learningVoidId })
     const withdrawn = marker?.userId === userId && await hasWithdrawnPilotProof(ctx, userId, assignment.learningVoidId)
     const separationReason = (slot: typeof cold) => {
       if (withdrawn && slot?.opportunity.assessmentPins.kind === 'measurement') return 'evidence_unavailable' as const

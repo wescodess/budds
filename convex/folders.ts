@@ -1,10 +1,10 @@
-import { assertPilotGenerationAllowed, outsidePilotSpace, pilotMarker } from './lib/learnV2PilotBoundary'
+import { ownerPilotMarker, pilotMarkerForOwner } from './lib/learnV2PilotBoundary'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
 import type { QueryCtx, MutationCtx } from './_generated/server'
 import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
-import { mutation as pilotMutation, query as pilotQuery } from './_generated/server'
+import { mutation as pilotMutation } from './_generated/server'
 import { internal } from './_generated/api'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { enqueueDocumentCleanup } from './accountDeletion'
@@ -52,11 +52,9 @@ export const listAllFolders = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const rows = await ctx.db
-      .query('folders')
-      .withIndex('by_userId', (q) => q.eq('userId', userId))
-      .take(500)
-    return await outsidePilotSpace(ctx, 'folders', rows)
+    const pilot = await ownerPilotMarker(ctx, userId)
+    const folders = ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId))
+    return await (pilot ? folders.filter(q => q.neq(q.field('_id'), pilot.folderId)) : folders).take(500)
   },
 })
 
@@ -66,14 +64,14 @@ export const listTopLevelFolders = query({
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return []
 
-    const rows = await ctx.db
+    const pilot = await ownerPilotMarker(ctx, userId)
+    const folders = ctx.db
       .query('folders')
       .withIndex('by_userId_and_parentId', (q) =>
         q.eq('userId', userId).eq('parentId', undefined),
       )
       .order('desc')
-      .take(50)
-    return await outsidePilotSpace(ctx, 'folders', rows)
+    return await (pilot ? folders.filter(q => q.neq(q.field('_id'), pilot.folderId)) : folders).take(50)
   },
 })
 
@@ -337,7 +335,7 @@ export const deleteFolder = pilotMutation({
   args: { id: v.id('folders') },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const marker = await pilotMarker(ctx, { folderId: args.id })
+    const marker = await pilotMarkerForOwner(ctx, userId, { folderId: args.id })
     if (marker) {
       if (marker.userId !== userId) throw new Error('Folder not found')
       await startPilotRetirement(ctx, marker, userId)
@@ -552,7 +550,7 @@ export const searchScopeItems = query({
   },
 })
 
-export const resolveScope = pilotQuery({
+export const resolveScope = query({
   args: {
     folderIds: v.optional(v.array(v.id('folders'))),
     fileIds: v.optional(v.array(v.id('documents'))),
@@ -560,10 +558,6 @@ export const resolveScope = pilotQuery({
   handler: async (ctx, args) => {
     const userId = await getOptionalAuthUserId(ctx)
     if (!userId) return { documentIds: [], documents: [], ownedFolderIds: [] }
-    await assertPilotGenerationAllowed(ctx, [
-      ...(args.folderIds ?? []).map(id => ({ table: 'folders', id })),
-      ...(args.fileIds ?? []).map(id => ({ table: 'documents', id })),
-    ], LEARN_MEASUREMENT_CAPABILITIES.responses ? undefined : Infinity)
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const documents = new Map<string, { id: Id<'documents'>, folderId: Id<'folders'>, filename: string, r2Key?: string }>()
       const ownedFolderIds: Id<'folders'>[] = []

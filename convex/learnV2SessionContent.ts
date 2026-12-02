@@ -48,7 +48,7 @@ import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import { createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
-import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, readPilotSpace } from './lib/learnV2PilotBoundary';
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
 import { hasWithdrawnPilotProof, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
@@ -196,7 +196,7 @@ type TeachAssessment = Extract<TodayAssessment, { kind: 'teach' }>;
 
 async function separateTeachingReady(ctx: QueryCtx | MutationCtx, userId: string, content: Doc<'sessionContent'>, assessment: TeachAssessment) {
   if (isTestOnlyMeasurementSession(content) || !await isLearnV2ContentEvidenceReady(ctx, userId, content, assessment.opportunity.learningVoidId)) return false;
-  if (await isPilotTarget(ctx, [{ table: 'sessionContent', id: content._id }])) return Boolean(await readPilotSessionProofs(ctx, userId, content));
+  if (await isPilotTarget(ctx, [{ table: 'sessionContent', id: content._id }], userId)) return Boolean(await readPilotSessionProofs(ctx, userId, content));
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17);
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33);
   if (!blocks.length || blocks.length > 16 || !claims.length || claims.length > 32) return false;
@@ -804,7 +804,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     const pilotTargets = [{ table: 'learnJobs', id: job._id }];
-    const inPilot = await isPilotTarget(ctx, pilotTargets);
+    const inPilot = await isPilotTarget(ctx, pilotTargets, args.tokenIdentifier);
     const pilot = inPilot ? await readPilotSpace(ctx, args.tokenIdentifier, job.learningVoidId) : null;
     let input: Awaited<ReturnType<typeof inputs>> | undefined;
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
@@ -816,7 +816,8 @@ export const commitSessionContentCandidate = pilotInternalMutation({
         return { status: "blocked" as const };
       }
     }
-    if (inPilot && (!pilot || !input || input.session.primaryObjectiveId !== pilot.objectiveId)) await assertPilotGenerationAllowed(ctx, pilotTargets);
+    if (inPilot && (!pilot || !input || input.session.primaryObjectiveId !== pilot.objectiveId)) await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
+    if (pilot) ctx = pilotWriteContext(ctx, pilot.markerId);
     if (input?.assessment) {
       const sessionId = input.session._id;
       const existing = await ctx.db.query("sessionContent")
@@ -872,7 +873,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
         return { status: "blocked" as const };
       }
     }
-    if (inPilot && candidate.generatorVersion !== EQUAL_GROUPS_RENDERER) await assertPilotGenerationAllowed(ctx, pilotTargets);
+    if (inPilot && candidate.generatorVersion !== EQUAL_GROUPS_RENDERER) await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.generatorVersion === EQUAL_GROUPS_RENDERER && !pilot) requireSeparation(false);
     const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
     const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
@@ -1068,6 +1069,11 @@ export const publishPilotLesson = pilotInternalMutation({
     if (existing.length === 1 && existing[0]!.inputDigest === inputDigest && await readSeparationSession(ctx, userId, existing[0]!))
       return { status: 'ready', sessionContentId: existing[0]!._id };
     if (existing.length || session.status !== 'planned' || session.revision !== args.expectedSessionRevision) requireSeparation(false);
+    await registerPilotMember(ctx, pilot.markerId, 'studySessions', session._id);
+    await registerPilotMember(ctx, pilot.markerId, 'studyPlanRevisions', plan._id);
+    await registerPilotMember(ctx, pilot.markerId, 'learnSourceSnapshots', source.snapshot._id);
+    await registerPilotMember(ctx, pilot.markerId, 'learnSourceExcerpts', source.excerpt._id);
+    ctx = pilotWriteContext(ctx, pilot.markerId);
     const leaseToken = crypto.randomUUID();
     const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: pilot.space._id, blueprintRevisionId: scope.blueprintRevisionId,
       studyPlanRevisionId: plan._id, studySessionId: session._id, type: TYPE, status: 'running', revision: 1, attempts: 1,
@@ -1518,10 +1524,11 @@ export const startStudySession = pilotMutation({
       throw new LearnSessionContentInputError("Active Blueprint pointer is unavailable");
     await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id);
     const pilotTargets = [{ table: 'learningVoids', id: learningVoid._id }];
-    const inPilot = await isPilotTarget(ctx, pilotTargets);
-    if (inPilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) await assertPilotGenerationAllowed(ctx, pilotTargets);
+    const inPilot = await isPilotTarget(ctx, pilotTargets, userId);
+    if (inPilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) await assertPilotGenerationAllowed(ctx, pilotTargets, userId);
     if (inPilot && await hasWithdrawnPilotProof(ctx, userId, learningVoid._id))
       throw new LearnSessionContentInputError("Study session is not ready");
+    if (inPilot) ctx = await withPilotMembership(ctx, userId, learningVoid._id);
     const lesson = LEARN_MEASUREMENT_CAPABILITIES.responses ? await resolveTodayLesson(ctx, userId, session) : null;
     const resolved = lesson?.assessment ?? null;
     if (lesson) await closeUnplayableTodayChecks(ctx, lesson);
@@ -1579,7 +1586,7 @@ export const startStudySession = pilotMutation({
     if (inPilot && (!resolved || resolved.kind === 'ordinary')) {
       const candidate = await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q =>
         q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', args.expectedContentRevision)).unique();
-      if (!candidate || !await readPilotSessionProofs(ctx, userId, candidate)) await assertPilotGenerationAllowed(ctx, pilotTargets);
+      if (!candidate || !await readPilotSessionProofs(ctx, userId, candidate)) await assertPilotGenerationAllowed(ctx, pilotTargets, userId);
     }
     const fingerprint = sessionStartFingerprint(args);
     const prior = await ctx.db
@@ -1789,7 +1796,7 @@ const getSessionContentRead = defineTeachingRead({
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnBlueprintAuthorityError)) throw error
       return null;
     }
-    const pilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: learningVoid._id }]);
+    const pilot = await isPilotTarget(ctx, [{ table: 'learningVoids', id: learningVoid._id }], userId);
     if (pilot && !LEARN_MEASUREMENT_CAPABILITIES.responses) return null;
     const content = session.status === "in_progress"
       ? await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("revision", session.startedSessionContentRevision!)).unique()
