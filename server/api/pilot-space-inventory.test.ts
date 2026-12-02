@@ -15,6 +15,7 @@ import schema from '../../convex/schema'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
+const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuery', 'pilotInternalMutation'])
 const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
   folders: ['deleteFolder'],
@@ -375,7 +376,7 @@ test('activation inventory covers every table and detects stored links across ow
   const scan = async () => {
     let next: { tableIndex: number, cursor: string | null } | null = { tableIndex: 0, cursor: null }
     const rows = new Map<string, number>()
-    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0 }
+    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     let pages = 0
     while (next) {
       const page = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
@@ -392,7 +393,23 @@ test('activation inventory covers every table and detects stored links across ow
   const clean = await scan()
   expect([...clean.rows.keys()]).toEqual(Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table))
   expect(clean.rows.get('tasks')).toBe(12)
-  expect(Object.values(clean.matches)).toEqual([0, 0, 0, 0, 0])
+  expect(Object.values(clean.matches).every(count => count === 0)).toBe(true)
+
+  const secondObjective = await t.run(async ctx => {
+    const marker = (await ctx.db.get(markerId))!
+    const fixedObjective = (await ctx.db.get(marker.objectiveId!))!
+    const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId: fixedObjective.blueprintRevisionId,
+      order: 1, title: 'Extra objective', depth: 'working' })
+    const membershipId = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learnObjectives', rowId: objectiveId, deleted: false })
+    return { objectiveId, membershipId }
+  })
+  const readObjectives = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+    markerId, tableIndex: [...clean.rows.keys()].indexOf('learnObjectives'), cursor: null,
+  })
+  expect(await readObjectives()).toMatchObject({ table: 'learnObjectives', rowsChecked: 2, unresolvedRows: 0, matches: { extraObjectives: 1 } })
+  await t.run(ctx => ctx.db.delete(secondObjective.membershipId))
+  expect(await readObjectives()).toMatchObject({ unresolvedRows: 0, matches: { extraObjectives: 1 } })
+  await t.run(ctx => ctx.db.delete(secondObjective.objectiveId))
 
   const retiredTargetMembership = await t.run(async ctx => {
     const conversationId = await ctx.db.insert('conversations', { userId: foreign, folderId: ordinaryFolderId, title: 'Legacy chat' })
@@ -438,7 +455,7 @@ test('activation inventory covers every table and detects stored links across ow
     return member
   })
   const dirty = await scan()
-  expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 2, savedScopes: 1 })
+  expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 2, savedScopes: 1, extraObjectives: 0 })
   await t.run(ctx => ctx.db.delete(retiredTargetMembership))
   expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: [...dirty.rows.keys()].indexOf('pendingCleanup'), cursor: null,
@@ -650,7 +667,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
     const module = file.replace(/\.(?:[jt]s|mjs)$/u, '')
     if (module === 'lib/pilotSpaceFunctions' || module === 'http' || module === 'convex.config') continue
     const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
-    const imports = new Map<string, 'guarded' | 'raw'>()
+    const imports = new Map<string, 'guarded' | 'specific' | 'unscoped'>()
     for (const statement of source.statements) {
       if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue
       const name = statement.moduleSpecifier.text
@@ -661,9 +678,12 @@ test('all registered Convex generators and reads use the shared boundary or a re
       if (!ts.isNamedImports(bindings)) continue
       for (const specifier of bindings.elements) {
         const builder = (specifier.propertyName ?? specifier.name).text
-        if (builders.has(builder) || /^(?:query|mutation|action|httpAction)Generic$/u.test(builder)) {
-          imports.set(specifier.name.text, name.endsWith('/pilotSpaceFunctions') ? 'guarded' : 'raw')
-        }
+        if (name.endsWith('/pilotSpaceFunctions')) {
+          if (pilotBuilders.has(builder)) imports.set(specifier.name.text, 'specific')
+          else if (builders.has(builder)) imports.set(specifier.name.text, 'guarded')
+        } else if (/^(?:(?:internal)?[Aa]ction|httpAction)(?:Generic)?$/u.test(builder)) {
+          imports.set(specifier.name.text, 'specific')
+        } else if (builders.has(builder) || /^(?:query|mutation)Generic$/u.test(builder)) imports.set(specifier.name.text, 'unscoped')
       }
     }
     const guarded = new Set<string>()
@@ -674,6 +694,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
       if (!policy) return
       if (!ts.isVariableDeclaration(node.parent) || !ts.isIdentifier(node.parent.name)) throw new Error(`Unclassified registration in ${module}`)
       const name = node.parent.name.text
+      if (policy === 'unscoped') throw new Error(`${module}.${name} is missing the pilot marker context`)
       registered.add(name)
       if (policy === 'guarded') guarded.add(name)
       else raw.push(`${module}.${name}`)

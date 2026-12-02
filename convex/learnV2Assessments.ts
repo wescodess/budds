@@ -1,4 +1,4 @@
-import { query, mutation } from './_generated/server'
+import { pilotQuery as query, pilotMutation as mutation } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import {
   assessmentReferenceArgs, assessmentReferenceSchema, assessmentDeliveryValidator, assessmentStateValidator,

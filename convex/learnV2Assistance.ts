@@ -1,5 +1,4 @@
-import { mutation } from './lib/pilotSpaceFunctions'
-import { mutation as pilotMutation } from './_generated/server'
+import { mutation, pilotMutation } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import {
   authorizeAssistanceArgs, authorizeAssistanceSchema, assistanceAuthorizationValidator, parsePublicLearnRequest,

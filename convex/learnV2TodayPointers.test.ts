@@ -1983,6 +1983,50 @@ test('saved pointer pages drop retiring checks from discovery and from an existi
   expect([...first.checks, ...resumed.checks].map(row => row.reference).sort()).toEqual(readyReferences.sort())
 })
 
+test('late legacy pointer exhaustion keeps the verified check and resumes unfinished discovery', async () => {
+  const f = await fixture({ fixtureKey: 'retiring-pointer-budget-201' })
+  await f.start()
+  const ready = await coldFor(f)
+  const later = await fixture({ test: f.t, fixtureKey: 'retiring-pointer-budget-202' })
+  await later.start()
+  const sealed = await coldFor(later)
+  const opened = await attach(later, sealed)
+  expect(await later.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).toMatchObject({ kind: 'accepted' })
+
+  const pilotId = (await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'retiring-pointer-budget' }))!
+  await f.t.run(async ctx => {
+    const { _id, _creationTime, ...row } = (await ctx.db.get(sealed._id))!
+    expect(row.phase).toBe('submitted_sealed')
+    for (let i = 0; i < 129; i++) await ctx.db.insert('learnAssessmentOpportunities', {
+      ...row, learningVoidId: pilotId, pilotScoped: undefined, delayedCheckId: `legacy-retiring-${i}`, closeAt: row.closeAt + i + 1,
+    })
+  })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  const first = await f.owner.query(api.learnV2Today.getCheckPointers, {})
+  expect(first).toMatchObject({ status: 'available', reasonCode: 'pointer_page_budget', isDone: false,
+    continueCursor: expect.any(String), checks: [expect.objectContaining({ reference: ready.delayedCheckId })] })
+  const continuation = JSON.parse(decodeURIComponent(first.continueCursor!.slice('today-checks-v2:'.length)))
+  expect(continuation).toMatchObject({ position: null, mainDone: false, legacyScan: { cursor: null, shown: [ready.delayedCheckId] } })
+
+  const references = first.checks.map(row => row.reference)
+  const cursors = new Set<string>()
+  let current = first
+  while (!current.isDone) {
+    const cursor = current.continueCursor!
+    expect(cursor).toBeTruthy()
+    expect(cursors.has(cursor)).toBe(false)
+    cursors.add(cursor)
+    expect(cursors.size).toBeLessThan(12)
+    current = await f.owner.query(api.learnV2Today.getCheckPointers, { cursor })
+    expect(current.status).toBe('available')
+    references.push(...current.checks.map(row => row.reference))
+  }
+  expect(cursors.size).toBeGreaterThan(4)
+  expect(references).toEqual([ready.delayedCheckId, sealed.delayedCheckId])
+  expect(await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
+    q.eq('userId', userId).eq('learningVoidId', pilotId)).take(130))).toHaveLength(129)
+})
+
 test('expired unanswered candidates do not displace the first-page check before cleanup runs', async () => {
   const f = await fixture()
   await f.start()

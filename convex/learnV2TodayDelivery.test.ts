@@ -21,6 +21,8 @@ import { requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { LEARN_DUE_WORK_LEASE_MS } from './learnV2MeasurementDueWork'
 import { enqueueLearnDueWork } from './lib/learnV2DueWorkQueue'
+import { commitSealedMasteryAttempt, registerSealedMasteryScoring } from './learnV2Mastery'
+import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
 
 const measurementItems = (anyApi as unknown as ApiFromModules<{ learnV2MeasurementItems: typeof import('./learnV2MeasurementItems') }>).learnV2MeasurementItems
 const mastery = (anyApi as unknown as ApiFromModules<{ learnV2Mastery: typeof import('./learnV2Mastery') }>).learnV2Mastery
@@ -95,6 +97,31 @@ async function fixture(options: { reserve?: boolean, reserveCount?: number, inve
   }
   return { ...f, contentId, request, reads, opportunities, exposures, cold, open, seal, pending }
 }
+
+test('ordinary scoring registration and commit each read the owner pilot marker once', async () => {
+  const f = await fixture({ transactionLimits: true })
+  const { accepted, opportunity } = await f.seal()
+  const command = { tokenIdentifier: userId, submissionId: accepted.submissionId }
+  const reserved = await f.owner.mutation(mastery.beginSealedMasteryScoring, command)
+  if (reserved.kind !== 'acquired') throw new Error('Expected scoring lease')
+  const input = await f.owner.query(mastery.getSealedMasteryScoringInput, command)
+  const receipt = await deterministicLearnScoringReceipt(input, { dispatchedAt: Date.now(), dispatchOrdinal: 1, leaseIdentityHash: await privacyDigest(reserved.leaseToken) })
+  const executionId = await f.owner.run(async ctx => {
+    const { ctx: traced, stats } = tracePrivacyReads(ctx)
+    const handler = Reflect.get(registerSealedMasteryScoring, '_handler')
+    const id = await handler(traced, { ...command, receiptJson: JSON.stringify(receipt) })
+    expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
+    return ctx.db.normalizeId('learnScoringExecutions', id)!
+  })
+  expect(await f.t.run(ctx => ctx.db.get(executionId))).toMatchObject({ submissionId: accepted.submissionId })
+  await f.owner.run(async ctx => {
+    const { ctx: traced, stats } = tracePrivacyReads(ctx)
+    const handler = Reflect.get(commitSealedMasteryAttempt, '_handler')
+    const attemptId = await handler(traced, { ...command, executionId })
+    expect(await ctx.db.get(ctx.db.normalizeId('masteryAttempts', attemptId)!)).toMatchObject({ assessmentOpportunityId: opportunity._id })
+    expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
+  })
+})
 
 function forms(value: unknown) {
   return new Set([...JSON.stringify(value).matchAll(/Hypothetical ([A-F]):/gu)].map(match => match[1]))

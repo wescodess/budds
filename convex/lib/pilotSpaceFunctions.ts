@@ -13,8 +13,15 @@ type Definition = {
   handler: (ctx: Context, args: unknown) => unknown
 }
 
-function guarded<Builder>(builder: Builder, internal = false): Builder {
+function withPilotContext<Builder>(builder: Builder): Builder {
   const register = builder as (definition: Definition) => unknown
+  return ((definition: Definition) => register({ ...definition,
+    handler: (ctx, args) => definition.handler('db' in ctx ? pilotMarkerReadContext(ctx) : ctx, args),
+  })) as Builder
+}
+
+function guarded<Builder>(builder: Builder, internal = false): Builder {
+  const register = withPilotContext(builder) as (definition: Definition) => unknown
   return ((definition: Definition) => {
     if (!definition?.args || typeof definition.handler !== 'function') throw new Error('A registered function needs validated arguments')
     const validator = asObjectValidator(definition.args)
@@ -24,7 +31,6 @@ function guarded<Builder>(builder: Builder, internal = false): Builder {
     return register({
       ...definition,
       async handler(ctx, args) {
-        if ('db' in ctx) ctx = pilotMarkerReadContext(ctx)
         if (hasScope) {
           const targets = pilotTargets(validator, args)
           const input = args as Record<string, unknown>
@@ -49,3 +55,8 @@ export const action = guarded(server.action)
 export const internalQuery = guarded(server.internalQuery, true)
 export const internalMutation = guarded(server.internalMutation, true)
 export const internalAction = guarded(server.internalAction, true)
+
+export const pilotQuery = withPilotContext(server.query)
+export const pilotMutation = withPilotContext(server.mutation)
+export const pilotInternalQuery = withPilotContext(server.internalQuery)
+export const pilotInternalMutation = withPilotContext(server.internalMutation)

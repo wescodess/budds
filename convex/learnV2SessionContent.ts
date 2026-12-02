@@ -14,10 +14,12 @@ import {
   internalMutation,
   internalQuery,
   mutation,
+  pilotInternalMutation,
+  pilotMutation,
+  pilotQuery,
   type MutationCtx,
   type QueryCtx,
 } from "./lib/pilotSpaceFunctions"
-import { internalMutation as pilotInternalMutation, mutation as pilotMutation, query as pilotQuery } from './_generated/server';
 import {
   hasLearnV2Access,
   requireLearnV2MutationAccess,
@@ -48,7 +50,7 @@ import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import { createArtifactLineageReadContext, isPilotLessonEvidenceReady, normalizedInstructionalCaseFingerprints, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
-import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
+import { assertPilotGenerationAllowed, isPilotTarget, isRetiringPilot, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
 import { hasWithdrawnPilotProof, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
@@ -706,7 +708,6 @@ export const terminalizeSessionContentGeneration = internalMutation({
 export const recoverExpiredSessionContentJobs = internalMutation({
   args: {},
   handler: async (ctx) => {
-    ctx = pilotMarkerReadContext(ctx);
     const now = Date.now();
     const jobs = await ctx.db
       .query("learnJobs")

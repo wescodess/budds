@@ -2,7 +2,7 @@ import { isRetiringPilot, isRetiringPilotTarget, pilotMarker, withPilotMembershi
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
-import { internalMutation, type MutationCtx } from './_generated/server'
+import { pilotInternalMutation as internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import {

@@ -277,7 +277,13 @@ export function todayAssessmentSummary(assessment: Exclude<TodayAssessment, { ki
 type PointerContinuation = {
   position: PointerPosition | null, mainDone: boolean, savedCursor: string | null, savedDone: boolean,
   pending: string[], startedAt: number, versions: string[] | null, versionAfter: string | null, versionsDone: boolean, savedOutsidePilot?: true,
+  legacyScan?: { cursor: string | null, isDone: boolean, pending: string[], shown: string[] },
 }
+function pointerReferences(value: unknown, limit: number) {
+  return Array.isArray(value) && value.length <= limit && value.every(reference =>
+    typeof reference === 'string' && reference.length > 0 && reference.length <= 256)
+}
+
 function pointerCursorReference(cursor: string | null): PointerContinuation {
   if (cursor === null) return { position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false }
   if (!cursor.startsWith(POINTER_CURSOR_PREFIX) || cursor.length > 65_536) throw new Error('Invalid Today check continuation')
@@ -287,14 +293,17 @@ function pointerCursorReference(cursor: string | null): PointerContinuation {
     if (!(error instanceof URIError) && !(error instanceof SyntaxError)) throw error
     throw new Error('Invalid Today check continuation', { cause: error })
   }
+  const scan = value?.legacyScan
   if (!value || typeof value !== 'object' || typeof value.mainDone !== 'boolean' || typeof value.savedDone !== 'boolean' || typeof value.versionsDone !== 'boolean'
     || value.versionAfter !== null && (typeof value.versionAfter !== 'string' || value.versionAfter.length > 4096)
     || value.versions !== null && (!Array.isArray(value.versions) || value.versions.length > POINTER_VERSION_PAGE || new Set(value.versions).size !== value.versions.length
       || value.versions.some(version => typeof version !== 'string' || version.length > 4096))
     || value.savedCursor !== null && (typeof value.savedCursor !== 'string' || value.savedCursor.length > 8192)
     || value.savedOutsidePilot !== undefined && (value.savedOutsidePilot !== true || !value.savedCursor)
-    || !Array.isArray(value.pending) || value.pending.length > POINTER_SAVED_PAGE
-    || value.pending.some(reference => typeof reference !== 'string' || !reference.length || reference.length > 256)
+    || !pointerReferences(value.pending, POINTER_SAVED_PAGE)
+    || scan !== undefined && (!scan || typeof scan !== 'object' || typeof scan.isDone !== 'boolean'
+      || scan.cursor !== null && (typeof scan.cursor !== 'string' || scan.cursor.length > 8192)
+      || !pointerReferences(scan.pending, POINTER_SAVED_PAGE) || !pointerReferences(scan.shown, LEARN_TODAY_CHECK_LIMIT))
     || !Number.isFinite(value.startedAt) || value.startedAt > Date.now()
     || value.position !== null && (!value.position || !Number.isFinite(value.position.closeAt) || value.position.closeAt < 0
       || typeof value.position.delayedCheckId !== 'string' || !value.position.delayedCheckId.length || value.position.delayedCheckId.length > 256)) throw new Error('Invalid Today check continuation')
@@ -310,6 +319,57 @@ function pointerOrder(left: PointerPosition, right: PointerPosition) {
     : left.delayedCheckId === right.delayedCheckId ? 0 : left.delayedCheckId > right.delayedCheckId ? -1 : 1
 }
 
+function pointerPage(checks: LearnTodayCheckPointer[], next: PointerContinuation | null, reasonCode: string | null = null) {
+  return { status: 'available' as const, reasonCode, checks, isDone: next === null,
+    continueCursor: next ? `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(next))}` : null }
+}
+
+function findTodayCheck(ctx: QueryCtx, userId: string, reference: string) {
+  return ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
+    q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
+}
+
+async function resumeLegacyPointerDiscovery(ctx: QueryCtx, userId: string, continuation: PointerContinuation,
+  scan: NonNullable<PointerContinuation['legacyScan']>, retiringVoidId?: Id<'learningVoids'>,
+  pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
+  const { position, versions, versionAfter, mainDone, versionsDone } = continuation
+  const now = Date.now()
+  const include = (row: Doc<'learnAssessmentOpportunities'>) => {
+    if (row.learningVoidId === retiringVoidId || row.pilotScoped || scan.shown.includes(row.delayedCheckId)
+      || !POINTER_PHASES.some(phase => phase === row.phase) || !POINTER_PURPOSES.some(purpose => purpose === row.purpose.kind)) return false
+    const version = row.contextPins.kind === 'session' ? row.contextPins.canvas?.planVersion : undefined
+    if (version === undefined || (row.phase === 'ready' || row.phase === 'test_open') && (version !== ADAPTIVE_ACTIVITY_PLAN_VERSION || row.closeAt <= now)) return false
+    if (!versions || versions.includes(version)) return !mainDone && (!position || pointerOrder(row, position) > 0)
+    return !versionsDone && version !== ADAPTIVE_ACTIVITY_PLAN_VERSION && (versionAfter === null || version > versionAfter)
+  }
+
+  let { cursor, isDone } = scan
+  let pending = [...scan.pending]
+  const loaded = new Map<string, Doc<'learnAssessmentOpportunities'>>()
+  if (!pending.length && !isDone) {
+    const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined).gt('contextPins.canvas.planVersion', undefined))
+      .paginate({ cursor, numItems: POINTER_SAVED_PAGE, maximumRowsRead: POINTER_SAVED_PAGE + 1, maximumBytesRead: POINTER_LEGACY_BYTES })
+    isDone = page.isDone
+    cursor = page.isDone ? null : page.continueCursor
+    for (const row of page.page.filter(include).sort(pointerOrder)) loaded.set(row.delayedCheckId, row)
+    pending = [...loaded.keys()]
+  }
+
+  const checks: LearnTodayCheckPointer[] = []
+  for (let visited = 0; pending.length && visited < POINTER_CANDIDATE_LIMIT && checks.length < LEARN_TODAY_CHECK_LIMIT
+    && (visited === 0 || remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE); visited++) {
+    const reference = pending.shift()!
+    const row = loaded.get(reference) ?? await findTodayCheck(ctx, userId, reference)
+    if (!row || !include(row)) continue
+    const pointer = await readCanvasCheckPointerForOwner(ctx, userId, row, pointerVersion)
+    if (pointer) checks.push(pointer)
+  }
+  if (!isDone || pending.length) return pointerPage(checks, { ...continuation, legacyScan: { cursor, isDone, pending, shown: scan.shown } }, 'pointer_page_budget')
+  if (continuation.savedDone && !continuation.pending.length) return pointerPage(checks, null)
+  return pointerPage(checks, { ...continuation, position: null, mainDone: true, versions: [], versionsDone: true, legacyScan: undefined })
+}
+
 async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: string | null = null,
   pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
   const continuation = pointerCursorReference(cursor)
@@ -317,8 +377,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     checks: [], isDone: false, continueCursor: null }
   const pilot = await ownerPilotMarker(ctx, userId)
   const retiringVoidId = pilot?.retirement ? pilot.learningVoidId : undefined
-  const findCheck = (reference: string) => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
-    q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
+  const findCheck = (reference: string) => findTodayCheck(ctx, userId, reference)
   const pendingRows = new Map<string, Doc<'learnAssessmentOpportunities'>>()
   const pending = [...continuation.pending]
   if (retiringVoidId) for (const id of pending.splice(0)) {
@@ -327,6 +386,8 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     pending.push(id)
     pendingRows.set(id, row)
   }
+  if (continuation.legacyScan)
+    return await resumeLegacyPointerDiscovery(ctx, userId, { ...continuation, pending }, continuation.legacyScan, retiringVoidId, pointerVersion)
 
   let legacyRows = 0
   let legacyBytes = 0
@@ -409,12 +470,10 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       }, POINTER_CANDIDATE_LIMIT + 1, 'desc')
     })
   })))
-  if (!discoveryComplete) return { status: 'unavailable' as const, reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null }
-
   const full = sources.filter(rows => rows.length === POINTER_CANDIDATE_LIMIT + 1)
   const boundary = full.map(rows => rows.at(-1)!).sort(pointerOrder)[0]
   // Do not advance past unseen rows in a full source.
-  const candidates = sources.flat().filter(row => boundary === undefined || pointerOrder(row, boundary) <= 0).sort(pointerOrder)
+  const candidates = sources.flat().filter(row => !discoveryComplete || boundary === undefined || pointerOrder(row, boundary) <= 0).sort(pointerOrder)
   const checks: LearnTodayCheckPointer[] = []
   let visited = 0
   let last: PointerPosition | null = reference
@@ -425,6 +484,14 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
     if (pointer) checks.push(pointer)
     last = pilot?.learningVoidId === row.learningVoidId ? { closeAt: row.closeAt, delayedCheckId: row.delayedCheckId } : row
     visited++
+  }
+  if (!discoveryComplete) {
+    const start = continuation.position
+    const previous = start ? await findCheck(start.delayedCheckId) : null
+    const position = start && previous && previous.learningVoidId !== retiringVoidId
+      ? { closeAt: start.closeAt, delayedCheckId: start.delayedCheckId } : null
+    return pointerPage(checks, { ...continuation, position, pending,
+      legacyScan: { cursor: null, isDone: false, pending: [], shown: checks.map(check => check.reference) } }, 'pointer_page_budget')
   }
   const mainDone = batchDone || visited === candidates.length && full.length === 0
   let savedCursor = continuation.savedCursor
@@ -470,8 +537,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
   }
   const next: PointerContinuation = { position: last, mainDone, savedCursor, savedDone, pending, startedAt: continuation.startedAt, versions, versionAfter, versionsDone,
     ...(savedCursor && savedOutsidePilot ? { savedOutsidePilot } : {}) }
-  return { status: 'available' as const, reasonCode: null, checks, isDone: !more,
-    continueCursor: more ? `${POINTER_CURSOR_PREFIX}${encodeURIComponent(JSON.stringify(next))}` : null }
+  return pointerPage(checks, more ? next : null)
 }
 
 async function surfaceCanvasPointers(ctx: QueryCtx, userId: string) {

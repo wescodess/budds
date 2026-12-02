@@ -8,7 +8,7 @@ import { MeasurementValidationError,
   beginMeasurementFamily, getValidatedMeasurementFamily, publishMeasurementFamily, quarantineMeasurementFamily,
   requireFamilyJob, selectUnusedMeasurementReserve, stageMeasurementFamily, validateMeasurementFamily } from './lib/learnV2MeasurementItems'
 import { v } from 'convex/values'
-import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc } from './_generated/dataModel'
 
 const leaseArgs = { tokenIdentifier: v.string(), jobId: v.id('learnJobs'), leaseToken: v.string(), expectedRevision: v.number() }

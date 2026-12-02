@@ -1,10 +1,9 @@
 import { ConvexError, v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
-import { internalMutation, internalQuery, type MutationCtx } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery, type MutationCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity } from './lib/learnV2MeasurementDueWork'
 import { isRetiringLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
-import { pilotMarkerReadContext } from './lib/learnV2PilotBoundary'
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
@@ -28,7 +27,6 @@ const dueRange = (ctx: MutationCtx, target: number) => ctx.db.query('learnMeasur
   .withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', target))
 
 async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult> {
-  ctx = pilotMarkerReadContext(ctx)
   const cursor = await readCursor(ctx)
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
   const page = await dueRange(ctx, chain.target).paginate({ cursor: chain.queueCursor ?? null, numItems: LEARN_DUE_WORK_PAGE_SIZE })
@@ -118,7 +116,6 @@ export const processDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
   handler: async (ctx, input): Promise<null> => {
     if (!learnDueWorkEnabled()) return null
-    ctx = pilotMarkerReadContext(ctx)
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
     if (await isRetiringLearnDueWork(ctx, work)) return null
@@ -142,7 +139,6 @@ export const applyDelayedCheckWork = internalMutation({
   args: workArgs, returns: v.null(),
   handler: async (ctx, input): Promise<null> => {
     if (!learnDueWorkEnabled()) return null
-    ctx = pilotMarkerReadContext(ctx)
     const work = await ctx.db.get(input.workId)
     if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
     if (await isRetiringLearnDueWork(ctx, work)) return null
@@ -219,7 +215,6 @@ export const requeueDelayedCheckWork = internalMutation({
   handler: async (ctx, input) => {
     if (input.workIds.length > OPERATOR_PAGE) throw new Error('Requeue at most 100 records per call')
     if (!learnDueWorkEnabled()) return { requeued: 0 }
-    ctx = pilotMarkerReadContext(ctx)
     let requeued = 0
     for (const workId of new Set(input.workIds)) {
       const work = await ctx.db.get(workId)

@@ -2,7 +2,7 @@ import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
-import { isRetiringPilot, ownerPilotMarker, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
+import { isRetiringPilot, isRetiringPilotTarget, withPilotMembership } from './learnV2PilotBoundary'
 
 export const LEARN_DUE_WORK_MAX_ATTEMPTS = 8
 export const LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS = 3
@@ -39,18 +39,9 @@ type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' 
 
 export async function isRetiringLearnDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
   if (work.kind === 'owner') return false
-  ctx = pilotMarkerReadContext(ctx)
-  if (!(await ownerPilotMarker(ctx, work.userId))?.retirement) return false
-  let learningVoidId = work.learningVoidId
-  if (!learningVoidId && work.assignmentId) {
-    const assignment = await ctx.db.get(work.assignmentId)
-    if (assignment?.userId === work.userId) learningVoidId = assignment.learningVoidId
-  }
-  if (!learningVoidId && work.assessmentOpportunityId) {
-    const opportunity = await ctx.db.get(work.assessmentOpportunityId)
-    if (opportunity?.userId === work.userId) learningVoidId = opportunity.learningVoidId
-  }
-  return !!learningVoidId && await isRetiringPilot(ctx, { learningVoidId }, work.userId)
+  return work.learningVoidId
+    ? await isRetiringPilot(ctx, { learningVoidId: work.learningVoidId }, work.userId)
+    : await isRetiringPilotTarget(ctx, work.userId, { table: 'learnMeasurementDueWork', id: work._id })
 }
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {

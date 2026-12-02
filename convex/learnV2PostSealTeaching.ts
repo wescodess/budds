@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import { internalMutation, mutation, query } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotMutation as mutation, pilotQuery as query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { postSealCitationArgs, postSealCitationValidator, unavailablePostSealCitation } from './lib/learnV2PostSealCitationContract'
@@ -8,7 +8,7 @@ import { readPostSealCitationForOwner, preparePostSealPracticeForOwner, publishP
 import { purgePostSealSourceLink } from './lib/learnV2PostSealRetention'
 import { postSealTeachingArgs, postSealTeachingReferenceSchema, postSealTeachingValidator, parsePublicLearnRequest, type LearnV2PostSealTeaching } from './lib/learnV2PublicContract'
 import { requireOwnedSubmission, requireOwnedResponseTarget } from './lib/learnV2PublicAccess'
-import { isRetiringPilot, pilotMarkerReadContext } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot } from './lib/learnV2PilotBoundary'
 
 const accessPurgeTables = ['learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnPostSealHelpReceipts', 'learnPostSealSourceLinks'] as const
 
@@ -61,7 +61,6 @@ export const publishTeaching = internalMutation({
 export const purgeAccess = internalMutation({
   args: { userId: v.string(), table: v.number(), cursor: v.union(v.string(), v.null()) },
   handler: async (ctx, args) => {
-    ctx = pilotMarkerReadContext(ctx)
     if (!Number.isSafeInteger(args.table) || args.table < 0 || args.table >= accessPurgeTables.length) throw new Error('Invalid access purge page')
     const table = accessPurgeTables[args.table]!
     const page = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', args.userId)).paginate({ cursor: args.cursor, numItems: 8 })

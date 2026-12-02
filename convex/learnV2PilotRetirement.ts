@@ -1,6 +1,6 @@
 import { v } from 'convex/values'
 import type { GenericDatabaseReader, GenericDataModel } from 'convex/server'
-import { internalMutation, internalQuery, mutation } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery, pilotMutation as mutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
@@ -143,7 +143,7 @@ export const readActivationInventoryPage = internalQuery({
 
     const page = await ctx.db.query(table).paginate({ cursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes })
     const resolve = inventoryResolver(ctx, markerId, new Set(roots.keys()), table, page.page)
-    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0 }
+    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0
     for (const row of page.page) {
@@ -154,11 +154,12 @@ export const readActivationInventoryPage = internalQuery({
       const member = root || entries.length > 0
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
-      if (owned && allowedPilotTable && verified) continue
+      if (table !== 'learnObjectives' && owned && allowedPilotTable && verified) continue
       const { linked, complete } = await resolve(inventoryReferences(table, row, true))
       if (!complete) unresolvedRows++
       if (!member && !linked) continue
-      if (table === 'messages') matches.chatSources++
+      if (table === 'learnObjectives') matches.extraObjectives++
+      else if (table === 'messages') matches.chatSources++
       else if (table === 'learningThreadContributions') matches.contributionSources++
       else if (table === 'pendingCleanup') matches.cleanupReferences++
       else if (table === 'folders' && !(row as Doc<'folders'>).parentId && (row as Doc<'folders'>).referenceScope) matches.savedScopes++

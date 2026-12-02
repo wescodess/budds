@@ -1,4 +1,4 @@
-import { mutation, query, type MutationCtx } from './_generated/server'
+import { pilotMutation as mutation, pilotQuery as query, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import {
   acceptResponseArgs, parsePublicLearnRequest,

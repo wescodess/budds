@@ -1,10 +1,9 @@
-import { isRetiringPilot, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { isRetiringPilot, isRetiringPilotTarget, withPilotMembership } from './lib/learnV2PilotBoundary'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation as retentionMutation } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
-import { internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
+import { internalMutation, pilotInternalMutation as retentionMutation, type MutationCtx } from './lib/pilotSpaceFunctions'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { requireAdaptiveMutationAccess } from './lib/adaptiveLearnAccess'
 import { queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
@@ -317,8 +316,7 @@ export const runThreadDeletionJob = retentionMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job) return { state: 'complete' as const }
-    const thread = await ctx.db.get(job.threadId)
-    if (thread?.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, thread.userId))
+    if (await isRetiringPilotTarget(ctx, job.userId, { table: 'learnAdaptiveThreadDeletionJobs', id: job._id }))
       return { state: 'queued' as const, phase: job.phase }
     if (job.status === 'failed') return { state: 'failed' as const, attempts: job.attempts }
 

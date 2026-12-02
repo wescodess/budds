@@ -621,6 +621,15 @@ test('retirement leaves dispatched delayed work and its opportunity facts unchan
   expect(await scheduled()).toMatchObject({ state: { kind: 'success' } })
   expect(await state()).toEqual(before)
 
+  await f.t.run(async ctx => {
+    await ctx.db.patch(work._id, { learningVoidId: undefined })
+    await ctx.db.delete(delayed._id)
+    await ctx.db.delete(enrolled.assignmentId!)
+  })
+  const orphaned = await state()
+  await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:applyDelayedCheckWork'), { userId, workId: work._id, generation: work.generation })
+  expect(await state()).toEqual(orphaned)
+
   await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
   expect(await state()).toEqual({ work: null, opportunity: null, facts: [] })
 })
@@ -1088,6 +1097,45 @@ test('pilot folder retirement hides and removes Canvas threads and history', asy
     expect(await ctx.db.get(space.folderId)).toBeNull()
   })
   expect(fetch).not.toHaveBeenCalled()
+})
+
+test('the queued thread deletion worker leaves an orphaned pilot job for retirement', { timeout: 25_000 }, async () => {
+  const { f, attached: { threadId } } = await attachPilotCanvas()
+  const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId })
+  const queued = await f.t.run(async ctx => {
+    const job = (await ctx.db.get(jobId))!
+    const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique())!
+    expect(await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
+      q.eq('markerId', marker._id).eq('rowId', jobId)).unique()).toMatchObject({ table: 'learnAdaptiveThreadDeletionJobs', deleted: false })
+    const scheduled = (await ctx.db.system.query('_scheduled_functions').take(32))
+      .find(row => row.name === 'learnAdaptiveCommands:runThreadDeletionJob' && row.state.kind === 'pending')!
+    return { job, markerId: marker._id, scheduledId: scheduled._id }
+  })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  const batch = { markerId: queued.markerId, userId }
+  for (let i = 0; i < 300 && await f.t.run(ctx => ctx.db.get(threadId)); i++) await f.t.mutation(internal.learnV2PilotRetirement.runBatch, batch)
+
+  await f.t.run(async ctx => {
+    expect(await ctx.db.get(threadId)).toBeNull()
+    expect(await ctx.db.get(jobId)).toEqual(queued.job)
+    for (const row of await ctx.db.system.query('_scheduled_functions').take(512)) {
+      if (row.name === 'learnV2PilotRetirement:runBatch' && row.state.kind === 'pending') await ctx.scheduler.cancel(row._id)
+    }
+  })
+  vi.setSystemTime(Date.now() + 1_000)
+  await vi.advanceTimersByTimeAsync(0)
+  await f.t.finishInProgressScheduledFunctions()
+  await f.t.run(async ctx => {
+    expect(await ctx.db.system.get(queued.scheduledId)).toMatchObject({ state: { kind: 'success' } })
+    expect(await ctx.db.get(jobId)).toEqual(queued.job)
+    const callbacks = await ctx.db.system.query('_scheduled_functions').take(512)
+    expect(callbacks.filter(row => row.name === 'learnAdaptiveCommands:runThreadDeletionJob').map(row => row._id)).toEqual([queued.scheduledId])
+  })
+
+  await f.t.mutation(internal.learnV2PilotRetirement.runBatch, batch)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
+  expect(await f.t.run(ctx => ctx.db.get(jobId))).toBeNull()
+  expect(await f.t.run(ctx => ctx.db.get(queued.markerId))).toBeNull()
 })
 
 test('Hub and current mission retain all 32 ordinary Voids when a pilot also exists', async () => {

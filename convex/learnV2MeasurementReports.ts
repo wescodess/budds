@@ -1,8 +1,9 @@
-import { outsidePilotSpace, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext } from './lib/learnV2PilotBoundary'
+import { outsidePilotSpace, pilotMarkerForOwner, pilotWriteContext } from './lib/learnV2PilotBoundary'
 import { getDocumentSize, v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
-import { mutation, query, internalAction, internalMutation, internalQuery } from './_generated/server'
+import { internalAction } from './_generated/server'
+import { pilotMutation as mutation, pilotQuery as query, pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import {
   aggregateExportValidator, parsePublicLearnRequest, reportCellsValidator, reportPageArgs, reportPageSchema,
@@ -267,7 +268,6 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     return
   }
   if (sequence !== run.rowCount + 1 || sequence + rows.length - 1 > 40_000) throw new Error('missing_source_page')
-  ctx = pilotMarkerReadContext(ctx)
   for (const userId of new Set(rows.map(row => row.userId))) await requireLiveReportWatermark(ctx, run, userId)
   for (const [index, row] of rows.entries()) {
     const snapshot = snapshots[index]!

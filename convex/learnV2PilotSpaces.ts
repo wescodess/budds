@@ -1,11 +1,11 @@
 import { ConvexError, v } from 'convex/values'
 import { internal } from './_generated/api'
 import { closePilotCheckForSeparation } from './lib/learnV2MeasurementDueWork'
-import { internalMutation, internalQuery, query } from './_generated/server'
+import { pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery, pilotQuery as query } from './lib/pilotSpaceFunctions'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarker, pilotMarkerReadContext, pilotTargets, readPilotSpace, recordPilotEvidenceChange, registerPilotMember } from './lib/learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarkerForOwner, pilotTargets, readPilotSpace, recordPilotEvidenceChange, registerPilotMember } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { requireAuth } from './lib/auth'
@@ -54,7 +54,6 @@ export const create = internalMutation({
     if (!await hasLearnV2Access(ctx, userId)) return null
     await requireMeasurementCapability(ctx, userId)
     if (!/^[a-zA-Z0-9_-]{8,128}$/u.test(idempotencyKey)) throw new Error('Pilot space unavailable')
-    ctx = pilotMarkerReadContext(ctx)
     const existing = await ownerPilotMarker(ctx, userId)
     if (existing) {
       if (existing.retirement || existing.creationKey !== idempotencyKey) throw new ConvexError({ code: PILOT_OWNER_LIMIT })
@@ -85,8 +84,8 @@ export const withdrawProof = internalMutation({
   handler: async (ctx, args) => {
     const proof = await ctx.db.get(args.proofId)
     if (!proof) return
-    const marker = await pilotMarker(ctx, { learningVoidId: proof.pilotSpaceId })
-    if (marker?.userId !== proof.userId || marker.retirement || proof.withdrawnAt !== undefined) return
+    const marker = await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId })
+    if (!marker || marker.retirement || proof.withdrawnAt !== undefined) return
     const now = Date.now()
     await recordPilotEvidenceChange(ctx, proof.userId)
     await ctx.db.patch(proof._id, { withdrawnAt: now, withdrawal: { cursor: null, updatedAt: now } })
@@ -99,8 +98,8 @@ export const closeWithdrawnChecks = internalMutation({
   handler: async (ctx, args) => {
     const proof = await ctx.db.get(args.proofId)
     if (!proof?.withdrawal || proof.withdrawnAt === undefined) return
-    const marker = await pilotMarker(ctx, { learningVoidId: proof.pilotSpaceId })
-    if (marker?.userId !== proof.userId || marker.retirement) return
+    const marker = await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId })
+    if (!marker || marker.retirement) return
     const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
       q.eq('userId', proof.userId).eq('learningVoidId', proof.pilotSpaceId)).paginate({ cursor: proof.withdrawal.cursor, numItems: 4 })
     for (const row of page.page) {
@@ -119,7 +118,6 @@ export const closeWithdrawnChecks = internalMutation({
 export const resumeStaleWithdrawals = internalMutation({
   args: {},
   handler: async (ctx) => {
-    ctx = pilotMarkerReadContext(ctx)
     const stale = await ctx.db.query('learnSeparationProofs').withIndex('by_withdrawal_updatedAt', q =>
       q.gt('withdrawal.updatedAt', undefined).lt('withdrawal.updatedAt', Date.now() - 5 * 60_000)).take(16)
     for (const row of stale) if (!await isRetiringPilot(ctx, { learningVoidId: row.pilotSpaceId }, row.userId))
