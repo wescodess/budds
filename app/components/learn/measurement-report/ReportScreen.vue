@@ -3,7 +3,7 @@ import { Info, TriangleAlert } from '@lucide/vue'
 import type { ReportSessions } from './useReportSessions'
 
 const { reports } = defineProps<{ reports: ReportSessions }>()
-const { status, session, retry } = reports
+const { status, session, retry, reload } = reports
 </script>
 
 <template>
@@ -14,9 +14,9 @@ const { status, session, retry } = reports
       <LearnMeasurementReportBanner tone="destructive" :icon="TriangleAlert" title="The report didn’t load" body="Nothing is shown in its place. Try again in a moment." testid="baseline-banner-error" />
       <UiButton variant="outline" class="h-9 rounded-xl" @click="retry()">Try again</UiButton>
     </div>
-    <div v-else-if="status === 'unconfirmed'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-unconfirmed">
-      <LearnMeasurementReportBanner tone="muted" :icon="Info" title="Couldn’t confirm your sign-in" body="Check your connection, then try again." testid="baseline-banner-unconfirmed" />
-      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-unconfirmed-retry" @click="retry()">Try again</UiButton>
+    <div v-else-if="status === 'mismatch'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-mismatch">
+      <LearnMeasurementReportBanner tone="muted" :icon="Info" title="Your sign-in changed" body="Reload the page to continue." testid="baseline-banner-mismatch" />
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-mismatch-reload" @click="reload()">Reload</UiButton>
     </div>
     <div v-else-if="status !== 'off'" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:py-8" aria-busy="true" data-testid="baseline-report-pending">
       <span class="sr-only">Loading</span>

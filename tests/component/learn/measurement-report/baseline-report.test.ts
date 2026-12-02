@@ -42,18 +42,19 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
   const fixture = { found }
   const discover = vi.fn(async () => fixture.found)
   const authority = ref<ReportAuthority | null>(options.authority === undefined ? VIEWER : options.authority)
-  const revalidate = vi.fn(async () => true)
+  const mismatch = ref(false)
+  const reload = vi.fn()
   const viewer = {
-    authority: computed(() => authority.value),
+    authority: computed(() => mismatch.value ? null : authority.value),
     account: computed(() => authority.value?.principal ?? null),
-    current: () => authority.value && authority.value.expiresAt > Date.now() ? authority.value : null,
-    revalidate,
+    current: () => !mismatch.value && authority.value && authority.value.expiresAt > Date.now() ? authority.value : null,
+    mismatch: computed(() => mismatch.value),
   }
   useState('learn-report-denied-account').value = null
   let reports: ReportSessions | null = null
   const Host = defineComponent({
     setup() {
-      reports = useReportSessions({ full: true, enabled: true, viewer, discover, transport: api, now })
+      reports = useReportSessions({ full: true, enabled: true, viewer, discover, transport: api, now, reload })
       return () => h(ReportScreen, { reports: reports! })
     },
   })
@@ -68,7 +69,7 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
   hosts.push(wrapper)
   await flushPromises()
   return {
-    wrapper, api, discover, authority, revalidate,
+    wrapper, api, discover, authority, mismatch, reload,
     setFound: (next: LearnV2ReportDiscovery) => { fixture.found = next },
     reports: () => reports!,
   }
@@ -703,14 +704,16 @@ describe('Baseline report: session lifecycle', () => {
     wrapper.unmount()
   })
 
-  it('ends on a back/forward cache restore and starts a freshly confirmed session', async () => {
-    const { wrapper, reports, session, release, discover } = await inFlight()
+  it('ends on pagehide, commits nothing stale and reloads on a back/forward cache restore', async () => {
+    const { wrapper, reports, session, release, discover, reload } = await inFlight()
+    window.dispatchEvent(new Event('pagehide'))
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await flushPromises()
     await release()
     expectNoCommit(session)
-    expect(reports().session.value).not.toBe(session)
-    expect(discover).toHaveBeenCalledTimes(2)
+    expect(reports().session.value).toBeNull()
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
@@ -964,8 +967,8 @@ describe('Baseline report: drawer and hints follow the report', () => {
 })
 
 describe('Baseline report: suspension, restore and resume', () => {
-  it('clears report content on pagehide and reopens only after fresh confirmation on restore', async () => {
-    const { wrapper, reports, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns())
+  it('clears report content on pagehide and reloads the page on a back/forward cache restore', async () => {
+    const { wrapper, reports, reload, discover } = await mount(discovery(sealedRun()), sealedRuns())
     const first = reports().session.value!
     window.dispatchEvent(new Event('pagehide'))
     await flushPromises()
@@ -973,36 +976,33 @@ describe('Baseline report: suspension, restore and resume', () => {
     expect(first.activeTimers).toBe(0)
     expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
-
-    const confirmation = deferred<boolean>()
-    revalidate.mockImplementationOnce(() => confirmation.promise)
     window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
     await flushPromises()
-    expect(revalidate).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
+    expect(reload).toHaveBeenCalledTimes(1)
     expect(discover).toHaveBeenCalledTimes(1)
-    confirmation.resolve(true)
-    await flushPromises()
-    expect(discover).toHaveBeenCalledTimes(2)
-    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('stays on the neutral shell while restore confirmation fails offline, then retries when back online', async () => {
-    const { wrapper, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns())
-    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
-    window.dispatchEvent(new Event('pagehide'))
-    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+  it('shows a neutral recovery state and reads nothing while the session and token accounts disagree', async () => {
+    const { wrapper, api, discover, mismatch, reload, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    const reads = api.readManifest.mock.calls.length
+    mismatch.value = true
     await flushPromises()
-    expect(revalidate).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
-    expect(wrapper.find('[data-testid="baseline-report-pending"]').exists()).toBe(true)
+    expect(session.alive).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('mismatch')
+    expect(wrapper.get('[data-testid="baseline-banner-mismatch"]').text()).toBe('Your sign-in changedReload the page to continue.')
+    expect(wrapper.text()).not.toMatch(/baseline|report/i)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
     expect(discover).toHaveBeenCalledTimes(1)
-    online.mockReturnValue(true)
-    window.dispatchEvent(new Event('online'))
+    expect(api.readManifest.mock.calls.length).toBe(reads)
+    await wrapper.get('[data-testid="baseline-mismatch-reload"]').trigger('click')
+    expect(reload).toHaveBeenCalledTimes(1)
+    mismatch.value = false
     await flushPromises()
-    online.mockRestore()
-    expect(revalidate).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     wrapper.unmount()
   })
@@ -1116,24 +1116,23 @@ describe('Baseline report: monotonic expiry and the requested run', () => {
     wrapper.unmount()
   })
 
-  it('treats a rolled-back wall clock as expired and reconfirms before reopening', async () => {
+  it('treats a rolled-back wall clock as expired and goes back through ordinary discovery', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'performance'] })
     vi.setSystemTime(FIXTURE_NOW)
-    const { wrapper, reports, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now())
+    const { wrapper, reports, discover } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now())
     const session = reports().session.value!
-    const confirmation = deferred<boolean>()
-    revalidate.mockImplementationOnce(() => confirmation.promise)
+    const replacement = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => replacement.promise)
     vi.setSystemTime(FIXTURE_NOW - 3 * 3_600_000)
     document.dispatchEvent(new Event('visibilitychange'))
     await flushPromises()
     expect(session.alive).toBe(false)
-    expect(revalidate).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('waiting')
-    expect(discover).toHaveBeenCalledTimes(1)
-    confirmation.resolve(true)
-    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-report"]').exists()).toBe(false)
     expect(discover).toHaveBeenCalledTimes(2)
+    replacement.resolve(discovery(sealedRun()))
+    await flushPromises()
     expect(reports().session.value).not.toBe(session)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
     wrapper.unmount()
   })
 
@@ -1233,16 +1232,15 @@ describe('Baseline report: refresh settlement and deadlines', () => {
     wrapper.unmount()
   })
 
-  it('reconfirms and reopens after a sleep pauses the monotonic clock', async () => {
+  it('reopens through ordinary discovery after a sleep pauses the monotonic clock', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(FIXTURE_NOW)
-    const { wrapper, reports, revalidate, discover } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now())
+    const { wrapper, reports, discover } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now())
     const session = reports().session.value!
     vi.setSystemTime(FIXTURE_NOW + 10 * 60_000)
     document.dispatchEvent(new Event('visibilitychange'))
     await flushPromises()
     expect(session.alive).toBe(false)
-    expect(revalidate).toHaveBeenCalledTimes(1)
     expect(discover).toHaveBeenCalledTimes(2)
     expect(reports().session.value).not.toBe(session)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
@@ -1269,6 +1267,66 @@ describe('Baseline report: matrix semantics', () => {
       expect(row.find('[role="cell"][aria-colindex="2"] [data-testid^="baseline-tile-today-"]').exists()).toBe(true)
     }
     for (const row of rows.slice(2)) expect(row.findAll('[role="cell"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: unlisted refreshes and invalidated exports', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('settles a finished refresh to the incomplete-list state when discovery cannot list it', async () => {
+    const runs: Record<string, Run> = {
+      run_next: { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() },
+    }
+    const { wrapper, api, setFound } = await mount(discovery(), runs)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    setFound({ ...discovery(), isComplete: false })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(api.readManifest).toHaveBeenCalledWith('run_next', true)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('list_incomplete')
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-list-retry"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The refresh finished, but the report list couldn’t be read completely.')
+    expect(text(wrapper, 'baseline-live')).not.toMatch(/replaced/)
+    const reads = api.readManifest.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(api.readManifest.mock.calls.length).toBe(reads)
+    wrapper.unmount()
+  })
+
+  it('keeps building while an unlisted requested run is still building', async () => {
+    const { wrapper, setFound } = await mount(discovery(), { run_next: { manifest: BUILDING, exact: BUILDING } })
+    setFound({ ...discovery(), isComplete: false })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('building')
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('clears a seal that an export finds unavailable and reloads it through the manifest path', async () => {
+    const { created, clicks } = exportSpies()
+    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    api.download.mockResolvedValueOnce(failedReceipt() as never)
+    const reload = deferred<LearnV2Report>()
+    api.readManifest.mockImplementationOnce(() => reload.promise)
+    const reads = api.readManifest.mock.calls.length
+    await startExport(wrapper)
+    expect(api.readManifest.mock.calls.length).toBe(reads + 1)
+    expect(api.readManifest).toHaveBeenLastCalledWith('run_sealed')
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('loading')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(await session.copyReference(async () => {})).toBe(false)
+    expect(text(wrapper, 'baseline-banner-notice')).toContain('Export stopped')
+    reload.resolve(failedReceipt())
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(created).toHaveLength(0)
+    expect(clicks).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

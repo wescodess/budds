@@ -262,10 +262,17 @@ export function createReportSession(deps: ReportSessionDeps) {
     guard(at)
     return exactRun ? deps.transport!.readManifest(reportRunId, true) : deps.transport!.readManifest(reportRunId)
   }
-  async function resolve(at: number, snapshot: Snapshot): Promise<{ view: ReportView, building: BuildingRun | null }> {
+  async function requestedStatus(requested: BuildingRun | null, at: number) {
+    if (!requested) return null
+    const exact = await readManifest(requested.reportRunId as RunSummary['reportRunId'], at, true)
+    guard(at)
+    return exact.status === 'building' ? 'building' : 'terminal'
+  }
+
+  async function resolve(at: number, snapshot: Snapshot, requested: 'building' | 'terminal' | null): Promise<{ view: ReportView, building: BuildingRun | null }> {
     const latest = snapshot.latest
     if (!latest) {
-      const placeholder = state.pending ? 'building' : snapshot.complete ? 'no_report' : 'list_incomplete'
+      const placeholder = requested === 'building' ? 'building' : snapshot.complete ? 'no_report' : 'list_incomplete'
       return { view: { kind: 'placeholder', placeholder, manifest: null, run: null }, building: null }
     }
     const manifest = await readManifest(latest.reportRunId, at)
@@ -279,9 +286,11 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (manifest.status === 'sealed') return { view: await sealedView(manifest, latest, at), building: null }
     return { view: { kind: 'placeholder', placeholder: placeholderOf(manifest), manifest, run: latest }, building: manifest.status === 'building' ? current : null }
   }
-  async function pendingOutcome(requested: BuildingRun | null, next: { view: ReportView, building: BuildingRun | null }, at: number, snapshot: Snapshot) {
+  async function pendingOutcome(requested: BuildingRun | null, next: { view: ReportView, building: BuildingRun | null }, at: number, snapshot: Snapshot,
+    unlisted: 'building' | 'terminal' | null) {
     if (!requested) return null
-    if (snapshot.latest?.reportRunId === requested.reportRunId) {
+    if (!snapshot.latest) return unlisted === 'terminal' ? snapshot.complete ? 'ended' : 'unlisted' : null
+    if (snapshot.latest.reportRunId === requested.reportRunId) {
       if (next.building) return null
       return next.view.kind === 'sealed' && next.view.manifest.reportRunId === requested.reportRunId ? 'sealed' : 'ended'
     }
@@ -295,6 +304,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     sealed: 'The new report sealed and is now shown.',
     ended: 'The refresh didn’t finish.',
     displaced: 'A newer report replaced this refresh.',
+    unlisted: 'The refresh finished, but the report list couldn’t be read completely.',
   } as const
 
   async function loadOnce(at: number) {
@@ -302,8 +312,9 @@ export function createReportSession(deps: ReportSessionDeps) {
     const requested = state.pending
     const snapshot: Snapshot = { latest: latestRun.value, complete: listComplete.value, discovered: pendingDiscovered }
     try {
-      const next = await resolve(at, snapshot)
-      const outcome = await pendingOutcome(requested, next, at, snapshot)
+      const unlisted = snapshot.latest ? null : await requestedStatus(requested, at)
+      const next = await resolve(at, snapshot, unlisted)
+      const outcome = await pendingOutcome(requested, next, at, snapshot, unlisted)
       guard(at)
       commit(() => {
         state.clock = now()
@@ -406,10 +417,11 @@ export function createReportSession(deps: ReportSessionDeps) {
         const page = await deps.transport.download(seal.reportRunId, cursor)
         if (!live()) return null
         if (page.status !== 'aggregate_page') {
-          commit(() => {
+          if (commit(() => {
+            setView({ kind: 'loading' })
             state.notice = { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }
             state.announcement = state.notice.title
-          })
+          })) void load()
           return null
         }
         manifest = page.manifest

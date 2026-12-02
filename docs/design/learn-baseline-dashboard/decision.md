@@ -159,3 +159,13 @@ Resolve these against the real report API before building:
 - When the retries run out, the page shows a neutral state with no route-specific text: "Couldn’t confirm your sign-in", "Check your connection, then try again." and the existing "Try again" button.
 - The sidebar never runs auth work. It hides its link on `pagehide` and shows it again through ordinary discovery when the page is shown.
 - A refresh that a newer run replaced settles with the live announcement "A newer report replaced this refresh."
+
+### 2026-12-02: reload on restore and the account-mismatch state (provisional)
+
+**Status:** provisional. Auto-accepted under the owner's standing instruction. It replaces the restore entries above.
+
+**Change:**
+- A back/forward cache restore of the dashboard page reloads the page with the browser's plain reload, which gives a fresh document, session and Convex client. Leaving the page still clears all report content first. The custom restore and its retry screen are removed.
+- When the signed-in user and the installed Convex token name different accounts, the page shows a neutral recovery state with no route-specific text: "Your sign-in changed", "Reload the page to continue." and a "Reload" button. No report reads run while the mismatch lasts.
+- A refresh whose run finishes while discovery cannot list any run settles to the incomplete-list state with the live announcement "The refresh finished, but the report list couldn’t be read completely."
+- When an export page finds the shown seal unavailable, the seal is cleared and the report reloads through the ordinary manifest read; Export and Copy report reference stay off until it finishes.

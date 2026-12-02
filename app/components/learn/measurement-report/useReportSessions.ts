@@ -3,13 +3,12 @@ import { api } from '#convex/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import type { ReportDiscovery, ReportTransport } from './model'
-import { useReportRestore } from './reportRestore'
 import { createReportSession, type ReportSession, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
 
-export type ReportStatus = 'off' | 'waiting' | 'unconfirmed' | 'active' | 'not_found' | 'failed' | 'denied'
-export type ReportSessions = { status: ComputedRef<ReportStatus>, session: ShallowRef<ReportSession | null>, retry: () => void }
+export type ReportStatus = 'off' | 'waiting' | 'mismatch' | 'active' | 'not_found' | 'failed' | 'denied'
+export type ReportSessions = { status: ComputedRef<ReportStatus>, session: ShallowRef<ReportSession | null>, retry: () => void, reload: () => void }
 export type ReportSessionOptions = {
   full: boolean
   enabled?: boolean
@@ -17,9 +16,10 @@ export type ReportSessionOptions = {
   discover?: () => Promise<ReportDiscovery>
   transport?: ReportTransport
   now?: () => number
+  reload?: () => void
 }
 
-const RESTART: readonly SessionEnd[] = ['expired', 'grant_changed']
+const RESTART: readonly SessionEnd[] = ['expired', 'clock', 'grant_changed']
 let controllers = 0
 
 export function useReportSessions(options: ReportSessionOptions): ReportSessions {
@@ -35,9 +35,9 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const transport = active && options.full ? options.transport ?? useReportTransport() : null
   const id = ++controllers
   const denied = computed(() => !!viewer?.account.value && deniedAccount.value === viewer.account.value)
-  const restoring = viewer && options.full ? useReportRestore(viewer.revalidate, () => session.value?.destroy('suspended')) : null
+  const reload = options.reload ?? (() => window.location.reload())
   const hidden = ref(false)
-  const suspended = computed(() => restoring ? restoring.suspended.value : hidden.value)
+  const mismatch = computed(() => viewer?.mismatch.value ?? false)
   let closed = false
 
   function end(target: ReportSession, reason: SessionEnd) {
@@ -45,13 +45,12 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     session.value = null
     if (reason === 'denied') deniedAccount.value = viewer?.account.value ?? null
     if (reason === 'expired' || reason === 'grant_changed') invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id }
-    if (reason === 'clock' && restoring) queueMicrotask(restoring.reconfirm)
-    else if (reason === 'clock' || RESTART.includes(reason)) queueMicrotask(open)
+    if (RESTART.includes(reason)) queueMicrotask(open)
   }
 
   function open() {
     session.value?.destroy('invalidated')
-    if (!viewer || closed || suspended.value || denied.value) return
+    if (!viewer || closed || hidden.value || mismatch.value || denied.value) return
     const authority = viewer.current()
     if (!authority) return
     const next = createReportSession({
@@ -63,8 +62,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   }
 
   function retry() {
-    if (suspended.value) void restoring?.restore()
-    else open()
+    open()
   }
 
   if (viewer) {
@@ -85,17 +83,22 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     watch(() => invalidation.value.epoch, () => {
       if (invalidation.value.origin !== id && session.value) open()
     })
-    if (restoring) watch(restoring.confirmed, () => open())
+    watch(mismatch, (value) => {
+      if (value) session.value?.destroy('authority')
+      else if (!session.value) open()
+    })
     const resumed = () => {
-      if (document.visibilityState !== 'hidden' && !suspended.value) session.value?.verify()
+      if (document.visibilityState === 'hidden' || hidden.value) return
+      if (session.value) session.value.verify()
+      else open()
     }
     const leave = () => {
-      if (restoring) return
       hidden.value = true
       session.value?.destroy('suspended')
     }
-    const back = () => {
-      if (restoring || !hidden.value) return
+    const back = (event: PageTransitionEvent) => {
+      if (options.full && event.persisted) return reload()
+      if (!hidden.value) return
       hidden.value = false
       open()
     }
@@ -115,8 +118,8 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!enabled) return 'off'
     if (denied.value) return 'denied'
     const current = session.value
-    if (!current) return restoring?.exhausted.value ? 'unconfirmed' : 'waiting'
+    if (!current) return mismatch.value ? 'mismatch' : 'waiting'
     return ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase]
   })
-  return { status, session, retry }
+  return { status, session, retry, reload }
 }
