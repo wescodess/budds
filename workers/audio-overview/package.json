@@ -18,6 +18,9 @@
       "ignoreGhsas": [
         "GHSA-fc5q-39xc-vjpf"
       ]
+    },
+    "overrides": {
+      "ws": "8.23.0"
     }
   }
 }

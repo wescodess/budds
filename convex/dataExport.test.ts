@@ -559,7 +559,7 @@ describe('dataExport paginated queries', () => {
     })
     expect(first.page).toHaveLength(8)
     expect(first.isDone).toBe(false)
-    expect(first.page.every(row => row.userId === USER_A.tokenIdentifier)).toBe(true)
+    expect(first.page.every(row => 'userId' in row && row.userId === USER_A.tokenIdentifier)).toBe(true)
 
     const second = await asUser.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(asUser),
       collection: 'tasks',
@@ -567,7 +567,7 @@ describe('dataExport paginated queries', () => {
     })
     expect(second.page).toHaveLength(8)
     expect(second.isDone).toBe(false)
-    expect(second.page.every(row => row.userId === USER_A.tokenIdentifier)).toBe(true)
+    expect(second.page.every(row => 'userId' in row && row.userId === USER_A.tokenIdentifier)).toBe(true)
 
     const third = await asUser.query(api.dataExport.getUserDataPage, { authorizationId: await authorizeExport(asUser),
       collection: 'tasks',
@@ -575,7 +575,7 @@ describe('dataExport paginated queries', () => {
     })
     expect(third.page).toHaveLength(1)
     expect(third.isDone).toBe(true)
-    expect(third.page.every(row => row.userId === USER_A.tokenIdentifier)).toBe(true)
+    expect(third.page.every(row => 'userId' in row && row.userId === USER_A.tokenIdentifier)).toBe(true)
   })
 
   test('returns only the authenticated user rows', async () => {

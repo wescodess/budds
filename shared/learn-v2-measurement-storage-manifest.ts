@@ -51,10 +51,18 @@ export const LEARN_MEASUREMENT_STORAGE_MANIFEST = [
   { table: 'learnArtifactLineageOrigins', parentField: 'lineageId', parentIndex: 'by_userId_and_lineageId', retention: 'artifact_lineage', export: 'metadata_only', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'lineageId'], ['userId', 'originLineageId']] },
   { table: 'learnArtifactValidations', parentField: 'lineageId', parentIndex: 'by_userId_and_lineageId', retention: 'artifact_lineage', export: 'metadata_only', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'lineageId']] },
   { table: 'learnArtifactLineages', retention: 'artifact_lineage', export: 'metadata_only', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'artifact.kind', 'artifact.id', 'key', 'revision'], ['artifact.kind', 'artifact.id', 'key', 'revision', 'nextId'], ['artifact.kind', 'artifact.id', 'nextId']] },
-  { table: 'learnMeasurementReportCells', parentField: 'reportRunId', parentIndex: 'by_userId_and_reportRunId_and_sequence', retention: 'report_snapshot', export: 'metadata_only', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'reportRunId', 'sequence'], ['reportRunId', 'sequence'], ['userId', 'reportRunId', 'cellKey']] },
-  { table: 'learnMeasurementReportRows', parentField: 'reportRunId', parentIndex: 'by_reportRunId_and_sequence', retention: 'report_snapshot', export: 'metadata_only', voidDeletion: 'delete', threadDeletion: 'preserve', indexes: [['reportRunId', 'sequence'], ['userId', 'reportRunId', 'sequence'], ['userId', 'learningVoidId'], ['userId', 'assignmentId', 'horizonDays'], ['userId', 'invalidatedAt']] },
-  { table: 'learnMeasurementReportRuns', retention: 'report_snapshot', export: 'metadata_only', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'status', 'createdAt'], ['userId', 'epoch', 'cutoff']] },
-  { table: 'learnMeasurementReportViewerGrants', retention: 'viewer_grant', export: 'withheld', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'cohortVersion', 'epoch'], ['expiresAt']] },
+  { table: 'learnMeasurementReportCells', parentField: 'reportRunId', parentIndex: 'by_userId_and_reportRunId_and_sequence', retention: 'report_snapshot', export: 'withheld', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [['userId', 'reportRunId', 'sequence'], ['reportRunId', 'sequence'], ['userId', 'reportRunId', 'cellKey']] },
+  { table: 'learnMeasurementReportRows', parentField: 'reportRunId', parentIndex: 'by_reportRunId_and_sequence', retention: 'report_snapshot', export: 'withheld', voidDeletion: 'delete', threadDeletion: 'preserve', indexes: [['reportRunId', 'sequence'], ['userId', 'reportRunId', 'sequence'], ['userId', 'learningVoidId'], ['userId', 'assignmentId', 'horizonDays'], ['userId', 'invalidatedAt'], ['userId', 'invalidatedAt', 'createdAt']] },
+  { table: 'learnMeasurementReportRuns', retention: 'report_snapshot', export: 'withheld', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [
+    ['userId', 'status', 'createdAt'], ['userId', 'epoch', 'cutoff'],
+    ['userId', 'cohortVersion', 'epoch', 'createdAt'],
+    ['userId', 'cohortVersion', 'epoch', 'approvalDigest', 'status', 'enrollmentStartAt', 'enrollmentEndAt', 'codeVersion', 'cutoff'],
+    ['userId', 'cohortVersion', 'epoch', 'approvalDigest', 'status', 'progressDeadlineAt'],
+  ] },
+  { table: 'learnMeasurementReportViewerGrants', retention: 'viewer_grant', export: 'withheld', voidDeletion: 'preserve', threadDeletion: 'preserve', indexes: [
+    ['userId', 'cohortVersion', 'epoch'], ['userId', 'status', 'expiresAt'],
+    ['userId', 'cohortVersion', 'epoch', 'status', 'expiresAt'], ['expiresAt'],
+  ] },
   { table: 'learnResponseBodies', parentField: 'submissionId', parentIndex: 'by_userId_and_submissionId', retention: 'response_body', export: 'owner_response', voidDeletion: 'delete', threadDeletion: 'delete_standalone', indexes: [['userId', 'submissionId'], ['userId', 'learningVoidId'], ['userId', 'threadId']] },
   { table: 'learnResponseEvidenceLinks', parentField: 'submissionId', parentIndex: 'by_userId_and_submissionId', retention: 'response_history', export: 'metadata_only', voidDeletion: 'delete', threadDeletion: 'delete_standalone', indexes: [['userId', 'submissionId'], ['userId', 'learningVoidId'], ['userId', 'threadId'], ['userId', 'dependency.sourceSnapshotId', 'invalidatedAt'], ['userId', 'dependency.documentId', 'invalidatedAt'], ['userId', 'dependency.folderId', 'invalidatedAt']] },
   { table: 'learnResponseIntegrityEvents', parentField: 'submissionId', parentIndex: 'by_userId_and_submissionId_and_sequence', retention: 'response_history', export: 'metadata_only', voidDeletion: 'delete', threadDeletion: 'delete_standalone', indexes: [['userId', 'submissionId', 'sequence'], ['userId', 'learningVoidId'], ['userId', 'threadId']] },
@@ -84,6 +92,14 @@ export function learnMeasurementIndexName(table: string, fields: readonly string
     return 'by_userId_admission_canvasPlan_purpose_phase_closeAt_reference'
   if (table === 'learnAssessmentOpportunities' && name === 'by_userId_and_todayAdmission_and_phase_and_purpose_kind_and_closeAt')
     return 'by_userId_admission_phase_purpose_closeAt'
+  if (table === 'learnMeasurementReportRuns') {
+    if (name === 'by_userId_and_cohortVersion_and_epoch_and_approvalDigest_and_status_and_enrollmentStartAt_and_enrollmentEndAt_and_codeVersion_and_cutoff') {
+      return 'by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff'
+    }
+    if (name === 'by_userId_and_cohortVersion_and_epoch_and_approvalDigest_and_status_and_progressDeadlineAt') {
+      return 'by_userId_cohort_epoch_approvalDigest_status_progressDeadlineAt'
+    }
+  }
   return table === 'learnAssessmentOpportunities' && name === 'by_userId_and_contextPins_canvas_planVersion_and_purpose_kind_and_phase_and_closeAt_and_delayedCheckId'
     ? 'by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId' : name
 }
