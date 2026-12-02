@@ -1733,7 +1733,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(checked.value).toMatchObject({ status: 'disabled', scheduledLearners: 0 })
-  expect(checked.metrics.databaseQueries.used).toBe(2)
+  expect(checked.metrics.databaseQueries.used).toBe(1)
   expect(checked.metrics.documentsWritten.used).toBe(0)
   expect(checked.metrics.functionsScheduled.used).toBe(0)
   expect(await f.opportunities()).toEqual(before)

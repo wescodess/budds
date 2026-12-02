@@ -34,22 +34,23 @@ export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWo
 }
 
 type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' | 'dueAt'>
-  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'todayAuthorityId'>>
+  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'todayAuthorityId' | 'todayDeliveryInterrupted'>>
 
 export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
-  if (input.kind !== 'today_authority' && input.kind !== 'today_close' && !learnDueWorkEnabled()) return
+  const duringRollback = input.kind === 'today_authority' || input.kind === 'today_close' ? true as const : undefined
+  if (!duringRollback && !learnDueWorkEnabled()) return
   const previous = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', input.userId).eq('key', input.key)).unique()
   if (previous) {
     if (input.kind === 'today_close') {
       if (!['close', 'today_close'].includes(previous.kind) || previous.assessmentOpportunityId !== input.assessmentOpportunityId
         || previous.assignmentId !== input.assignmentId || previous.dueAt !== input.dueAt) throw new Error('Learn Today close work conflicts')
-      if (previous.kind === 'close') await ctx.db.patch(previous._id, { kind: 'today_close' })
+      if (previous.kind === 'close' || !previous.duringRollback) await ctx.db.patch(previous._id, { kind: 'today_close', duringRollback })
     }
     return
   }
   const now = Date.now()
-  await ctx.db.insert('learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+  await ctx.db.insert('learnMeasurementDueWork', { ...input, duringRollback, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
 }
 

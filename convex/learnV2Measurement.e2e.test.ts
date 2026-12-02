@@ -109,7 +109,7 @@ async function cohort(route: ProofRoute) {
   for (const horizon of [7, 30] as const) {
     const original = (await first.opportunities()).find(row => row.horizonDays === horizon)!
     await advanceProofClock(first.t, original.openAt)
-    let seededCoverage = false
+    const coveredSubjects = new Set<string | undefined>()
     for (const f of learners) {
       const opportunity = (await f.opportunities()).find(row => row.horizonDays === horizon)!
       expect(opportunity.operationalEligibility).toBe('eligible')
@@ -120,19 +120,18 @@ async function cohort(route: ProofRoute) {
         expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
           assessmentOpportunityId: row.assessmentOpportunityId, ledgerRevision: row.ledgerRevision,
         })).toEqual({ status: 'recorded' })
-        if (!seededCoverage) {
-          // The journey jumps to the deadline. The coverage regressions drive each scheduled sample.
-          await f.t.run(async ctx => {
-            const ledger = await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', opportunity.userId)).unique()
-            const entry = ledger?.entries.find(entry => entry.opportunityId === opportunity._id)
-            if (!entry) throw new Error('Expected a coverage protocol')
-            await ctx.db.insert('learnMeasurementTodayCoverage', {
-              startedAt: opportunity.openAt, endsAt: opportunity.closeAt, allGatesOn: true, protocolDigest: entry.protocolDigest,
-              surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest,
-            })
+        // The journey jumps to the deadline. The coverage regressions drive each scheduled sample.
+        await f.t.run(async ctx => {
+          const ledger = await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', opportunity.userId)).unique()
+          const entry = ledger?.entries.find(entry => entry.opportunityId === opportunity._id)
+          if (!entry) throw new Error('Expected a coverage protocol')
+          if (coveredSubjects.has(entry.canvasSubject)) return
+          await ctx.db.insert('learnMeasurementTodayCoverage', {
+            startedAt: opportunity.openAt, endsAt: opportunity.closeAt, allGatesOn: true, protocolDigest: entry.protocolDigest,
+            surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest, canvasSubject: entry.canvasSubject,
           })
-          seededCoverage = true
-        }
+          coveredSubjects.add(entry.canvasSubject)
+        })
       }
       await submitMeasurement(f, opportunity, horizon === 7 ? f.scenario.day7 : f.scenario.day30, setVerdict)
     }
@@ -471,7 +470,8 @@ test('all measurement tables remain enumerated for export and bounded account de
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
   const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact)/u.test(table))
-  const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability', 'learnMeasurementTodayCoverage']
+  const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability',
+    'learnMeasurementTodayCoverage', 'learnMeasurementTodayCoverageState']
   expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, ...globalMeasurementTables].sort())
   for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)

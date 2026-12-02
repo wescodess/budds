@@ -2098,7 +2098,6 @@ describe('registered endpoints with wide ordinary and fixed sessions', () => {
       idempotencyKey: 'today_surface_post_seal_attach_12345' }
     const check = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: f.row._id }
     const unavailable = { status: 'unavailable', reasonCode: 'evidence_unavailable' }
-    const denied = { admission: { status: 'denied', reasonCode: 'unavailable' }, value: null }
     const canvasUnavailable = { kind: 'not_admitted', reasonCode: 'assessment_unavailable' }
     if (endpoint === 'Single expiry' || endpoint === 'Bulk expiry') vi.setSystemTime(f.session.scheduledEndAt! + 1)
 
@@ -2198,9 +2197,11 @@ describe('registered endpoints with wide ordinary and fixed sessions', () => {
           expectedPlanRecordRevision: 1, idempotencyKey: 'wide_ordinary_reflow_12345' }), metrics: await ctx.meta.getTransactionMetrics(),
       })),
     }
+    const missionPrefix = { plan: { incomplete: true, sessions: expect.arrayContaining([expect.objectContaining({ _id: expect.any(String) })]) } }
     const expected = {
-      Hub: { status: 'unavailable', items: [] }, Mission: null, 'Mission delivery': denied,
-      'Current Mission': null, 'Current Mission delivery': denied,
+      Hub: { status: 'unavailable', items: [expect.objectContaining({ _id: f.row.learningVoidId })] },
+      Mission: missionPrefix, 'Mission delivery': { value: missionPrefix },
+      'Current Mission': missionPrefix, 'Current Mission delivery': { value: missionPrefix },
       Today: { status: 'blocked', reason: 'today_candidate_limit' }, 'Today pointers': { status: 'available' },
       'Carry candidate': { status: 'in_progress' }, 'Carry content': { _id: f.contentId },
       'Carry delivery': { value: { _id: f.contentId } }, 'Study start': unavailable,

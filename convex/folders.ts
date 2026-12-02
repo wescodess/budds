@@ -1,4 +1,3 @@
-import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { ConvexError, v } from 'convex/values'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Id, Doc } from './_generated/dataModel'
@@ -338,15 +337,13 @@ export const deleteFolder = mutation({
 
     const descendants = await collectDescendants(ctx, userId, args.id)
     const folderIds: Id<'folders'>[] = [...descendants.map((d) => d._id), args.id]
-    const reportRevokedAt = await revokeMeasurementReports(ctx, userId)
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, folderIds)
 
     await cancelActiveAudioOverviewTasksForFolders(
       ctx,
       userId,
       new Set(folderIds.map(String)),
     )
-
-    await invalidateTodayAuthority(ctx, userId, folderIds)
 
     let deletedDocuments = 0
     let anyCleanupEnqueued = false

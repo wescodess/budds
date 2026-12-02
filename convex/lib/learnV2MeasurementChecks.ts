@@ -54,9 +54,14 @@ export async function measurementPromptMatches(item: Doc<'learnMeasurementItems'
     responseSpec: item.responseSpec }) === promptDigest
 }
 
+export function measurementDeliveryProviderAvailable(binding: Doc<'learnAssessmentOpportunities'>['scoringBinding']) {
+  return binding.kind !== 'model' || Boolean(process.env.OPENROUTER_API_KEY?.trim() && process.env.CF_ACCOUNT_ID?.trim()
+    && process.env.CLOUDFLARE_AI_GATEWAY_ID?.trim())
+}
+
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference }: {
-    dependencies?: Set<string>, checkContents?: boolean, canvasReference?: AdaptiveAssessmentReference,
+  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true }: {
+    dependencies?: Set<string>, checkContents?: boolean, canvasReference?: AdaptiveAssessmentReference, checkDeliverySettings?: boolean,
   } = {}) {
   ctx = measurementReadContext(ctx, userId)
   if (checkContents) await requireLearnAuthorityReadRoom(ctx, 5)
@@ -156,8 +161,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     if (!validateAdaptiveProviderPayload({ learnerResponse: 'pending', challenge: item.prompt, evidence: claims.map(claim => claim.claim ?? ''),
       rubric: spec.payload.kind === 'bounded_rubric' ? spec.payload.criteria.map(criterion => criterion.description) : [] }).allowed) return 'provider_blocked'
   }
-  if (scoringBinding.kind === 'model' && (!process.env.OPENROUTER_API_KEY?.trim() || !process.env.CF_ACCOUNT_ID?.trim()
-    || !process.env.CLOUDFLARE_AI_GATEWAY_ID?.trim())) return 'provider_blocked'
+  if (checkDeliverySettings && !measurementDeliveryProviderAvailable(scoringBinding)) return 'provider_blocked'
   return null
 }
 

@@ -327,3 +327,30 @@ Each row in the 16-item due-work dispatch page gets an independent transaction a
 Account and Void cleanup commit a bounded prefix of legacy check deletions. The existing continuation resumes with the remaining opportunities. Folder cleanup uses the same Void path. Void due-work retirement preserves a verified outcome in a bounded step and can continue cleanup when that evaluation is incomplete. Document deletion queues authority work only for affected reservations.
 
 With responses off, Today uses the original session index. The sixteen 990-KiB session fixture matches `dev` head `24532072` on both output and reads (16,259,032 bytes, 129 documents and 135 index ranges).
+
+### Stage A rounds 11 and 12
+
+Today discovery, start, grant and delivery share the delivery gate evaluated by the coverage observer. It includes the frozen protocol, Learn and admission capabilities, the operator availability control, the configured model delivery settings and the applicable Canvas pilot gates. Canvas coverage and resumable occupancy checks use the admitted learner's allowlist membership and scoring binding. An allowlist update for another learner leaves that evidence valid.
+
+An owned, presented check interrupted during a valid start, grant or delivery records one durable event. The public adapter commits the event after the bounded operation rolls back. The scheduled due-work processor settles it in a separate transaction. Close checks both pending and settled events. Delivery queries use the existing delivery-mutation handoff when they detect a gate outage. Unobserved configuration changes still require the availability control before rollout.
+
+Window close uses the verified presentation, coverage through the deadline, and timestamped authority changes. An interruption inside the window produces system loss. A later entitlement or source revocation can stop disclosure while the verified deadline outcome remains fixed. Close retries incomplete verification and resolves as system unavailable after the bounded retry horizon.
+
+During rollback, Today, Hub and Mission resolve compact state only for marked sessions. Mission returns a verified session prefix with `plan.incomplete: true` when the ordinary scan reaches the read budget. Document and folder deletion use the owner watermark already read for report revocation. Void cleanup reads authority rows only when the Void has held an admission. Account deletion removes compact state alongside its session and drains Today records with the marked owner watermark. Rollback dispatch uses one indexed presence check for due Today work.
+
+| Ordinary deletion fixture | Documents read | Index ranges | Scheduled functions |
+| --- | ---: | ---: | ---: |
+| Document | 4 | 4 | 2 |
+| Folder | 4 | 8 | 6 |
+| Void cleanup | 41 | 376 | 10 |
+| Account initiation and Learn cleanup | 42 | 781 | 16 |
+
+Both response settings match `dev` head `24532072` on these counts. The sixteen-session fixture also matches the exact read counts and outputs for Today, Hub, both Mission queries and both Mission delivery endpoints.
+
+| Wide ordinary and fixed session fixture | Bytes read | Documents read | Index ranges |
+| --- | ---: | ---: | ---: |
+| Hub | 14,204,588 | 21 | 10 |
+| Mission | 14,324,670 | 67 | 59 |
+| Mission delivery | 14,338,317 | 73 | 65 |
+| Current Mission | 14,325,308 | 69 | 61 |
+| Current Mission delivery | 14,338,955 | 75 | 67 |

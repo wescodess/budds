@@ -7,11 +7,12 @@ import { privacyRead } from './learnV2PrivacyReadContext'
 import { hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
   requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { getLearnSession, hasCompactOrdinarySessions, hasLegacyFixedSessionInventory, legacyLearnSessionReads, LEARN_DELAYED_DELIVERY_VERSION, projectLearnSessionState,
-  readLegacyLearnSessionRange } from './learnV2SessionStates'
+  readLearnSessionFromOriginal, readLegacyLearnSessionRange } from './learnV2SessionStates'
 
 export { LEARN_DELAYED_DELIVERY_VERSION }
 const MAX_REFLOWS = 32
 export const MAX_LEARN_DEDICATED_CHECKS = 128
+export const ACTIVE_LEARN_SESSION_STATUSES: Array<Doc<'studySessions'>['status']> = ['in_progress', 'ready', 'blocked', 'generation_failed', 'planned']
 type ReadCtx = QueryCtx | MutationCtx
 type Plan = Doc<'studyPlanRevisions'>
 type PlanRoot = Doc<'studyPlans'>
@@ -34,30 +35,67 @@ function sessionOrder(a: Doc<'studySessions'>, b: Doc<'studySessions'>) {
 }
 
 export async function readLearnOrdinaryPlanSessions(ctx: ReadCtx, userId: string, planId: Id<'studyPlanRevisions'>, limit: number) {
+  const result = await readLearnOrdinaryPlanSessionPage(ctx, userId, planId, limit)
+  if (!result.complete) throwLearnReadBudgetExceeded()
+  return result.sessions
+}
+
+export async function readLearnOrdinaryPlanSessionPage(ctx: ReadCtx, userId: string, planId: Id<'studyPlanRevisions'>, limit: number, keepPrefix = false) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const rows = await ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_scheduledStartAt', q =>
-      q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId)).take(limit + 1)
-    if (rows.length > limit) return rows
-    const states = await ctx.db.query('learnSessionStates').withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
-      q.eq('userId', userId).eq('studyPlanRevisionId', planId)).take(limit - rows.length + 1)
-    return [...rows, ...states.map(projectLearnSessionState)].sort(sessionOrder)
+    const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+      q.eq('userId', userId).eq('studyPlanRevisionId', planId)).take(limit + 1)
+    return { sessions: await resolveIndexedSessionStates(ctx, rows), complete: true }
   }
   ctx = learnReadContext(ctx)
-  const compact = await ctx.db.query('learnSessionStates').withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
-    q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('fixed', false)).take(limit + 1)
-  if (compact.length > limit) return compact.map(projectLearnSessionState)
-  limit -= compact.length
-  const before = await ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
-    q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId).lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit + 1)
-  const after = before.length > limit ? [] : await ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q =>
-    q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId).gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)).take(limit - before.length + 1)
-  return [...compact.map(projectLearnSessionState), ...before, ...after].sort(sessionOrder)
+  const sessions: Doc<'studySessions'>[] = []
+  const append = async <T>(query: AsyncIterable<T> & { take: (count: number) => Promise<T[]> }, project: (row: T) => Doc<'studySessions'>) => {
+    if (sessions.length > limit) return true
+    if (!keepPrefix) {
+      sessions.push(...(await query.take(limit - sessions.length + 1)).map(project))
+      return true
+    }
+    const range = query[Symbol.asyncIterator]()
+    try {
+      while (sessions.length <= limit) {
+        if (!await hasTodayReadRoom(ctx, 1)) return false
+        const next = await range.next()
+        if (next.done) break
+        sessions.push(project(next.value))
+      }
+      return true
+    } catch (error) {
+      if (!isLearnReadIncomplete(error)) throw error
+      return false
+    } finally { await range.return?.() }
+  }
+  const compact = ctx.db.query('learnSessionStates').withIndex('by_userId_and_studyPlanRevisionId_and_fixed', q =>
+    q.eq('userId', userId).eq('studyPlanRevisionId', planId).eq('fixed', false))
+  const legacy = (before: boolean) => ctx.db.query('studySessions').withIndex('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', q => {
+    const plan = q.eq('userId', userId).eq('hasCompactState', undefined).eq('studyPlanRevisionId', planId)
+    return before ? plan.lt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION) : plan.gt('schedulerVersion', LEARN_DELAYED_DELIVERY_VERSION)
+  })
+  const complete = await append(compact, projectLearnSessionState)
+    && await append(legacy(true), row => row) && await append(legacy(false), row => row)
+  return { sessions: sessions.sort(sessionOrder), complete }
+}
+
+async function resolveIndexedSessionStates(ctx: ReadCtx, rows: Doc<'studySessions'>[]) {
+  const sessions: Doc<'studySessions'>[] = []
+  for (const row of rows) {
+    const session = await readLearnSessionFromOriginal(ctx, row)
+    if (session?.userId === row.userId) sessions.push(session)
+  }
+  return sessions
 }
 
 export async function readLearnOrdinaryStatusSessions(ctx: ReadCtx, userId: string, status: Doc<'studySessions'>['status'], limit: number, skipCarried = false) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses)
-    return await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const rows = await ctx.db.query('studySessions').withIndex('by_userId_and_status_and_scheduledStartAt', q =>
       q.eq('userId', userId).eq('status', status)).take(limit + 1)
+    if (!rows.some(row => row.hasCompactState)) return rows
+    const active = (await resolveIndexedSessionStates(ctx, rows)).filter(row => ACTIVE_LEARN_SESSION_STATUSES.includes(row.status))
+    return rows.length > limit && active.length <= limit ? undefined : active
+  }
   ctx = learnReadContext(ctx)
   const states = await hasCompactOrdinarySessions(ctx, userId) ? await ctx.db.query('learnSessionStates').withIndex('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', q => {
     const range = q.eq('userId', userId).eq('status', status).eq('fixed', false)

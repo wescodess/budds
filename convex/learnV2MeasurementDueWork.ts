@@ -8,7 +8,7 @@ import { enqueueLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispat
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { applyTodayAuthorityChangeWork, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
@@ -28,17 +28,14 @@ const sweepResult = v.object({ status: v.union(v.literal('disabled'), v.literal(
   visited: v.number(), scheduledLearners: v.number(), continued: v.boolean() })
 const idle = (status: SweepResult['status']): SweepResult => ({ status, visited: 0, scheduledLearners: 0, continued: false })
 const readCursor = (ctx: MutationCtx) => ctx.db.query('learnMeasurementDueWorkCursors').withIndex('by_key', q => q.eq('key', 'delayed_checks')).unique()
-function dueRange(ctx: MutationCtx, target: number, kind?: 'today_authority' | 'today_close') {
+function dueRange(ctx: MutationCtx, target: number, rollbackOnly: boolean) {
   const work = ctx.db.query('learnMeasurementDueWork')
-  return kind ? work.withIndex('by_kind_and_nextAttemptAt', q => q.eq('kind', kind).lte('nextAttemptAt', target))
+  return rollbackOnly ? work.withIndex('by_duringRollback_and_nextAttemptAt', q => q.eq('duringRollback', true).lte('nextAttemptAt', target))
     : work.withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', target))
 }
 
 async function readDueWork(ctx: MutationCtx, target: number, limit: number, rollbackOnly: boolean) {
-  if (!rollbackOnly) return await dueRange(ctx, target).take(limit)
-  const authority = await dueRange(ctx, target, 'today_authority').take(limit)
-  if (authority.length === limit) return authority
-  return [...authority, ...await dueRange(ctx, target, 'today_close').take(limit - authority.length)]
+  return await dueRange(ctx, target, rollbackOnly).take(limit)
 }
 
 function dispatchArgs(work: Doc<'learnMeasurementDueWork'>): WorkArgs {
@@ -65,8 +62,7 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
   const moreDue = (await readDueWork(ctx, chain.target, 1, rollbackOnly)).length > 0
   const work = () => ctx.db.query('learnMeasurementDueWork')
   const inFlight = rollbackOnly
-    ? !!(await work().withIndex('by_kind_and_inFlight', q => q.eq('kind', 'today_authority').eq('inFlight', true)).first()
-      || await work().withIndex('by_kind_and_inFlight', q => q.eq('kind', 'today_close').eq('inFlight', true)).first())
+    ? await work().withIndex('by_duringRollback_and_inFlight', q => q.eq('duringRollback', true).eq('inFlight', true)).first() !== null
     : await work().withIndex('by_inFlight', q => q.eq('inFlight', true)).first() !== null
   const idlePasses = rows.length ? 0 : (chain.idlePasses ?? 0) + 1
   const continued = moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
@@ -261,7 +257,8 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
   if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
   if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
   if (work.kind === 'today_authority') {
-    if (work.todayAuthorityChange || work.todayAuthorityId) await applyTodayAuthorityEvent(ctx, work)
+    if (work.todayDeliveryInterrupted) await applyTodayDeliveryInterruption(ctx, work)
+    else if (work.todayAuthorityChange || work.todayAuthorityId) await applyTodayAuthorityEvent(ctx, work)
     else {
       await closeInvalidatedToday(ctx, work)
       await ctx.db.delete(work._id)

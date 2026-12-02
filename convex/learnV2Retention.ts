@@ -404,8 +404,8 @@ export const purgeExpiredResponseRejections = internalMutation({
   },
 })
 
-async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
-  if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId)) return true
+async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, hasTodayAuthorities?: true) {
+  if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId, hasTodayAuthorities)) return true
 
   const reservations = await ctx.db.query('searchReservations')
     .withIndex('by_userId_and_learningVoidId', q => q
@@ -553,7 +553,8 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
           await ctx.db.delete(content._id)
           return true
         }
-        await deleteLearnSession(ctx, session._id, userId)
+        if (session.hasCompactState) await deleteLearnSession(ctx, session._id, userId)
+        else await ctx.db.delete(session._id)
         return true
       }
       await ctx.db.delete(planRevision._id)
@@ -643,7 +644,7 @@ export const deleteFolderFoundation = internalMutation({
         await ctx.scheduler.runAfter(60_000, internal.learnV2Retention.deleteFolderFoundation, args)
         return { deleted: 0, hasMore: true }
       }
-      await deleteVoidFoundation(ctx, args.userId, learningVoid._id)
+      await deleteVoidFoundation(ctx, args.userId, learningVoid._id, learningVoid.hasTodayAuthorities)
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, args)
       return { deleted: 1, hasMore: true }
     }

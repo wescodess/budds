@@ -1,4 +1,4 @@
-import { invalidateOpenTodayAdmissions, invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
+import { invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
@@ -506,7 +506,7 @@ export const removeFailedDocument = internalMutation({
       });
     }
 
-    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId);
+    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId, [doc._id]);
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,
@@ -530,7 +530,6 @@ export const deleteDocument = mutation({
       throw new Error("Document not found");
     }
 
-    await invalidateOpenTodayAdmissions(ctx, userId, [doc._id]);
     const { r2Enqueued, aiSearchEnqueued } = await enqueueDocumentCleanup(ctx, {
       userId,
       documentId: String(doc._id),
@@ -553,7 +552,7 @@ export const deleteDocument = mutation({
         // best-effort; blob may already be gone
       }
     }
-    const reportRevokedAt = await revokeMeasurementReports(ctx, userId);
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [doc._id]);
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,

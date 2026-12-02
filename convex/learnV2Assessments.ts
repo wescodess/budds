@@ -11,6 +11,7 @@ import {
 } from './lib/learnV2PublicContract'
 import { readPostSealTeachingForOwner } from './lib/learnV2PostSealTeaching'
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner, readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
+import { isTodayDeliveryRefusal, queueTodayDeliveryInterruption, todayDeliveryAccessDenied } from './lib/learnV2TodayAdmission'
 
 export const getFeatureReadiness = query({
   args: {}, returns: featureReadinessValidator,
@@ -35,7 +36,12 @@ const grantAssessment = budgetLearnMutation('learnV2Assessments:grantWithinBudge
     return await grantLearnAssessmentDeliveryForOwner(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId,
       expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' })
   },
-}, assessmentUnavailable)
+}, assessmentUnavailable, async (ctx, args, result, error) => {
+  if (!todayDeliveryAccessDenied(error) && result?.status !== 'disabled'
+    && !(result?.status === 'unavailable' && result.reasonCodes.some(isTodayDeliveryRefusal))) return false
+  return await queueTodayDeliveryInterruption(ctx, { surface: 'today', opportunityId: args.assessmentOpportunityId,
+    opportunityRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey }, error)
+})
 export const grantWithinBudget = internalMutation({ ...grantAssessment.internal, returns: grantAssessmentDeliveryValidator })
 export const grantAssessmentDelivery = mutation({ ...grantAssessment.public, returns: grantAssessmentDeliveryValidator })
 

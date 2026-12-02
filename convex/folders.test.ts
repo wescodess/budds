@@ -429,8 +429,7 @@ describe('folders.deleteFolder', () => {
       expect(await asUser.query(api.folders.listAllFolders, {})).toEqual([])
       const queued = await t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q =>
         q.eq('userId', TEST_IDENTITY.tokenIdentifier)).take(2))
-      if (enabled) expect(queued).toMatchObject([{ kind: 'today_authority', todayAuthorityChange: { keys: expect.arrayContaining([root]) } }])
-      else expect(queued).toEqual([])
+      expect(queued).toEqual([])
     } finally { measurement.enabled = false }
   }, 30_000)
 

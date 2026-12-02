@@ -93,6 +93,8 @@ const DIRECT_PHASES = {
 // leaves V2 rows reachable while the account tombstone is active.
 const RESPONSE_DELETE_ORDER = ['learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnResponseBodies', 'learnScoringExecutions', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnAssessmentExposures'] as const
 const RESPONSE_DELETE_TABLES = new Set<string>(RESPONSE_DELETE_ORDER)
+RESPONSE_DELETE_TABLES.add('learnMeasurementTodayAuthorities')
+RESPONSE_DELETE_TABLES.add('learnMeasurementTodayLedgers')
 const LEARN_V2_DELETE_ORDER = ['learnMeasurementReportAccessAudits', ...RESPONSE_DELETE_ORDER, ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => !RESPONSE_DELETE_TABLES.has(table)), ...ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, 'calendarWebhookReceipts', 'calendarWatchChannels', 'calendarReconciliationProposals', 'learnFolderSourceManifestEntries', 'learnFolderSourceManifestFolders', 'learnFolderSourceManifests', 'learnSourceFetchLeases', 'learnSourceFetchRateEvents', 'learnMasteryScoringRateEvents', 'learnSourceCommandReceipts', 'learnLifecycleReceipts', 'learnPlanAuditEvents', 'learnPlanCommandReceipts', 'learnClaimSupports', 'sessionContentClaims', 'sessionContentBlocks', 'sessionContent', 'studySessionRetrievalObjectives', 'calendarProjections', 'studySessions', 'studyPlanRevisions', 'studyPlans', 'masteryAttempts', 'masteryRecords', 'learnObjectiveSources', 'learnSourceExcerpts', 'learnSourceSnapshots', 'learnObjectivePrerequisites', 'learnObjectives', 'learnMilestones', 'learnBlueprintRevisions', 'learnBlueprints', 'searchReservations', 'searchQuotaBuckets', 'learnJobs', 'reminderPolicies', 'learnSourceIdentities', 'learningVoids'] as const
 type LearnV2Table = typeof LEARN_V2_DELETE_ORDER[number]
 
@@ -359,12 +361,24 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
       if (session.hasCompactState) await deleteLearnSession(ctx, session._id, userId)
       else await ctx.db.delete(session._id)
     }
-    if (sessions.length) return sessions.length
-    return await deleteRows(ctx, await ctx.db.query('learnSessionStates').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
+    return sessions.length
   }
   if (table === 'learnAssessmentOpportunities') {
     const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     return await deleteLearnCheckBatch(ctx, userId, rows, 'account_deleted')
+  }
+  if (table === 'learnMeasurementSourceWatermarks') {
+    const watermarks = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+    for (const watermark of watermarks) {
+      if (!watermark.todayLedgerId) continue
+      const authorities = await ctx.db.query('learnMeasurementTodayAuthorities').withIndex('by_userId', q =>
+        q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+      await deleteRows(ctx, authorities)
+      if (authorities.length === DELETE_BATCH_SIZE) return authorities.length
+      const ledger = await ctx.db.get(watermark.todayLedgerId)
+      if (ledger?.userId === userId) await ctx.db.delete(ledger._id)
+    }
+    return await deleteRows(ctx, watermarks)
   }
   if (table === 'learnMeasurementReportRuns') return await deleteMeasurementReportRunsBatch(ctx, userId)
   if (table === 'learnJobs') {

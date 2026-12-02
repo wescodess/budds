@@ -241,6 +241,7 @@ export const assessmentOpportunityFields = {
   todayAdmission: v.optional(v.union(v.literal('scheduled'), v.literal('queued'), v.literal('waiting'), v.literal('deferred'), v.literal('open'), v.literal('closed'))),
   todayCapacityWaited: v.optional(v.literal(true)),
   todaySystemRefusal: v.optional(v.object({ refusedAt: v.number(), reasonCode: v.string() })),
+  todayDeliveryInterruptedAt: v.optional(v.number()),
   todayWindowOutcome: v.optional(v.object({ closedAt: v.number(), reasonCode: v.string() })),
   deliveryGrantId: v.optional(v.id('learnAssessmentExposures')), submissionId: v.optional(v.id('learnResponses')),
   scoringJobId: v.optional(v.id('learnJobs')), authoritativeAttemptId: v.optional(v.id('masteryAttempts')),
@@ -264,7 +265,8 @@ export const todayAdmissionLedgerFields = {
     studySessionId: v.id('studySessions'), sessionContentId: v.id('sessionContent'), sessionRevision: v.number(),
     surface: v.union(v.literal('today'), v.literal('canvas')), bindingDigest: v.string(),
     openAt: v.number(), closeAt: v.number(), admittedAt: v.number(), minimumPlayableMs: v.number(),
-    protocolDigest: v.string(), playableUntil: v.number(), canvasGateDigest: v.optional(v.string()),
+    protocolDigest: v.string(), playableUntil: v.number(), canvasGateDigest: v.optional(v.string()), canvasSubject: v.optional(v.string()),
+    canvasThreadId: v.optional(v.id('learningThreads')),
     grantId: v.optional(v.id('learnAssessmentExposures')), presentedAt: v.optional(v.number()),
     presentationAfterRevision: v.optional(v.number()),
   })),
@@ -416,6 +418,7 @@ export const reportWatermarkFields = {
   ...base, sequence: v.number(), sourceVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION),
   dueWorkThrough: v.union(v.number(), v.null()), historyCoverage: v.union(v.literal('complete'), v.literal('unknown')), updatedAt: v.number(),
   reportRevokedAt: v.optional(v.number()),
+  todayLedgerId: v.optional(v.id('learnMeasurementTodayLedgers')),
 }
 export const reportRunFields = {
   ...base, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), baselineSha: v.string(),

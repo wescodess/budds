@@ -1,11 +1,19 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
+import { makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+
+const rollout = vi.hoisted(() => ({ responses: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return rollout.responses } } }
+})
 
 const pin = '427bd0fa7f0542732a6597f89da89763d7faf57f'
 const modules = import.meta.glob('./**/*.ts')
@@ -14,7 +22,7 @@ const contract = { version: 'learn-v2.assessment.v1' as const, kind: 'machine_ch
   instructions: 'Apply the source rule.', passingScorePercent: 80 as const, criteria: [{ key: 'rule', description: 'Apply the rule correctly.', weightPercent: 100 }] }
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001); vi.stubEnv('LEARN_V2_ENABLED', 'true') })
-afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
+afterEach(() => { rollout.responses = false; vi.useRealTimers(); vi.unstubAllEnvs() })
 
 function expectPinned(key: string, value: unknown) {
   const serialized: unknown = JSON.parse(JSON.stringify(value))
@@ -96,12 +104,65 @@ test.each(['today', 'hub', 'mission', 'currentMission', 'missionDelivery', 'curr
   const digest = await privacyDigest(JSON.parse(JSON.stringify(after.value)))
   if (import.meta.env.C5_WIDE_DEV_CAPTURE === 'fd9e49f9') console.info('C5_WIDE_DEV', surface, digest)
   else expect(digest).toBe(wideDev[surface])
-  if (surface === 'today') {
-    expect(after.metrics.bytesRead.used).toBe(16_259_032)
-    expect(after.metrics.documentsRead.used).toBe(129)
-    expect(after.metrics.databaseQueries.used).toBe(135)
+  const reads = {
+    today: [16_259_032, 129, 135], hub: [16_227_072, 24, 12], mission: [16_228_169, 26, 24],
+    currentMission: [16_228_467, 27, 25], missionDelivery: [16_228_169, 26, 24], currentMissionDelivery: [16_228_467, 27, 25],
   }
-  console.info('round-6-parity-budget', surface, after.metrics.bytesRead.used, after.metrics.documentsRead.used, after.metrics.databaseQueries.used)
+  expect([after.metrics.bytesRead.used, after.metrics.documentsRead.used, after.metrics.databaseQueries.used]).toEqual(reads[surface])
+}, 30_000)
+
+test.each([false, true])('ordinary deletion reads and scheduling match dev with responses enabled=%s', async enabled => {
+  rollout.responses = enabled
+  const dev = {
+    document: { documents: 4, ranges: 4, scheduled: 2 }, folder: { documents: 4, ranges: 8, scheduled: 6 },
+    void: { documents: 41, ranges: 376, scheduled: 10 }, account: { documents: 42, ranges: 781, scheduled: 16 },
+  }
+  for (const scope of ['document', 'folder', 'void', 'account'] as const) {
+    const f = await fixture('learning', false, true)
+    const folderId = (await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId)))!.folderId
+    const documentId = await f.t.run(ctx => ctx.db.insert('documents', { folderId, userId, filename: 'Source.txt', status: 'processing', fileSize: 1 }))
+    const totals = { documents: 0, ranges: 0, scheduled: 0 }
+    const add = (metrics: Awaited<ReturnType<import('./_generated/server').MutationCtx['meta']['getTransactionMetrics']>>) => {
+      totals.documents += metrics.documentsRead.used
+      totals.ranges += metrics.databaseQueries.used
+      totals.scheduled += metrics.functionsScheduled.used
+    }
+    if (scope === 'document' || scope === 'folder') add(await f.owner.mutation(async ctx => {
+      if (scope === 'document') await ctx.runMutation(api.documents.deleteDocument, { id: documentId })
+      else await ctx.runMutation(api.folders.deleteFolder, { id: folderId })
+      return await ctx.meta.getTransactionMetrics()
+    }))
+    if (scope === 'void') {
+      for (let batch = 0; batch < 32; batch++) {
+        const { result, metrics } = await f.t.mutation(async ctx => ({
+          result: await ctx.runMutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId }),
+          metrics: await ctx.meta.getTransactionMetrics(),
+        }))
+        add(metrics)
+        if (!result.hasMore) break
+      }
+      expect(await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId))).toBeNull()
+    }
+    if (scope === 'account') {
+      add(await f.owner.mutation(async ctx => {
+        await ctx.runMutation(internal.accountDeletion.deleteCurrentUser, {})
+        return await ctx.meta.getTransactionMetrics()
+      }))
+      await f.t.run(async ctx => {
+        const job = (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+        await ctx.db.patch(job._id, { phase: 'learnV2' })
+      })
+      for (let batch = 0; batch < 32; batch++) {
+        add(await f.t.mutation(async ctx => {
+          await ctx.runMutation(internal.accountDeletion.runDeletionBatch, { userId })
+          return await ctx.meta.getTransactionMetrics()
+        }))
+        if ((await f.t.query(internal.accountDeletion.getDeletionTombstone, { userId }))?.phase === 'audioMetadata') break
+      }
+      expect(await f.t.query(internal.accountDeletion.getDeletionTombstone, { userId })).toMatchObject({ phase: 'audioMetadata' })
+    }
+    expect(totals, scope).toEqual(dev[scope])
+  }
 }, 30_000)
 
 test('the coverage observer performs no database reads or writes with all capabilities off', async () => {
@@ -113,6 +174,18 @@ test('the coverage observer performs no database reads or writes with all capabi
   expect(metrics.databaseQueries.used).toBe(0)
   expect(metrics.documentsRead.used).toBe(0)
   expect(metrics.documentsWritten.used).toBe(0)
+})
+
+test('the disabled due sweep checks only the rollback queue and schedules nothing', async () => {
+  const f = await fixture('learning', false, true)
+  const { result, metrics } = await f.t.mutation(async ctx => ({
+    result: await ctx.runMutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility'), {}),
+    metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(result).toMatchObject({ status: 'disabled', visited: 0 })
+  expect(metrics.databaseQueries.used).toBe(1)
+  expect(metrics.documentsRead.used).toBe(0)
+  expect(metrics.functionsScheduled.used).toBe(0)
 })
 
 test.each([false, true])('off-state retained content matches pinned dev when started=%s', async started => {

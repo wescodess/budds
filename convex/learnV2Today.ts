@@ -19,7 +19,7 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, isDedicatedLearnCheck, readLearnFixedStatusSessions, readLearnOrdinaryStatusSessions,
+import { ACTIVE_LEARN_SESSION_STATUSES, hasLearnSessionReflowAuthority, isDedicatedLearnCheck, readLearnFixedStatusSessions, readLearnOrdinaryStatusSessions,
   readLearnTodayCarriedSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 import { CURRENT_V2_FALLBACK_ROUTE, hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, projectVerifiedTodayCanvasCheckPointer, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
@@ -49,7 +49,6 @@ const TODAY_CANVAS_CHECK_SURFACE = { version: LEARN_CHECK_SURFACE_VERSION, surfa
 // Temporary system states retry on a later start; every other preparation outcome is an honest non-admission.
 const TRANSIENT_TODAY_CHECK_REASONS: ReadonlySet<string> = new Set(['disabled', 'protocol_not_frozen', 'session_unavailable',
   'outside_window', 'evidence_unavailable', 'scorer_unavailable'])
-const ACTIVE_SESSION_STATUSES: Array<Doc<'studySessions'>['status']> = ['in_progress', 'ready', 'blocked', 'generation_failed', 'planned']
 
 function rank(session: { assessmentPurpose?: string, placementKind?: string, schedulingPriority?: string, scheduledStartAt: number }, record: { state: string, nextReviewAt?: number } | null, now = Date.now()) {
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && session.assessmentPurpose === 'measurement_delayed' && session.scheduledStartAt <= now) return -1
@@ -549,7 +548,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       if (!session) return readLimit
       sessions.push(session)
     }
-    for (const status of native ? [] : ACTIVE_SESSION_STATUSES) {
+    for (const status of native ? [] : ACTIVE_LEARN_SESSION_STATUSES) {
       const remaining = MAX_SESSIONS - sessions.length
       const rows = await readLearnOrdinaryStatusSessions(ctx, userId, status, remaining, gated)
       if (!rows) return readLimit
@@ -563,7 +562,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       if (carries.length > remaining) return capacity
       sessions.push(...carries)
     }
-    for (const status of native ? [] : ACTIVE_SESSION_STATUSES) {
+    for (const status of native ? [] : ACTIVE_LEARN_SESSION_STATUSES) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
         const limit = MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1
         const checks = await readLearnFixedStatusSessions(ctx, userId, status, limit, legacy)

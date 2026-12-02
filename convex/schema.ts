@@ -1562,7 +1562,7 @@ export default defineSchema({
     createdAt: v.number(),
   }).index('by_userId', ['userId'])
     .index('by_userId_and_threadId_and_createdAt', ['userId', 'threadId', 'createdAt']),
-  learningVoids: defineTable({ userId: v.string(), folderId: v.id('folders'), title: v.string(), status: v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived')), revision: v.number(), activeBlueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), lastIdempotencyKey: v.optional(v.string()), legacyCourseId: v.optional(v.id('courses')), legacyUpgradeIdempotencyKey: v.optional(v.string()), legacyUpgradeRequestFingerprint: v.optional(v.string()), legacySourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_folderId', ['userId', 'folderId']).index('by_userId_and_status', ['userId', 'status']).index('by_userId_and_legacyCourseId', ['userId', 'legacyCourseId']).index('by_userId_and_legacyUpgradeIdempotencyKey', ['userId', 'legacyUpgradeIdempotencyKey']),
+  learningVoids: defineTable({ userId: v.string(), folderId: v.id('folders'), title: v.string(), status: v.union(v.literal('draft'), v.literal('sourcing'), v.literal('source_review'), v.literal('map_review'), v.literal('calibration'), v.literal('plan_review'), v.literal('scheduled'), v.literal('active'), v.literal('completed'), v.literal('paused'), v.literal('needs_attention'), v.literal('failed'), v.literal('archived')), revision: v.number(), activeBlueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')), hasTodayAuthorities: v.optional(v.literal(true)), lastIdempotencyKey: v.optional(v.string()), legacyCourseId: v.optional(v.id('courses')), legacyUpgradeIdempotencyKey: v.optional(v.string()), legacyUpgradeRequestFingerprint: v.optional(v.string()), legacySourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_folderId', ['userId', 'folderId']).index('by_userId_and_status', ['userId', 'status']).index('by_userId_and_legacyCourseId', ['userId', 'legacyCourseId']).index('by_userId_and_legacyUpgradeIdempotencyKey', ['userId', 'legacyUpgradeIdempotencyKey']),
   learnBlueprints: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), revision: v.number(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnBlueprintRevisions: defineTable({ userId: v.string(), blueprintId: v.id('learnBlueprints'), learningVoidId: v.id('learningVoids'), revision: v.number(), recordRevision: v.number(), status: v.union(v.literal('draft'), v.literal('source_review'), v.literal('map_review'), v.literal('accepted'), v.literal('active'), v.literal('superseded')), intentVersion: v.optional(v.literal('learn-v2.blueprint-intent.v1')), desiredOutcome: v.optional(v.string()), mode: v.optional(v.union(v.literal('understand'), v.literal('prepare'), v.literal('apply'))), desiredDepth: v.optional(v.union(v.literal('overview'), v.literal('working'), v.literal('deep'))), sourcePolicy: v.optional(v.union(v.literal('folder_only'), v.literal('folder_plus_web'), v.literal('web_only'))), targetLocalDate: v.optional(v.string()), sessionMinutes: v.optional(v.number()), generationInputDigest: v.optional(v.string()), generationSupportingSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))), generatorVersion: v.optional(v.string()), generationProvider: v.optional(v.literal('openrouter_via_cloudflare_ai_gateway')), generationModel: v.optional(v.string()), generationRequestId: v.optional(v.string()), generatedAt: v.optional(v.number()), acceptedAt: v.optional(v.number()), createdAt: v.number(), updatedAt: v.number() }).index('by_userId', ['userId']).index('by_userId_and_blueprintId_and_revision', ['userId', 'blueprintId', 'revision']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_learningVoidId_and_status', ['userId', 'learningVoidId', 'status']),
   learnMilestones: defineTable({ userId: v.string(), blueprintRevisionId: v.id('learnBlueprintRevisions'), stableKey: v.optional(v.string()), order: v.number(), title: v.string(), description: v.optional(v.string()) }).index('by_userId', ['userId']).index('by_userId_and_blueprintRevisionId_and_order', ['userId', 'blueprintRevisionId', 'order']),
@@ -1937,8 +1937,10 @@ export default defineSchema({
   learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
     resumedAfterShutdown: v.optional(v.literal(true)) }),
   learnMeasurementTodayCoverage: defineTable({ startedAt: v.number(), endsAt: v.number(), allGatesOn: v.boolean(),
-    protocolDigest: v.optional(v.string()), canvasGateDigest: v.optional(v.string()), surface: v.optional(v.literal('canvas')) })
-    .index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']).index('by_surface_and_startedAt', ['surface', 'startedAt']),
+    protocolDigest: v.optional(v.string()), canvasGateDigest: v.optional(v.string()), surface: v.optional(v.literal('canvas')), canvasSubject: v.optional(v.string()) })
+    .index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']).index('by_surface_and_startedAt', ['surface', 'startedAt'])
+    .index('by_surface_and_canvasSubject_and_startedAt', ['surface', 'canvasSubject', 'startedAt']),
+  learnMeasurementTodayCoverageState: defineTable({ key: v.literal('canvas_subjects'), subjects: v.array(v.string()) }).index('by_key', ['key']),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_flow_and_entryPoint_and_status', ['userId', 'flow', 'entryPoint', 'status'])
@@ -2018,6 +2020,8 @@ export default defineSchema({
     todayAuthorityChange: v.optional(v.object({ keys: v.array(v.string()), except: v.optional(v.id('learnAssessmentOpportunities')),
       scoped: v.optional(v.literal(true)) })),
     todayAuthorityId: v.optional(v.id('learnMeasurementTodayAuthorities')),
+    todayDeliveryInterrupted: v.optional(v.literal(true)),
+    duringRollback: v.optional(v.literal(true)),
     previousScheduledFunctionId: v.optional(v.id('_scheduled_functions')),
     scheduledFunctionId: v.optional(v.id('_scheduled_functions')), reasonCode: v.optional(v.literal('retries_exhausted')),
     windowFaultAt: v.optional(v.number()),
@@ -2033,6 +2037,8 @@ export default defineSchema({
     .index('by_userId_and_todayAuthorityId_and_dueAt', ['userId', 'todayAuthorityId', 'dueAt'])
     .index('by_kind_and_nextAttemptAt', ['kind', 'nextAttemptAt'])
     .index('by_kind_and_inFlight', ['kind', 'inFlight'])
+    .index('by_duringRollback_and_nextAttemptAt', ['duringRollback', 'nextAttemptAt'])
+    .index('by_duringRollback_and_inFlight', ['duringRollback', 'inFlight'])
     .index('by_userId_and_state_and_dueAt', ['userId', 'state', 'dueAt'])
     .index('by_state_and_nextAttemptAt', ['state', 'nextAttemptAt'])
     .index('by_nextAttemptAt', ['nextAttemptAt'])

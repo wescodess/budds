@@ -138,6 +138,7 @@ export async function withLearnReadBudget<T extends ReadCtx, Result, Unavailable
 
 export function budgetLearnMutation<Args extends PropertyValidators, Result, Unavailable>(
   name: string, definition: { args: Args, handler: (ctx: MutationCtx, args: ObjectType<Args>) => Promise<Result> }, unavailable: Unavailable,
+  observeRefusal?: (ctx: MutationCtx, args: ObjectType<Args>, result?: Result, error?: unknown) => Promise<boolean>,
 ) {
   const operation = makeFunctionReference<'mutation', DefaultFunctionArgs, Result>(name)
   return {
@@ -149,13 +150,16 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
       }
     } },
     public: { args: definition.args, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
-      if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
-      // Convex rolls back the inner mutation before the public endpoint returns unavailable.
-      try { return await ctx.runMutation(operation, args) }
+      const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses
+      if (!bounded && !observeRefusal) return await definition.handler(ctx, args)
+      let result: Result
+      try { result = bounded ? await ctx.runMutation(operation, args) : await definition.handler(ctx, args) }
       catch (error) {
-        if (!isLearnReadBudgetExceeded(error)) throw error
-        return unavailable
+        if (bounded && isLearnReadBudgetExceeded(error) || await observeRefusal?.(ctx, args, undefined, error)) return unavailable
+        throw error
       }
+      await observeRefusal?.(ctx, args, result)
+      return result
     } },
   }
 }

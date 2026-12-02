@@ -3,7 +3,7 @@ import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
 import { internalMutation, query, mutation } from './_generated/server'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
@@ -163,11 +163,11 @@ async function planProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[
   const lineage = compact ?? (enabled && accepted ? await readLearnPlanLineage(ctx, root, accepted) : null)
   const legacy = legacyLearnSessionReads(ctx)
   const activeId = lineage?.activeId ?? accepted?._id
-  const sessions = activeId ? await readLearnOrdinaryPlanSessions(ctx, userId, activeId, MAX_SESSIONS) : []
+  const { sessions, complete } = activeId ? await readLearnOrdinaryPlanSessionPage(ctx, userId, activeId, MAX_SESSIONS, true) : { sessions: [], complete: true }
   if (sessions.length > MAX_SESSIONS) throw new Error('Learn V2 sessions exceed their bounded contract')
-  const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy) : { sessions: [], skipped: false, readLimited: false }
-  const fixed = lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy, summaryOnly ? 2 : 0) : { checks: [], complete: true }
-  const incomplete = carried.readLimited || !fixed.complete
+  const carried = complete && lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy) : { sessions: [], skipped: false, readLimited: false }
+  const fixed = complete && lineage ? await readLearnFixedPlanChecks(ctx, userId, lineage, legacy, summaryOnly ? 2 : 0) : { checks: [], complete: true }
+  const incomplete = !complete || carried.readLimited || !fixed.complete
   return { root: projectFields(planRootSummary.fields, root), preview: preview ? projectPlan(preview, true) : null,
     accepted: accepted ? projectPlan(accepted, true) : null, sessions: [...sessions, ...carried.sessions].map(row => projectFields(sessionSummary.fields, row)),
     brokenCarries: carried.skipped, ...(incomplete ? { incomplete: true as const } : {}),

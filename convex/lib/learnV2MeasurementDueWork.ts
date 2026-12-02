@@ -71,7 +71,7 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
   let reasonCode: string
-  if (row.todayWindowOutcome || row.todaySystemRefusal) reasonCode = await todayExpiryReason(ctx, row)
+  if (row.todayWindowOutcome || row.todaySystemRefusal || row.todayDeliveryInterruptedAt !== undefined) reasonCode = await todayExpiryReason(ctx, row)
   else if (verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
   else {
     const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)

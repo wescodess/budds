@@ -48,9 +48,11 @@ export async function readMeasurementSourceDescendants(ctx: QueryCtx | MutationC
   return (await readPostSealSourceLinks(ctx, userId, source)).map(row => ({ collection: 'learnPostSealSourceLinks', id: row._id }))
 }
 
-export async function revokeMeasurementReports(ctx: MutationCtx, userId: string) {
+export async function revokeMeasurementReports(ctx: MutationCtx, userId: string, changedTodayDependencies?: readonly string[]) {
   const revokedAt = Date.now()
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
+  if (watermark?.todayLedgerId && changedTodayDependencies?.length)
+    await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId)
   if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null
   await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
   return revokedAt
@@ -92,7 +94,7 @@ export async function deleteMeasurementReportRunsBatch(ctx: MutationCtx, userId:
 }
 
 export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId: string, source: Source) {
-  await invalidateOpenTodayAdmissions(ctx, userId, [source.id])
+  if (source.kind === 'snapshot' || source.kind === 'excerpt') await invalidateOpenTodayAdmissions(ctx, userId, [source.id])
   const references = await readMeasurementSourceDescendants(ctx, userId, source)
   for (const reference of references) {
     if (reference.collection === 'learnPostSealSourceLinks') {
@@ -172,11 +174,12 @@ export async function readMeasurementVoidDescendants(ctx: QueryCtx | MutationCtx
     case 'learnMeasurementReportFacts': return (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
   }
 }
-export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
+export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, hasTodayAuthorities?: true) {
   const events = await ctx.db.query('learnActivityEvents').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   for (const event of events) await ctx.db.delete(event._id)
   if (events.length) return true
   for (const table of VOID_CHILDREN) {
+    if (table === 'learnMeasurementTodayAuthorities' && !hasTodayAuthorities) continue
     if (table === 'learnMeasurementDueWork' && learnDueWorkEnabled()) {
       const work = await ctx.db.query(table).withIndex('by_userId_and_learningVoidId', q =>
         q.eq('userId', userId).eq('learningVoidId', learningVoidId)).first()
@@ -199,7 +202,6 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
     if (rows.length) return true
   }
   const exposures = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
-  if (exposures.length) await invalidateOpenTodayAdmissions(ctx, userId, exposures.map(exposure => exposure._id))
   for (const exposure of exposures) {
     const detached = { learningVoidId: undefined, blueprintRevisionId: undefined, objectiveId: undefined, studySessionId: undefined, assignmentId: undefined }
     await ctx.db.patch(exposure._id, exposure.practiceHelp ? detached : { ...detached, assessmentOpportunityId: undefined })

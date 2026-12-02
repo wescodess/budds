@@ -55,6 +55,7 @@ import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } fro
 import { materializeLearnMeasurementAssignment } from './lib/learnV2MeasurementDueWork';
 import { parseLearnContract } from '../shared/learn-v2-responses';
 import { bindSessionApplication } from './lib/learnV2SessionApplication';
+import { isTodayDeliveryRefusal, queueTodayDeliveryInterruption, requireTodayDeliveryMutation, todayDeliveryAccessDenied } from './lib/learnV2TodayAdmission';
 import { assertMeasurementScoringContract } from '../server/utils/learn-v2-measurement-item-contract';
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits';
 import { readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery';
@@ -1641,7 +1642,18 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
     });
     return response;
   },
-}, { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const });
+}, { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const }, async (ctx, args, result, error) => {
+  const refused = todayDeliveryAccessDenied(error) || error instanceof LearnSessionContentInputError
+    && ['Assessment delivery is unavailable', 'Learn assessment delivery authority changed', 'Study session is not ready',
+      'Study session is not current', 'Active Blueprint pointer is unavailable'].includes(error.message)
+    || error instanceof LearnBlueprintAuthorityError
+    || result?.status === 'assessment' && (result.assessment.kind === 'blocked'
+      && isTodayDeliveryRefusal(result.assessment.reasonCode ?? 'unavailable')
+      || result.deliveryGrant?.status === 'disabled'
+      || result.deliveryGrant?.status === 'unavailable' && result.deliveryGrant.reasonCodes.some(isTodayDeliveryRefusal));
+  return refused && await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId,
+    sessionRevision: args.expectedSessionRevision, contentRevision: args.expectedContentRevision, idempotencyKey: args.idempotencyKey }, error);
+});
 export const startStudyWithinBudget = internalMutation(studyStart.internal);
 export const startStudySession = mutation(studyStart.public);
 
@@ -1800,8 +1812,17 @@ function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionCont
 export const getSessionContent = query({
   args: getSessionContentRead.query.args,
   handler: (ctx, args) => withLearnReadBudget(ctx, async ctx => {
-    const gate = await todayContentGate(ctx, args.studySessionId, false);
-    if (gate.kind === 'withheld') return gate.value;
+    const target = { surface: 'today' as const, sessionId: args.studySessionId };
+    let gate: TodayContentGate;
+    try { gate = await todayContentGate(ctx, args.studySessionId, false); }
+    catch (error) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target);
+      throw error;
+    }
+    if (gate.kind === 'withheld') {
+      if (gate.value?.delivered?.status !== 'delivered') await requireTodayDeliveryMutation(ctx, target);
+      return gate.value;
+    }
     const content = await getSessionContentRead.query.handler(ctx, args);
     return gate.kind === 'teach' ? todayTeachingProjection(content) : content;
   }, null),
@@ -1819,6 +1840,11 @@ const studyDelivery = budgetLearnMutation('learnV2SessionContent:deliverStudyWit
     if (result.admission.status !== 'denied' && result.value) await recordTodayInstruction(ctx, gate.userId, gate.content, gate.assessment);
     return { admission: result.admission, value: todayTeachingProjection(result.value) };
   },
-}, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null });
+}, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null },
+async (ctx, args, result, error) => {
+  const refused = todayDeliveryAccessDenied(error) || result && (!result.value
+    || 'delivered' in result.value && result.value.delivered?.status !== 'delivered');
+  return Boolean(refused) && await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId }, error);
+});
 export const deliverStudyWithinBudget = internalMutation(studyDelivery.internal);
 export const getSessionContentDelivery = mutation(studyDelivery.public);
