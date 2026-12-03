@@ -1,4 +1,4 @@
-import { paginationOptsValidator } from 'convex/server'
+import { paginationOptsValidator, type PaginationResult } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { exportMeasurementPage, exportResponseReceiptPage, withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
@@ -7,14 +7,13 @@ import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSON
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, outsidePilotSpace, ownerPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, ownerPilotMarkerForObservedScope, personalArchiveRows } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
-import type { TableNames } from './_generated/dataModel'
 
 // A single Convex document can approach 1 MiB. Keep pages comfortably below
 // the 16 MiB transaction and return-value ceilings even at the per-row limit.
@@ -29,8 +28,9 @@ function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: strin
   }
 }
 
-async function exportOutsidePilot<T extends { page: { _id: string }[] }>(ctx: QueryCtx | null, collection: TableNames, result: T, retiringOnly = false): Promise<T> {
-  return ctx ? { ...result, page: await outsidePilotSpace(ctx, collection, result.page, retiringOnly) } : result
+async function exportOwnedPage<T extends PaginationResult<{ _id: string, userId?: unknown }>>(ctx: QueryCtx, userId: string,
+  collection: PersonalExportCollection, result: T, ordinaryPartition = false): Promise<T> {
+  return { ...result, page: await personalArchiveRows(ctx, userId, collection, result.page, ordinaryPartition) }
 }
 
 function exportPublicLocator(value: string | undefined) {
@@ -96,7 +96,6 @@ export const getUserDataPage = pilotQuery({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     const partitioned = usesOrdinaryExportPartition(args.collection, args.paginationOpts.cursor)
-    const boundary = partitioned ? null : ctx
     ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
     const ordinaryFolderId = await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: !partitioned
@@ -109,10 +108,10 @@ export const getUserDataPage = pilotQuery({
       const marker = rows.some(row => row.folderId !== ordinaryFolderId) ? await ownerPilotMarkerForObservedScope(ctx, userId) : null
       return { ...result, page: rows.filter(row => row.folderId !== marker?.folderId) }
     }
-    if (args.collection === 'masteryAttempts') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row)))
-    if (args.collection === 'learningThreadActivities') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row)))
-    if (args.collection === 'learnResponses') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row)), true)
-    if (args.collection === 'learnResponseBodies') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row)), true)
+    if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row))
+    if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row))
+    if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
+    if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row))
     // Keep older ZIP handlers working during rollout without caching expiring rejections.
     if (args.collection === 'learnResponseCommandReceipts') return await exportResponseReceiptPage(ctx, userId, paginationOpts)
     if (isLearnMeasurementCollection(args.collection)) {
@@ -120,27 +119,29 @@ export const getUserDataPage = pilotQuery({
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')
       return result
     }
+    const ordinaryPage = async <Collection extends Parameters<typeof personalOwnerPage>[2]>(collection: Collection) =>
+      await exportOwnedPage(ctx, userId, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts), partitioned)
     if (args.collection === 'messages') {
-      const page = await personalOwnerPage(ctx, userId, 'messages', paginationOpts)
+      const page = await ordinaryPage('messages')
       return { ...page, page: await Promise.all(page.page.map(row => exportRetainedMessage(ctx, userId, row))) }
     }
     if (args.collection === 'tasks') {
-      const result = await exportOutsidePilot(boundary, 'tasks', await personalOwnerPage(ctx, userId, 'tasks', paginationOpts))
+      const result = await ordinaryPage('tasks')
       return LEARN_MEASUREMENT_CAPABILITIES.responses
         ? { ...result, page: result.page.map(row => ({ ...publicTask(ctx, row), evidenceStatus: 'evidence_unavailable' as const })) }
         : result
     }
     if (args.collection === 'learningThreads') {
-      const result = await exportOutsidePilot(boundary, args.collection, await personalOwnerPage(ctx, userId, 'learningThreads', paginationOpts))
+      const result = await ordinaryPage('learningThreads')
       return { ...result, page: result.page.map(exportThread) }
     }
     if (args.collection === 'learnActivityDecisions') {
-      const result = await exportOutsidePilot(boundary, args.collection, await personalOwnerPage(ctx, userId, 'learnActivityDecisions', paginationOpts))
+      const result = await ordinaryPage('learnActivityDecisions')
       return { ...result, page: result.page.map(exportDecision) }
     }
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
-      const result = await exportOutsidePilot(boundary, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts))
+      const result = await ordinaryPage(collection)
       return { ...result, page: result.page.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
         ...(collection === 'learningThreadArtifacts' && 'status' in row && row.status === 'deleted' ? { title: '[deleted]', summary: '' } : {}) })) }
     }
@@ -148,170 +149,170 @@ export const getUserDataPage = pilotQuery({
     const result = await (async () => {
     switch (args.collection) {
       case 'folders':
-        return await personalOwnerPage(ctx, userId, 'folders', paginationOpts)
+        return await ordinaryPage('folders')
       case 'conversations':
-        return await personalOwnerPage(ctx, userId, 'conversations', paginationOpts)
+        return await ordinaryPage('conversations')
       case 'quizzes':
-        return await personalOwnerPage(ctx, userId, 'quizzes', paginationOpts)
+        return await ordinaryPage('quizzes')
       case 'quizQuestions':
-        return await personalOwnerPage(ctx, userId, 'quizQuestions', paginationOpts)
+        return await ordinaryPage('quizQuestions')
       case 'quizAttempts':
-        return await personalOwnerPage(ctx, userId, 'quizAttempts', paginationOpts)
+        return await ordinaryPage('quizAttempts')
       case 'quizAnswerAssessments':
-        return await ctx.db.query('quizAnswerAssessments').withIndex('by_userId_and_attemptId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await exportOwnedPage(ctx, userId, 'quizAnswerAssessments', await ctx.db.query('quizAnswerAssessments').withIndex('by_userId_and_attemptId', q => q.eq('userId', userId)).paginate(paginationOpts))
       case 'flashcardSets':
-        return await personalOwnerPage(ctx, userId, 'flashcardSets', paginationOpts)
+        return await ordinaryPage('flashcardSets')
       case 'flashcards':
-        return await personalOwnerPage(ctx, userId, 'flashcards', paginationOpts)
+        return await ordinaryPage('flashcards')
       case 'flashcardRooms':
-        return await personalOwnerPage(ctx, userId, 'flashcardRooms', paginationOpts)
+        return await ordinaryPage('flashcardRooms')
       case 'flashcardRoomCards':
-        return await personalOwnerPage(ctx, userId, 'flashcardRoomCards', paginationOpts)
+        return await ordinaryPage('flashcardRoomCards')
       case 'flashcardRoomVersions':
-        return await personalOwnerPage(ctx, userId, 'flashcardRoomVersions', paginationOpts)
+        return await ordinaryPage('flashcardRoomVersions')
       case 'flashcardVersionCards':
-        return await personalOwnerPage(ctx, userId, 'flashcardVersionCards', paginationOpts)
+        return await ordinaryPage('flashcardVersionCards')
       case 'courses':
-        return await personalOwnerPage(ctx, userId, 'courses', paginationOpts)
+        return await ordinaryPage('courses')
       case 'courseSections':
-        return await personalOwnerPage(ctx, userId, 'courseSections', paginationOpts)
+        return await ordinaryPage('courseSections')
       case 'learnProfile':
-        return await personalOwnerPage(ctx, userId, 'learnProfile', paginationOpts)
+        return await ordinaryPage('learnProfile')
       case 'reviewItems':
-        return await personalOwnerPage(ctx, userId, 'reviewItems', paginationOpts)
+        return await ordinaryPage('reviewItems')
       case 'reviewSessions':
-        return await personalOwnerPage(ctx, userId, 'reviewSessions', paginationOpts)
+        return await ordinaryPage('reviewSessions')
       case 'calendarConnections': {
-        const result = await personalOwnerPage(ctx, userId, 'calendarConnections', paginationOpts)
+        const result = await ordinaryPage('calendarConnections')
         return {
           ...result,
           page: result.page.map(connection => ({ _id: connection._id, _creationTime: connection._creationTime, userId: connection.userId, provider: connection.provider, timezone: connection.timezone, status: connection.status, connectedAt: connection.connectedAt, preferences: connection.preferences, learnV2ConsentVersion: connection.learnV2ConsentVersion, ...(connection.learnV2AttentionReason ? { calendarAttention: connection.learnV2AttentionReason } : {}) })),
         }
       }
       case 'calendarEvents':
-        return await personalOwnerPage(ctx, userId, 'calendarEvents', paginationOpts)
+        return await ordinaryPage('calendarEvents')
       case 'audioOverviewJobs':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewJobs', paginationOpts)
+        return await ordinaryPage('audioOverviewJobs')
       case 'audioOverviewSourceManifests':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewSourceManifests', paginationOpts)
+        return await ordinaryPage('audioOverviewSourceManifests')
       case 'audioOverviewSourceManifestEntries':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewSourceManifestEntries', paginationOpts)
+        return await ordinaryPage('audioOverviewSourceManifestEntries')
       case 'audioOverviewOutlines':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewOutlines', paginationOpts)
+        return await ordinaryPage('audioOverviewOutlines')
       case 'audioOverviewLearningObjectives':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewLearningObjectives', paginationOpts)
+        return await ordinaryPage('audioOverviewLearningObjectives')
       case 'audioOverviewOutlineSources':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewOutlineSources', paginationOpts)
+        return await ordinaryPage('audioOverviewOutlineSources')
       case 'audioOverviewClaimLedgers':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewClaimLedgers', paginationOpts)
+        return await ordinaryPage('audioOverviewClaimLedgers')
       case 'audioOverviewClaims':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewClaims', paginationOpts)
+        return await ordinaryPage('audioOverviewClaims')
       case 'audioOverviewClaimSources':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewClaimSources', paginationOpts)
+        return await ordinaryPage('audioOverviewClaimSources')
       case 'audioOverviewEpisodes':
-        return await ctx.db.query('audioOverviewEpisodes').withIndex('by_userId_and_status', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await exportOwnedPage(ctx, userId, 'audioOverviewEpisodes', await ctx.db.query('audioOverviewEpisodes').withIndex('by_userId_and_status', q => q.eq('userId', userId)).paginate(paginationOpts))
       case 'audioOverviewScenes':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewScenes', paginationOpts)
+        return await ordinaryPage('audioOverviewScenes')
       case 'audioOverviewUtterances':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewUtterances', paginationOpts)
+        return await ordinaryPage('audioOverviewUtterances')
       case 'audioOverviewUtteranceSources':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewUtteranceSources', paginationOpts)
+        return await ordinaryPage('audioOverviewUtteranceSources')
       case 'audioOverviewUtteranceClaims':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewUtteranceClaims', paginationOpts)
+        return await ordinaryPage('audioOverviewUtteranceClaims')
       case 'audioOverviewAudioArtifacts':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewAudioArtifacts', paginationOpts)
+        return await ordinaryPage('audioOverviewAudioArtifacts')
       case 'audioOverviewSceneQualityGates':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewSceneQualityGates', paginationOpts)
+        return await ordinaryPage('audioOverviewSceneQualityGates')
       case 'audioOverviewAlignments':
-        return await ctx.db.query('audioOverviewAlignments').withIndex('by_userId_and_status', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await exportOwnedPage(ctx, userId, 'audioOverviewAlignments', await ctx.db.query('audioOverviewAlignments').withIndex('by_userId_and_status', q => q.eq('userId', userId)).paginate(paginationOpts))
       case 'audioOverviewAlignmentSegments':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewAlignmentSegments', paginationOpts)
+        return await ordinaryPage('audioOverviewAlignmentSegments')
       case 'audioOverviewJobTurns':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewJobTurns', paginationOpts)
+        return await ordinaryPage('audioOverviewJobTurns')
       case 'audioOverviews': {
-        const result = await personalOwnerPage(ctx, userId, 'audioOverviews', paginationOpts)
+        const result = await ordinaryPage('audioOverviews')
         return {
           ...result,
           page: result.page.map(({ shareToken: _shareToken, ...overview }) => overview),
         }
       }
       case 'audioOverviewInterjections':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjections', paginationOpts)
+        return await ordinaryPage('audioOverviewInterjections')
       case 'audioOverviewInterjectionsV2':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjectionsV2', paginationOpts)
+        return await ordinaryPage('audioOverviewInterjectionsV2')
       case 'audioOverviewInterjectionUtterances':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjectionUtterances', paginationOpts)
+        return await ordinaryPage('audioOverviewInterjectionUtterances')
       case 'audioOverviewInterjectionSources':
-        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjectionSources', paginationOpts)
+        return await ordinaryPage('audioOverviewInterjectionSources')
       case 'learningThreadArtifacts': {
-        const result = await personalOwnerPage(ctx, userId, 'learningThreadArtifacts', paginationOpts)
+        const result = await ordinaryPage('learningThreadArtifacts')
         return { ...result, page: result.page.map(({ r2ObjectKey: _r2ObjectKey, ...artifact }) => artifact.status === 'deleted'
           ? { ...artifact, title: '[deleted]', summary: '' }
           : artifact) }
       }
       case 'learningThreadContributions': {
-        const result = await personalOwnerPage(ctx, userId, 'learningThreadContributions', paginationOpts)
+        const result = await ordinaryPage('learningThreadContributions')
         return { ...result, page: result.page.map(({ provenanceKey: _key, evidenceSnapshotId: _snapshot, idempotencyKeyHash: _idempotency, requestFingerprint: _fingerprint, ...row }) => row) }
       }
       case 'learnActivityEvidenceLinks': {
-        const result = await personalOwnerPage(ctx, userId, 'learnActivityEvidenceLinks', paginationOpts)
+        const result = await ordinaryPage('learnActivityEvidenceLinks')
         return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, ...link }) => link) }
       }
       case 'learnActivityOverrides': {
-        const result = await personalOwnerPage(ctx, userId, 'learnActivityOverrides', paginationOpts)
+        const result = await ordinaryPage('learnActivityOverrides')
         return { ...result, page: result.page.map(({ consumedDecisionId: _decisionId, ...row }) => row) }
       }
       case 'learningThreadPreferences':
-        return await personalOwnerPage(ctx, userId, 'learningThreadPreferences', paginationOpts)
+        return await ordinaryPage('learningThreadPreferences')
       case 'learningThreadPromotionProposals':
-        return await personalOwnerPage(ctx, userId, 'learningThreadPromotionProposals', paginationOpts)
+        return await ordinaryPage('learningThreadPromotionProposals')
       case 'learnActivityEvents': {
-        const result = await personalOwnerPage(ctx, userId, 'learnActivityEvents', paginationOpts)
+        const result = await ordinaryPage('learnActivityEvents')
         return { ...result, page: result.page.map(({ dedupeKeyHash: _dedupeKeyHash, ...event }) => event) }
       }
       case 'learnAdaptiveExperimentAssignments': {
-        const result = await personalOwnerPage(ctx, userId, 'learnAdaptiveExperimentAssignments', paginationOpts)
+        const result = await ordinaryPage('learnAdaptiveExperimentAssignments')
         return { ...result, page: result.page.map(({ planId: _planId, ...assignment }) => assignment) }
       }
       case 'learnActivityCommandReceipts': {
-        const result = await personalOwnerPage(ctx, userId, 'learnActivityCommandReceipts', paginationOpts)
+        const result = await ordinaryPage('learnActivityCommandReceipts')
         return {
           ...result,
           page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, resultReference: _result, errorReference: _error, ...row }) => row),
         }
       }
       case 'learnAdaptiveThreadDeletionJobs':
-        return await personalOwnerPage(ctx, userId, 'learnAdaptiveThreadDeletionJobs', paginationOpts)
+        return await ordinaryPage('learnAdaptiveThreadDeletionJobs')
       // Retention-class redaction deliberately keeps protected evidence,
       // provider identifiers, quota details, and job internals out of export.
-      case 'learningVoids': return await personalOwnerPage(ctx, userId, 'learningVoids', paginationOpts)
-      case 'learnBlueprints': return await personalOwnerPage(ctx, userId, 'learnBlueprints', paginationOpts)
-      case 'learnBlueprintRevisions': { const result = await personalOwnerPage(ctx, userId, 'learnBlueprintRevisions', paginationOpts); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }
-      case 'learnMilestones': return await personalOwnerPage(ctx, userId, 'learnMilestones', paginationOpts)
-      case 'learnObjectives': return await personalOwnerPage(ctx, userId, 'learnObjectives', paginationOpts)
-      case 'learnObjectivePrerequisites': return await personalOwnerPage(ctx, userId, 'learnObjectivePrerequisites', paginationOpts)
-      case 'learnSourceIdentities': { const result = await personalOwnerPage(ctx, userId, 'learnSourceIdentities', paginationOpts); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceSnapshots': { const result = await personalOwnerPage(ctx, userId, 'learnSourceSnapshots', paginationOpts); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceFetchLeases': { const result = await personalOwnerPage(ctx, userId, 'learnSourceFetchLeases', paginationOpts); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, ...row }) => row) } }
-      case 'learnSourceFetchRateEvents': return await personalOwnerPage(ctx, userId, 'learnSourceFetchRateEvents', paginationOpts)
-      case 'learnMasteryScoringRateEvents': return await personalOwnerPage(ctx, userId, 'learnMasteryScoringRateEvents', paginationOpts)
-      case 'learnSourceCommandReceipts': { const result = await personalOwnerPage(ctx, userId, 'learnSourceCommandReceipts', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, response: _response, ...row }) => row) } }
-      case 'learnFolderSourceManifests': { const result = await personalOwnerPage(ctx, userId, 'learnFolderSourceManifests', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, explicitDocumentIds: _explicitDocumentIds, rootFolderId: _rootFolderId, ...row }) => row) } }
-      case 'learnFolderSourceManifestFolders': { const result = await personalOwnerPage(ctx, userId, 'learnFolderSourceManifestFolders', paginationOpts); return { ...result, page: result.page.map(({ folderId: _folderId, parentFolderId: _parentFolderId, name: _name, childCursor: _childCursor, documentCursor: _documentCursor, ...row }) => row) } }
-      case 'learnFolderSourceManifestEntries': { const result = await personalOwnerPage(ctx, userId, 'learnFolderSourceManifestEntries', paginationOpts); return { ...result, page: result.page.map(({ documentId: _documentId, folderId: _folderId, sourceIdentityId: _sourceIdentityId, sourceSnapshotId: _sourceSnapshotId, ...row }) => row) } }
-      case 'learnSourceExcerpts': { const result = await personalOwnerPage(ctx, userId, 'learnSourceExcerpts', paginationOpts); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
-      case 'learnObjectiveSources': return await personalOwnerPage(ctx, userId, 'learnObjectiveSources', paginationOpts)
-      case 'learnClaimSupports': { const result = await personalOwnerPage(ctx, userId, 'learnClaimSupports', paginationOpts); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
-      case 'masteryRecords': return await personalOwnerPage(ctx, userId, 'masteryRecords', paginationOpts)
-      case 'studyPlans': return await personalOwnerPage(ctx, userId, 'studyPlans', paginationOpts)
-      case 'studyPlanRevisions': return await personalOwnerPage(ctx, userId, 'studyPlanRevisions', paginationOpts)
-      case 'studySessions': return await personalOwnerPage(ctx, userId, 'studySessions', paginationOpts)
-      case 'studySessionRetrievalObjectives': return await personalOwnerPage(ctx, userId, 'studySessionRetrievalObjectives', paginationOpts)
-      case 'sessionContent': return await personalOwnerPage(ctx, userId, 'sessionContent', paginationOpts)
-      case 'sessionContentBlocks': return await personalOwnerPage(ctx, userId, 'sessionContentBlocks', paginationOpts)
-      case 'sessionContentClaims': return await personalOwnerPage(ctx, userId, 'sessionContentClaims', paginationOpts)
+      case 'learningVoids': return await ordinaryPage('learningVoids')
+      case 'learnBlueprints': return await ordinaryPage('learnBlueprints')
+      case 'learnBlueprintRevisions': { const result = await ordinaryPage('learnBlueprintRevisions'); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }
+      case 'learnMilestones': return await ordinaryPage('learnMilestones')
+      case 'learnObjectives': return await ordinaryPage('learnObjectives')
+      case 'learnObjectivePrerequisites': return await ordinaryPage('learnObjectivePrerequisites')
+      case 'learnSourceIdentities': { const result = await ordinaryPage('learnSourceIdentities'); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
+      case 'learnSourceSnapshots': { const result = await ordinaryPage('learnSourceSnapshots'); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
+      case 'learnSourceFetchLeases': { const result = await ordinaryPage('learnSourceFetchLeases'); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, ...row }) => row) } }
+      case 'learnSourceFetchRateEvents': return await ordinaryPage('learnSourceFetchRateEvents')
+      case 'learnMasteryScoringRateEvents': return await ordinaryPage('learnMasteryScoringRateEvents')
+      case 'learnSourceCommandReceipts': { const result = await ordinaryPage('learnSourceCommandReceipts'); return { ...result, page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, response: _response, ...row }) => row) } }
+      case 'learnFolderSourceManifests': { const result = await ordinaryPage('learnFolderSourceManifests'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, explicitDocumentIds: _explicitDocumentIds, rootFolderId: _rootFolderId, ...row }) => row) } }
+      case 'learnFolderSourceManifestFolders': { const result = await ordinaryPage('learnFolderSourceManifestFolders'); return { ...result, page: result.page.map(({ folderId: _folderId, parentFolderId: _parentFolderId, name: _name, childCursor: _childCursor, documentCursor: _documentCursor, ...row }) => row) } }
+      case 'learnFolderSourceManifestEntries': { const result = await ordinaryPage('learnFolderSourceManifestEntries'); return { ...result, page: result.page.map(({ documentId: _documentId, folderId: _folderId, sourceIdentityId: _sourceIdentityId, sourceSnapshotId: _sourceSnapshotId, ...row }) => row) } }
+      case 'learnSourceExcerpts': { const result = await ordinaryPage('learnSourceExcerpts'); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
+      case 'learnObjectiveSources': return await ordinaryPage('learnObjectiveSources')
+      case 'learnClaimSupports': { const result = await ordinaryPage('learnClaimSupports'); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
+      case 'masteryRecords': return await ordinaryPage('masteryRecords')
+      case 'studyPlans': return await ordinaryPage('studyPlans')
+      case 'studyPlanRevisions': return await ordinaryPage('studyPlanRevisions')
+      case 'studySessions': return await ordinaryPage('studySessions')
+      case 'studySessionRetrievalObjectives': return await ordinaryPage('studySessionRetrievalObjectives')
+      case 'sessionContent': return await ordinaryPage('sessionContent')
+      case 'sessionContentBlocks': return await ordinaryPage('sessionContentBlocks')
+      case 'sessionContentClaims': return await ordinaryPage('sessionContentClaims')
       case 'calendarProjections': {
-        const result = await personalOwnerPage(ctx, userId, 'calendarProjections', paginationOpts)
+        const result = await ordinaryPage('calendarProjections')
         return {
           ...result,
           page: result.page.map(({
@@ -328,20 +329,20 @@ export const getUserDataPage = pilotQuery({
         }
       }
       case 'calendarReconciliationProposals': {
-        const result = await personalOwnerPage(ctx, userId, 'calendarReconciliationProposals', paginationOpts)
+        const result = await ordinaryPage('calendarReconciliationProposals')
         return { ...result, page: result.page.map(({ calendarConnectionId: _connection, projectionId: _projection, providerUpdatedAt: _providerUpdated, ...row }) => row) }
       }
       case 'calendarWebhookReceipts': {
-        const result = await personalOwnerPage(ctx, userId, 'calendarWebhookReceipts', paginationOpts)
+        const result = await ordinaryPage('calendarWebhookReceipts')
         return { ...result, page: result.page.map(row => ({ _id: row._id, _creationTime: row._creationTime, userId: row.userId, receivedAt: row.receivedAt })) }
       }
       case 'calendarWatchChannels': {
-        const result = await personalOwnerPage(ctx, userId, 'calendarWatchChannels', paginationOpts)
+        const result = await ordinaryPage('calendarWatchChannels')
         return { ...result, page: result.page.map(row => ({ _id: row._id, _creationTime: row._creationTime, userId: row.userId, status: row.status, expiresAt: row.expiresAt, createdAt: row.createdAt, updatedAt: row.updatedAt })) }
       }
-      case 'reminderPolicies': return await personalOwnerPage(ctx, userId, 'reminderPolicies', paginationOpts)
+      case 'reminderPolicies': return await ordinaryPage('reminderPolicies')
       case 'searchQuotaBuckets': {
-        const result = await personalOwnerPage(ctx, userId, 'searchQuotaBuckets', paginationOpts)
+        const result = await ordinaryPage('searchQuotaBuckets')
         return {
           ...result,
           page: result.page.map(row => ({
@@ -362,7 +363,7 @@ export const getUserDataPage = pilotQuery({
         }
       }
       case 'searchReservations': {
-        const result = await personalOwnerPage(ctx, userId, 'searchReservations', paginationOpts)
+        const result = await ordinaryPage('searchReservations')
         return {
           ...result,
           page: result.page.map(row => ({
@@ -385,17 +386,15 @@ export const getUserDataPage = pilotQuery({
           })),
         }
       }
-      case 'learnJobs': { const result = await personalOwnerPage(ctx, userId, 'learnJobs', paginationOpts); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, ...row }) => row) } }
-      case 'learnLifecycleReceipts': { const result = await personalOwnerPage(ctx, userId, 'learnLifecycleReceipts', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, ...row }) => row) } }
-      case 'learnPlanCommandReceipts': { const result = await personalOwnerPage(ctx, userId, 'learnPlanCommandReceipts', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, ...row }) => row) } }
-      case 'learnPlanAuditEvents': return await personalOwnerPage(ctx, userId, 'learnPlanAuditEvents', paginationOpts)
+      case 'learnJobs': { const result = await ordinaryPage('learnJobs'); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, ...row }) => row) } }
+      case 'learnLifecycleReceipts': { const result = await ordinaryPage('learnLifecycleReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, ...row }) => row) } }
+      case 'learnPlanCommandReceipts': { const result = await ordinaryPage('learnPlanCommandReceipts'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, ...row }) => row) } }
+      case 'learnPlanAuditEvents': return await ordinaryPage('learnPlanAuditEvents')
     }
     })()
     if (!result) throw new Error('Export unavailable')
     const page = []
-    const returnedRows: (typeof result.page)[number][] = result.page
-    const rows = boundary ? await outsidePilotSpace(boundary, args.collection, returnedRows, false, userId) : returnedRows
-    for (const row of rows) page.push(await exportTeachingCopy(ctx, userId, args.collection, row))
+    for (const row of result.page) page.push(await exportTeachingCopy(ctx, userId, args.collection, row))
     return { ...result, page }
   },
 })

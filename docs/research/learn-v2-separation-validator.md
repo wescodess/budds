@@ -32,6 +32,8 @@ Legacy plan previews, source readers and course starts refuse a pilot target. Th
 
 Ordinary and legacy untagged sections replay from the local cache. With responses disabled, an ordinary download uses the existing section payload. With responses enabled, it includes a verified ordinary scope for the requested folder and course. The server refuses pilot downloads. Pilot-tagged cache entries require live server authority for the exact folder, course and section. A pilot ID is allocated at creation and is never assigned to a preexisting folder.
 
+For the first two lessons in an accepted plan, the first generation job dispatches the second when it settles. One additional scheduled invocation at the five-minute deadline can start the second if the first stalls. It exits at the existing lease read if the second has already started.
+
 ## Retirement
 
 Deleting the root folder, deleting the pilot Void through its server command, or deleting the account starts the same owner-scoped worker. The worker records its progress on the marker. Discovery follows exact scope references before deletion begins, including transitive references through threads, courses, sections and sessions. Indexed batches remove scoped content and server caches, drain managed storage cleanup, and verify the scope again before removing the marker. The schema test enumerates scoped tables and checks the ownership index or parent policy for each one.

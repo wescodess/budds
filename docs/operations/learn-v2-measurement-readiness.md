@@ -174,6 +174,8 @@ Verify the same stored reason and report disposition when an expired pilot check
 
 ZIP authorization fingerprints use ordinary rows for collections that exclude pilot content. The ordinary-only content pages use scoped owner indexes before pagination. Personal metadata and response collections follow their disclosure policy. ZIP authorization and data cursors issued before rollout continue on their original owner indexes. New partitioned cursors identify their issuing index. When an authorization cursor is incompatible, the ZIP restarts authorization from the first page before streaming.
 
+Personal exports check scope on stored rows before applying field projections. Ordinary archive pages withhold pilot teaching content and Canvas activity, including on cursors issued before rollout. Active pilot participation metadata and eligible retained responses follow the personal export disclosure rules. Retirement withholds them immediately. Owner-scoped stimulus hashes remain exportable after retirement.
+
 ## Pending owner work before collection
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.

@@ -1,13 +1,13 @@
 import { memoizedPrivacyRead } from './learnV2PrivacyReadContext'
 import { ConvexError, getDocumentSize, type Value } from 'convex/values'
-import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
 import { internal } from '../_generated/api'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, retirementReferences, type PilotTarget } from './learnV2PilotReferences'
 import { recordPilotSurfaceMutation } from './learnV2PilotSurfaceFacts'
-import { hasPilotExportTag } from './learnV2PersonalExportCollections'
+import { hasPilotExportTag, type PersonalExportCollection } from './learnV2PersonalExportCollections'
 
 export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
@@ -408,6 +408,13 @@ export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table:
     }
   }
   return excluded.size ? rows.filter(row => !excluded.has(row._id)) : rows
+}
+
+export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, userId: string,
+  collection: PersonalExportCollection, rows: T[], ordinaryPartition = false) {
+  const owned = rows.filter(row => row.userId === userId)
+  if (ordinaryPartition || collection === 'messages' || collection === 'learnPilotStimulusExposures') return owned
+  return await outsidePilotSpace(ctx, collection, owned, isLearnMeasurementCollection(collection), userId)
 }
 
 export async function recordPilotEvidenceChange(ctx: Pick<MutationCtx, 'db'>, userId: string, retiring?: true) {

@@ -52,7 +52,7 @@ const alternateAuthority = {
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
   learnV2SearchActions: ['searchPublicWeb'],
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
-  learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery'],
+  learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
   quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',
     'claimShadowBatch', 'recordShadowAvailable', 'recordShadowUnavailable'],

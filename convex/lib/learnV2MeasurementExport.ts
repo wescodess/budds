@@ -1,4 +1,4 @@
-import { outsidePilotSpace } from './learnV2PilotBoundary'
+import { personalArchiveRows } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -123,7 +123,8 @@ export async function exportMeasurementPage(
 ) {
   if (collection === 'learnPilotStimulusExposures') {
     const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-    return { ...result, page: result.page.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
+    const rows = await personalArchiveRows(ctx, userId, collection, result.page)
+    return { ...result, page: rows.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
   }
   if (withholdsMeasurementExport(collection)) {
     return { page: [], isDone: true, continueCursor: '' }
@@ -132,7 +133,7 @@ export async function exportMeasurementPage(
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const fields = metadataFields[collection]
   const page: ExportRow[] = []
-  const rows = await outsidePilotSpace(ctx, collection, result.page, true)
+  const rows = await personalArchiveRows(ctx, userId, collection, result.page)
   for (const row of rows) {
     if ('fact' in row && row.fact.kind === 'scope_retired') continue
     const projected: ExportRow = collection === 'learnMeasurementSourceWatermarks'
@@ -163,7 +164,7 @@ export async function exportResponseReceiptPage(
   const result = await ctx.db.query('learnResponseCommandReceipts')
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
   const page: ExportRow[] = []
-  const rows = await outsidePilotSpace(ctx, 'learnResponseCommandReceipts', result.page, true)
+  const rows = await personalArchiveRows(ctx, userId, 'learnResponseCommandReceipts', result.page)
   for (const receipt of rows) {
     if (receipt.result.kind === 'rejected'
       && (rejectionCutoff === undefined || isExpiredLearnRejectionReceipt(receipt, rejectionCutoff))) continue

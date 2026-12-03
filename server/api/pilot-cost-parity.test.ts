@@ -285,6 +285,30 @@ type Case = {
 
 const cases: Case[] = [
   {
+    endpoint: 'ordinary thread history resume',
+    setup: async (t, owner) => {
+      const ids = await t.run(async ctx => {
+        const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+        await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
+        const rows = []
+        for (let i = 0; i < 17; i++) rows.push(await ctx.db.insert('learningThreads', {
+          userId, originalNeed: `Ordinary thread ${i}`, outcomeProvenance: 'need_fallback', authorityKind: 'standalone',
+          intent: 'understand', availableTime: '15', sourceScope: { kind: 'none' }, evidenceState: 'none', lifecycle: 'ready',
+          revision: 1, createdAt: now - 100, updatedAt: now - 20 + i,
+        }))
+        return rows.reverse()
+      })
+      return async (_pilot, condition) => {
+        const first = await t.withIdentity(identity).query(api.learnAdaptive.listThreadHistory, { cursor: null })
+        expect(first.page.map(row => row.threadId)).toEqual(ids.slice(0, 8))
+        if (condition === 'same owner') expect(first.continueCursor).toMatch(/^pilot-ordinary-v1:/u)
+        const { page, isDone } = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: first.continueCursor })
+        expect(page.map(row => row.threadId)).toEqual(ids.slice(8, 16))
+        return { page: page.map(({ threadId: _id, ...row }) => row), isDone }
+      }
+    },
+  },
+  {
     endpoint: 'setReferenceScope with 512 references',
     setup: async (t, owner) => {
       const [folderId, ...folderIds] = await folders(t, 257)

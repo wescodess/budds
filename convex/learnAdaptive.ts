@@ -1416,14 +1416,15 @@ export const listThreadHistory = query({
   returns: v.object({ page: v.array(v.object({ threadId: v.id('learningThreads'), outcome: v.string(), lifecycle: adaptiveLifecycle, updatedAt: v.number() })), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const pilotVoid = (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId
-    const paging = pilotPartitionPage(args.cursor, !!pilotVoid)
+    const position = pilotPartitionPage(args.cursor, false)
+    const pilotVoid = position.partitioned ? undefined : (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId
+    const paging = args.cursor === null && pilotVoid ? pilotPartitionPage(null, true) : position
     const history = ctx.db.query('learningThreads')
     const result = await (paging.partitioned ? history.withIndex('by_owner_pilot_updatedAt', q => q.eq('userId', userId).eq('pilotScoped', undefined))
       : history.withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))).order('desc')
       .paginate({ cursor: paging.cursor, numItems: THREAD_HISTORY_PAGE_SIZE })
     return {
-      page: (await outsidePilotSpace(ctx, 'learningThreads', result.page)).filter(thread =>
+      page: result.page.filter(thread =>
         thread.deletionStartedAt === undefined && !thread.pilotScoped && (!pilotVoid || thread.learningVoidId !== pilotVoid)).map(thread => ({
         threadId: thread._id,
         outcome: thread.outcome ?? thread.originalNeed,

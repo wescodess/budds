@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { PaginationResult } from 'convex/server'
 import type { Doc } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
-import { pilotPartitionPage } from './learnV2PilotBoundary'
+import { personalArchiveRows, pilotPartitionPage } from './learnV2PilotBoundary'
 import { hasPilotExportTag, partitionsPilotExport, type PersonalExportCollection } from './learnV2PersonalExportCollections'
 import { privacyReadBudgetExhausted } from './learnV2PrivacyReadContext'
 
@@ -64,6 +64,7 @@ export async function personalResponsePage<C extends Collection, R>(ctx: QueryCt
     cursor = result.continueCursor
     done = result.isDone
   }
+  rows = await personalArchiveRows(ctx, userId, collection, rows, usesOrdinaryExportPartition(collection, options.cursor))
   const page: R[] = []
   for (const row of rows.slice(0, options.numItems)) {
     const projected = await project(row)

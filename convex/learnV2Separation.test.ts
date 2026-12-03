@@ -1,6 +1,7 @@
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
 import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { anyApi, makeFunctionReference, type ApiFromModules, type GenericDatabaseReader, type GenericDataModel } from 'convex/server'
 import { convexTest } from 'convex-test'
 import { v } from 'convex/values'
@@ -999,8 +1000,8 @@ test('teach first receives exact proof at the reservation commit and can open pr
   expect(fetch).not.toHaveBeenCalled()
 })
 
-async function preparePilotCanvas() {
-  const f = await pilot(true)
+async function preparePilotCanvas(test?: Pilot['t']) {
+  const f = await pilot(true, 'ABC', false, { test })
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: now } })
@@ -1015,8 +1016,8 @@ async function preparePilotCanvas() {
   return { f, prepared, request }
 }
 
-async function attachPilotCanvas() {
-  const { f, request } = await preparePilotCanvas()
+async function attachPilotCanvas(test?: Pilot['t']) {
+  const { f, request } = await preparePilotCanvas(test)
   const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...request, idempotencyKey: 'equal_groups_attach_canvas_123456' })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
   return { f, attached }
@@ -2054,6 +2055,53 @@ test('an open Canvas pilot leaves its thread, activity, and command receipts out
       expect(cost.documentsRead.used, collection).toBeLessThanOrEqual(devGolden.ordinaryArchivePages.default.rows)
     })
   }
+})
+
+test('a pre-rollout archive cursor never exports a later pilot Canvas activity', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  vi.setSystemTime(now - 1)
+  const ordinary = await t.run(async ctx => {
+    const fixture = await seedMeasurementStorage(ctx, userId)
+    await ctx.db.patch(fixture.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } })
+    const { _id, _creationTime, ...row } = (await ctx.db.get(fixture.activityId))!
+    return { first: _id, next: await ctx.db.insert('learningThreadActivities', { ...row, activityId: 'ordinary-archive-next' }) }
+  })
+  const legacy = await t.run(ctx => ctx.db.query('learningThreadActivities').withIndex('by_userId', q => q.eq('userId', userId))
+    .paginate({ cursor: null, numItems: 1 }))
+  expect(legacy.page.map(row => row._id)).toEqual([ordinary.first])
+  expect(legacy.isDone).toBe(false)
+  vi.setSystemTime(now)
+  const { f } = await attachPilotCanvas(t)
+  const authorizationId = await authorizeExport(f.owner)
+  const result = await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learningThreadActivities', authorizationId,
+    paginationOpts: { cursor: legacy.continueCursor, numItems: 8 } })
+  expect(result.page.map(row => row._id)).toEqual([ordinary.next])
+  expect(result.isDone).toBe(true)
+  const first = await f.owner.query(api.dataExport.getUserDataPage, { collection: 'learningThreadActivities', authorizationId,
+    paginationOpts: { cursor: null, numItems: 8 } })
+  expect(first.page.map(row => row._id)).toEqual([ordinary.first, ordinary.next])
+})
+
+test('personal archive keeps active pilot participation metadata and withholds it once retirement begins', async () => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const cold = await openTodayCold(f)
+  const response = (await f.t.run(ctx => ctx.db.get(cold.assessmentOpportunityId)))!.submissionId!
+  const authorizationId = await authorizeExport(f.owner)
+  const page = async (collection: PersonalExportCollection) => await f.owner.query(api.dataExport.getUserDataPage,
+    { collection, authorizationId, paginationOpts: { cursor: null, numItems: 8 } })
+  expect((await page('learnResponses')).page.map(row => row._id)).toEqual([response])
+  expect((await page('learnResponseBodies')).page).toHaveLength(1)
+  expect((await page('sessionContentBlocks')).page).toHaveLength(0)
+  expect((await page('learnSeparationProofs')).page.length).toBeGreaterThan(0)
+
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  expect(await f.t.run(ctx => ctx.db.get(response))).not.toBeNull()
+  for (const collection of ['learnResponses', 'learnResponseBodies', 'learnSeparationProofs'] as const) {
+    expect((await page(collection)).page.map(row => row._id), collection).toEqual([])
+  }
+  expect((await page('learnPilotStimulusExposures')).page).toMatchObject([{ stimulusHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) }])
 })
 
 test('lesson-block export resumes both rollout and scoped cursors', async () => {

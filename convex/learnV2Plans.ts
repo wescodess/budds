@@ -22,6 +22,7 @@ const MAX_SESSIONS = 600
 const MAX_AVAILABILITY_WINDOWS = 28
 const MAX_BLACKOUT_DATES = 90
 const MAX_REVIEW_INTERVALS = 4
+const INITIAL_CONTENT_PREFETCH_FALLBACK_MS = 5 * 60_000
 const schedulingReceipt = v.object({
   _id: v.optional(v.union(v.id('studyPlanRevisions'), v.id('studySessions'))), status: v.optional(disclosureLiterals(['draft', 'accepted', 'missed', 'unavailable'])),
   reasonCode: v.optional(v.literal('evidence_unavailable')),
@@ -223,17 +224,23 @@ export const acceptPlanPreview = mutation({
     const initialSessionIds: Id<'studySessions'>[] = []
     for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
     const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
-    let previousJobId: Id<'learnJobs'> | undefined
+    const initialJobs: Id<'learnJobs'>[] = []
     for (const [index, item] of firstTwo.entries()) {
       const session = await ctx.db.get(item.id)
       if (!session) throw new Error('Session shell disappeared')
       const supportIds = await supportedSourceIds(ctx, userId, session.primaryObjectiveId)
       const inputDigest = await digest({ planRevisionId: String(planRevision._id), sessionId: String(session._id), sessionRevision: session.revision, objectiveId: String(session.primaryObjectiveId), sourceIds: supportIds.map(String).sort() })
       const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, studyPlanRevisionId: planRevision._id, studySessionId: session._id, type: 'session_content_generation', status: 'queued', revision: 1, idempotencyKey: `session-content:${planRevision._id}:${index}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: learningVoid.revision + 1, expectedBlueprintRecordRevision: blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: supportIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: now, updatedAt: now })
-      await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, {
-        tokenIdentifier: userId, jobId, expectedRevision: 1, ...(previousJobId ? { afterJobId: previousJobId } : {}),
+      initialJobs.push(jobId)
+    }
+    const [firstJobId, successorJobId] = initialJobs
+    if (firstJobId) await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: userId, jobId: firstJobId, expectedRevision: 1, successorJobId,
+    })
+    if (successorJobId) {
+      await ctx.scheduler.runAfter(INITIAL_CONTENT_PREFETCH_FALLBACK_MS, internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: userId, jobId: successorJobId, expectedRevision: 1, skipIfStarted: true,
       })
-      previousJobId = jobId
     }
     const response = { _id: planRevision._id, status: 'accepted' as const, voidStatus: 'scheduled' as const, sessionCount: result.placements.length, recordRevision: (planRevision.recordRevision ?? 0) + 1 }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: planRevision._id, reasonCode: 'preview_accepted', details: { blueprintRevisionId: planRevision.blueprintRevisionId, schedulerVersion: planRevision.schedulerVersion, timezone: planRevision.timezone }, nowUtcMs: now })

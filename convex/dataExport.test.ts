@@ -1,11 +1,16 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import { defineSchema } from 'convex/server'
+import type { GenericValidator } from 'convex/values'
 import { convexTest } from 'convex-test'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
+import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
+import * as pilotBoundary from './lib/learnV2PilotBoundary'
 
 const modules = import.meta.glob('./**/*.ts')
 
@@ -20,6 +25,52 @@ const USER_B = {
   name: 'Bob',
   email: 'bob@example.com',
 }
+
+function archiveProbeFields(validator: GenericValidator): string[] {
+  if (validator.kind === 'union') return validator.members.flatMap(archiveProbeFields)
+  return validator.kind === 'object' ? Object.keys(validator.fields) : []
+}
+
+test('every projected archive page applies scope to its stored rows', async () => {
+  const t = convexTest({ schema: defineSchema(schema.tables, { schemaValidation: false }), modules, transactionLimits: true })
+  const owner = t.withIdentity(USER_A)
+  const userId = USER_A.tokenIdentifier
+  const raw = await t.run(async ctx => {
+    const result: Record<string, { _id: string }> = {}
+    for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+      if (collection === 'documents' || withholdsMeasurementExport(collection)) continue
+      const fields = Object.fromEntries(archiveProbeFields(schema.tables[collection].validator)
+        .filter(key => key !== 'pilotScoped' && key !== 'pilotSpaceId').map(key => [key, null]))
+      const id = await ctx.db.insert(collection, { ...fields, userId, phase: 'cancelled',
+        ...(collection === 'learnResponseBodies' ? { submissionId: await ctx.db.insert('learnResponses', { userId } as never) } : {}) } as never)
+      result[collection] = (await ctx.db.get(collection, id))!
+    }
+    return result
+  })
+  const authorizationId = await authorizeExport(owner)
+  const selected = new Set<string>()
+  const scope = vi.spyOn(pilotBoundary, 'personalArchiveRows').mockImplementation(async (_ctx, ownerId, collection, rows) => {
+    expect(ownerId).toBe(userId)
+    const stored = raw[collection]!
+    expect(rows.find(row => row._id === stored._id), collection).toEqual(stored)
+    selected.add(collection)
+    return []
+  })
+  try {
+    for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+      if (!raw[collection]) continue
+      const args = { authorizationId, paginationOpts: { cursor: null, numItems: 8 } }
+      const result = collection === 'learnResponseCommandReceipts'
+        ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)
+        : await owner.query(api.dataExport.getUserDataPage, { ...args, collection })
+      expect(result.page, collection).toEqual([])
+    }
+    expect(selected).toEqual(new Set(Object.keys(raw)))
+  }
+  finally {
+    scope.mockRestore()
+  }
+})
 
 async function seedUser(
   t: ReturnType<typeof convexTest>,

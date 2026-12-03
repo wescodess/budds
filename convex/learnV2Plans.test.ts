@@ -7,10 +7,11 @@ import schema from './schema'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { deliveryRubric } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
+import type { FunctionArgs } from 'convex/server'
 
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|plan-owner', name: 'Plan Owner' }
-afterEach(() => vi.useRealTimers())
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
 async function setupPlan() {
   process.env.LEARN_V2_ENABLED = 'true'
@@ -46,8 +47,9 @@ function input() {
 }
 
 describe('Learn V2 study-plan preview and acceptance', () => {
-  test.each(['first lesson ready', 'prefetch deadline elapsed'] as const)('orders initial session generation until %s', async endOfWait => {
+  test.each(['first lesson ready', 'first generation failed', 'prefetch deadline elapsed'] as const)('orders initial session generation until %s', async endOfWait => {
     vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
     vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
     const { t, owner, learningVoid, blueprint, objectiveIds } = await setupPlan()
     const { snapshotId, excerptId } = await t.run(async ctx => {
@@ -73,32 +75,43 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     const sessionRows = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))!.plan.sessions
     const [first, later] = sessionRows
     expect(later!.scheduledStartAt).toBeGreaterThan(first!.scheduledEndAt!)
-    const work = await t.run(async ctx => (await ctx.db.system.query('_scheduled_functions').take(8)).map(row =>
-      row.args[0] as { tokenIdentifier: string, jobId: Id<'learnJobs'>, expectedRevision: number }))
-    const [firstWork, laterWork] = work
+    const now = Date.now()
+    type Work = FunctionArgs<typeof internal.learnV2SessionContent.executeSessionContentGeneration>
+    const scheduledWork = async () => await t.run(async ctx => (await ctx.db.system.query('_scheduled_functions').take(8))
+      .filter(row => row.name === 'learnV2SessionContent:executeSessionContentGeneration')
+      .map(row => ({ args: row.args[0] as Work, at: row.scheduledTime })))
+    const work = await scheduledWork()
+    const [firstWork, fallback] = work
     expect(work).toHaveLength(2)
-
-    const deferred = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, laterWork!)
-    expect(deferred.kind).toBe('deferred')
+    expect(firstWork?.at).toBe(now)
+    expect(fallback?.at).toBe(now + 5 * 60_000)
+    expect(await t.run(ctx => ctx.db.get(fallback!.args.jobId))).toMatchObject({ status: 'queued', attempts: 0 })
     if (endOfWait === 'prefetch deadline elapsed') {
-      vi.setSystemTime(Date.now() + 5 * 60_000)
-      await expect(t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, laterWork!)).resolves.toMatchObject({ kind: 'leased' })
-      expect(await t.run(ctx => ctx.db.get(firstWork!.jobId))).toMatchObject({ status: 'queued' })
+      vi.setSystemTime(fallback!.at)
+      await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, fallback!.args)).resolves.toMatchObject({ status: 'generation_failed' })
+      expect(await t.run(ctx => ctx.db.get(firstWork!.args.jobId))).toMatchObject({ status: 'queued' })
+      expect(await scheduledWork()).toHaveLength(2)
       return
     }
-    const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, firstWork!)
-    if (lease.kind !== 'leased') throw new Error('Expected the first lesson to be leased')
-    const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, { ...firstWork!,
-      leaseToken: lease.leaseToken, expectedRevision: lease.revision })
-    const publication = await t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, { ...firstWork!,
-      leaseToken: lease.leaseToken, expectedRevision: begun.revision,
-      candidateJson: JSON.stringify({ version: 'learn-v2.session-content.v1', generatorVersion: 'ordered-prefetch-test', assessmentRubric: deliveryRubric,
+    const succeeding = endOfWait === 'first lesson ready'
+    if (succeeding) {
+      for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+      await t.run(ctx => ctx.db.patch(firstWork!.args.jobId, { providerEnabled: true, providerModel: 'synthetic/model' }))
+      const candidate = { version: 'learn-v2.session-content.v1', generatorVersion: 'ordered-prefetch-test', assessmentRubric: deliveryRubric,
         blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({ kind, order, content: `${kind} example`, claimOrders: [0] })),
-        claims: [{ order: 0, claim: 'The sample explains the worked example.', supportSourceSnapshotIds: [snapshotId] }] }),
-      verifierDecisionsJson: JSON.stringify({ version: 'learn-v2.entailment.v2', decisions: [{ claimOrder: 0,
-        sourceSnapshotId: snapshotId, sourceExcerptId: excerptId, decision: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.99 }] }) })
-    expect(publication.status).toBe('ready')
-    await expect(t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, laterWork!)).resolves.toMatchObject({ kind: 'leased' })
+        claims: [{ order: 0, claim: 'The sample explains the worked example.', supportSourceSnapshotIds: [snapshotId] }] }
+      const verification = { version: 'learn-v2.entailment.v2', decisions: [{ claimOrder: 0, sourceSnapshotId: snapshotId,
+        sourceExcerptId: excerptId, decision: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.99 }] }
+      let request = 0
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ id: `synthetic-generation-${++request}`, model: 'synthetic/model',
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(request === 1 ? candidate : verification) } }] }))))
+    }
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, firstWork!.args))
+      .resolves.toMatchObject({ status: succeeding ? 'ready' : 'generation_failed' })
+    expect(await t.run(ctx => ctx.db.get(firstWork!.args.jobId))).toMatchObject({ status: succeeding ? 'succeeded' : 'failed' })
+    const next = (await scheduledWork()).filter(row => row.args.jobId === fallback!.args.jobId && row.at === now)
+    expect(next).toHaveLength(1)
+    if (!succeeding) return
 
     vi.setSystemTime(first!.scheduledStartAt)
     const selected = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))!.plan.sessions
@@ -109,6 +122,10 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     await expect(owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: selected._id,
       expectedSessionRevision: selected.revision, expectedContentRevision: 1, idempotencyKey: 'ordered-prefetch-start' }))
       .resolves.toMatchObject({ status: 'in_progress' })
+    await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, next[0]!.args)
+    vi.setSystemTime(fallback!.at)
+    await expect(t.action(internal.learnV2SessionContent.executeSessionContentGeneration, fallback!.args)).resolves.toMatchObject({ status: 'superseded' })
+    expect(await t.run(ctx => ctx.db.get(fallback!.args.jobId))).toMatchObject({ attempts: 1 })
   })
 
   test.each(['draft', 'accepted'] as const)('source purge preserves %s scheduling snapshots, projection, acceptance and reflow', async state => {
