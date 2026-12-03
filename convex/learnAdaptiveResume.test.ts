@@ -46,6 +46,9 @@ describe('meaningful resume projection', () => {
     expect(first.page.map(item => item.threadId)).toContain(ids[9])
     expect(first.page.map(item => item.threadId)).not.toContain(ids[8])
     expect(first.isDone).toBe(false)
+    const devPage = await t.run(ctx => ctx.db.query('learningThreads').withIndex('by_userId_and_updatedAt', q =>
+      q.eq('userId', OWNER.tokenIdentifier)).order('desc').paginate({ cursor: null, numItems: 8 }))
+    expect(first.continueCursor).toBe(devPage.continueCursor)
     const markerId = await t.run(async ctx => {
       const userId = OWNER.tokenIdentifier
       const now = Date.now()
@@ -60,7 +63,7 @@ describe('meaningful resume projection', () => {
     const partitioned = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: null })
     expect(partitioned.page).toEqual(first.page)
     expect(partitioned.continueCursor).not.toBe(first.continueCursor)
-    const second = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: first.continueCursor })
+    const second = await owner.query(api.learnAdaptive.listThreadHistory, { cursor: devPage.continueCursor })
     expect([...first.page, ...second.page].map(item => item.threadId)).toEqual([...ids].reverse().filter(id => id !== ids[8]))
     expect(second.isDone).toBe(true)
     await t.run(async ctx => {

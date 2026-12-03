@@ -67,12 +67,21 @@ export default definePilotRoute(async (event) => {
 
   const authorize = async () => {
     let authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
+    let restarts = 0
     while (!authorization.done) {
-      const next = await client.mutation(api.dataExport.authorizePersonalExport, {
-        authorizationId: authorization.authorizationId, cursor: authorization.cursor ?? undefined,
-      })
-      if (!next.done && next.cursor === authorization.cursor) throw new Error('Export authorization did not advance')
-      authorization = next
+      try {
+        const next = await client.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: authorization.authorizationId, cursor: authorization.cursor ?? undefined,
+        })
+        if (!next.done && next.cursor === authorization.cursor) throw new Error('Export authorization did not advance')
+        authorization = next
+      }
+      catch (error) {
+        if (!(error instanceof ConvexError) || typeof error.data !== 'object' || error.data === null
+          || !('code' in error.data) || error.data.code !== 'personal_export_cursor_restart' || restarts >= 3) throw error
+        restarts++
+        authorization = await client.mutation(api.dataExport.authorizePersonalExport, {})
+      }
     }
     return authorization.authorizationId
   }

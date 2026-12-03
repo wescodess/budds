@@ -1539,6 +1539,8 @@ test('report extraction skips retired facts and verifies the gaps in source sequ
   if (!learningVoidId) throw new Error('Expected a provisioned pilot')
   const { start, ordinaryId } = await f.t.run(async ctx => {
     const watermark = (await ctx.db.get(ordinary.watermarkId))!
+    const devPage = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
+      q.eq('userId', userId).gt('sequence', Math.max(0, watermark.sequence - 4)).lte('sequence', watermark.sequence)).take(4)
     const { _id: _id, _creationTime, ...opportunity } = (await ctx.db.get(ordinary.rows.learnAssessmentOpportunities))!
     const pilotId = await ctx.db.insert('learnAssessmentOpportunities', { ...opportunity, learningVoidId, pilotScoped: true })
     const fact = { kind: 'opportunity' as const, assessmentOpportunityId: pilotId,
@@ -1552,7 +1554,7 @@ test('report extraction skips retired facts and verifies the gaps in source sequ
     const ordinaryFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
       q.eq('userId', userId).eq('sequence', watermark.sequence + 13)).unique()
     for (let count = 12; count < 22; count++) await appendPilot(count)
-    return { start: watermark.sequence, ordinaryId: ordinaryFact!._id }
+    return { start: devPage.at(-1)!.sequence, ordinaryId: ordinaryFact!._id }
   })
   await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
   await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1000)

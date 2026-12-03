@@ -10,6 +10,7 @@ import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import type { PilotCheckFact } from './learnV2PilotCheckDisposition'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
+const MINIMUM_PILOT_PLAYABLE_MS = 60_000
 
 export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportunity) {
   const { userId, contextPins: pins, openAt, closeAt } = row
@@ -40,7 +41,7 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
   await ctx.db.patch(row._id, { pilotDeliveryWitness: { effectiveAt: Math.max(now, content.publishedAt ?? content.createdAt), openAt, closeAt, surface } })
 }
 
-export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity): Promise<PilotCheckFact | null> {
+export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity, cancelledAt?: number): Promise<PilotCheckFact | null> {
   const { openAt, closeAt, pilotDeliveryWitness: witness, pilotSurfaceLostAt, pilotDeliveryDeniedAt } = row
   if (pilotDeliveryDeniedAt !== undefined && pilotDeliveryDeniedAt >= openAt && pilotDeliveryDeniedAt < closeAt) return 'evidence_lost'
   const surface = witness?.surface ?? (row.contextPins.kind !== 'calibration' ? row.contextPins.checkSurface?.surface : undefined)
@@ -49,6 +50,7 @@ export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity
   if (!witness) return row.purpose.kind === 'measurement_delayed' && row.eligibleAt === undefined ? 'delivery_window_unavailable' : 'evidence_lost'
   if (witness.openAt !== openAt || witness.closeAt !== closeAt
     || pilotSurfaceLostAt !== undefined && pilotSurfaceLostAt >= witness.effectiveAt && pilotSurfaceLostAt < closeAt) return 'evidence_lost'
-  return witness.effectiveAt > openAt ? 'delivery_window_unavailable' : null
+  const readyAt = Math.max(openAt, witness.effectiveAt)
+  if (cancelledAt !== undefined) return cancelledAt < readyAt ? 'evidence_lost' : null
+  return closeAt - readyAt < MINIMUM_PILOT_PLAYABLE_MS ? 'delivery_window_unavailable' : null
 }
-

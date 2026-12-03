@@ -1013,10 +1013,10 @@ async function performCleanupRow(ctx: ActionCtx, row: PendingCleanupRow): Promis
     outcome = await ctx.runMutation(internal.accountDeletion.performConvexStorageCleanup, { id: row._id })
   }
   else {
-    const input = row.pilotRetirementId ? { id: row._id } : {
-      kind: row.kind, userId: row.userId, documentId: row.documentId, r2Key: row.r2Key, scanPage: row.scanPage,
-    }
-    outcome = await ctx.runAction(internal.documentActions.performCleanupAttempt, input)
+    outcome = row.pilotRetirementId ? await ctx.runAction(internal.documentActions.performPilotCleanupAttempt, { id: row._id })
+      : await ctx.runAction(internal.documentActions.performCleanupAttempt, {
+        kind: row.kind, userId: row.userId, documentId: row.documentId, r2Key: row.r2Key, scanPage: row.scanPage,
+      })
     if (outcome.ok) {
       if ('done' in outcome && outcome.done === false) {
         await ctx.runMutation(internal.accountDeletion.recordCleanupProgress, {

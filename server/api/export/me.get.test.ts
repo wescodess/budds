@@ -198,6 +198,8 @@ describe('GET /api/export/me', () => {
       for (let index = 0; index < 17; index++) ids.push(await ctx.db.insert('messages', { userId: f.userId, conversationId, role: 'user', content: `Retained entry ${index}` }))
       return ids
     })
+    const devPage = await f.t.run(ctx => ctx.db.query('messages').withIndex('by_userId', q => q.eq('userId', f.userId))
+      .paginate({ cursor: null, numItems: 8 }))
     authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
     getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))
     let changed = false
@@ -217,9 +219,50 @@ describe('GET /api/export/me', () => {
     expect(new Set(messages.map(row => row._id)).size).toBe(17)
     const calls = getUserDataPageMock.mock.calls.filter(([args]) => args.collection === 'messages').map(([args]) => args)
     expect(calls).toHaveLength(4)
-    expect(calls[1].paginationOpts.cursor).toBe(calls[2].paginationOpts.cursor)
+    expect(calls.slice(1, 3).map(args => args.paginationOpts.cursor)).toEqual([devPage.continueCursor, devPage.continueCursor])
     expect(calls[1].authorizationId).not.toBe(calls[2].authorizationId)
     expect(authorizeExportMock).toHaveBeenCalledTimes(2)
+  })
+
+  test('ZIP restarts authorization after an incompatible continuation and covers the ninth opportunity', async () => {
+    vi.useFakeTimers()
+    const f = await measurementExportFixture(convexTest(schema, import.meta.glob('../../../convex/**/*.ts')), 'https://owner.example|zip-cursor-restart')
+    const ninth = await f.t.run(async ctx => {
+      const { _id, _creationTime, ...fields } = (await ctx.db.get(f.assessmentOpportunityId))!
+      for (let i = 0; i < 7; i++) await ctx.db.insert('learnAssessmentOpportunities', fields)
+      return await ctx.db.insert('learnAssessmentOpportunities', fields)
+    })
+    let incompatible = true
+    authorizeExportMock.mockImplementation(async args => {
+      const result = await f.owner.mutation(api.dataExport.authorizePersonalExport, args)
+      if (!incompatible || result.cursor === null) return result
+      incompatible = false
+      const cursor = result.cursor.replace('v1:', 'v0:')
+      const hash = await privacyDigest(cursor)
+      await f.t.run(ctx => ctx.db.patch(result.authorizationId, { deliveryReceiptHash: hash }))
+      return { ...result, cursor }
+    })
+    mockExportData({ userId: f.tokenIdentifier })
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    expect(entries['manifest.json']).toBeDefined()
+    expect(authorizeExportMock.mock.calls.map(([args]) => args.cursor?.split(':').slice(0, 2).join(':') ?? null))
+      .toEqual([null, 'learn-export:v0', null, 'learn-export:v1'])
+    const exposures = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId', q =>
+      q.eq('userId', f.tokenIdentifier)).take(16))
+    const recorded = exposures.filter(row => row.status === 'unknown').map(row => row.assessmentOpportunityId)
+    expect(recorded).toHaveLength(9)
+    expect(new Set(recorded).size).toBe(9)
+    expect(recorded).toContain(ninth)
+  })
+
+  test('ZIP bounds authorization restarts before streaming', async () => {
+    authorizeExportMock.mockImplementation(async args => {
+      if (args.cursor) throw new ConvexError({ code: 'personal_export_cursor_restart' })
+      return { authorizationId: 'fixture-export-authorization', done: false, cursor: 'old-cursor' }
+    })
+    await expect(handler(makeEvent('fixture-jwt'))).rejects.toThrow('personal_export_cursor_restart')
+    expect(authorizeExportMock).toHaveBeenCalledTimes(8)
+    expect(getExportMetadataMock).not.toHaveBeenCalled()
   })
 
   test.each(['tombstone', 'revoked_grant', 'continuous_inventory'] as const)('ZIP aborts safely for %s without an unbounded authorization retry', async mode => {

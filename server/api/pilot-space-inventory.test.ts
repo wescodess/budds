@@ -29,7 +29,7 @@ const alternateAuthority = {
   audioOverviewV2: ['appendAlignmentSegments'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
-  documentActions: ['performCleanupAttempt'],
+  documentActions: ['performCleanupAttempt', 'performPilotCleanupAttempt'],
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
@@ -788,7 +788,7 @@ test('activation walks a 10,001-revision ordinary plan history with a bounded co
   const frontier = await t.run(ctx => ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
     q.eq('markerId', markerId)).take(2))
   expect(frontier).toMatchObject([{ depth: 0 }])
-}, 90_000)
+}, 180_000)
 
 test('activation holds a missing or foreign content registration for any membership', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })

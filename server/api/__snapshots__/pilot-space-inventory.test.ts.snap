@@ -283,7 +283,8 @@ dataExport
 documentActions
   ingestDocument [shared guard]: documentId -> documents, folderId -> folders, taskId -> tasks, userId -> identifier or key
   ingestText [shared guard]: documentId -> documents, folderId -> folders, taskId -> tasks, userId -> identifier or key
-  performCleanupAttempt [specific authority]: documentId -> documents, id -> pendingCleanup, r2Key -> identifier or key, userId -> identifier or key
+  performCleanupAttempt [specific authority]: documentId -> documents, r2Key -> identifier or key, userId -> identifier or key
+  performPilotCleanupAttempt [specific authority]: id -> pendingCleanup
   pollIndexingStatus [shared guard]: documentId -> documents, jobId -> audioOverviewJobs, jobId -> learnJobs
   startDocumentIndexing [shared guard]: documentId -> documents
   updateDocumentAiSearchMetadata [shared guard]: documentId -> documents, expectedJobId -> identifier or key, folderId -> folders, r2Key -> identifier or key, userId -> identifier or key

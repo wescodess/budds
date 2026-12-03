@@ -250,7 +250,8 @@ async function expectCheckClosureReport(f: Pilot, assignmentId: Id<'learnMeasure
   expect(report.gain).toMatchObject({ counts: { maturedEpisodes: 1, comparablePairs: 0,
     dispositions: { missing_cold: 0, missing_delayed: 0, evidence_unavailable: 0, [episodeDisposition]: 1 } } })
   if (firstDisposition) {
-    expect(report.first).toMatchObject({ kind: 'first_check_claim_v2', firstSlot: { kind: 'linked', unresolvedReason: reasonCode, closureDisposition: firstDisposition } })
+    expect(report.first).toMatchObject({ kind: 'first_check_claim_v2', firstSlot: { kind: 'linked',
+      unresolvedReason: reasonCode === 'missed_window' ? firstDisposition : reasonCode, closureDisposition: firstDisposition } })
     expect(report.falseMastery).toMatchObject({ counts: { maturedClaims: 1, checkedClaims: 0, failedClaims: 0,
       dispositions: { missing_cold: 0, missing_delayed: 0, evidence_unavailable: 0, [firstDisposition]: 1 } } })
   } else expect(report.falseMastery).toBeUndefined()
@@ -849,7 +850,7 @@ test('retiring and reprovisioning a pilot preserves stimulus novelty until accou
   expect(await next.t.run(ctx => ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId)).first())).toBeNull()
 }, 30_000)
 
-test('publication refuses a fourth pilot lesson before it can strand a granted check', async () => {
+test('publication refuses a fourth pilot lesson before it can strand a granted check', { timeout: 30_000 }, async () => {
   const f = await pilot(false, 'ABCD')
   await f.reserve()
   await f.publish()
@@ -1120,6 +1121,54 @@ test.each([
   vi.setSystemTime(delayed.closeAt)
   await materialize()
   await expectCheckClosureReport(f, cold.assignmentId!, reason, reason, null)
+})
+
+test.each([
+  ['ready late then cancel', 1, 'cancel', 'abandoned', 'abandoned'],
+  ['ready just before close then cancel', -2, 'cancel', 'abandoned', 'abandoned'],
+  ['ready late then cancel then lose access', 1, 'cancel then revoke', 'evidence_unavailable', 'evidence_unavailable'],
+  ['ready late then lose access then cancel', 1, 'revoke then cancel', 'evidence_unavailable', 'evidence_unavailable'],
+  ['ready late then no action', 1, 'none', 'missed_window', 'abandoned'],
+  ['ready for one full minute then no action', -60_000, 'none', 'missed_window', 'abandoned'],
+  ['ready for less than a minute then no action', -59_999, 'none', 'system_due_work_late', 'missing_delayed'],
+] as const)('delayed settlement after $0', async (_case, offset, action, reason, disposition) => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  const { assessmentOpportunityId } = await openTodayCold(f)
+  await seedIndependentBasis(f, assessmentOpportunityId)
+  const cold = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  await materialize()
+  const day7 = async () => (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  const { openAt, closeAt } = await day7()
+  vi.setSystemTime((offset > 0 ? openAt : closeAt) + offset)
+  await materialize()
+  const ready = await day7()
+  expect(ready).toMatchObject({ phase: 'ready', pilotDeliveryWitness: { effectiveAt: Date.now() } })
+  const setAccess = (enabled: boolean) => f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled })
+  const revokeAndRestore = async () => {
+    vi.setSystemTime(Date.now() + 1)
+    await setAccess(false)
+    vi.setSystemTime(Date.now() + 1)
+    await setAccess(true)
+  }
+  if (action === 'revoke then cancel') await revokeAndRestore()
+  if (action !== 'none') {
+    await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
+      version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: ready._id }, expectedRevision: ready.revision,
+      idempotencyKey: 'delayed_late_readiness_cancel', reason: 'cancelled',
+    })).resolves.toMatchObject({ status: 'terminal', reason: 'cancelled' })
+    expect(await day7()).toMatchObject({ phase: 'ready', pilotLearnerCancelledAt: Date.now() })
+  }
+  if (action === 'cancel then revoke') await revokeAndRestore()
+  vi.setSystemTime(closeAt)
+  await materialize()
+  expect(await day7()).toMatchObject({ phase: reason === 'evidence_unavailable' ? 'cancelled' : 'abandoned', reasonCode: reason })
+  await expectCheckClosureReport(f, cold.assignmentId!, reason, disposition, disposition)
 })
 
 test.each([

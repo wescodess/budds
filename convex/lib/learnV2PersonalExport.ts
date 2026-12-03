@@ -10,6 +10,19 @@ import { assertStoredOrdinaryScope, observePilotAuthority } from './learnV2Pilot
 
 export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
+const AUTHORIZATION_CURSOR_PREFIX = 'learn-export:'
+const AUTHORIZATION_CURSOR_VERSION = `${AUTHORIZATION_CURSOR_PREFIX}v1:`
+
+function restartExportAuthorization(): never {
+  throw new ConvexError({ code: 'personal_export_cursor_restart', message: 'Export authorization cursor must restart' })
+}
+
+function invalidPaginationCursor(error: unknown) {
+  return error instanceof Error && error.message.includes('InvalidCursor')
+    || error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
+      && 'isConvexSystemError' in error.data && error.data.isConvexSystemError === true
+      && 'paginationError' in error.data && error.data.paginationError === 'InvalidCursor'
+}
 
 async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, table: PersonalExportContentCollection | 'learnAssessmentOpportunities') {
   if (table === 'folders') {
@@ -68,9 +81,15 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
     || authorization.provenanceVersion !== PENDING || authorization.status !== 'possible' || authorization.projectionDigest !== inventory.digest
     || authorization.deliveryReceiptHash !== await privacyDigest(args.cursor ?? null)) throw new Error('Export authorization unavailable')
-  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_pilotScoped', q =>
-    q.eq('userId', userId).eq('pilotScoped', undefined))
-    .paginate({ cursor: args.cursor ?? null, numItems: 8 })
+  const partitioned = args.cursor === undefined || args.cursor.startsWith(AUTHORIZATION_CURSOR_VERSION)
+  if (!partitioned && args.cursor?.startsWith(AUTHORIZATION_CURSOR_PREFIX)) restartExportAuthorization()
+  const cursor = partitioned ? args.cursor?.slice(AUTHORIZATION_CURSOR_VERSION.length) ?? null : args.cursor ?? null
+  const opportunities = ctx.db.query('learnAssessmentOpportunities')
+  const page = await (partitioned ? opportunities.withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+    : opportunities.withIndex('by_userId', q => q.eq('userId', userId))).paginate({ cursor, numItems: 8 }).catch((error: unknown) => {
+    if (cursor !== null && invalidPaginationCursor(error)) restartExportAuthorization()
+    throw error
+  })
   // An export of only the current own response has no help exposure. A full
   // archive that also releases prior records or original material is unknown
   // support unless a later purpose-specific authority establishes relevance.
@@ -78,7 +97,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   const responses = await Promise.all(bodies.map(body => ctx.db.get(body.submissionId)))
   const legacy = await ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
   for (const opportunity of page.page) {
-    if (opportunity.submissionId || ['submitted_sealed', 'scoring_pending', 'scored_pass', 'scored_fail', 'cancelled', 'abandoned', 'invalid'].includes(opportunity.phase)) continue
+    if (opportunity.pilotScoped || opportunity.submissionId || ['submitted_sealed', 'scoring_pending', 'scored_pass', 'scored_fail', 'cancelled', 'abandoned', 'invalid'].includes(opportunity.phase)) continue
     const mayHelp = !!args.documentId || inventory.mayHelp
       || responses.some(row => !row || row.userId !== userId || !('assessmentOpportunityId' in row) || row.assessmentOpportunityId !== opportunity._id)
       || legacy.some(row => row.assessmentOpportunityId !== opportunity._id)
@@ -93,9 +112,10 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
     // The opportunity read above conflicts with a concurrent seal; the
     // exposure range read during acceptance conflicts with this insert.
   }
-  await ctx.db.patch(authorizationId, { deliveryReceiptHash: page.isDone ? completeReceiptHash : await privacyDigest(page.continueCursor),
+  const next = page.isDone ? null : partitioned ? `${AUTHORIZATION_CURSOR_VERSION}${page.continueCursor}` : page.continueCursor
+  await ctx.db.patch(authorizationId, { deliveryReceiptHash: next === null ? completeReceiptHash : await privacyDigest(next),
     ...(page.isDone ? { status: 'granted' as const, provenanceVersion: PERSONAL_EXPORT_POLICY } : {}) })
-  return { authorizationId, cursor: page.isDone ? null : page.continueCursor, done: page.isDone }
+  return { authorizationId, cursor: next, done: page.isDone }
 }
 
 export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: string, authorizationId?: Id<'learnAssessmentExposures'>, documentId?: Id<'documents'>) {

@@ -98,17 +98,20 @@ async function settlementFact(ctx: MutationCtx, row: Doc<'learnAssessmentOpportu
   const separation = ('separation' in event ? event.separation : undefined) ?? await pilotCheckSeparationStatus(ctx, row.userId, row)
   if (separation === 'incomplete') return 'verification_pending'
   if (separation === 'unavailable') return 'evidence_lost'
-  const learnerCancelled = row.pilotLearnerCancelledAt !== undefined && row.openAt <= row.pilotLearnerCancelledAt && row.pilotLearnerCancelledAt < row.closeAt
-  if (learnerCancelled && await pilotDeliveryWindowLoss(ctx, row)) return 'evidence_lost'
+  const cancelledAt = row.pilotLearnerCancelledAt
+  if (cancelledAt !== undefined && row.openAt <= cancelledAt && cancelledAt < row.closeAt) {
+    if (row.reasonCode === 'novel_item_unavailable' || row.reasonCode === 'evidence_unavailable'
+      || await pilotDeliveryWindowLoss(ctx, row, cancelledAt)) return 'evidence_lost'
+    return 'learner_ended'
+  }
   const novelty = await readPilotCheckDisposition(ctx, row)
   if (novelty?.kind === 'retry') {
     if (event.kind !== 'expiry' || now < row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS) return 'verification_pending'
-    return learnerCancelled ? 'evidence_lost' : 'delivery_window_unavailable'
+    return 'delivery_window_unavailable'
   }
-  if (novelty?.reasonCode === 'novel_item_unavailable') return learnerCancelled ? 'evidence_lost' : 'stimulus_exposed'
+  if (novelty?.reasonCode === 'novel_item_unavailable') return 'stimulus_exposed'
   if (novelty?.reasonCode === 'evidence_unavailable' || event.kind === 'unplayable') return 'evidence_lost'
   if (event.kind === 'replace') return row.phase === 'abandoned' && row.reasonCode === 'abandoned' ? 'learner_ended' : null
-  if (learnerCancelled) return 'learner_ended'
   return await pilotDeliveryWindowLoss(ctx, row) ?? (row.purpose.kind === 'measurement_cold' ? 'cold_window_ended' : 'playable_window_ended')
 }
 

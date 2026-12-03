@@ -3,12 +3,14 @@ import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api } from './_generated/api'
 import type { GenericValidator } from 'convex/values'
+import { ConvexError } from 'convex/values'
 import schema from './schema'
 import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PERSONAL_EXPORT_CHILD_CONTENT_PARENTS, PERSONAL_EXPORT_COLLECTION_POLICY } from './lib/learnV2PersonalExportCollections'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../tests/fixtures/learn-v2-export-content'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LINEAGE_EXPORT_FIELDS, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
@@ -111,6 +113,65 @@ test('the measurement control is unassisted and eligible before any personal exp
   expect(await fixture.t.run(ctx => ctx.db.get(accepted.submissionId))).toMatchObject({
     assistanceSnapshot: { state: 'unassisted' }, validitySnapshot: { measurementEligible: true },
   })
+})
+
+test('ZIP authorization resumes the dev owner index across multiple pages', async () => {
+  const f = await measurementExportFixture(convexTest(schema, modules), identity.tokenIdentifier)
+  const opportunities = await f.t.run(async ctx => {
+    const { _id, _creationTime, ...fields } = (await ctx.db.get(f.assessmentOpportunityId))!
+    const ids = [_id]
+    for (let i = 1; i < 17; i++) ids.push(await ctx.db.insert('learnAssessmentOpportunities', fields))
+    return ids
+  })
+  const devPage = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).paginate({ cursor: null, numItems: 8 }))
+  expect(devPage.page.map(row => row._id)).toEqual(opportunities.slice(0, 8))
+  const first = await f.owner.mutation(api.dataExport.authorizePersonalExport, {})
+  expect(first.done).toBe(false)
+  const authorizationId = first.authorizationId
+  const hash = await privacyDigest(devPage.continueCursor)
+  await f.t.run(ctx => ctx.db.patch(authorizationId, { deliveryReceiptHash: hash }))
+
+  const second = await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId, cursor: devPage.continueCursor })
+  const devSecond = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).paginate({ cursor: devPage.continueCursor, numItems: 8 }))
+  expect(second).toEqual({ authorizationId, cursor: devSecond.continueCursor, done: false })
+  expect(await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId, cursor: second.cursor! }))
+    .toEqual({ authorizationId, cursor: null, done: true })
+  const authorized = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).take(20))
+  expect(authorized.filter(row => row.status === 'unknown').map(row => row.assessmentOpportunityId)).toEqual(opportunities)
+})
+
+test.each(['unknown version', 'incompatible native index'] as const)('ZIP authorization asks to restart an incompatible issued cursor (%s)', async (mode) => {
+  const f = await measurementExportFixture(convexTest(schema, modules), identity.tokenIdentifier)
+  await f.t.run(async ctx => {
+    const { _id, _creationTime, ...fields } = (await ctx.db.get(f.assessmentOpportunityId))!
+    for (let i = 1; i < 9; i++) await ctx.db.insert('learnAssessmentOpportunities', fields)
+  })
+  const first = await f.owner.mutation(api.dataExport.authorizePersonalExport, {})
+  expect(first).toMatchObject({ cursor: expect.stringMatching(/^learn-export:v1:/), done: false })
+  const cursor = mode === 'unknown version' ? first.cursor!.replace('v1:', 'v0:') : first.cursor!
+  const hash = await privacyDigest(cursor)
+  await f.t.run(ctx => ctx.db.patch(first.authorizationId, { deliveryReceiptHash: hash }))
+
+  const resume = () => f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId: first.authorizationId, cursor })
+  if (mode === 'incompatible native index') {
+    const runtime = Reflect.get(globalThis, 'Convex') as { asyncSyscall: unknown }
+    type AsyncSyscall = (operation: string, args: string) => Promise<string>
+    const original = Object.getOwnPropertyDescriptor(runtime, 'asyncSyscall')!.get as () => AsyncSyscall
+    const rejectInvalidCursor: AsyncSyscall = async (operation, args) => {
+      if (operation === '1.0/queryPage') throw new ConvexError({ isConvexSystemError: true, paginationError: 'InvalidCursor' })
+      return original.call(runtime)(operation, args)
+    }
+    const syscall = vi.spyOn(runtime, 'asyncSyscall', 'get').mockImplementation(() => rejectInvalidCursor)
+    try { await expect(resume()).rejects.toThrow('personal_export_cursor_restart') }
+    finally { syscall.mockRestore() }
+  } else await expect(resume()).rejects.toThrow('personal_export_cursor_restart')
+  const restarted = await f.owner.mutation(api.dataExport.authorizePersonalExport, {})
+  expect(restarted).toMatchObject({ cursor: expect.stringMatching(/^learn-export:v1:/), done: false })
+  expect(await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId: restarted.authorizationId, cursor: restarted.cursor! }))
+    .toMatchObject({ cursor: null, done: true })
 })
 
 test.each(PERSONAL_EXPORT_CONTENT_CASES)('exported %s.%s records unresolved assistance before measurement sealing', async (collection, field) => {
