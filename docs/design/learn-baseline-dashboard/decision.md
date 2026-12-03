@@ -434,4 +434,28 @@ Resolve these against the real report API before building:
 
 **Documented residual:** HTTP status under the client-only internal prefix is 200 for any path; the hydrated page is indistinguishable from an unknown-route 404. The report route is client-only (`ssr: false`), which is the approved architecture. Every path under `/app/learn/internal/` is served the same neutral shell with status 200, so the report URL can't be told apart from an unknown internal path, and after hydration it matches the unknown-route 404 exactly. A test checks that the report path and an unknown internal path resolve to the same client-only route rules and the same neutral shell.
 
+### 2026-12-03: no dead ends (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new copy.
+
+**Rule:** every settled view that isn't a success offers an in-page recovery action: "Try again", "Go back home" or "Reload". The only exceptions are the intended terminal states: not-found, denied, and the neutral signed-out shell, which offers "Go back home". A build in progress and Loading aren't settled.
+
+**Change:**
+- One pure rule, `recoveryFor`, decides recovery for every report view. A non-success view offers Refresh when Refresh is available, and otherwise "Try again". The page renders "Try again" wherever the rule asks for it, so states such as "Nothing measured yet" or "This report isn't available" with Refresh blocked are no longer dead ends.
+- An incomplete listing also downgrades a readable fallback, not only the run's own seal. The fallback shows in the unconfirmed state with "Try again" instead of telling the viewer to Refresh while Refresh is off. A known build keeps being watched.
+- When Convex auth finishes without a token for a signed-in account, for example after a failed token fetch, the page shows the neutral shell with "Reload the page to continue." and "Reload". That wording comes from the existing sign-in-changed state, and there is no report wording. Convex doesn't retry by itself, so Reload stays offered after connectivity returns.
+- A table test checks every view the decision can produce against `recoveryFor`, and a screen-level table checks the failed, mismatch, Reload and signed-out screens. The model-based harness checks that any warning or error banner on a quiet page comes with an enabled "Try again" or Refresh.
+
+### 2026-12-03: installed credentials, unsettled authority and announce-equals-render (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new copy.
+
+**Change:**
+- The report viewer tracks whether an installed credential is ready separately from the app's profile write. While Convex auth reports unauthenticated for a signed-in account, the viewer checks the Convex client's installed token: immediately, on reconnect, when the tab becomes visible and every five seconds. A valid installed token for the same account is enough to run discovery. The auth plugin is unchanged. The neutral Reload shell remains for the case where no valid token is installed.
+- A grant-scoped refusal suspends every action at once, using the recheck gate, until its rediscovery settles. If rediscovery fails, the page shows the retryable error with "Try again" and Refresh stays off.
+- On every retry path, a follow-up read or listing that fails keeps the shown seal in the unconfirmed state with "Try again".
+- Credential renewal always re-reads the retained target's manifest, so an invalidated seal can't stay on screen as current. This is a fresh server check, not a viewer residual.
+- A run's terminal status is kept as a fact even when a later read returns a readable fallback seal, so a finished Refresh can't return to Building. An operational read failure never outranks it.
+- The announced state always matches the rendered state. "Try again" and the recheck derive their announcement only from the view on screen, and a scoped announcement drops when the view's banner changes. This replaces the 26b rule that a settled readable fallback announces "The latest report’s status couldn’t be confirmed" even when the latest run ended: the page now announces the banner it renders, "The latest report run isn’t available". The model-based harness checks that announcement and render agree, and that nothing is enabled while authority is unsettled.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

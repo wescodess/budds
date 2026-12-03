@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { computed, defineComponent, h, ref } from 'vue'
+import { computed, defineComponent, h, ref, shallowRef } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { ConvexError } from 'convex/values'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
@@ -3944,14 +3944,15 @@ describe('Baseline report: round 26b regressions', () => {
     wrapper.unmount()
   })
 
-  it('regression: Try again that settles on a readable fallback announces the unconfirmed status even when the latest run ended', async () => {
+  it('regression: Try again that settles on a readable fallback announces exactly the rendered state when the latest run ended', async () => {
     const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
     const { wrapper, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
     expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
     await reports().session.value!.retryList()
     await flushPromises()
-    expect(text(wrapper, 'baseline-live')).toBe('The latest report’s status couldn’t be confirmed')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The latest report run isn’t available')
     wrapper.unmount()
   })
 })
@@ -4311,6 +4312,105 @@ describe('Baseline report: round 29b regressions', () => {
     observer.disconnect()
     expect(updates.filter(update => update === 'The new report sealed and is now shown.')).toHaveLength(1)
     expect(updates).toContain('Checked for the latest report.')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 30a regressions', () => {
+  it.each([
+    ['failed', '[data-testid="baseline-discovery-retry"]'],
+    ['mismatch', '[data-testid="baseline-mismatch-reload"]'],
+    ['auth_failed', '[data-testid="baseline-auth-reload"]'],
+    ['signed_out', '[data-testid="baseline-signed-out-home"]'],
+  ] as const)('the %s screen offers its recovery action', async (value, action) => {
+    const Host = defineComponent({
+      setup: () => () => h(ReportScreen, { reports: { status: computed(() => value), session: shallowRef(null), retry: vi.fn(), reload: vi.fn() } as never }),
+    })
+    const wrapper = await mountSuspended(Host)
+    expect(wrapper.find(action).exists()).toBe(true)
+    expect(wrapper.text()).not.toMatch(/baseline|report/i)
+    wrapper.unmount()
+  })
+
+  it('regression: an incomplete listing over a readable fallback shows it as unconfirmed with Try again', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
+    const listed = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+    const { wrapper, setFound, reports } = await mount(listed, runs)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
+    setFound({ ...listed, isComplete: false })
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-unconfirmed-retry"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('regression: a settled non-success view with Refresh unavailable always offers Try again', async () => {
+    const { wrapper, setFound, reports } = await mount(discovery(sealedRun()), { run_sealed: { manifest: unavailableManifest('unavailable', ['protocol_not_frozen']) } })
+    expect(wrapper.find('[data-testid="baseline-banner-protocol"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-recover-retry"]').attributes('disabled')).toBeUndefined()
+    setFound(discovery(sealedRun()))
+    await reports().session.value!.retryList()
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 30b regressions', () => {
+  it('regression: suspends every action while a grant refusal is rediscovered, then offers Try again with Refresh off when rediscovery fails', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => listing.promise)
+    api.request.mockRejectedValueOnce(refused('report_access_denied'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(session.state.rechecking).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(await session.copyReference(async () => {})).toBe(false)
+    listing.reject(new Error('network'))
+    await flushPromises()
+    expect(session.state.rechecking).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps the unconfirmed view when Try again lists the same run but its manifest read fails', async () => {
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    setFound({ ...discovery(sealedRun()), isComplete: false })
+    await session.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    setFound(discovery(sealedRun()))
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockRejectedValue(new Error('network'))
+    await session.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The latest report’s status couldn’t be confirmed')
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: credential renewal revalidates the retained target’s manifest', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns() }
+    const { wrapper, api, authority } = await mount(discovery(sealedRun()), runs)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    runs.run_sealed = { manifest: failedReceipt() }
+    const reads = api.readManifest.mock.calls.length
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(api.readManifest.mock.calls.slice(reads).some(([id]) => id === 'run_sealed')).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
     wrapper.unmount()
   })
 })

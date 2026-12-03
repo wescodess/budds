@@ -214,17 +214,16 @@ export function createReportSession(deps: ReportSessionDeps) {
       const latest = latestRun.value
       return latest && latest.reportRunId === target.value ? { start: latest.enrollmentStartAt, end: latest.enrollmentEndAt } : null
     })
-    const read = computed(() => {
-      const value = deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy })
-      const unconfirmable = unresolvedListing.value && !!value.seal && value.state === 'seal'
-      return unconfirmable ? { ...value, state: 'fallback_unknown' as const } : value
-    })
+    const settledRead = computed(() => deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy }))
+    const retryUnlisted = computed(() => state.facts.retriedAt > 0 && state.discoveryErrored && state.facts.discoveryAt > state.facts.retriedAt)
+    const unconfirmable = computed(() => (unresolvedListing.value || retryUnlisted.value) && !!settledRead.value.seal && ['seal', 'fallback_ended'].includes(settledRead.value.state))
+    const read = computed(() => unconfirmable.value ? { ...settledRead.value, state: 'fallback_unknown' as const } : settledRead.value)
     view.read = read
     const relevant = computed(() => {
       const current = request.value
       return deciding.value ?? (current && (target.value === current.id || target.value === current.replacedBy) ? current : null)
     })
-    const watching = computed(() => (!relevant.value || relevant.value.replacedBy !== null) && !(sealResolved(state.facts, target.value) && read.value.state !== 'seal') && buildKnown(state.facts, target.value, read.value))
+    const watching = computed(() => !unconfirmable.value && (!relevant.value || relevant.value.replacedBy !== null) && !(sealResolved(state.facts, target.value) && read.value.state !== 'seal') && buildKnown(state.facts, target.value, read.value))
     view.watching = watching
     const inputs = computed<DecisionInput>(() => {
       const blocked = blockedRun.value !== null && blockedRun.value === target.value
@@ -280,7 +279,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     const viewKey = computed(() => {
       const value = reportView.value
       if (value.kind === 'loading') return null
-      return `${value.kind}:${value.kind === 'sealed' ? value.manifest.reportRunId : value.kind === 'placeholder' ? value.placeholder : ''}`
+      if (value.kind === 'sealed') return `sealed:${value.manifest.reportRunId}:${value.latestUnconfirmed ? 'unconfirmed' : value.latestUnavailable ? 'unavailable' : 'current'}`
+      return `${value.kind}:${value.kind === 'placeholder' ? value.placeholder : ''}`
     })
     const inScope = (value: Scope) => {
       if (value.target !== target.value) return false
@@ -335,7 +335,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
-    const canRefresh = computed(() => !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking
+    const canRefresh = computed(() => !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking
       && !unresolvedListing.value)
     const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking)
     const canExport = computed(() => settledSeal.value && !state.exporting)
@@ -405,7 +405,9 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (reason === 'denied' && grantScoped) {
       const grantIn = grant.value?.viewerGrantId
       invalidate()
+      state.rechecking = true
       void rediscover().then((result) => {
+        if (alive) state.rechecking = false
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
           blockedRun.value = target.value
@@ -474,11 +476,10 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function settledOutcome(): Outcome {
     const current = reportView.value
-    const confirmed = !state.discoveryErrored && !readFailed(state.facts, target.value)
     if (building.value) return { text: BANNER_TITLES.building }
     if (current.kind === 'error') return { text: BANNER_TITLES.error }
     if (current.kind === 'sealed') {
-      if (current.latestUnconfirmed || !confirmed || current.manifest.reportRunId !== target.value) return { text: BANNER_TITLES.latestUnconfirmed }
+      if (current.latestUnconfirmed) return { text: BANNER_TITLES.latestUnconfirmed }
       if (current.latestUnavailable) return { text: BANNER_TITLES.latestUnavailable }
       return { text: decisionKey.value && !heard.value.has(decisionKey.value) ? decision.value.announcement! : BANNER_TITLES.checked }
     }
@@ -1024,7 +1025,11 @@ export function createReportSession(deps: ReportSessionDeps) {
     credential = authority
     syncToken()
     armExpiry()
-    void rediscover()
+    void rediscover().then((result) => {
+      if (result !== 'current' || !alive) return
+      invalidate()
+      void load()
+    })
   }
 
   const session = {
@@ -1037,6 +1042,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get reading() { return running !== null },
     get busy() { return running !== null || activeDiscovery !== 0 || state.requesting || exactPending },
     get polling() { return pollTimer !== undefined },
+    get blocked() { return blockedRun.value !== null && blockedRun.value === target.value },
     grant: grant as ComputedRef<DiscoveredGrant | null>,
     latestRun,
     target,

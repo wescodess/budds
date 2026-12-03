@@ -15,14 +15,23 @@ import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery,
 const SEEDS = 256
 const STEPS = 40
 const SEED_TIMEOUT_MS = 30_000
+const SAYS = {
+  'The report didn’t load': 'baseline-banner-error',
+  'The latest report’s status couldn’t be confirmed': 'baseline-banner-latest-unconfirmed',
+  'The report list couldn’t be read completely': 'baseline-banner-list-incomplete',
+  'This report isn’t available': 'baseline-banner-failed',
+  'No report yet': 'baseline-banner-no-report',
+  'Building a new report': 'baseline-banner-building',
+}
+const WARNINGS = ['baseline-banner-error', 'baseline-banner-list-incomplete', 'baseline-banner-latest-unconfirmed', 'baseline-banner-latest-unavailable', 'baseline-banner-failed', 'baseline-banner-protocol', 'baseline-banner-no-report']
 const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didn’t finish.', 'A newer report replaced this refresh.']
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -32,7 +41,7 @@ type Fault = Kind | 'last_page'
 const FAULTY: Fault[] = ['discover', 'ordinary', 'exact', 'exact', 'cells', 'last_page', 'last_page', 'request', 'download']
 type Entry = {
   tick: number, kind: Kind, run: string, attempt: number, last: boolean, key: string, value: unknown
-  done: boolean, ok: boolean, deliveredTick: number, settle: (ok: boolean) => void
+  done: boolean, ok: boolean, deliveredTick: number, settle: (ok: boolean, code?: string) => void
 }
 
 const effective = new Set<Action>()
@@ -41,7 +50,7 @@ const FULL = admission('published', 'not_admitted', 'not_admitted')
 const BUILDING = unavailableManifest('building', ['report_building'])
 const FAILED = failedReceipt()
 const DISABLED = unavailableManifest('disabled', ['disabled', 'protocol_not_frozen'])
-const RETRIES = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry']
+const RETRIES = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry', 'baseline-recover-retry']
 const PAGES = cellPages('run_0', SCENARIOS.partial())
 const seals = new Map<string, Extract<LearnV2Report, { status: 'sealed' }>>()
 const cutoffOf = (id: string) => FIXTURE_NOW - (100 - Number(id.slice(4))) * 60_000
@@ -90,9 +99,8 @@ function createServer() {
     },
     discover(): LearnV2ReportDiscovery {
       const latest = ids().at(-1)!
-      if (gap) return { ...discovery(), isComplete: false }
-      const listing = discovery({ reportRunId: latest, cutoff: cutoffOf(latest) })
-      return partial ? { ...listing, isComplete: false } : listing
+      const listed = gap ? { ...discovery(), isComplete: false } : discovery({ reportRunId: latest, cutoff: cutoffOf(latest) })
+      return !gap && partial ? { ...listed, isComplete: false } : listed
     },
     request(key: string) {
       const id = accepted.get(key) ?? create()
@@ -109,23 +117,23 @@ function createLedger() {
   let tick = 0
   let budget = { reads: 0, label: '' }
   let exceeded: string | null = null
-  const plan = new Map<Fault, 'hold' | 'fail'>()
+  const plan = new Map<Fault, 'hold' | 'fail' | 'deny'>()
   return {
     entries, held,
     get exceeded() { return exceeded },
     step(label: string) { budget = { reads: 0, label } },
-    arm: (fault: Fault, mode: 'hold' | 'fail') => { plan.set(fault, mode) },
+    arm: (fault: Fault, mode: 'hold' | 'fail' | 'deny') => { plan.set(fault, mode) },
     disarm: () => plan.clear(),
     quiet: () => entries.every(entry => entry.done),
     call<T>(kind: Kind, value: T, detail: Partial<Pick<Entry, 'run' | 'attempt' | 'last' | 'key'>> = {}) {
       return new Promise<T>((resolve, reject) => {
         const entry: Entry = {
           tick: ++tick, kind, run: '', attempt: 0, last: false, key: '', ...detail, value, done: false, ok: false, deliveredTick: 0,
-          settle(ok) {
+          settle(ok, code = 'report_operational_failure') {
             if (entry.done) return
             Object.assign(entry, { done: true, ok, deliveredTick: ++tick })
             if (ok) resolve(value)
-            else reject(Object.assign(new ConvexError({ code: 'report_operational_failure' }), { message: 'Server Error' }))
+            else reject(Object.assign(new ConvexError({ code }), { message: 'Server Error' }))
           },
         }
         entries.push(entry)
@@ -138,8 +146,9 @@ function createLedger() {
         const fault = kind === 'cells' && detail.last ? 'last_page' : kind
         const mode = plan.get(fault)
         plan.delete(fault)
-        if (mode) effective.add(mode === 'hold' ? 'hold_next' : 'fail_next')
+        if (mode === 'hold' || mode === 'fail') effective.add(mode === 'hold' ? 'hold_next' : 'fail_next')
         if (mode === 'hold') held.push(entry)
+        else if (mode === 'deny') queueMicrotask(() => entry.settle(false, 'report_access_denied'))
         else queueMicrotask(() => entry.settle(mode !== 'fail'))
       })
     },
@@ -311,6 +320,13 @@ describe('Baseline report: model-based ledger', () => {
       if (newest && (newest.value as LearnV2ReportDiscovery).isComplete === false && !request) expect(enabled('baseline-refresh')).toBe(false)
       previousLive = live
       const retryPending = retryMark !== null && ledger.entries.slice(retryMark).some(entry => !entry.done && entry.kind === 'ordinary')
+      if (session?.blocked) {
+        expect(enabled('baseline-export')).toBe(false)
+        expect(enabled('baseline-refresh')).toBe(false)
+        expect(retryButton()).toBeDefined()
+        before = { shown: onScreen(), building: find('baseline-banner-building').exists() }
+        return
+      }
       if (session?.state.suspended || session?.state.rechecking || retryPending) {
         expect(enabled('baseline-export')).toBe(false)
         expect(enabled('baseline-refresh')).toBe(false)
@@ -336,10 +352,17 @@ describe('Baseline report: model-based ledger', () => {
         if (model.withdrawn(target)) expect(shown).not.toBe(target)
         else expect(shown).toBe(target)
       }
+      const says = SAYS[live as keyof typeof SAYS]
+      if (ledger.quiet() && says) expect(find(says).exists()).toBe(true)
+      if (ledger.quiet() && live === 'Checked for the latest report.') expect(WARNINGS.some(id => find(id).exists())).toBe(false)
+      if (ledger.quiet() && !building && WARNINGS.some(id => find(id).exists())) {
+        expect(RETRIES.some(id => enabled(id)) || enabled('baseline-refresh')).toBe(true)
+        reached.add('recovery_offered')
+      }
       if (ledger.quiet()) {
         expect(find('baseline-report').attributes('data-view')).not.toBe('loading')
         const ended = !target || (model.terminal(status) && !model.namesSeal(target))
-        if (!shown && !building && !ended) expect(retryButton()).toBeDefined()
+        if (!shown && !building && !ended) expect(!!retryButton() || enabled('baseline-refresh')).toBe(true)
       }
       if (before.shown && !shown && !model.usable(before.shown)) reached.add('refused_seal_hidden')
       if (model.terminal(status)) {
@@ -384,6 +407,16 @@ describe('Baseline report: model-based ledger', () => {
       switch (action) {
         case 'list_gap': server.toggleGap(); effective.add(action); break
         case 'list_gap_run': server.togglePartial(); effective.add(action); break
+        case 'refresh_denied': {
+          if (!enabled('baseline-refresh')) break
+          ledger.arm('request', 'deny')
+          ledger.arm('discover', 'hold')
+          await find('baseline-refresh').trigger('click')
+          await flushPromises()
+          await check()
+          ledger.held.filter(entry => entry.kind === 'discover' && !entry.done).at(-1)?.settle(false)
+          break
+        }
         case 'retry_suspended': {
           const session = wrapper.session()
           if (!session || session.reading) break

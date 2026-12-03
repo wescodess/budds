@@ -6,6 +6,7 @@ import {
   type PopulationKey, type Tone,
 } from './model'
 import type { ReportSession, ReportView } from './reportSession'
+import { recoveryFor } from './reportDecision'
 
 const { session } = defineProps<{ session: ReportSession | null }>()
 const DENIED: ReportView = { kind: 'denied' }
@@ -63,6 +64,14 @@ const openableIn = (population: PopulationKey) => !!sealed.value
 const openableDesktop = computed(() => columns.value.some(column => openableIn(column.population)))
 const openableMobile = computed(() => openableIn(tab.value))
 const showsGrid = computed(() => view.value.kind === 'sealed' || view.value.kind === 'placeholder')
+const recovery = computed(() => recoveryFor({
+  kind: view.value.kind,
+  placeholder: placeholderView.value?.placeholder,
+  latestUnavailable: sealed.value?.latestUnavailable,
+  latestUnconfirmed: sealed.value?.latestUnconfirmed,
+  building: !!building.value,
+  canRefresh: canRefresh.value,
+}))
 const showsRefreshNote = computed(() => !!sealed.value || ['failed', 'no_report', 'list_incomplete'].includes(placeholderView.value?.placeholder ?? ''))
 const listIncomplete = computed(() => placeholderView.value?.placeholder === 'list_incomplete' && !building.value)
 
@@ -226,6 +235,9 @@ async function copyReference() {
     </div>
     <div v-if="sealed?.latestUnconfirmed">
       <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-unconfirmed-retry" @click="retryFrom">Try again</UiButton>
+    </div>
+    <div v-if="recovery === 'retry' && view.kind !== 'error' && !listIncomplete && !sealed?.latestUnconfirmed">
+      <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-recover-retry" @click="retryFrom">Try again</UiButton>
     </div>
 
     <section v-if="showsGrid" class="space-y-3" aria-labelledby="baseline-matrix-heading">

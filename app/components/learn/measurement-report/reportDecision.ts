@@ -112,6 +112,25 @@ function resolveLive(input: DecisionInput): Decision {
   return finish(input, { ...base, settle: true, announcement: input.manifest === 'seal' ? ANNOUNCEMENTS.sealed : ANNOUNCEMENTS.ended })
 }
 
+export type RecoveryView = {
+  kind: 'loading' | 'denied' | 'error' | 'sealed' | 'placeholder'
+  placeholder?: 'protocol_not_frozen' | 'failed' | 'building' | 'no_report' | 'list_incomplete'
+  latestUnavailable?: boolean
+  latestUnconfirmed?: boolean
+  building: boolean
+  canRefresh: boolean
+}
+export type Recovery = 'success' | 'in_progress' | 'terminal' | 'retry' | 'refresh'
+
+export function recoveryFor(view: RecoveryView): Recovery {
+  if (view.kind === 'loading') return 'in_progress'
+  if (view.kind === 'denied') return 'terminal'
+  if (view.kind === 'error' || view.latestUnconfirmed || view.placeholder === 'list_incomplete') return 'retry'
+  if (view.building || view.placeholder === 'building') return 'in_progress'
+  if (view.kind === 'sealed' && !view.latestUnavailable) return 'success'
+  return view.canRefresh ? 'refresh' : 'retry'
+}
+
 export function screenFor(authority: DecisionAuthority, session: string): string {
   return authority === 'live' ? session : resolveReportView({
     authority, gate: 'none', discovery: 'run', requested: 'none', manifest: 'none', readFailed: false, watching: false, stalled: false,

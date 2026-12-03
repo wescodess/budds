@@ -8,7 +8,7 @@ import { createReportSession, credentialOf, type ReportSession, type ServerClock
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
 
-export type ReportStatus = 'off' | 'waiting' | 'mismatch' | 'active' | 'not_found' | 'failed' | 'denied' | 'signed_out'
+export type ReportStatus = 'off' | 'waiting' | 'mismatch' | 'active' | 'not_found' | 'failed' | 'denied' | 'signed_out' | 'auth_failed'
 export type ReportSessions = { status: ComputedRef<ReportStatus>, session: ShallowRef<ReportSession | null>, retry: () => void, reload: () => void }
 export type ReportSessionOptions = {
   full: boolean
@@ -130,6 +130,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!enabled) return 'off'
     const current = session.value
     if (!current && signedOut.value && !mismatch.value) return 'signed_out'
+    if (!current && viewer?.stalled?.value && !mismatch.value && !denied.value) return 'auth_failed'
     const phase = current ? ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase] : 'waiting'
     return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus
   })

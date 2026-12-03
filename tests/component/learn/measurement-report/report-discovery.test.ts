@@ -227,6 +227,43 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
   })
 
+  it('regression: offers Reload in the neutral shell when the Convex token fetch failed for a signed-in account, after connectivity returns', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    session(user)
+    convex.authenticated.value = false
+    convex.token.value = null
+    convex.ready.value = true
+    const { page } = await mountPage()
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {})
+    window.dispatchEvent(new Event('online'))
+    await settle()
+    expect(status(page)).toBe('auth_failed')
+    expect(page.find('[aria-busy="true"]').exists()).toBe(false)
+    expect(page.text()).not.toMatch(/baseline|report/i)
+    await page.get('[data-testid="baseline-auth-reload"]').trigger('click')
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(calls(user, 'discoverReports')).toHaveLength(0)
+  })
+
+  it('regression: runs discovery once a rotated token is installed after the profile write left Convex unauthenticated', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    session(user)
+    convex.authenticated.value = false
+    convex.token.value = null
+    convex.ready.value = true
+    const { page } = await mountPage()
+    expect(status(page)).toBe('auth_failed')
+    expect(calls(user, 'discoverReports')).toHaveLength(0)
+    install(user)
+    window.dispatchEvent(new Event('online'))
+    await settle()
+    await settle()
+    expect(calls(user, 'discoverReports')).toHaveLength(2)
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+  })
+
   it('shows the mismatch state while Convex is authenticated for a different subject than the session user', async () => {
     server.discover = async () => grantFor()
     const user = nextUser()

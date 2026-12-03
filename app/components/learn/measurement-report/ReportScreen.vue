@@ -32,6 +32,11 @@ watch(status, async (next) => {
       <LearnMeasurementReportBanner tone="muted" :icon="Info" title="Your sign-in changed" body="Reload the page to continue." testid="baseline-banner-mismatch" />
       <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-mismatch-reload" @click="reload()">Reload</UiButton>
     </div>
+    <div v-else-if="status === 'auth_failed'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-auth-failed">
+      <UiSkeleton class="h-24 w-full rounded-2xl" />
+      <p class="font-inter text-sm font-medium text-muted-foreground">Reload the page to continue.</p>
+      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-auth-reload" @click="reload()">Reload</UiButton>
+    </div>
     <div v-else-if="status === 'signed_out'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-signed-out">
       <UiSkeleton class="h-24 w-full rounded-2xl" />
       <UiButton as-child variant="outline" class="h-9 rounded-xl">

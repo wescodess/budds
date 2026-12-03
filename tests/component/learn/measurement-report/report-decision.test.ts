@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  ANNOUNCEMENTS, resolveReportView,
+  ANNOUNCEMENTS, recoveryFor, resolveReportView, type DecisionView, type RecoveryView,
   type Decision, type DecisionAuthority, type DecisionDiscovery, type DecisionGate, type DecisionInput, type DecisionManifest, type DecisionRequested,
 } from '~/components/learn/measurement-report/reportDecision'
 
@@ -270,5 +270,44 @@ describe('resolveReportView properties', () => {
       expect(decision.poll).toBe(decision.view === 'building_over_seal' || decision.view === 'building_placeholder')
       if (decision.settle) expect(input.requested).not.toBe('none')
     }
+  })
+})
+
+describe('Every settled view offers recovery', () => {
+  const asView = (decision: Decision, canRefresh: boolean): RecoveryView | 'terminal' => {
+    const sealed = (latestUnconfirmed: boolean, building: boolean): RecoveryView => ({ kind: 'sealed', latestUnavailable: decision.latestUnavailable, latestUnconfirmed, building, canRefresh })
+    const placeholder = (value: RecoveryView['placeholder']): RecoveryView => ({ kind: 'placeholder', placeholder: value, building: value === 'building', canRefresh })
+    const views: Record<DecisionView, RecoveryView | 'terminal'> = {
+      report: sealed(false, false),
+      report_unconfirmed: sealed(true, false),
+      building_over_seal: sealed(false, true),
+      building_placeholder: placeholder('building'),
+      incomplete_list: placeholder('list_incomplete'),
+      unavailable: placeholder('failed'),
+      protocol: placeholder('protocol_not_frozen'),
+      no_report: placeholder('no_report'),
+      error: { kind: 'error', building: false, canRefresh },
+      loading: { kind: 'loading', building: false, canRefresh },
+      denied: 'terminal',
+      mismatch: 'terminal',
+    }
+    return views[decision.view]
+  }
+
+  it('gives every non-success view a recovery the page can act on, for every reachable decision', () => {
+    const seen = new Set<DecisionView>()
+    for (const input of combinations) for (const canRefresh of [false, true]) {
+      const decision = resolveReportView(input)
+      seen.add(decision.view)
+      const view = asView(decision, canRefresh)
+      if (view === 'terminal') continue
+      const recovery = recoveryFor(view)
+      const success = decision.view === 'report' && !decision.latestUnavailable
+      const inProgress = ['loading', 'building_over_seal', 'building_placeholder'].includes(decision.view)
+      if (success) expect(recovery).toBe('success')
+      else if (inProgress) expect(recovery).toBe('in_progress')
+      else expect(recovery === 'retry' || (recovery === 'refresh' && canRefresh)).toBe(true)
+    }
+    expect([...seen].sort()).toEqual(['building_over_seal', 'building_placeholder', 'denied', 'error', 'incomplete_list', 'loading', 'mismatch', 'no_report', 'protocol', 'report', 'report_unconfirmed', 'unavailable'])
   })
 })
