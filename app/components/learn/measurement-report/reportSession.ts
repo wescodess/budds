@@ -317,7 +317,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     })
     const inScope = (value: Scope) => {
       if (value.target !== target.value) return false
-      if (value.refusal !== null) return !!value.seal && (state.facts.seals[value.seal]?.verified ?? 0) < value.refusal && shownSeal.value === null
+      if (value.refusal !== null) return !!value.seal && (state.facts.seals[value.seal]?.verified ?? 0) < value.refusal && shownSeal.value === null && reportView.value.kind === 'loading'
       return (shownSeal.value === null || value.seal === null || value.seal === shownSeal.value)
         && (value.building || building.value === null) && value.view === viewKey.value
     }
@@ -517,14 +517,18 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   async function finish(action: ReportAction, outcome: Outcome, live: () => boolean = () => true) {
     await nextTick()
-    if (!live() || !commit(() => {})) return
+    const pending = () => state.facts.event?.action === action && !state.facts.event.text
+    if (!live() || !commit(() => {})) {
+      if (alive && pending()) dispatch({ type: 'event', event: null })
+      return
+    }
     const seal = outcome.seal === undefined ? shownSeal.value : outcome.seal
     const refusal = outcome.refusal ?? null
     if (outcome.notice) dispatch({ type: 'notice', notice: { ...outcome.notice, ...scopeNow(seal, refusal, action) } })
-    if (yields(action) || (action === 'recheck' && state.rechecking)) return
-    const text = outcome.text ?? outcome.notice?.title
+    if (action === 'recheck' && state.rechecking) return
+    const text = yields(action) ? null : outcome.text ?? outcome.notice?.title
     if (text) event(text, seal, refusal, action)
-    else if (state.facts.event?.action === action && !state.facts.event.text) dispatch({ type: 'event', event: null })
+    else if (pending()) dispatch({ type: 'event', event: null })
   }
   async function settle() {
     for (;;) {

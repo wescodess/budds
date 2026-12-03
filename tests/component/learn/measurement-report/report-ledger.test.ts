@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -408,11 +408,20 @@ describe('Baseline report: model-based ledger', () => {
       }
       if (session && ledger.quiet() && !session.busy && !session.state.rechecking) expect(session.state.phase).not.toBe('discovering')
       const banners = wrapper.findAll('[data-testid^="baseline-banner-"]')
+      if (find('baseline-banner-error').exists() && !session?.state.rechecking && !find('baseline-live').text().startsWith('Building')) {
+        const spoken = find('baseline-live').text()
+        expect(['', 'The report didn’t load', 'Checked for the latest report.']).toContain(spoken)
+        if (!spoken) expect(find('baseline-banner-error').attributes('role')).toBe('alert')
+        reached.add('error_announces_itself')
+      }
       const shownView = session?.view.value
       const shownRun = shownView?.kind === 'sealed' ? shownView.manifest.reportRunId : null
       for (const id of ['baseline-banner-latest-unconfirmed', 'baseline-banner-latest-unavailable']) {
         if (!find(id).exists()) continue
-        expect(find(id).text().includes('earlier sealed report')).toBe(shownRun !== session?.target.value)
+        const range = session?.targetRange.value
+        const query = shownView?.kind === 'sealed' ? shownView.manifest.query : null
+        const sameRange = !!range && !!query && query.enrollmentStartAt === range.start && query.enrollmentEndAt === range.end
+        expect(find(id).text().includes('earlier sealed report')).toBe(shownRun !== session?.target.value && sameRange)
         reached.add('banner_names_fallback')
       }
       const build = session?.building.value

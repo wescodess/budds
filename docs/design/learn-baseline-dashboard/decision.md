@@ -619,4 +619,15 @@ Resolve these against the real report API before building:
 - The 15-second monotonic deadline now covers every wait for credential readiness: the first Convex handshake, and waiting for a replacement token after one expires. When that wait stalls, the page shows the existing "Reload the page to continue." state.
 - The model-based harness checks that a settled page never shows a run's own cached seal after a newer ordinary read selected another seal without a newer exact confirmation, and that a pending attempt with a changed target shows its held seal as unconfirmed.
 
+### 2026-12-03: focus through recovery, view-owned announcements and range-true fallback wording (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording: the unconfirmed banner drops its same-range sentence when the ranges differ.
+
+**Change:**
+- An action keeps its focus target until the whole action settles, including any recovery read that follows it, for example the manifest and page reads after a refused download. Focus stays on the heading while the page is still loading, then returns to the action's own control if it is enabled, and otherwise to an enabled "Try again".
+- An announcement belongs to the view that issued it. A refusal's announcement or notice, such as "Export stopped", stays only while the page loads its replacement view. When an error or any other view settles, the earlier announcement is dropped and the new view announces itself once, through its own banner.
+- An action whose outcome is skipped, because another check holds the gate or the action is no longer current, clears its pending announcement. A stale pending announcement can no longer silence later banners.
+- "An earlier sealed report for this range is shown instead." appears only when the shown seal is a fallback and both its enrollment boundaries match the target's. Otherwise the unconfirmed banner keeps its title and says only "Try again in a moment.", which is existing wording.
+- The model-based harness checks that whenever the error view shows, the live region says the error title (or "Checked for the latest report.") or is empty with the error banner announcing itself, and that the same-range sentence appears only when both range boundaries match.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

@@ -57,7 +57,8 @@ function recoverFocus() {
   if (!stranded) return
   const now = document.activeElement as HTMLButtonElement | null
   const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
-  const waiting = !settled.value || (stranded === 'baseline-refresh' && !usableButton(stranded) && (!!building.value || refreshOpen.value || view.value.kind === 'loading'))
+  const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value))
+  const waiting = !settled.value || (!usableButton(stranded) && working)
   const recovery = RETRY_BUTTONS.map(usableButton).find(Boolean)
   if (waiting && recovery && !usableButton(stranded)) {
     stranded = null
@@ -91,7 +92,12 @@ async function exportMenuClosed(event: Event) {
   await nextTick()
   if (settled.value) recoverFocus()
 }
-const fallbackShown = computed(() => !!sealed.value && sealed.value.manifest.reportRunId !== session?.target.value)
+const fallbackShown = computed(() => {
+  const range = session?.targetRange.value
+  const query = sealed.value?.manifest.query
+  return !!query && sealed.value!.manifest.reportRunId !== session?.target.value
+    && !!range && query.enrollmentStartAt === range.start && query.enrollmentEndAt === range.end
+})
 const retryHint = computed(() => rechecking.value ? '' : ' Try again in a moment.')
 const offersRetry = computed(() => view.value.kind === 'error' || listIncomplete.value || !!sealed.value?.latestUnconfirmed || recovery.value === 'retry')
 const noticeBody = computed(() => {
