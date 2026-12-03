@@ -310,7 +310,7 @@ function pointerReferences(value: unknown, limit: number) {
     typeof reference === 'string' && reference.length > 0 && reference.length <= 256)
 }
 
-async function pointerCursorReference(ctx: QueryCtx, userId: string, cursor: string | null): Promise<PointerContinuation | null> {
+async function pointerCursorReference(userId: string, cursor: string | null): Promise<PointerContinuation | null> {
   if (cursor === null) return { position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false }
   const legacy = cursor.startsWith(LEGACY_POINTER_CURSOR_PREFIX)
   let value: PointerContinuation
@@ -336,26 +336,17 @@ async function pointerCursorReference(ctx: QueryCtx, userId: string, cursor: str
       || !pointerReferences(scan.pending, POINTER_SAVED_PAGE) || !pointerReferences(scan.shown, LEARN_TODAY_CHECK_LIMIT))
     || !Number.isFinite(value.startedAt) || value.startedAt > Date.now()
     || value.position !== null && (!value.position || !Number.isFinite(value.position.closeAt) || value.position.closeAt < 0
-      || typeof value.position.learningVoidId !== 'string' || !pointerReferences([value.position.delayedCheckId], 1))) return null
+      || !pointerReferences([value.position.delayedCheckId], 1)
+      || !legacy && value.position.learningVoidId !== undefined && typeof value.position.learningVoidId !== 'string')) return null
   if (!legacy) return value
   if (!messageSigningSecret() || scan !== undefined || value.savedOutsidePilot !== undefined) return null
-  if (value.position) {
-    const { _id, userId: owner } = value.position as PointerPosition & Partial<Pick<Doc<'learnAssessmentOpportunities'>, '_id' | 'userId'>>
-    const id = typeof _id === 'string' && ctx.db.normalizeId('learnAssessmentOpportunities', _id)
-    if (owner !== userId || !id) return null
-    const row = await ctx.db.get(id)
-    if (!row || row.userId !== userId || hasStoredPilotScope(row) || row.closeAt !== value.position.closeAt
-      || row.delayedCheckId !== value.position.delayedCheckId || row.learningVoidId !== value.position.learningVoidId) return null
-    const { closeAt, delayedCheckId, learningVoidId } = row
-    return { ...value, position: { closeAt, delayedCheckId, learningVoidId } }
-  }
-  // Saved-only pages can resume on the original owner-scoped index.
-  if (value.mainDone && value.versionsDone && !value.savedDone && value.savedCursor !== null && !value.pending.length) return value
-  const pending = value.pending[0] ? await findTodayCheck(ctx, userId, value.pending[0]) : null
-  return pending && !hasStoredPilotScope(pending) ? value : null
+  // Legacy positions supply sort keys only. The authenticated owner supplies the index scope.
+  const { position } = value
+  if (position && (!('userId' in position) || position.userId !== userId)) return null
+  return { ...value, position: position && { closeAt: position.closeAt, delayedCheckId: position.delayedCheckId } }
 }
 
-type PointerPosition = Pick<Doc<'learnAssessmentOpportunities'>, 'closeAt' | 'delayedCheckId' | 'learningVoidId'>
+type PointerPosition = Pick<Doc<'learnAssessmentOpportunities'>, 'closeAt' | 'delayedCheckId'> & { learningVoidId?: Id<'learningVoids'> }
 type PointerFields = ['contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId', '_creationTime']
 type PointerRange = IndexRangeBuilder<Doc<'learnAssessmentOpportunities'>, ['userId', ...PointerFields], 1>
   | IndexRangeBuilder<Doc<'learnAssessmentOpportunities'>, ['userId', 'pilotScoped', ...PointerFields], 2>
@@ -421,7 +412,7 @@ async function resumeLegacyPointerDiscovery(ctx: QueryCtx, userId: string, conti
 
 async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: string | null = null,
   pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
-  const continuation = await pointerCursorReference(ctx, userId, cursor)
+  const continuation = await pointerCursorReference(userId, cursor)
   if (!continuation) return restartPointers('cursor_invalid')
   if (continuation.startedAt < Date.now() - 3_600_000) return restartPointers('cursor_expired')
   const pilot = await retiringPilotMarkerForObservedScope(ctx, userId)

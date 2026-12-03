@@ -242,6 +242,9 @@ describe('Learn V2 foundational lifecycle', () => {
       expect(partitioned).toMatchObject({ page: first.page, continueCursor: expect.stringMatching(/^pilot-ordinary-v1:/) })
       await expect(owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: partitioned.continueCursor, numItems: 50 } }))
         .resolves.toMatchObject({ page: second.page, isDone: true })
+      await t.run(ctx => ctx.db.delete(devPage.page.at(-1)!._id))
+      await expect(owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: devPage.continueCursor, numItems: 50 } }))
+        .resolves.toMatchObject({ page: second.page, isDone: true })
     }
     finally {
       if (previous === undefined) delete process.env.LEARN_V2_ENABLED

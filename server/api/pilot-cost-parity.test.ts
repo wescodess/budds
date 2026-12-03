@@ -184,7 +184,7 @@ async function loadExportZip(owner: Owner, pilotWork?: { learningVoidId: Id<'lea
   })
 }
 
-async function pointerWorkload(t: Test, owner: Owner, count: 5 | 9 = 5) {
+async function seedPointerWorkload(t: Test, owner: Owner, count: number) {
   vi.spyOn(Math, 'random').mockReturnValue(0.25)
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-today-cursor-secret')
   const definition = { configurationId: 'parity.measurement.v1', configurationVersion: 'parity.measurement.v1', kind: 'measurement_rubric' as const,
@@ -215,26 +215,47 @@ async function pointerWorkload(t: Test, owner: Owner, count: 5 | 9 = 5) {
     expect(await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: f.graph.studySessionId,
       expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: `parity_pointer_start_${i}`, entryPoint: 'today' })).toMatchObject({ status: 'assessment' })
   }
+}
+
+async function devTodayCursor(t: Test, cursor: string, count: 5 | 7 | 9) {
+  const state = JSON.parse((await openOwnerCursor('today-checks-v3', canvasIdentity.tokenIdentifier, cursor))!)
+  const position = await t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
+    q.eq('userId', canvasIdentity.tokenIdentifier).eq('delayedCheckId', state.position.delayedCheckId)).unique())
+  if (!position) throw new Error('Missing Today fixture boundary')
+  expect(state.position).toEqual({ closeAt: position.closeAt, delayedCheckId: position.delayedCheckId, learningVoidId: position.learningVoidId })
+  const legacy = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position }))}`
+  expect(createHash('sha256').update(JSON.stringify(legacy)).digest('hex')).toBe(devGolden.legacyTodayCursorSha256[count])
+  return { cursor: legacy, position }
+}
+
+const pointerVersion = LEARN_TODAY_CHECK_POINTER_VERSION
+
+async function seedDevTodayResume(t: Test) {
+  const owner = t.withIdentity(canvasIdentity)
+  await seedPointerWorkload(t, owner, 7)
+  const first = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion })
+  expect(first.checks).toHaveLength(4)
+  return await devTodayCursor(t, first.continueCursor!, 7)
+}
+
+async function pointerWorkload(t: Test, owner: Owner, count: 5 | 9 = 5) {
+  await seedPointerWorkload(t, owner, count)
   return async () => {
-    const pointerVersion = LEARN_TODAY_CHECK_POINTER_VERSION
     const first = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion })
     expect(first).toMatchObject({ status: 'available', isDone: false })
     expect(first.checks).toHaveLength(4)
     const second = await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: first.continueCursor! })
     expect(second).toMatchObject({ status: 'available', isDone: count === 5, continueCursor: count === 5 ? null : expect.stringMatching(/^today-checks-v3:/u) })
     expect(first.checks.length + second.checks.length).toBe(Math.min(8, count))
-    const state = JSON.parse((await openOwnerCursor('today-checks-v3', canvasIdentity.tokenIdentifier, first.continueCursor!))!)
-    const position = await t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
-      q.eq('userId', canvasIdentity.tokenIdentifier).eq('delayedCheckId', state.position.delayedCheckId)).unique())
-    expect(state.position).toEqual({ closeAt: position?.closeAt, delayedCheckId: position?.delayedCheckId, learningVoidId: position?.learningVoidId })
-    const devCursor = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position }))}`
-    expect(createHash('sha256').update(JSON.stringify(devCursor)).digest('hex')).toBe(devGolden.legacyTodayCursorSha256[count])
+    const { cursor: devCursor } = await devTodayCursor(t, first.continueCursor!, count)
     const unmeasuredOwner = t.withIdentity(canvasIdentity)
     await expect(unmeasuredOwner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor: devCursor })).resolves.toEqual(second)
     const otherOwner = t.withIdentity(identity)
     await otherOwner.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: identity.tokenIdentifier, enabled: true })
-    const tampered = `today-checks-v2:${encodeURIComponent(JSON.stringify({ ...state, position: { ...position, closeAt: position!.closeAt + 1 } }))}`
+    const signed = first.continueCursor!
+    const byte = signed.indexOf(':') + 1
+    const tampered = `${signed.slice(0, byte)}${signed[byte] === 'a' ? 'b' : 'a'}${signed.slice(byte + 1)}`
     for (const [reader, cursor] of [[unmeasuredOwner, tampered], [otherOwner, devCursor]] as const) {
       await expect(reader.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor }))
         .resolves.toEqual({ status: 'restart_required', reasonCode: 'cursor_invalid', checks: [], isDone: false, continueCursor: null })
@@ -636,6 +657,13 @@ const cases: Case[] = [
     },
   },
   { endpoint: 'Today check pointers across two pages', responses: true, pointers: true, setup: pointerWorkload },
+  {
+    endpoint: 'Today resumes a dev cursor', responses: true, pointers: true,
+    setup: async (t, owner) => {
+      const { cursor } = await seedDevTodayResume(t)
+      return async () => await owner.query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor })
+    },
+  },
 ]
 
 test('a validated dev Today position resumes and issues an owner-bound continuation', async () => {
@@ -649,6 +677,30 @@ test('a validated dev Today position resumes and issues an owner-bound continuat
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: canvasIdentity.tokenIdentifier, enabled: true })
   await (await pointerWorkload(t, owner, 9))()
+})
+
+test('a dev Today cursor resumes after its boundary folder is deleted', async () => {
+  policy.responses = true
+  policy.pointers = true
+  vi.useFakeTimers()
+  vi.setSystemTime(now)
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(canvasIdentity)
+  await owner.mutation(api.users.upsertUser, {})
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: canvasIdentity.tokenIdentifier, enabled: true })
+  const { cursor, position } = await seedDevTodayResume(t)
+  const folderId = await t.run(async ctx => (await ctx.db.get(position.learningVoidId))!.folderId)
+  await owner.mutation(api.folders.deleteFolder, { id: folderId })
+  await t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await t.run(ctx => ctx.db.get(position._id))).toBeNull()
+
+  const reads: ReadCounts = { ranges: 0, rows: 0 }
+  const resumed = await measuredOwner(owner, reads).query(api.learnV2Today.getCheckPointers, { pointerVersion, cursor })
+  expect(resumed).toMatchObject({ status: 'available', reasonCode: null, isDone: true, continueCursor: null })
+  expect(resumed.checks).toHaveLength(3)
+  expect(createHash('sha256').update(JSON.stringify(resumed)).digest('hex')).toBe(devGolden.sha256['Today resumes a dev cursor'])
+  expect(reads).toEqual(devGolden.legacyTodayResumeAfterDeletion)
 })
 
 test.each([false, true])('ZIP authorization pages keep ordinary read costs with open pilot work, responses=%s', async responses => {

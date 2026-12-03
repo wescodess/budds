@@ -12,6 +12,7 @@ const coverage = {
     projected: ['_id', 'userId', 'sessionContentId', 'order', 'kind', 'content', 'claimOrdersJson'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
     },
   },
   sessionContent: {
@@ -30,12 +31,14 @@ const coverage = {
     projected: ['_id', 'userId', 'sessionContentId', 'order', 'claim', 'verifierVersion', 'confidence'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
     },
   },
   learnClaimSupports: {
     projected: ['_id', 'userId', 'sessionContentClaimId', 'sourceSnapshotId', 'entailment', 'verifierVersion', 'confidence', 'conflictStatus'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
       sourceExcerptId: 'The consumer returns snapshot identity, not excerpt identity; source access is checked by the manifest.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',
     },
@@ -174,6 +177,7 @@ const coverage = {
     projected: ['_id', 'userId', 'threadId', 'activityId', 'artifactKind', 'revision', 'title', 'summary', 'r2ObjectKey'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The pilot boundary checks scope before projecting teaching content.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       updatedAt: 'Update time does not change teaching content.',

@@ -115,7 +115,7 @@ test('the measurement control is unassisted and eligible before any personal exp
   })
 })
 
-test('ZIP authorization resumes the dev owner index across multiple pages', async () => {
+test('ZIP authorization resumes the dev owner index after its boundary opportunity is deleted', async () => {
   const f = await measurementExportFixture(convexTest(schema, modules), identity.tokenIdentifier)
   const opportunities = await f.t.run(async ctx => {
     const { _id, _creationTime, ...fields } = (await ctx.db.get(f.assessmentOpportunityId))!
@@ -130,7 +130,10 @@ test('ZIP authorization resumes the dev owner index across multiple pages', asyn
   expect(first.done).toBe(false)
   const authorizationId = first.authorizationId
   const hash = await privacyDigest(devPage.continueCursor)
-  await f.t.run(ctx => ctx.db.patch(authorizationId, { deliveryReceiptHash: hash }))
+  await f.t.run(async ctx => {
+    await ctx.db.patch(authorizationId, { deliveryReceiptHash: hash })
+    await ctx.db.delete(devPage.page.at(-1)!._id)
+  })
 
   const second = await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId, cursor: devPage.continueCursor })
   const devSecond = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')

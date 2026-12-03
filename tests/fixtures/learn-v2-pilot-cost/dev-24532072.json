@@ -27,7 +27,8 @@
     "Current Mission at 32 Voids": "db634932a2c0adaf9e5638a22b08e6ba9358e491962ce0a69c1e2fe933976f19",
     "first ordinary check grant": "d27405e55d72d9018e2fda5141ae4af04ad71bf9b9b6e6045d5c8550ef197dbb",
     "Today at 128 sessions": "4aeb652d8364a9f6c602c89fd2ca02899e1c89b71b26149f6f8278a3cf140d6b",
-    "Today check pointers across two pages": "ba29152a0488e9fdc06d33dca7dab015f6f266afcca933cd3289987b2de74386"
+    "Today check pointers across two pages": "ba29152a0488e9fdc06d33dca7dab015f6f266afcca933cd3289987b2de74386",
+    "Today resumes a dev cursor": "e11fea43d523649354972ee489df79705efebd3b5c55d80a2bae38e4f9af0c9c"
   },
   "reads": {
     "setReferenceScope with 512 references": {
@@ -137,12 +138,18 @@
     "Today check pointers across two pages": {
       "ranges": 335,
       "rows": 308
+    },
+    "Today resumes a dev cursor": {
+      "ranges": 203,
+      "rows": 183
     }
   },
   "legacyTodayCursorSha256": {
     "5": "fd1b6da0cd69bcc35dd902ee5a981deee26d44f7130ff37585c2081e17e074e0",
+    "7": "19eb5fa271a2b7fc0f23b1e297ffcb42c9da8ac43e6b49dc604e910c26cf4d02",
     "9": "2d0be853011852b79eba6a0f67df1c69313d0e2c0985cfd074d7204ab1ae82e0"
   },
+  "legacyTodayResumeAfterDeletion": { "ranges": 203, "rows": 183 },
   "personalExportAuthorizationPages": [
     { "ranges": 54, "rows": 12 },
     { "ranges": 46, "rows": 5 }

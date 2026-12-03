@@ -1410,6 +1410,8 @@ test('ordinary thread history and resume use indexed partitions ahead of large p
     }))
     return ids.reverse()
   })
+  const legacy = await f.t.run(ctx => ctx.db.query('learningThreads').withIndex('by_userId_and_updatedAt', q =>
+    q.eq('userId', userId)).order('desc').paginate({ cursor: null, numItems: 8 }))
   for (let page = 0; page < 5; page++) await f.t.run(async ctx => {
     for (let i = 0; i < 5; i++) await ctx.db.insert('learningThreads', {
       ...pilotThread, originalNeed: 'x'.repeat(800 * 1024), updatedAt: now + page * 5 + i, currentActivityId: undefined,
@@ -1420,6 +1422,10 @@ test('ordinary thread history and resume use indexed partitions ahead of large p
   const second = await f.owner.query(api.learnAdaptive.listThreadHistory, { cursor: first.continueCursor })
   expect(second.page.map(thread => thread.threadId)).toEqual(ordinary.slice(8))
   expect((await f.owner.query(api.learnAdaptive.listResumeCandidates, {})).map(thread => thread.threadId)).toEqual(ordinary)
+  const boundary = legacy.page.at(-1)!
+  await f.t.run(ctx => ctx.db.delete(boundary._id))
+  const resumed = await f.owner.query(api.learnAdaptive.listThreadHistory, { cursor: legacy.continueCursor })
+  expect(resumed.page.map(thread => thread.threadId)).toEqual(ordinary.slice(ordinary.indexOf(boundary._id) + 1))
 })
 
 test('Canvas withholds a granted prompt and rejects an answer after proof withdrawal', async () => {
@@ -2069,6 +2075,8 @@ test('lesson-block export resumes both rollout and scoped cursors', async () => 
   const legacy = await read(fromDev.continueCursor)
   expect(legacy.page).toEqual(next.page)
   expect(legacy.page).toMatchObject([{ sessionContentId: contentId }])
+  await f.t.run(ctx => ctx.db.delete(fromDev.page[0]!._id))
+  expect((await read(fromDev.continueCursor)).page).toEqual(legacy.page)
 })
 
 test('folder deletion keeps legacy course content private through bounded cleanup', async () => {
