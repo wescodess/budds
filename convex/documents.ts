@@ -355,7 +355,7 @@ export const countsByFolder = query({
 export const updateDocumentStatus = internalMutation({
   args: {
     id: v.id("documents"),
-    ingestionOwnerId: v.optional(v.string()),
+    initialUpload: v.optional(v.literal(true)),
     status: v.union(
       v.literal("processing"),
       v.literal("indexing"),
@@ -379,10 +379,13 @@ export const updateDocumentStatus = internalMutation({
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
     if (args.status === "indexing" && !LEARN_MEASUREMENT_CAPABILITIES.responses) {
-      const indexedAt = Date.now();
-      const userId = args.ingestionOwnerId ?? (await ctx.db.get(args.id))?.userId;
-      if (userId) await appendTodayDependencyEvent(ctx, userId, { indexingDocumentId: args.id }, indexedAt);
-      await ctx.db.patch(args.id, { ...patch, indexingStartedAt: indexedAt });
+      const current = args.initialUpload ? null : await ctx.db.get(args.id);
+      if (current?.hasTodayAuthorities && current.status === "success") {
+        const indexedAt = Date.now();
+        await appendTodayDependencyEvent(ctx, current.userId, { indexingDocumentId: current._id }, indexedAt);
+        patch.indexingStartedAt = indexedAt;
+      }
+      await ctx.db.patch(args.id, patch);
       return;
     }
     if (args.status !== "success" || args.sourceRevision !== undefined || args.contentHash !== undefined || args.r2Key !== undefined) {

@@ -740,7 +740,7 @@ test('a successful wrapper job with a continuing block closes with the opening r
   expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_today_not_admitted_v1' })
 })
 
-test.each([60_000, 0])('an unresolved opening receipt scheduled %s ms before close is attributed before retirement', async beforeClose => {
+test.each([60_000, 0])('retirement checks the exclusive deadline for an opening receipt scheduled %s ms before close', async beforeClose => {
   const f = await materialized()
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -756,7 +756,9 @@ test.each([60_000, 0])('an unresolved opening receipt scheduled %s ms before clo
   })
   vi.setSystemTime(slot.closeAt)
   await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_due_work_late' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({
+    phase: 'abandoned', reasonCode: beforeClose > 0 ? 'system_due_work_late' : 'system_today_not_admitted_v1',
+  })
   expect((await f.work()).filter(row => row.assessmentOpportunityId === slot._id)).toEqual([])
   await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
 })

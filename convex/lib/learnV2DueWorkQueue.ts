@@ -27,16 +27,16 @@ export function learnUnprocessedOpeningDispatchAt(work: Doc<'learnMeasurementDue
   return at === Infinity ? undefined : at
 }
 
-export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWork'>, closeAt: number) {
+export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWork'>, closeAt: number, includeDeadline = true) {
   return [work.windowFaultAt, learnUnprocessedOpeningDispatchAt(work),
     work.lastProcessedAt !== undefined && work.lastProcessedAt > closeAt ? openingDispatchAt(work) : undefined]
-    .some(at => at !== undefined && at <= closeAt)
+    .some(at => at !== undefined && (at < closeAt || includeDeadline && at === closeAt))
 }
 
 type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' | 'dueAt'>
   & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'todayAuthorityId' | 'todayDeliveryInterrupted'>>
 
-export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
+export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput, onQueued?: () => Promise<void>) {
   const closesDuringRollback = input.kind === 'today_authority' || input.kind === 'today_close'
   if (!closesDuringRollback && !learnDueWorkEnabled()) return
   const duringRollback = closesDuringRollback || input.kind === 'today_retry' ? true as const : undefined
@@ -52,6 +52,7 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
       await ctx.db.patch(previous._id, { duringRollback })
     return
   }
+  await onQueued?.()
   const now = Date.now()
   await ctx.db.insert('learnMeasurementDueWork', { ...input, duringRollback, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
@@ -82,7 +83,7 @@ export async function retireLearnOpportunityDueWork(ctx: MutationCtx, row: Doc<'
     const work = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
       q.eq('userId', row.userId).eq('key', `${row._id}:${kind}`)).unique()
     if (work) {
-      if (kind === 'open') faulted = learnOpeningWorkFaultedInWindow(work, row.closeAt)
+      if (kind === 'open') faulted = learnOpeningWorkFaultedInWindow(work, row.closeAt, row.todayAdmission === undefined)
       await ctx.db.delete(work._id)
     }
   }
@@ -102,12 +103,12 @@ export async function retireLearnOwnerFault(ctx: MutationCtx, userId: string) {
   if (work && ['parked', 'terminal'].includes(work.state)) await ctx.db.delete(work._id)
 }
 
-export async function learnOpportunityFaultedInWindow(ctx: QueryCtx | MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {
+export async function learnOpportunityFaultedInWindow(ctx: QueryCtx | MutationCtx, row: Doc<'learnAssessmentOpportunities'>, includeDeadline = row.todayAdmission === undefined) {
   if (!row.todayAdmission && !learnDueWorkEnabled()) return false
   const work = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', row.userId).eq('key', `${row._id}:open`)).unique()
   return work?.kind === 'open' && work.assessmentOpportunityId === row._id && work.assignmentId === row.assignmentId
-    && learnOpeningWorkFaultedInWindow(work, row.closeAt)
+    && learnOpeningWorkFaultedInWindow(work, row.closeAt, includeDeadline)
 }
 
 export async function hasUnresolvedLearnDueWork(ctx: QueryCtx | MutationCtx, userId: string, cutoff: number) {

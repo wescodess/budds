@@ -22,7 +22,7 @@ import { measurementDeliveryProviderAvailable, measurementItemReason, measuremen
 import { LEARN_HELP_ADMISSION_VERSION } from './learnV2HelpContract'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { enqueueLearnDueWork, learnDueWorkEnabled, retainTodayCloseWork } from './learnV2DueWorkQueue'
-import { appendTodayWindowEvent, appendTodayWindowInterruption, TODAY_COVERAGE_INTERVAL_MS, TODAY_COVERAGE_TOLERANCE_MS } from './learnV2TodayWindow'
+import { appendTodayWindowEvent, appendTodayWindowInterruption, todayCanvasSubjectHash, TODAY_COVERAGE_INTERVAL_MS, TODAY_COVERAGE_TOLERANCE_MS } from './learnV2TodayWindow'
 
 export { hasTodayReadRoom, readTodayPreparationRows, TODAY_WRITE_HEADROOM } from './learnV2AuthorityReads'
 export { TODAY_COVERAGE_INTERVAL_MS } from './learnV2TodayWindow'
@@ -49,7 +49,6 @@ const readTodayAvailability = (ctx: ReadCtx) => ctx.db.query('learnMeasurementTo
 const todayDeliveryProtocol = () => learnDueWorkEnabled() ? getFrozenLearnMeasurementProtocol() : null
 const canvasActivityContract = 'learn-adaptive.activity-contract.v1'
 const canvasEvaluationContract = 'learn-adaptive.evaluation.v1'
-const canvasSubjectHash = (userId: string) => privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
 
 function canvasPilotGate(version: string | undefined, input: NonNullable<Parameters<typeof adaptiveV2PilotDecision>[1]>) {
   return version === process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST && adaptiveV2PilotDecision(version, input).allowed
@@ -59,7 +58,7 @@ export async function canvasPilotDecision(userId: string, binding: Opportunity['
   evaluationVersion: string, manifestVersion: string | undefined, now = Date.now()) {
   return canvasPilotGate(manifestVersion, { model: binding.kind === 'model' ? binding.requestedModel : '', now,
     activityContractVersion: contractVersion, evaluationContractVersion: evaluationVersion,
-    learnerHash: await canvasSubjectHash(userId) })
+    learnerHash: await todayCanvasSubjectHash(userId) })
 }
 
 type CheckSurface = {
@@ -87,7 +86,7 @@ async function checkSurface(row: Opportunity, entry: Pick<Entry, 'surface' | 'ca
   if (entry.surface === 'today' || row.contextPins.kind !== 'session' || !row.contextPins.canvas)
     return { surface: entry.surface, binding: row.scoringBinding }
   const { pilotConfigurationVersion, evaluationVersion } = row.contextPins.canvas
-  return { surface: 'canvas', canvasSubject: entry.canvasSubject ?? await canvasSubjectHash(row.userId),
+  return { surface: 'canvas', canvasSubject: entry.canvasSubject ?? await todayCanvasSubjectHash(row.userId),
     binding: row.scoringBinding, pilotVersion: pilotConfigurationVersion, evaluationVersion }
 }
 
@@ -113,8 +112,19 @@ export async function setTodayAvailability(ctx: MutationCtx, enabled: boolean, o
 }
 
 export async function recordTodayAvailabilityCoverage(ctx: MutationCtx) {
-  if (!Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)) return
   const now = Date.now()
+  if (Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)) await sampleTodayAvailability(ctx, now)
+  const cutoff = now - TODAY_COVERAGE_RETENTION_MS
+  const expired = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_endsAt', q => q.lt('endsAt', cutoff)).take(128)
+  for (const row of expired) await ctx.db.delete(row._id)
+  const ended = await ctx.db.query('learnMeasurementTodayAvailabilityEnds').withIndex('by_effectiveAt', q => q.lt('effectiveAt', cutoff)).take(8)
+  for (const row of ended) await ctx.db.delete(row._id)
+  const dependencies = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_dueAt', q =>
+    q.eq('kind', 'today_dependency').lt('dueAt', cutoff)).take(64)
+  for (const row of dependencies) await ctx.db.delete(row._id)
+}
+
+async function sampleTodayAvailability(ctx: MutationCtx, now: number) {
   const control = await readTodayAvailability(ctx)
   await recordCoverageSample(ctx, now, control, { surface: 'today' })
   const manifest = ADAPTIVE_V2_PILOT_MANIFEST
@@ -126,14 +136,6 @@ export async function recordTodayAvailabilityCoverage(ctx: MutationCtx) {
   if (roster && (subjects.length !== roster.subjects.length || subjects.some((subject, index) => subject !== roster.subjects[index])))
     await ctx.db.patch(roster._id, { subjects })
   if (!roster && subjects.length) await ctx.db.insert('learnMeasurementTodayCoverageState', { key: 'canvas_subjects', subjects })
-  const cutoff = now - TODAY_COVERAGE_RETENTION_MS
-  const expired = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_endsAt', q => q.lt('endsAt', cutoff)).take(128)
-  for (const row of expired) await ctx.db.delete(row._id)
-  const ended = await ctx.db.query('learnMeasurementTodayAvailabilityEnds').withIndex('by_effectiveAt', q => q.lt('effectiveAt', cutoff)).take(8)
-  for (const row of ended) await ctx.db.delete(row._id)
-  const dependencies = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_dueAt', q =>
-    q.eq('kind', 'today_dependency').lt('dueAt', cutoff)).take(64)
-  for (const row of dependencies) await ctx.db.delete(row._id)
 }
 
 async function recordCoverageSample(ctx: MutationCtx, now: number, control: Availability | null, target: CheckSurface) {
@@ -654,11 +656,12 @@ export async function recordTodayGateInterruptions(ctx: MutationCtx, candidates:
   if (!pending.length) return
   // Reserve the complete owner-key lookup batch before the first journal write.
   await requireLearnAuthorityReadRoom(ctx, pending.length)
+  const now = Date.now()
   for (const { userId, entry } of pending) {
-    await appendTodayWindowInterruption(ctx, { ...entry, userId }, Date.now(), 'delivery')
     await enqueueLearnDueWork(ctx, { userId, key: todayDeliveryInterruptionKey(entry), kind: 'today_authority',
-      dueAt: Date.now(), todayDeliveryInterrupted: true, assessmentOpportunityId: entry.opportunityId,
-      assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId })
+      dueAt: now, todayDeliveryInterrupted: true, assessmentOpportunityId: entry.opportunityId,
+      assignmentId: entry.assignmentId, learningVoidId: entry.learningVoidId },
+    () => appendTodayWindowInterruption(ctx, { ...entry, userId }, now, 'delivery'))
   }
 }
 

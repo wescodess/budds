@@ -594,7 +594,7 @@ async function uploadToR2AndSync(
 
   await ctx.runMutation(internal.documents.updateDocumentStatus, {
     id: args.documentId,
-    ingestionOwnerId: args.userId,
+    initialUpload: true,
     status: 'indexing',
     r2Key: args.r2Key,
     contentHash,

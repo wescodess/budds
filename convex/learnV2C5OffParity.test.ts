@@ -8,6 +8,7 @@ import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
@@ -225,7 +226,7 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
           idempotencyKey: 'parity_ordinary_acceptance_12345',
         }) : route === 'document move' ? await ctx.runMutation(api.documents.moveDocument, document!)
           : route === 'document indexing' ? await ctx.runMutation(internal.documents.updateDocumentStatus, {
-            id: document!.id, status: 'indexing', ...(import.meta.env.C5_R18_DEV_CAPTURE === '24532072' ? {} : { ingestionOwnerId: userId }),
+            id: document!.id, status: 'indexing', ...(import.meta.env.C5_R18_DEV_CAPTURE === '24532072' ? {} : { initialUpload: true as const }),
           })
           : await ctx.runMutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: f.ids.learningVoidId, expectedRevision: 1,
             status: 'archived', idempotencyKey: 'parity_ordinary_archive_12345' })
@@ -248,6 +249,7 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
     const devReads = { preparation: [486, 2, 3, 0], acceptance: [11_097, 14, 15, 2], terminalization: [4_977, 9, 12, 0],
       grant: [4_977, 9, 12, 0], 'document move': [992, 6, 4, 1], 'document indexing': [207, 1, 0, 0], 'Void archival': [917, 4, 5, 0] }
     expect(value).toEqual(expected[route])
+    if (route === 'document indexing') expect(metrics.documentsWritten.used).toBe(1)
     if (import.meta.env.C5_R18_DEV_CAPTURE === '24532072') console.info('C5_R18_DEV', route, JSON.stringify({ value, reads }))
     else expect(reads).toEqual(devReads[route])
   })
@@ -339,7 +341,7 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
   }
 }, 30_000)
 
-test('the coverage observer performs no database reads or writes with all capabilities off', async () => {
+test('the coverage observer only checks bounded retention ranges with all capabilities off', async () => {
   const f = await fixture('learning', false, true)
   const observe = internal.learnV2Access.recordTodayDeliveryCoverage
   expect(crons.crons['record Learn V2 delivery coverage']).toEqual({ name: getFunctionName(observe), args: [{}], schedule: { type: 'interval', minutes: 1 } })
@@ -348,7 +350,50 @@ test('the coverage observer performs no database reads or writes with all capabi
     return await ctx.meta.getTransactionMetrics()
   })
   expect([metrics.databaseQueries.used, metrics.documentsRead.used, metrics.bytesRead.used,
-    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 0, 0, 0, 0])
+    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([3, 0, 0, 0, 0, 0])
+})
+
+test('an ordinary upload and deletion leave no measurement journal during rollback', async () => {
+  const f = await fixture('learning', false, true)
+  const folderId = (await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId)))!.folderId
+  const id = await f.owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Upload.md', text: 'Ordinary uploaded text.' })
+  const readDependency = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_indexingDocumentId_and_dueAt', q =>
+    q.eq('userId', userId).eq('indexingDocumentId', id)).first())
+  const metrics = await f.t.mutation(async ctx => {
+    await ctx.runMutation(internal.documents.updateDocumentStatus, { id, status: 'indexing' })
+    return await ctx.meta.getTransactionMetrics()
+  })
+  expect.soft(metrics.documentsWritten.used).toBe(1)
+  expect.soft(await readDependency()).toBeNull()
+  await f.owner.mutation(api.documents.deleteDocument, { id })
+  vi.setSystemTime(Date.now() + 36 * 86_400_000)
+  await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  expect(await f.t.run(ctx => ctx.db.get(id))).toBeNull()
+  expect(await readDependency()).toBeNull()
+  const journal = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayWindowEvents').withIndex('by_userId', q =>
+    q.eq('userId', userId)).first())
+  expect(journal).toBeNull()
+})
+
+test('retention prunes expired dependency records in bounded batches with all capabilities off', async () => {
+  const f = await fixture('learning', false, true)
+  expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)).toBe(false)
+  const now = Date.now()
+  const expiredAt = now - 36 * 86_400_000
+  await f.t.run(async ctx => {
+    for (let index = 0; index < 66; index++) {
+      const dueAt = index < 65 ? expiredAt : now - 34 * 86_400_000
+      await ctx.db.insert('learnMeasurementDueWork', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        key: `old-dependency-${index}`, kind: 'today_dependency', state: 'observed', dueAt, nextAttemptAt: Number.MAX_SAFE_INTEGER,
+        createdAt: dueAt, updatedAt: dueAt, attempts: 0, generation: 0 })
+    }
+  })
+  const remaining = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_dueAt', q =>
+    q.eq('kind', 'today_dependency')).take(66))
+  await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  expect((await remaining()).map(row => row.key)).toEqual(['old-dependency-64', 'old-dependency-65'])
+  await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  expect((await remaining()).map(row => row.key)).toEqual(['old-dependency-65'])
 })
 
 test('the disabled due sweep checks only the rollback queue and schedules nothing', async () => {
@@ -515,17 +560,47 @@ test('off-state Today learning start and replay match pinned dev', async () => {
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').take(1))).toEqual([])
 }, 30_000)
 
-test('off-state ordinary reflow replaces sessions with the same reads and scheduling as dev', async () => {
+test.each(['elapsed', 'future', 'preserved'] as const)('three off-state ordinary reflows match dev reads and scheduling for %s sessions', async mode => {
   const f = await fixture('learning', false, true)
-  const { futureId } = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.ids, Date.now()))
-  const { value, metrics } = await f.owner.mutation(async ctx => ({
-    value: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.ids.studyPlanRevisionId,
-      expectedPlanRecordRevision: 1, idempotencyKey: 'off_ordinary_reflow_12345' }), metrics: await ctx.meta.getTransactionMetrics(),
-  }))
-  expect(value).toMatchObject({ changedSessionIds: expect.arrayContaining([futureId]), preservedSessionIds: [], recordRevision: 1 })
-  expect(await f.t.run(ctx => ctx.db.get(futureId))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
-  const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
-  expect(reads).toEqual([9_497, 10, 10, 2])
+  if (mode !== 'elapsed') vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
+  const { futureId } = await f.t.run(async ctx => {
+    const plan = await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
+    if (mode === 'preserved') await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
+    return plan
+  })
+  const later = mode === 'elapsed' ? [6_477, 10, 10, 2] : [6_969, 11, 10, 2]
+  const dev = mode === 'preserved' ? [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]] : [[9_497, 10, 10, 2], later, later]
+  let head = f.ids.studyPlanRevisionId
+  let future = futureId
+  for (const [index, expectedReads] of dev.entries()) {
+    const { value, metrics } = await f.owner.mutation(async ctx => ({
+      value: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+        expectedPlanRecordRevision: 1, idempotencyKey: `off_ordinary_reflow_${index}_12345` }), metrics: await ctx.meta.getTransactionMetrics(),
+    }))
+    const preservedSessionIds = mode === 'preserved' && index === 0 ? [f.ids.studySessionId] : []
+    expect(value).toMatchObject({ changedSessionIds: expect.arrayContaining([future]), preservedSessionIds, recordRevision: 1 })
+    expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
+    expect(value.successorPlanRevisionId).toBeDefined()
+    const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+    if (mode === 'preserved' && index === 1) {
+      expect(reads.slice(1)).toEqual(expectedReads.slice(1))
+      expect(reads[0]! - expectedReads[0]!).toBeLessThan(64)
+    } else expect(reads).toEqual(expectedReads)
+    if (index + 1 === dev.length) break
+    head = value.successorPlanRevisionId!
+    const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+      q.eq('userId', userId).eq('studyPlanRevisionId', head)).take(2))
+    const next = sessions.at(-1)
+    if (!next) throw new Error('Expected successor sessions')
+    if (mode === 'elapsed') {
+      const [first] = sessions
+      if (first?.scheduledEndAt === undefined || sessions.length < 2) throw new Error('Expected two successor sessions')
+      vi.setSystemTime(first.scheduledEndAt + 1)
+      await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: first._id, expectedSessionRevision: first.revision,
+        idempotencyKey: `off_ordinary_expiry_${index}_12345` })
+    }
+    future = next._id
+  }
 }, 30_000)
 
 test('off-state ingestion failure verifies document status once and matches dev reads', async () => {

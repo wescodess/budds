@@ -1599,6 +1599,7 @@ export default defineSchema({
   studyPlans: defineTable({ userId: v.string(), learningVoidId: v.id('learningVoids'), revision: v.number(),
     activeRevisionId: v.optional(v.id('studyPlanRevisions')), createdAt: v.number(), updatedAt: v.optional(v.number()),
     hasCanvasContinuations: v.optional(v.literal(true)),
+    hasCarriedApplications: v.optional(v.boolean()),
     reflowAuthority: v.optional(v.object({
       headRevisionId: v.id('studyPlanRevisions'), blueprintRevisionId: v.id('learnBlueprintRevisions'), blueprintRecordRevision: v.number(),
       ancestors: v.array(v.object({ id: v.id('studyPlanRevisions'), revision: v.number(), acceptedRecordRevision: v.number() })),
@@ -1941,6 +1942,7 @@ export default defineSchema({
   learnMeasurementTodayWindowEvents: defineTable(measurementStorage.todayWindowEventValidator)
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+    .index('by_userId_and_opportunityId_and_eventKey', ['userId', 'opportunityId', 'eventKey'])
     .index('by_userId_and_opportunityId_and_kind_and_effectiveAt', ['userId', 'opportunityId', 'kind', 'effectiveAt']),
   learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
     resumedAfterShutdown: v.optional(v.literal(true)) }),

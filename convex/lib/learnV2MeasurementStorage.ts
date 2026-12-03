@@ -285,6 +285,7 @@ export const todayAuthorityFields = {
 
 const todayWindowEventFields = {
   ...base, learningVoidId: v.id('learningVoids'), opportunityId: v.id('learnAssessmentOpportunities'), effectiveAt: v.number(),
+  eventKey: v.optional(v.string()),
 }
 export const todayWindowEventValidator = v.union(
   v.object({ ...todayWindowEventFields, kind: v.literal('admitted'), openAt: v.number(), closeAt: v.number(), minimumPlayableMs: v.number(),

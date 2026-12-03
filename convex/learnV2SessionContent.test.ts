@@ -81,7 +81,7 @@ async function leaseAndBegin(t: ReturnType<typeof convexTest>, jobId: Id<'learnJ
   return { lease, begun }
 }
 
-test.each([1, 2])('ordinary started content keeps dev behavior through %s reflows with measurement off', async count => {
+test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content keeps its plan through %s reflow attempts for a %s', async (count, placementKind) => {
   vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
   const f = await seedGenerationGraph()
   const { lease, begun } = await leaseAndBegin(f.t, f.graph.jobId)
@@ -94,7 +94,8 @@ test.each([1, 2])('ordinary started content keeps dev behavior through %s reflow
     const { futureId } = await seedFixedCheckPlan(ctx, identity.tokenIdentifier, { studyPlanRevisionId: f.graph.planRevisionId,
       studySessionId: f.graph.sessionId, objectiveId: f.graph.objectiveId }, Date.now())
     await ctx.db.delete(futureId)
-    await ctx.db.patch(f.graph.sessionId, { status: 'ready', missedAt: undefined, scheduledStartAt: Date.now(), scheduledEndAt: Date.now() + 30 * 60_000 })
+    await ctx.db.patch(f.graph.sessionId, { status: 'ready', missedAt: undefined, placementKind,
+      scheduledStartAt: Date.now(), scheduledEndAt: Date.now() + 30 * 60_000 })
     await ctx.db.patch(f.graph.planRevisionId, { acceptedAt: Date.now() })
     await ctx.db.patch(f.graph.blueprintRevisionId, { acceptedAt: Date.now() })
   })
@@ -102,19 +103,13 @@ test.each([1, 2])('ordinary started content keeps dev behavior through %s reflow
   expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
   const before = await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })
   expect(before).not.toBeNull()
-  let planId = f.graph.planRevisionId
   for (let index = 0; index < count; index++) {
-    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
+    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.planRevisionId,
       expectedPlanRecordRevision: 1, idempotencyKey: `ordinary_started_reflow_${index}_12345` })
-    if (!reflow.successorPlanRevisionId) throw new Error('Expected reflow successor')
-    planId = reflow.successorPlanRevisionId
-    expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toBeNull()
-    const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
-      q.eq('userId', identity.tokenIdentifier).eq('studyPlanRevisionId', planId)).take(8))
-    expect(sessions).toEqual([expect.objectContaining({ status: 'in_progress' })])
-    expect(sessions[0]).not.toHaveProperty('startedSessionContentId')
-    expect(sessions[0]).not.toHaveProperty('assessmentOpportunityId')
-    expect(sessions[0]).not.toHaveProperty('carriedPlanRevisionId')
+    expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toEqual(before)
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.planId))).toMatchObject({ activeRevisionId: f.graph.planRevisionId })
+    expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
   }
 })
 

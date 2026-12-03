@@ -127,7 +127,7 @@ async function cohort(route: ProofRoute) {
           if (!entry) throw new Error('Expected a coverage protocol')
           if (coveredSubjects.has(entry.canvasSubject)) return
           await ctx.db.insert('learnMeasurementTodayCoverage', {
-            startedAt: opportunity.openAt, endsAt: opportunity.closeAt, allGatesOn: true, protocolDigest: entry.protocolDigest,
+            startedAt: opportunity.openAt, endsAt: opportunity.closeAt - 1, allGatesOn: true, protocolDigest: entry.protocolDigest,
             surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest, canvasSubject: entry.canvasSubject,
           })
           coveredSubjects.add(entry.canvasSubject)
@@ -467,11 +467,11 @@ test('all measurement tables remain enumerated for export and bounded account de
   const t = convexTest({ schema, modules, transactionLimits: true })
   const userId = 'https://fixture.invalid|c64-delete'
   const seeded = await t.run(ctx => seedCompleteMeasurementStorage(ctx, userId))
-  await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
+  await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'success', hasTodayAuthorities: true }))
   const responses = policy.responses
   policy.responses = false
   try {
-    await t.mutation(internal.documents.updateDocumentStatus, { id: seeded.documentId, status: 'indexing', ingestionOwnerId: userId })
+    await t.mutation(internal.documents.updateDocumentStatus, { id: seeded.documentId, status: 'indexing' })
   } finally { policy.responses = responses }
   expect(await t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_indexingDocumentId_and_dueAt', q =>
     q.eq('userId', userId).eq('indexingDocumentId', seeded.documentId)).first())).toMatchObject({ kind: 'today_dependency', state: 'observed' })

@@ -3,7 +3,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { carryTodayAuthority, invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLegacyLearnCarry, isDedicatedLearnCheck, isLiveStartedLearnSession, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
@@ -235,7 +235,7 @@ export const acceptPlanPreview = mutation({
     await ctx.db.patch(planRevision._id, { status: 'accepted', recordRevision: (planRevision.recordRevision ?? 0) + 1, acceptedAt: now, updatedAt: now })
     await ctx.db.patch(learningVoid._id, { status: 'scheduled', revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
     if (learningVoid.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [planRevision.studyPlanId], now)
-    await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, updatedAt: now })
+    await ctx.db.patch(planRevision.studyPlanId, { activeRevisionId: planRevision._id, reflowAuthority: undefined, hasCarriedApplications: undefined, updatedAt: now })
     const initialSessionIds: Id<'studySessions'>[] = []
     for (const placement of result.placements) initialSessionIds.push(await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevision._id, primaryObjectiveId: placement.objectiveId as Id<'learnObjectives'>, placementId: placement.id, status: 'planned', revision: 1, scheduledStartAt: placement.startUtcMs, scheduledEndAt: placement.endUtcMs, timezone: planRevision.timezone, offsetMinutes: placement.offsetMinutes, placementKind: placement.kind, schedulingPriority: placement.priority, schedulerVersion: planRevision.schedulerVersion }))
     const firstTwo = initialSessionIds.map((id, index) => ({ id, at: result.placements[index]!.startUtcMs })).sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 2)
@@ -478,23 +478,28 @@ const reflow = {
     if (!storedInput) return unavailable
     const ledger = learningVoid.hasTodayAuthorities ? await readTodayAdmissionLedger(learnReadContext(ctx), userId) : null
     const hasStoredAdmissions = ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id) ?? false
-    const knownLineage = hasStoredAdmissions || !!planRoot.hasCanvasContinuations || !!planRoot.reflowAuthority || plan.changeReason === 'future_incomplete_reflow'
+    const knownLineage = hasStoredAdmissions || !!planRoot.hasCanvasContinuations || !!planRoot.hasCarriedApplications
+      || !LEARN_MEASUREMENT_CAPABILITIES.responses && planRoot.hasCarriedApplications === undefined && await hasLegacyLearnCarry(ctx, plan)
     if (knownLineage) ctx = learnReadContext(ctx)
     await requireLearnActiveWorkPlan(ctx, userId, plan)
+    const legacy = legacyLearnSessionReads(ctx)
+    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, knownLineage)
+    if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      for (const session of currentSessions) if (await isLiveStartedLearnSession(ctx, session, now)) return unavailable
+    }
     let lineage = LEARN_MEASUREMENT_CAPABILITIES.responses || knownLineage ? await readLearnPlanLineage(ctx, planRoot, plan) : null
+    if (knownLineage && !lineage) return unavailable
     if (lineage?.legacyParentRevisionId || lineage && planRoot.reflowAuthority?.legacyParentRevisionId) {
       await checkpointLearnPlanLineage(ctx, planRoot, lineage)
       return unavailable
     }
-    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, knownLineage)
-    if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
     const preserveCarries = knownLineage || currentSessions.some(session => session.status === 'in_progress' && session.assessmentPurpose === 'independent_application')
     if (preserveCarries && !lineage) {
       ctx = learnReadContext(ctx)
       lineage = await readLearnPlanLineage(ctx, planRoot, plan)
     }
     const evictedPin = lineage ? evictedLearnReflowPin(lineage) : undefined
-    const legacy = legacyLearnSessionReads(ctx)
     const sessions: Doc<'studySessions'>[] = []
     let skippedCurrent = false
     try {
@@ -514,12 +519,16 @@ const reflow = {
       if (!(error instanceof LearnAuthorityReadLimit)) throw error
       return unavailable
     }
-    const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy, preserveCarries) : null
-    if (evictedPin && carried?.livePlanIds.has(evictedPin)) return unavailable
-    const fixed = await readLearnFixedPlanChecks(ctx, userId, lineage ?? plan, legacy, 0, hasStoredAdmissions)
+    const protectStartedAt = LEARN_MEASUREMENT_CAPABILITIES.responses ? undefined : now
+    const carried = lineage ? await readLearnCarriedSessions(ctx, userId, lineage, MAX_SESSIONS - sessions.length, legacy, preserveCarries, protectStartedAt) : null
+    if (carried?.liveStarted || evictedPin && carried?.livePlanIds.has(evictedPin)) return unavailable
+    const fixed = await readLearnFixedPlanChecks(ctx, userId, lineage ?? plan, legacy, 0, knownLineage)
     if (carried?.readLimited || !fixed.complete || legacy.incomplete > 0) {
       if (lineage) await promoteReadLearnLegacySessions(ctx, userId, lineage.revisions)
       return unavailable
+    }
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      for (const session of fixed.checks) if (await isLiveStartedLearnSession(ctx, session, now)) return unavailable
     }
     sessions.push(...(carried?.sessions ?? []))
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
@@ -550,14 +559,18 @@ const reflow = {
       generationCandidates.push({ id: successorSessionId, objectiveId: session.primaryObjectiveId, revision: 1, scheduledStartAt: placement.startUtcMs })
     }
     const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
+    let carriedApplications = false
     for (const sessionId of reflow.preservedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (session?.status === 'in_progress' && isStoredLearnApplication(session)) {
         if (!session.hasCompactState) await promoteLearnSession(ctx, session)
         await patchLearnSession(ctx, session._id, { carriedPlanRevisionId: successorId })
+        carriedApplications = true
         continue
       }
       if (!session || session.scheduledEndAt === undefined || session.scheduledEndAt <= now || !carriedStatuses.has(session.status)) continue
+      if (!LEARN_MEASUREMENT_CAPABILITIES.responses && session.status === 'in_progress'
+        && (session.startedSessionContentId || session.startedSessionContentRevision !== undefined || session.assessmentOpportunityId)) continue
       // Content belongs to the immutable old session identity. A successor
       // shell must regenerate rather than exposing `ready` without content.
       const retainedBlock = LEARN_MEASUREMENT_CAPABILITIES.responses && session.status === 'blocked'
@@ -576,7 +589,8 @@ const reflow = {
     }
     if (ledger && hasStoredAdmissions) await carryTodayAuthority(ctx, ledger, plan, successorId, now, lineage?.revisions)
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
-    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId, lineage), updatedAt: now })
+    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId, lineage),
+      hasCarriedApplications: reflow.preservedSessionIds.length ? carriedApplications : undefined, updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: [...reflow.preservedSessionIds, ...fixed.checks.map(row => String(row._id))], recordRevision: 1 }
     await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: successorId, reasonCode: 'future_incomplete_reflow_accepted', details: { ...response, parentRevisionId: plan._id }, nowUtcMs: now })

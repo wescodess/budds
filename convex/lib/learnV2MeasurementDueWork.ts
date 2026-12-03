@@ -28,7 +28,7 @@ import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2Aut
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
   isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
-import { readTodayFamilyBlocker, readTodayWindowOutcome } from './learnV2TodayWindow'
+import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
 
@@ -75,11 +75,16 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   if (!reasonCode && verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
   if (!reasonCode && row.todayAdmission === 'open') reasonCode = await readTodayWindowOutcome(ctx, row)
   if (!reasonCode) {
-    const faulted = !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
+    const faulted = !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row, false)
     const blocker = faulted ? null : todaySystemMissingForBlocker(row.reasonCode) ?? todaySystemMissingForBlocker(await readTodayFamilyBlocker(ctx, row))
-    reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? (row.todayCapacityWaited && row.reasonCode !== TODAY_PLAYABILITY_READ_LIMIT
-      ? LEARN_TODAY_SYSTEM_MISSING.capacity : row.eligibleAt !== undefined || row.todayAdmission !== undefined && !learnDueWorkEnabled()
-        ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented)
+    reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? undefined
+    if (!reasonCode && row.todayCapacityWaited && row.reasonCode !== TODAY_PLAYABILITY_READ_LIMIT) reasonCode = LEARN_TODAY_SYSTEM_MISSING.capacity
+    if (!reasonCode) {
+      const subject = learnCheckUsesCanvasSurface(assignment) ? await todayCanvasSubjectHash(userId) : undefined
+      const interrupted = row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
+        || await readTodayOffSample(ctx, row.openAt, row.closeAt, subject)
+      reasonCode = interrupted ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented
+    }
   }
   const todayWindowOutcome = row.todayWindowOutcome ?? { closedAt: row.closeAt, reasonCode }
   await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode, todayWindowOutcome,

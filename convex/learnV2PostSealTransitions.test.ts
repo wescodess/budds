@@ -3,7 +3,8 @@ import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/le
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
+import schema from './schema'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol, type DeliveryTeachingShape } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { canvasFamilyFixture } from '../tests/fixtures/learn-v2-canvas'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
@@ -373,7 +374,10 @@ test.each([false, true])('ordinary scoring preserves teaching and immutable acce
   expect((await f.t.run(ctx => ctx.db.get(f.row._id)))!.contextPins).toEqual(accepted.contextPins)
 })
 
-test.each([{ pass: false, separate: true }, { pass: true, separate: true }, { pass: true, separate: false }])('retained-transfer teaching uses its exact Independent basis and a fresh pair proof: %j', async ({ pass, separate }) => {
+test.each([
+  { pass: false, separate: true, rollback: false }, { pass: true, separate: true, rollback: false },
+  { pass: true, separate: false, rollback: false }, { pass: true, separate: true, rollback: true },
+])('retained-transfer teaching uses its exact Independent basis and a fresh pair proof: %j', async ({ pass, separate, rollback }) => {
   const f = await ordinary()
   expect(await f.score(f.receipt.submissionId)).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
   const basis = (await f.t.run(ctx => ctx.db.get(f.row._id)))!
@@ -381,6 +385,10 @@ test.each([{ pass: false, separate: true }, { pass: true, separate: true }, { pa
   vi.setSystemTime(basisAt + 7 * 86_400_000)
   const retained = await f.t.run(async ctx => {
     const userId = deliveryIdentity.tokenIdentifier
+    if (rollback) {
+      await seedFixedCheckPlan(ctx, userId, f.graph, Date.now())
+      await patchLearnSession(ctx, f.graph.studySessionId, { status: 'completed', missedAt: undefined })
+    }
     const checks = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
       q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(8)
     for (const check of checks) if (check.horizonDays === 7) await ctx.db.patch(check._id, { phase: 'cancelled' })
@@ -398,7 +406,9 @@ test.each([{ pass: false, separate: true }, { pass: true, separate: true }, { pa
     await ctx.db.patch(caseId, { identityValidationId: validationId })
     const clock = measurementClock(syntheticDeliveryProtocol(), { at: basisAt, eventId: basis.authoritativeAttemptId! }, 'UTC', 7)
     const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId,
-      primaryObjectiveId: f.graph.objectiveId, status: 'ready', revision: 1, assistanceRevision: 0, scheduledStartAt: Date.now(), placementKind: 'retained_review', assessmentPurpose: 'retained_transfer' })
+      primaryObjectiveId: f.graph.objectiveId, status: 'ready', revision: 1, assistanceRevision: 0, scheduledStartAt: Date.now(),
+      placementKind: 'retained_review', assessmentPurpose: 'retained_transfer',
+      ...(rollback ? { placementId: 'retained-transfer', schedulingPriority: 'overdue_retained_review', scheduledEndAt: Date.now() + 1_800_000 } : {}) })
     const original = (await ctx.db.get(f.contentId))!
     const sessionContentId = await ctx.db.insert('sessionContent', { ...postSealApplicationFields(original), studySessionId,
       assessmentPurpose: 'retained_transfer' })
@@ -422,9 +432,23 @@ test.each([{ pass: false, separate: true }, { pass: true, separate: true }, { pa
     await ctx.db.patch(sessionContentId, { assessmentOpportunityId: opportunityId })
     return { opportunityId, studySessionId, caseId }
   })
-  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: retained.studySessionId,
-    expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'retained_teaching_start_12345' })
+  const start = { studySessionId: retained.studySessionId,
+    expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'retained_teaching_start_12345' }
+  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)
   if (started.status !== 'assessment' || started.deliveryGrant?.status !== 'granted') throw new Error(`Expected retained grant: ${JSON.stringify(started)}`)
+  if (rollback) {
+    const original = await f.t.run(ctx => getLearnSession(ctx, retained.studySessionId))
+    await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+    policy.responses = false
+    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
+      expectedPlanRecordRevision: 1, idempotencyKey: 'retained_transfer_rollback_reflow_12345' })
+    expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(await f.t.run(ctx => getLearnSession(ctx, retained.studySessionId))).toEqual(original)
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: f.graph.studyPlanRevisionId })
+    policy.responses = true
+    await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })
+    expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toEqual(started)
+  }
   const accepted = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
     version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'retained_teaching_accept_12345', response: {
       target: { assessmentOpportunityId: retained.opportunityId }, expectedRevision: started.deliveryGrant.revision,
@@ -535,7 +559,8 @@ async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = fals
 
 async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', options: { score?: boolean, pass?: boolean,
   beforePreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
-  afterPreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> } = {}) {
+  afterPreparation?: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+  beforeAnswer?: (f: Awaited<ReturnType<typeof fixture>>, row: Doc<'learnAssessmentOpportunities'>) => Promise<void> } = {}) {
   const f = await canvasTeachingFixture(entryPoint, options.pass)
   const instructionalSession = await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))
   const instructionalContent = await f.t.run(ctx => ctx.db.get(f.contentId))
@@ -560,6 +585,7 @@ async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', opti
   const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: row.contextPins.studySessionId,
     expectedSessionRevision: row.contextPins.sessionRevision, idempotencyKey: 'today_surface_post_seal_attach_12345' })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
+  await options.beforeAnswer?.(f, row)
   const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))!
   expect(canvas.responsePrompt).toBeTruthy()
   const receipt = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: attached.threadId, activityId: attached.activityId,
@@ -580,6 +606,47 @@ async function canvasColdTeaching(entryPoint: 'today' | 'canvas' = 'today', opti
     threadId: attached.threadId, checkReference: row.delayedCheckId }))?.checkReceipt
   return { ...f, row, response, assignment, instructionalSession, instructionalContent, attached, canvasReceipt, read, open, help }
 }
+
+test('a started Canvas cold check keeps its plan and accepts an answer after rollback reflow', async () => {
+  const completed = await canvasColdTeaching('canvas', {
+    beforeAnswer: async (f, row) => {
+      if (row.contextPins.kind !== 'session') throw new Error('Expected the Canvas cold session')
+      await f.t.run(async ctx => {
+        await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
+        await patchLearnSession(ctx, f.graph.studySessionId, { status: 'ready', missedAt: undefined })
+      })
+      const sessionId = row.contextPins.studySessionId
+      const before = await f.t.run(ctx => getLearnSession(ctx, sessionId))
+      await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+      policy.responses = false
+      expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+        studyPlanRevisionId: f.graph.studyPlanRevisionId, expectedPlanRecordRevision: 1,
+        idempotencyKey: 'canvas_cold_rollback_reflow_12345',
+      })).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+      expect(await f.t.run(ctx => getLearnSession(ctx, sessionId))).toEqual(before)
+      expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: f.graph.studyPlanRevisionId })
+      policy.responses = true
+      await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })
+    },
+  })
+  expect(completed.response).toMatchObject({ assessmentOpportunityId: completed.row._id, flow: 'canvas' })
+}, 30_000)
+
+test('rollback reflow coverage accounts for every stored assessment purpose and session placement', () => {
+  const assessmentCases = {
+    calibration: 'planless',
+    independent_application: 'native, Canvas, and legacy Canvas carry',
+    retained_transfer: 'retained review',
+    measurement_cold: 'Canvas cold check',
+    measurement_delayed: 'native delayed check with a grant or start marker',
+  } satisfies Record<NonNullable<Doc<'studySessions'>['assessmentPurpose']>, string>
+  const placementCases = {
+    learning: 'instructional', review: 'scheduled review', retained_review: 'retained transfer',
+  } satisfies Record<NonNullable<Doc<'studySessions'>['placementKind']>, string>
+  const fields = schema.tables.studySessions.validator.fields
+  expect(fields.assessmentPurpose.members.map(member => member.value).sort()).toEqual(Object.keys(assessmentCases).sort())
+  expect(fields.placementKind.members.map(member => member.value).sort()).toEqual(Object.keys(placementCases).sort())
+})
 
 async function fillOrdinaryPlan(f: Awaited<ReturnType<typeof fixture>>, count: number) {
   await f.t.run(async ctx => {
@@ -1097,10 +1164,11 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
   const ledger = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).first())
   expect(ledger?.entries ?? []).toEqual([])
   let planId = f.graph.studyPlanRevisionId
+  let carriedPlanRevisionId: typeof planId | undefined
   for (let index = 0; index < count; index++) {
     const rollback = mode === 'rollback' || mode === 'unmarked legacy rollback' && index > 0
     if (mode === 'unmarked legacy rollback' && index > 0) await f.t.run(async ctx => {
-      await ctx.db.patch(f.graph.studyPlanId, { hasCanvasContinuations: undefined, reflowAuthority: undefined })
+      await ctx.db.patch(f.graph.studyPlanId, { hasCanvasContinuations: undefined, hasCarriedApplications: undefined, reflowAuthority: undefined })
       const carry = (await getLearnSession(ctx, started._id))!
       const state = (await ctx.db.query('learnSessionStates').withIndex('by_sessionId', q => q.eq('sessionId', started._id)).unique())!
       const { _id, _creationTime, hasCompactState: _compact, ...legacy } = carry
@@ -1113,14 +1181,22 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
       expectedPlanRecordRevision: 1, idempotencyKey: `canvas_started_reflow_${index}_12345` })
     policy.responses = true
     if (rollback) expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
-    if (!reflow.successorPlanRevisionId) throw new Error('Expected reflow successor')
-    planId = reflow.successorPlanRevisionId
+    if (rollback) {
+      expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+      expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: planId })
+    } else {
+      if (!reflow.successorPlanRevisionId) throw new Error('Expected reflow successor')
+      planId = reflow.successorPlanRevisionId
+      carriedPlanRevisionId = planId
+    }
     const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))!
     expect(canvas.status).toBe('started')
     expect(canvas.responsePrompt).toBe(before.responsePrompt)
     expect(await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, request)).toEqual({ ...attached, replayed: true })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: f.graph.studySessionId })
-    expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toEqual({ ...started, carriedPlanRevisionId: planId })
+    const { hasCompactState: _compact, ...current } = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+    const { hasCompactState: _originalCompact, ...original } = started
+    expect(current).toEqual({ ...original, carriedPlanRevisionId })
     expect(await f.t.run(ctx => ctx.db.get(application._id))).toEqual(application)
     expect(await f.t.run(ctx => ctx.db.get(application.deliveryGrantId!))).toEqual(grant)
     expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId,
@@ -1138,7 +1214,9 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
   if (sealed.kind !== 'accepted') throw new Error(JSON.stringify(sealed))
   expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: attached.threadId, activityId: attached.activityId,
     submissionId: sealed.submissionId, idempotencyKey: 'canvas_carried_score_12345' })).toMatchObject({ kind: 'accepted', status: 'completed' })
-  expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toMatchObject({ status: 'completed', carriedPlanRevisionId: planId })
+  const completed = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+  expect(completed.status).toBe('completed')
+  expect(completed.carriedPlanRevisionId).toBe(carriedPlanRevisionId)
   const attempts = await f.t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(8))
   expect(attempts).toEqual([expect.objectContaining({ kind: 'measurement_cold' }), expect.objectContaining({ kind: 'independent_application',
     masteryStateAfter: 'independent', serverScorePercent: 100, studySessionId: f.graph.studySessionId,
@@ -1178,9 +1256,9 @@ test('a started native application stays on its original content and accepts an 
     expectedPlanRecordRevision: 1, idempotencyKey: 'native_application_rollback_reflow_12345' })
   policy.responses = true
   expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
-  expect(reflow.preservedSessionIds).toContain(started._id)
-  expect(await f.t.run(ctx => getLearnSession(ctx, started._id))).toMatchObject({ carriedPlanRevisionId: reflow.successorPlanRevisionId,
-    studyPlanRevisionId: started.studyPlanRevisionId, startedSessionContentId: started.startedSessionContentId, assessmentOpportunityId: application._id })
+  expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: f.graph.studyPlanRevisionId })
+  expect(await f.t.run(ctx => getLearnSession(ctx, started._id))).toEqual(started)
   expect(await f.t.run(ctx => ctx.db.get(application._id))).toEqual(application)
   expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: started._id }))
     .toMatchObject({ studySessionId: started._id, status: 'in_progress' })
@@ -1188,6 +1266,35 @@ test('a started native application stays on its original content and accepts an 
     version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'native_application_after_rollback_12345', response: {
       target: { assessmentOpportunityId: application._id }, expectedRevision: application.revision,
       payload: { kind: 'text', text: 'A supported application after restoration.' }, confidence: 3 } } })).toMatchObject({ kind: 'accepted' })
+}, 30_000)
+
+test.each([false, true])('reflow leaves an ended Canvas application untouched with responses=%s', async responses => {
+  const f = await canvasColdTeaching('canvas')
+  const { futureId } = await f.t.run(async ctx => {
+    const schedule = await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
+    await patchLearnSession(ctx, f.graph.studySessionId, { status: 'ready', missedAt: undefined })
+    return schedule
+  })
+  const attached = await f.owner.mutation(learnV2CanvasMeasurementApi.startSession, {
+    studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'ended_canvas_application_start_12345',
+  })
+  if (attached.kind !== 'attached') throw new Error('Expected Canvas application')
+  const thread = (await f.t.run(ctx => ctx.db.get(attached.threadId)))!
+  expect(await f.owner.mutation(api.learnAdaptive.endThread, { threadId: thread._id, expectedRevision: thread.revision,
+    idempotencyKey: 'ended_canvas_application_finish_12345' })).toMatchObject({ kind: 'ok' })
+  const before = await canvasContinuationWrites(f)
+  policy.responses = responses
+  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'ended_canvas_application_reflow_12345' })
+  expect(reflow).toMatchObject({ changedSessionIds: [futureId], successorPlanRevisionId: expect.any(String) })
+  expect(reflow.preservedSessionIds).not.toContain(f.graph.studySessionId)
+  const after = await canvasContinuationWrites(f)
+  expect(after.session).toEqual(before.session)
+  expect(after.opportunities).toEqual(before.opportunities)
+  const successors = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+    q.eq('userId', deliveryIdentity.tokenIdentifier).eq('studyPlanRevisionId', reflow.successorPlanRevisionId!)).take(8))
+  expect(successors).toEqual([expect.objectContaining({ status: 'planned', placementId: 'ordinary-future' })])
 }, 30_000)
 
 test.each(['placement', 'plan_root', 'objective', 'parent', 'blueprint', 'origin_digest', 'ambiguous_origin'] as const)(

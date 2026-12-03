@@ -2739,14 +2739,34 @@ describe('maximum-family Today dispatcher', () => {
   }, 60_000)
 })
 
-test('a scheduled Today opportunity closes as system loss during rollback', async () => {
+test.each([null, -1, 0, 1])('a scheduled Today outcome uses off samples before its deadline, offset=%s', async offset => {
   const { f, checks: [check] } = await pendingTodayAdmissionFixture(1)
   expect(check).toMatchObject({ todayAdmission: 'scheduled', phase: 'preparing' })
-  policy.responses = false
-  vi.setSystemTime(check!.closeAt)
-  await runLearnDueCron(f.t)
+  if (offset !== null) {
+    vi.setSystemTime(check!.closeAt + offset)
+    policy.responses = false
+    await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  }
+  vi.setSystemTime(check!.closeAt + 1)
+  await processTodayClose(f, check!)
   expect((await readTodayDomainState(f, check!)).row).toMatchObject({
-    todayAdmission: 'closed', phase: 'abandoned', reasonCode: 'system_today_authority_lost_v1',
+    todayAdmission: 'closed', phase: 'abandoned',
+    reasonCode: offset === -1 ? 'system_today_authority_lost_v1' : 'system_today_never_presented_v1',
+  })
+})
+
+test.each([-1, 0, 1])('a scheduled Today outcome uses opening faults before its deadline, offset=%s', async offset => {
+  const { f, checks: [check] } = await pendingTodayAdmissionFixture(1, 'today')
+  await f.t.run(async ctx => {
+    const opening = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+      q.eq('userId', userId).eq('key', `${check!._id}:open`)).unique()
+    await ctx.db.patch(opening!._id, { windowFaultAt: check!.closeAt + offset })
+  })
+  vi.setSystemTime(check!.closeAt + 1)
+  policy.responses = false
+  await processTodayClose(f, check!)
+  expect((await readTodayDomainState(f, check!)).row.todayWindowOutcome).toEqual({
+    closedAt: check!.closeAt, reasonCode: offset === -1 ? 'system_due_work_late' : 'system_today_never_presented_v1',
   })
 })
 
@@ -2794,7 +2814,7 @@ test('adopting a legacy opportunity retains its Today close edge before it can o
   vi.setSystemTime(adopted.closeAt)
   await runLearnDueCron(f.t)
   expect((await readTodayDomainState(f, adopted)).row).toMatchObject({
-    todayAdmission: 'closed', phase: 'abandoned', todayWindowOutcome: { closedAt: adopted.closeAt, reasonCode: 'system_today_authority_lost_v1' },
+    todayAdmission: 'closed', phase: 'abandoned', todayWindowOutcome: { closedAt: adopted.closeAt, reasonCode: 'system_today_never_presented_v1' },
   })
   expect(await closeWork()).toBeNull()
 })
@@ -3031,7 +3051,7 @@ test.each([false, true])('Today admission cannot count playability across a Lear
   expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_authority_lost_v1' })
 }, 30_000)
 
-test.each([-60_000, 0, 1])('Today records an operator pause %s ms from the deadline only when it is in the window', async offset => {
+test.each([-60_000, -1, 0, 1])('Today records an operator pause %s ms from the deadline only when it is in the window', async offset => {
   const { f, checks: [check] } = await todayAdmissionFixture(1)
   const today = await f.owner.query(api.learnV2Today.getToday, {})
   const shown = 'admittedChecks' in today ? today.admittedChecks?.[0] : null
@@ -3045,13 +3065,32 @@ test.each([-60_000, 0, 1])('Today records an operator pause %s ms from the deadl
   vi.setSystemTime(pausedAt)
   const setAvailability = internal.learnV2Access.setTodayDeliveryAvailability
   expect(await f.t.mutation(setAvailability, { enabled: false })).toEqual({ enabled: false })
+  const availabilityEnds = () => f.t.run(ctx => ctx.db.query('learnMeasurementTodayAvailabilityEnds').withIndex('by_generationId', q =>
+    q.eq('generationId', generationId)).take(2))
+  const firstPause = await availabilityEnds()
+  expect(firstPause).toMatchObject([{ generationId, effectiveAt: pausedAt }])
+  expect(await f.t.mutation(setAvailability, { enabled: false })).toEqual({ enabled: false })
+  expect(await availabilityEnds()).toEqual(firstPause)
   expect(await f.t.run(ctx => ctx.db.get(generationId))).toMatchObject({ endedAt: pausedAt, operatorPaused: true })
   expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, proof)).toEqual({ status: 'unavailable' })
   expect(await f.t.mutation(setAvailability, { enabled: true })).toEqual({ enabled: true })
   vi.setSystemTime(Math.max(pausedAt, check.closeAt))
   await f.t.mutation(due, { userId, through: Date.now() })
   expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({ phase: 'abandoned',
-    reasonCode: offset > 0 ? 'missed_window' : 'system_today_authority_lost_v1' })
+    reasonCode: offset >= 0 ? 'missed_window' : 'system_today_authority_lost_v1' })
+}, 30_000)
+
+test.each(['pause', 'worker'] as const)('%s first freezes the same outcome at the exclusive deadline', async first => {
+  const { f, check } = await presentedTodayCheck('today', 4)
+  await sampleTodayWindow(f, check, async () => {})
+  vi.setSystemTime(check.closeAt)
+  const pause = () => f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+  if (first === 'pause') await pause()
+  expect(await processTodayClose(f, check)).toBeNull()
+  const outcome = (await readTodayDomainState(f, check)).row.todayWindowOutcome
+  expect(outcome).toEqual({ closedAt: check.closeAt, reasonCode: 'missed_window' })
+  if (first === 'worker') await pause()
+  expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual(outcome)
 }, 30_000)
 
 test.each([
@@ -3235,7 +3274,7 @@ test('temporary document status loss journals Today authority while responses ar
   })
 })
 
-test('rollback indexing records a pinned document interruption with the supplied ingestion owner', async () => {
+test('rollback indexing records one interruption for the stored document authority on replay', async () => {
   const { f, checks: [check] } = await pendingTodayAdmissionFixture(1, 'today', {
     windowMinutes: 4, inventory: { claims: 3, supports: 1, sources: 3, backingDocuments: true },
   })
@@ -3252,11 +3291,15 @@ test('rollback indexing records a pinned document interruption with the supplied
   })
   expect(pinned.hasTodayAuthorities).toBe(true)
   await sampleTodayWindow(f, check!, () => duringTodayGateOutage('responses', async () => {
-    const metrics = await f.t.mutation(async ctx => {
-      await ctx.runMutation(internal.documents.updateDocumentStatus, { id: pinned._id, status: 'indexing', ingestionOwnerId: pinned.userId })
-      return await ctx.meta.getTransactionMetrics()
-    })
-    expect(metrics.databaseQueries.used).toBe(0)
+    const index = () => f.t.mutation(internal.documents.updateDocumentStatus, { id: pinned._id, status: 'indexing' })
+    const observations = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_indexingDocumentId_and_dueAt', q =>
+      q.eq('userId', pinned.userId).eq('indexingDocumentId', pinned._id)).take(2))
+    await index()
+    const first = await observations()
+    expect(first).toMatchObject([{ kind: 'today_dependency', dueAt: Date.now() }])
+    vi.setSystemTime(Date.now() + 1)
+    await index()
+    expect(await observations()).toEqual(first)
     await f.t.mutation(internal.documents.updateDocumentStatus, { id: pinned._id, status: 'success' })
   }))
   await processTodayClose(f, check!)
@@ -3409,8 +3452,15 @@ test.each(['before_open', 'after_capacity'] as const)('Today expiry preserves fa
     if (row.assessmentPins.kind !== 'measurement') throw new Error('Expected a measurement item')
     const { familyId } = row.assessmentPins.itemPins
     const family = (await f.t.run(ctx => ctx.db.get(familyId)))!
-    await f.t.mutation(invalidateFamily, { tokenIdentifier: userId, familyId,
+    const retireFamily = () => f.t.mutation(invalidateFamily, { tokenIdentifier: userId, familyId,
       expectedRecordRevision: family.recordRevision, reasonCode: 'retired' })
+    await retireFamily()
+    const evidence = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_invalidatedFamilyId_and_dueAt', q =>
+      q.eq('userId', userId).eq('invalidatedFamilyId', familyId)).take(2))
+    const first = await evidence()
+    expect(first).toMatchObject([{ kind: 'today_dependency' }])
+    await expect(retireFamily()).rejects.toThrow('family_revision_conflict')
+    expect(await evidence()).toEqual(first)
   }
   const { f, checks } = await todayAdmissionFixture(when === 'before_open' ? 1 : 9, when === 'before_open'
     ? async (f, [check]) => await retire(f, check!) : undefined)
@@ -3444,10 +3494,86 @@ async function seedCompleteCoverage(f: TodayFixture, check: Doc<'learnAssessment
   const entry = ledger?.entries.find(entry => entry.opportunityId === check._id)
   if (!entry) throw new Error('Expected Today availability pins')
   await f.t.run(ctx => ctx.db.insert('learnMeasurementTodayCoverage', {
-    startedAt: check.openAt, endsAt: check.closeAt, allGatesOn: true, protocolDigest: entry.protocolDigest,
+    startedAt: check.openAt, endsAt: check.closeAt - 1, allGatesOn: true, protocolDigest: entry.protocolDigest,
     surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest, canvasSubject: entry.canvasSubject,
   }))
 }
+
+function readTodayWindowEvents(f: TodayFixture, check: Doc<'learnAssessmentOpportunities'>) {
+  return f.t.run(ctx => ctx.db.query('learnMeasurementTodayWindowEvents').withIndex('by_userId_and_opportunityId_and_kind_and_effectiveAt', q =>
+    q.eq('userId', userId).eq('opportunityId', check._id)).take(24))
+}
+
+test('registered admission, presentation, coverage, reflow and revocation replays keep the first journal entries', async () => {
+  const { f, checks: [check] } = await pendingTodayAdmissionFixture(1, 'today', { windowMinutes: 4 })
+  vi.setSystemTime(check!.openAt)
+  const open = await f.t.run(ctx => leaseTodayWork(ctx, check!, 'open'))
+  await f.t.mutation(processDue, open)
+  const admitted = await readTodayWindowEvents(f, check!)
+  expect(admitted).toMatchObject([{ kind: 'admitted' }])
+  await f.t.mutation(processDue, open)
+  expect(await readTodayWindowEvents(f, check!)).toEqual(admitted)
+
+  const { ledger } = await readTodayDomainState(f, check!)
+  const receipt = { assessmentOpportunityId: check!._id, ledgerRevision: ledger!.entries[0]!.revision }
+  const presented = () => f.owner.mutation(api.learnV2Today.recordCheckPresentation, receipt)
+  expect(await presented()).toEqual({ status: 'recorded' })
+  const presentation = await readTodayWindowEvents(f, check!)
+  expect(presentation.map(event => event.kind)).toEqual(['admitted', 'presented'])
+  expect(await presented()).toEqual({ status: 'recorded' })
+  expect(await readTodayWindowEvents(f, check!)).toEqual(presentation)
+
+  const observe = () => f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  const observations = () => f.t.run(ctx => ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_endsAt', q =>
+    q.eq('endsAt', check!.openAt)).take(64))
+  await observe()
+  const sample = await observations()
+  expect(sample.length).toBeGreaterThan(0)
+  await observe()
+  expect(await observations()).toEqual(sample)
+
+  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  const reflow = () => f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'today_journal_reflow_replay_12345' })
+  const successor = await reflow()
+  expect(successor.successorPlanRevisionId).toBeDefined()
+  const lineage = await readTodayWindowEvents(f, check!)
+  expect(lineage.map(event => event.kind)).toEqual(['admitted', 'lineage', 'presented'])
+  expect(await reflow()).toEqual(successor)
+  expect(await readTodayWindowEvents(f, check!)).toEqual(lineage)
+
+  const revoke = () => f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+  await revoke()
+  const interruption = await readTodayWindowEvents(f, check!)
+  expect(interruption.map(event => event.kind)).toEqual(['admitted', 'interrupted', 'lineage', 'presented'])
+  vi.setSystemTime(Date.now() + 1)
+  await revoke()
+  expect(await readTodayWindowEvents(f, check!)).toEqual(interruption)
+}, 30_000)
+
+test('a refused grant retry shares the first pending interruption and its journal entry', async () => {
+  const { f, check } = await presentedTodayCheck('today', 4)
+  const { row } = await readTodayDomainState(f, check)
+  const grant = () => f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+    version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: row._id, expectedRevision: row.revision,
+    idempotencyKey: 'today_journal_refused_grant_replay_12345',
+  })
+  await duringTodayGateOutage('CLOUDFLARE_AI_GATEWAY_ID', async () => {
+    vi.setSystemTime(check.openAt + 1)
+    expect(await grant()).toMatchObject({ status: 'unavailable' })
+    const first = await readTodayWindowEvents(f, check)
+    expect(first).toContainEqual(expect.objectContaining({ kind: 'interrupted', cause: 'delivery', effectiveAt: Date.now() }))
+    vi.setSystemTime(Date.now() + 1)
+    expect(await grant()).toMatchObject({ status: 'unavailable' })
+    expect(await readTodayWindowEvents(f, check)).toEqual(first)
+    const pending = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_kind_and_dueAt', q =>
+      q.eq('userId', userId).eq('kind', 'today_authority')).take(8))
+    expect(pending).toMatchObject([{ todayDeliveryInterrupted: true, assessmentOpportunityId: check._id, dueAt: check.openAt + 1 }])
+    await runLearnDueCron(f.t)
+    expect(await grant()).toMatchObject({ status: 'unavailable' })
+    expect(await readTodayWindowEvents(f, check)).toEqual(first)
+  })
+}, 30_000)
 
 test.each(['canvas', 'today'] as const)('an incomplete %s submission leaves no refusal or receipt and retries with the same key', async surface => {
   const { f, check } = await presentedTodayCheck(surface)
@@ -3658,9 +3784,12 @@ test('a system refusal during the window survives recovery and closes as system-
   expect(rejected).toMatchObject({ kind: 'rejected' })
   const refusal = (await f.t.run(ctx => ctx.db.get(check._id)))?.todaySystemRefusal
   expect(refusal?.refusedAt).toBe(Date.now())
+  const journal = await readTodayWindowEvents(f, check)
+  expect(journal).toContainEqual(expect.objectContaining({ kind: 'refused', effectiveAt: refusal?.refusedAt }))
   vi.setSystemTime(Date.now() + 1)
   await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { ...stage, idempotencyKey: 'repeat_system_refusal_12345' })
   expect((await f.t.run(ctx => ctx.db.get(check._id)))?.todaySystemRefusal).toEqual(refusal)
+  expect(await readTodayWindowEvents(f, check)).toEqual(journal)
   await f.t.run(ctx => ctx.db.patch(activityId, { inputDigest: activity.inputDigest }))
   expect(await f.owner.query(api.learnV2Today.getCheckPointers, {})).toMatchObject({ checks: expect.arrayContaining([expect.objectContaining({ reference: check.delayedCheckId })]) })
   vi.setSystemTime(check.closeAt)
@@ -3978,7 +4107,12 @@ test('a committed off sample at opening survives an on sample at the same time',
   await processTodayClose(f, check)
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({ closedAt: check.closeAt, reasonCode: systemLoss })
 }, 30_000)
-const deadlineOrderings = Object.entries(deadlineCases).flatMap(([name, scenario]) => lateChanges.map(change => ({ name, scenario, change })))
+const deadlineOrderings = [
+  ...Object.entries(deadlineCases).flatMap(([name, scenario]) => lateChanges.map(change => ({ name, scenario, change, offset: undefined }))),
+  ...[-1, 0, 1].map(offset => ({ name: 'playable after grant',
+    scenario: { ...deadlineCases['playable after grant']!, result: offset < 0 ? systemLoss : 'missed_window' },
+    change: `operator pause ${offset} ms from the deadline`, offset })),
+]
 
 async function applyLateCanvasRevocation(f: TodayFixture, entry: NonNullable<Awaited<ReturnType<typeof readTodayDomainState>>['ledger']>['entries'][number]) {
   await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
@@ -3993,7 +4127,7 @@ async function applyLateCanvasRevocation(f: TodayFixture, entry: NonNullable<Awa
   expect(await f.t.run(ctx => ctx.db.get(entry.authorityId))).toMatchObject({ invalidatedAt: Date.now() })
 }
 
-test.each(deadlineOrderings)('all expiry routes preserve $name when the deadline is followed by $change', async ({ scenario, change }) => {
+test.each(deadlineOrderings)('all expiry routes preserve $name with $change', async ({ scenario, change, offset }) => {
   const inventory = change === 'document deletion' || change === 'indexing write' ? backingDocumentInventory : undefined
   const { f, check } = scenario.presented === false
     ? await todayAdmissionFixture(1, undefined, 'canvas', 4, inventory).then(({ f, checks: [check] }) => ({ f, check: check! }))
@@ -4019,7 +4153,7 @@ test.each(deadlineOrderings)('all expiry routes preserve $name when the deadline
 
   for (let sample = 0; sample <= 4; sample++) {
     vi.setSystemTime(check.openAt + sample * 60_000)
-    if (sample === 4 && change === 'operator pause before the next sample') break
+    if (sample === 4 && (offset !== undefined || change === 'operator pause before the next sample')) break
     const observe = () => f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
     if (sample === 2 && scenario.coverage === 'off') await duringTodayGateOutage('delivery', observe)
     else if (sample !== 2 || scenario.coverage !== 'gap') await observe()
@@ -4043,7 +4177,11 @@ test.each(deadlineOrderings)('all expiry routes preserve $name when the deadline
       }
     }
   }
-  vi.setSystemTime(check.closeAt + 1)
+  vi.setSystemTime(check.closeAt + (offset ?? 1))
+  if (offset !== undefined) {
+    await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+    vi.setSystemTime(Math.max(Date.now(), check.closeAt))
+  }
   if (change === 'revocation applied' || change === 'reflow after applied revocation') await applyLateCanvasRevocation(f, before.ledger!.entries[0]!)
   if (reflowAfterDeadline) {
     const result = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
@@ -4257,7 +4395,10 @@ test.each(['before', 'after'] as const)('a current Canvas render failure %s gran
     }))).rejects.toMatchObject({ data: { code: 'learn_transaction_read_budget' } })
     expect(await interruptions()).toEqual([])
     expect(await f.owner.mutation(api.learnAdaptiveCanvas.reportRenderFailure, args)).toEqual({ recorded: true })
+    const first = await readTodayWindowEvents(f, check)
+    expect(first).toContainEqual(expect.objectContaining({ kind: 'interrupted', cause: 'delivery' }))
     expect(await f.owner.mutation(api.learnAdaptiveCanvas.reportRenderFailure, args)).toEqual({ recorded: false })
+    expect(await readTodayWindowEvents(f, check)).toEqual(first)
     expect.soft(await interruptions()).toEqual([expect.objectContaining({ assessmentOpportunityId: check._id, todayDeliveryInterrupted: true })])
   })
   await processTodayClose(f, check)
@@ -4294,6 +4435,36 @@ async function startNativeAdmission(f: TodayFixture, check: Doc<'learnAssessment
   })).toMatchObject({ deliveryGrant: { status: 'granted' } })
   return (await readTodayDomainState(f, check)).row
 }
+
+test.each(['grant', 'start'] as const)('a native delayed check can resume and submit after a rollback reflow attempt from %s', async step => {
+  const { f, check } = await presentedTodayCheck('today')
+  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  if (step === 'start') await startNativeAdmission(f, check)
+  else {
+    const { row } = await readTodayDomainState(f, check)
+    expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: row._id, expectedRevision: row.revision,
+      idempotencyKey: 'delayed_check_grant_before_rollback_reflow_12345',
+    })).toMatchObject({ status: 'granted' })
+  }
+  const before = await readTodayDomainState(f, check)
+  expect(!!before.session?.startedSessionContentId).toBe(step === 'start')
+  expect(before.row.phase).toBe('test_open')
+  await duringTodayGateOutage('responses', async () => {
+    expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId: f.graph.studyPlanRevisionId, expectedPlanRecordRevision: 1,
+      idempotencyKey: 'delayed_check_rollback_reflow_12345',
+    })).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  })
+  expect(await readTodayDomainState(f, check)).toEqual(before)
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: f.graph.studyPlanRevisionId })
+  const row = step === 'grant' ? await startNativeAdmission(f, check) : before.row
+  expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'delayed_check_submit_after_rollback_reflow_12345',
+    response: { target: { assessmentOpportunityId: row._id }, expectedRevision: row.revision,
+      payload: { kind: 'text', text: 'A saved learner answer after rollback.' } },
+  } })).toMatchObject({ kind: 'accepted' })
+}, 30_000)
 
 const nativeSubmissionGates = ['responses', 'delivery', 'enrollment', 'protocol', 'LEARN_V2_ENABLED', 'OPENROUTER_API_KEY',
   'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID'] as const
