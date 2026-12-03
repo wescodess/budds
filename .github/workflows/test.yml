@@ -223,6 +223,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Run Phase 0-4 beta contracts
         run: pnpm verify:learn-v2-beta
+      - name: Replay D1 parent goldens
+        run: pnpm exec vitest run --config tests/fixtures/c4-off-parity/d1.config.ts
 
   learn-v2-calendar:
     name: Learn V2 calendar admission gate
