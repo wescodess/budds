@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { JSONValue } from 'convex/values'
-import type { Snapshot } from './convex-test-adapter'
-import type { Artifact, CapturedCase, Case, FieldChange, Golden, Observation, Registration } from './model'
+import type { ReadTrace, Snapshot } from './convex-test-adapter'
+import type { Artifact, CapturedCase, Case, CompactRangeAllowance, FieldChange, Golden, Observation, Registration } from './model'
 
 function ordered(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(ordered)
@@ -54,6 +54,72 @@ function assertExact(label: string, actual: unknown, expected: unknown) {
   if (!isDeepStrictEqual(actual, expected)) throw new Error(`${label} differs from the pinned evidence`)
 }
 
+function normalizeCompactRanges(compactRange: Case['compactRange']): Array<Required<CompactRangeAllowance>> {
+  if (!compactRange) return []
+  const list = Array.isArray(compactRange) ? compactRange : [compactRange]
+  return list.map((item) => {
+    const maxExtra = item.maxExtra ?? 1
+    if (!item.source || /\.(?:by_id|by_creation_time|read_for_write)$/u.test(item.source)
+      || !Number.isSafeInteger(maxExtra) || maxExtra < 1 || maxExtra > 16) {
+      throw new Error(`Invalid compactRange allowance for ${item.source || '(empty)'}`)
+    }
+    return { component: item.component, source: item.source, maxExtra }
+  })
+}
+
+function validateReadSavings(definition: Case) {
+  if (!definition.allowReadSavings) return
+  if (typeof definition.allowReadSavings.reason !== 'string' || !definition.allowReadSavings.reason.trim()) {
+    throw new Error(`${definition.id} allowReadSavings requires a non-empty reason`)
+  }
+}
+
+function readGroupKey(read: ReadTrace) {
+  return `${read.component}\u0000${read.source}\u0000${read.range ? '1' : '0'}`
+}
+
+function isNonIncreasingSubset(actual: ReadTrace[], baseline: ReadTrace[]): boolean {
+  if (actual.length > baseline.length) return false
+  const actualByGroup = new Map<string, ReadTrace[]>()
+  const baseByGroup = new Map<string, ReadTrace[]>()
+  for (const read of actual) {
+    const key = readGroupKey(read)
+    const list = actualByGroup.get(key) ?? []
+    list.push(read)
+    actualByGroup.set(key, list)
+  }
+  for (const read of baseline) {
+    const key = readGroupKey(read)
+    const list = baseByGroup.get(key) ?? []
+    list.push(read)
+    baseByGroup.set(key, list)
+  }
+  for (const [key, actualGroup] of actualByGroup) {
+    const baseGroup = baseByGroup.get(key)
+    if (!baseGroup || actualGroup.length > baseGroup.length) return false
+    const matchBase = new Array<number>(baseGroup.length).fill(-1)
+    const augment = (aIndex: number, seen: boolean[]): boolean => {
+      const a = actualGroup[aIndex]!
+      for (let bIndex = 0; bIndex < baseGroup.length; bIndex++) {
+        if (seen[bIndex]) continue
+        const b = baseGroup[bIndex]!
+        if (a.documents <= b.documents && a.bytes <= b.bytes) {
+          seen[bIndex] = true
+          if (matchBase[bIndex] === -1 || augment(matchBase[bIndex]!, seen)) {
+            matchBase[bIndex] = aIndex
+            return true
+          }
+        }
+      }
+      return false
+    }
+    for (let aIndex = 0; aIndex < actualGroup.length; aIndex++) {
+      if (!augment(aIndex, new Array<boolean>(baseGroup.length).fill(false))) return false
+    }
+  }
+  return true
+}
+
 export function compareObservation(definition: Case, actual: Observation, expected: Observation) {
   const { reads, ...sample } = actual
   const { reads: baseline, ...pinned } = expected
@@ -66,17 +132,57 @@ export function compareObservation(definition: Case, actual: Observation, expect
     }
   }
   if (isDeepStrictEqual(reads, baseline)) return
-  if (definition.compactRange && reads.length === baseline.length + 1) {
-    const { component, source } = definition.compactRange
-    const additional = reads.findIndex(read => read.component === component && read.source === source && read.range
-      && !read.bytes && !read.documents && !/\.(?:by_id|by_creation_time|read_for_write)$/u.test(source))
-    if (additional !== -1 && isDeepStrictEqual(reads.toSpliced(additional, 1), baseline)) return
+  validateReadSavings(definition)
+  const allowances = normalizeCompactRanges(definition.compactRange)
+  if (!allowances.length && !definition.allowReadSavings) {
+    assertExact(`${definition.id} read costs and index names`, reads, baseline)
+    return
   }
+  if (!definition.allowReadSavings) {
+    const remainingActual = [...reads]
+    const remainingBase = [...baseline]
+    for (let i = remainingBase.length - 1; i >= 0; i--) {
+      const match = remainingActual.findIndex(item => isDeepStrictEqual(item, remainingBase[i]))
+      if (match !== -1) {
+        remainingActual.splice(match, 1)
+        remainingBase.splice(i, 1)
+      }
+    }
+    if (remainingBase.length === 0) {
+      const budgets = allowances.map(item => ({ ...item }))
+      const allAllowed = remainingActual.every((read) => {
+        if (!read.range || read.bytes !== 0 || read.documents !== 0) return false
+        const allowance = budgets.find(item => item.component === read.component && item.source === read.source && item.maxExtra > 0)
+        if (!allowance) return false
+        allowance.maxExtra--
+        return true
+      })
+      if (allAllowed) return
+    }
+    assertExact(`${definition.id} read costs and index names`, reads, baseline)
+    return
+  }
+  const remainingActual = [...reads]
+  for (const allowance of allowances) {
+    const groupKey = `${allowance.component}\u0000${allowance.source}\u00001`
+    const actualCount = remainingActual.filter(read => readGroupKey(read) === groupKey).length
+    const baseCount = baseline.filter(read => readGroupKey(read) === groupKey).length
+    let toRemove = Math.min(Math.max(0, actualCount - baseCount), allowance.maxExtra)
+    for (let i = remainingActual.length - 1; i >= 0 && toRemove > 0; i--) {
+      const read = remainingActual[i]!
+      if (read.component === allowance.component && read.source === allowance.source
+        && read.range && read.bytes === 0 && read.documents === 0) {
+        remainingActual.splice(i, 1)
+        toRemove--
+      }
+    }
+  }
+  if (isNonIncreasingSubset(remainingActual, baseline)) return
   assertExact(`${definition.id} read costs and index names`, reads, baseline)
 }
 
 export function assertDisabled(definition: Case, actual: Observation) {
-  if (!definition.disabled || definition.compactRange || definition.mode !== 'disabled')
+  if (!definition.disabled || definition.compactRange || definition.allowReadSavings || definition.mode !== 'disabled')
     throw new Error(`${definition.id} needs exact disabled evidence`)
   if (definition.disabled.reads.length > 16 || definition.disabled.reads.reduce((count, read) => count + read.documents, 0) > 16
     || definition.disabled.reads.reduce((count, read) => count + read.bytes, 0) > 65_536) {
@@ -104,9 +210,11 @@ export function assertCaseInventory(definitions: Case[], evidence: CapturedCase[
     assertExact(`Case definition ${definition.id}`, definition, item?.definition)
     const exists = base.has(definition.entry)
     if (exists ? (!item?.base || definition.mode === 'disabled' || definition.disabled) :
-      (item?.base !== null || definition.mode !== 'disabled' || !definition.disabled)) {
+      (item?.base !== null || definition.mode !== 'disabled' || !definition.disabled || definition.compactRange || definition.allowReadSavings)) {
       throw new Error(`Base registration or evidence mismatch for ${definition.id}`)
     }
+    normalizeCompactRanges(definition.compactRange)
+    validateReadSavings(definition)
     ids.add(definition.id)
   }
   if (!ids.size || ids.size !== evidence.length) throw new Error('Deleted or unexecuted parity case')

@@ -34,10 +34,20 @@ export type Registration = RegisteredFunction | NitroRegistration | {
   route: string
   method: string
 }
+export type OutboundResponder = {
+  method?: string
+  url?: string
+  urlPrefix?: string
+  status: number
+  headers?: Record<string, string>
+  body?: string
+  bodyBase64?: string
+}
 export type Input = {
   args?: Record<string, JSONValue>
   identity?: Partial<UserIdentity>
   request?: { path: string, method?: string, headers?: Record<string, string>, body?: string }
+  outbound?: OutboundResponder[]
 }
 export type Outcome =
   | { kind: 'return', value: JSONValue }
@@ -52,11 +62,17 @@ export type Observation = {
   queue: FieldChange[]
 }
 export type FieldChange = { at: string[], before?: JSONValue, after?: JSONValue }
+export type CompactRangeAllowance = {
+  component: string
+  source: string
+  maxExtra?: number
+}
 export type Case = {
   id: string
   entry: string
   mode: 'success' | 'refusal' | 'disabled'
-  compactRange?: { component: string, source: string }
+  compactRange?: CompactRangeAllowance | CompactRangeAllowance[]
+  allowReadSavings?: { reason: string }
   disabled?: { outcome: Outcome, reads: ReadTrace[] }
 }
 export type CapturedCase = {

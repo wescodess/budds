@@ -116,6 +116,11 @@ function registrationMap(registrations: Registration[]) {
   return entries
 }
 
+function productionAuthModules(modules: Loaders): Loaders {
+  return Object.fromEntries(Object.entries(modules).filter(([file]) =>
+    !/^\.\/component\/(?:testProfiles\/|testTriggerHandlers\.[cm]?[jt]s$)/u.test(file)))
+}
+
 export async function discover(nitro: NitroRegistration[]) {
   if (!Object.keys(LEARN_MEASUREMENT_CAPABILITIES).length ||
     Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(value => value !== false)) {
@@ -127,16 +132,19 @@ export async function discover(nitro: NitroRegistration[]) {
     if (component !== authComponent || prefix || Reflect.get(component, '_childComponents')?.length !== 0) {
       throw new Error(`Add a parity adapter for the registered Convex component ${name}`)
     }
-    return { name, ...await discoverModules(authTest.modules, name) }
+    return { name, ...await discoverModules(productionAuthModules(authTest.modules), name) }
   }))
   const root = await discoverModules(rootModules, '')
   const functions = [...root.registered, ...installed.flatMap(component => component.registered)]
   const targets = new Map(functions.map(entry => [entry.id, entry]))
-  // A scheduler reference can be selected dynamically. The complete live set
-  // of schedulable registrations is the candidate set, including legacy jobs.
-  const scheduled: Registration[] = functions.filter(fn => fn.functionKind !== 'query').map(fn => ({
-    id: `scheduled:${fn.id}`, kind: 'scheduled', target: fn.id, source: fn.source,
-  }))
+  // Scheduled jobs run without user identity; only internal mutations and
+  // actions are valid scheduled targets (runtime scheduling of any other
+  // target fails closed in execution.ts).
+  const scheduled: Registration[] = functions
+    .filter(fn => fn.functionKind !== 'query' && fn.visibility === 'internal')
+    .map(fn => ({
+      id: `scheduled:${fn.id}`, kind: 'scheduled', target: fn.id, source: fn.source,
+    }))
   const cronEntries: Registration[] = Object.entries(crons.crons).map(([name, cron]) => {
     const target = functionId('', cron.name.includes(':') ? cron.name : `${cron.name}:default`)
     const fn = targets.get(target)

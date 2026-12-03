@@ -5,5 +5,7 @@ declare module '#parity-nitro-app' {
 }
 declare module '#parity-nitro-registry' {
   const registrations: import('./nitro-config').NitroRegistration[]
+  export const autoImports: import('./nitro-config').NitroAutoImport[] | null
+  export const runtime: string | null
   export default registrations
 }

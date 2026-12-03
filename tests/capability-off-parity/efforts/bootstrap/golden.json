@@ -1,5 +1,5 @@
 {
-  "base": "ecd86aeae79462d3c6d4f2c064d197fdc530b35d",
+  "base": "0d071e2ab308d8dc9a4ff21a2c22314978765647",
   "cases": [
     {
       "base": {
@@ -896,7 +896,7 @@
       }
     }
   ],
-  "environment": "d806699e5de20ae162d91c8f61826dea130ecb0e0b32e5fdabcbb4f78c97a680",
+  "environment": "a1e97c151a0b294996c73132f01b103a294cd540f2699302ebf9910a4c81c4b5",
   "registrations": [
     {
       "argsDigest": "6d211ddded17c0385e5c08c0b3e3e7a61b0f5b75a5c02912ae4ede96bad847f2",
@@ -996,732 +996,6 @@
       "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
       "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
       "visibility": "public"
-    },
-    {
-      "argsDigest": "7bd4874d1eda904f0837c9111e2d0582dff9180027629bb1cb00df1087cc6a53",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "663cd9edf0b7aac9e2431902b1f587aa2382e1024acb9fd319d102841a216b97",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:create",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "2ed0fb8a2aa5bb14633e945fbaa37b496f11840823e2da30bb9712de63e6a349",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "7bd4874d1eda904f0837c9111e2d0582dff9180027629bb1cb00df1087cc6a53",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "dae3cb60ad36b31600ff3df9177a6f1798498a89aa0d712044829eaef23a36a0",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "38b3e791ddfd33e36a46705dd1f4817479e0d7d7c191578fec0b18a6a634707b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "ae3787069321f7315b35cc2281c63d2089c3df731b9933c8b410bb33cbf9d2ad",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "987ca506106564efadbb9ba8a01f0bcd859ad149548af1aea1bbc7a50c2ec3c5",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "184e30995c870164b64e3dd0ec7f490c4ffd37b2ce59f560476c576fc64e0861",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterAdditionalFields:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterAdditionalFields:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "a728e16a8a030475c8f8db85ed727c8a91b71e9db46e138aba66d9708122a88f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "e87294bfd26f895de1c29b545efa4e9342b62cb7d31f3e92c28f86c2f90e523a",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:create",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "a17abf5c7140075bc88d8b13a8d7cf94d016ee99a01d754c04022f826d56db37",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "a728e16a8a030475c8f8db85ed727c8a91b71e9db46e138aba66d9708122a88f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "991a8539c97d40b36b05d411a3f3804a5b763eb56ce7ccaa1f5f9a04cfc12b96",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "3d79b1261085dcad94ae5ad80e750173f393794cda7b363c699e5a32b479686a",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d6cf5c542c0f07398018a718bca94e63066f8845bbeab610a6762d3cce8a3401",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d6d92b48a896729169da03f7b862041ddfb7811d40140199d78917530c8d6a29",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "917a9245a0d9ab3d45211fd6571af2b8582b1aa08225e05d0aed860d8ec3cf23",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterConvexSemantics:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterConvexSemantics:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d2f575b6c3d80af8d6c69e3f01f919b4b917e7e6ab873718834840cae71f810b",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:create",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "ee4988db71723005ffec482a4af481c8257f38d92c476b64d3024937e22a0126",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "f8c48437a0a3d1adb9bc8ff33cedb791f386e3bfc29f29a5abf5b7d42a47c65b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "bbfd18db4868d8aa602fb8d92c7681729e889e4be522eb49cc340ddf3c96219b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "491afc2d0d84abd0ae3f3158edce94cac6e756125bdc74174afd97520124a777",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9e013eaf83fd7c200b10816dd8759119c4a1c77c73847d97d5b20626d527152f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9bbdd6125222b6b6cc84da18fc53985fc59cedd9e6979871392705c92ff964cf",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterOrganizationJoins:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterOrganizationJoins:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d2f575b6c3d80af8d6c69e3f01f919b4b917e7e6ab873718834840cae71f810b",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:create",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "ee4988db71723005ffec482a4af481c8257f38d92c476b64d3024937e22a0126",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "f8c48437a0a3d1adb9bc8ff33cedb791f386e3bfc29f29a5abf5b7d42a47c65b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "bbfd18db4868d8aa602fb8d92c7681729e889e4be522eb49cc340ddf3c96219b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "491afc2d0d84abd0ae3f3158edce94cac6e756125bdc74174afd97520124a777",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9e013eaf83fd7c200b10816dd8759119c4a1c77c73847d97d5b20626d527152f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9bbdd6125222b6b6cc84da18fc53985fc59cedd9e6979871392705c92ff964cf",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterPluginTable:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterPluginTable:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d2f575b6c3d80af8d6c69e3f01f919b4b917e7e6ab873718834840cae71f810b",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:create",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "ee4988db71723005ffec482a4af481c8257f38d92c476b64d3024937e22a0126",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "f8c48437a0a3d1adb9bc8ff33cedb791f386e3bfc29f29a5abf5b7d42a47c65b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "bbfd18db4868d8aa602fb8d92c7681729e889e4be522eb49cc340ddf3c96219b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "491afc2d0d84abd0ae3f3158edce94cac6e756125bdc74174afd97520124a777",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9e013eaf83fd7c200b10816dd8759119c4a1c77c73847d97d5b20626d527152f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9bbdd6125222b6b6cc84da18fc53985fc59cedd9e6979871392705c92ff964cf",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameField:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameField:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d2f575b6c3d80af8d6c69e3f01f919b4b917e7e6ab873718834840cae71f810b",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:create",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "ee4988db71723005ffec482a4af481c8257f38d92c476b64d3024937e22a0126",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "f8c48437a0a3d1adb9bc8ff33cedb791f386e3bfc29f29a5abf5b7d42a47c65b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "bbfd18db4868d8aa602fb8d92c7681729e889e4be522eb49cc340ddf3c96219b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "491afc2d0d84abd0ae3f3158edce94cac6e756125bdc74174afd97520124a777",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9e013eaf83fd7c200b10816dd8759119c4a1c77c73847d97d5b20626d527152f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9bbdd6125222b6b6cc84da18fc53985fc59cedd9e6979871392705c92ff964cf",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserCustom:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserCustom:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:consumeOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:consumeOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "d2f575b6c3d80af8d6c69e3f01f919b4b917e7e6ab873718834840cae71f810b",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:create",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:create",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "ee4988db71723005ffec482a4af481c8257f38d92c476b64d3024937e22a0126",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:deleteMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:deleteMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "0a4c3ee0e2fabde2c71139c5213f87e2adb9dce1835883d0e50509d20d41c5fe",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:deleteOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:deleteOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "f8c48437a0a3d1adb9bc8ff33cedb791f386e3bfc29f29a5abf5b7d42a47c65b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:findMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:findMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "bbfd18db4868d8aa602fb8d92c7681729e889e4be522eb49cc340ddf3c96219b",
-      "component": "betterAuth",
-      "functionKind": "query",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:findOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:findOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "491afc2d0d84abd0ae3f3158edce94cac6e756125bdc74174afd97520124a777",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:incrementOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:incrementOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9e013eaf83fd7c200b10816dd8759119c4a1c77c73847d97d5b20626d527152f",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:updateMany",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:updateMany",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "9bbdd6125222b6b6cc84da18fc53985fc59cedd9e6979871392705c92ff964cf",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testProfiles/adapterRenameUserTable:updateOne",
-      "kind": "component",
-      "path": "testProfiles/adapterRenameUserTable:updateOne",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "visibility": "public"
-    },
-    {
-      "argsDigest": "6df1a3c3f105aa03b8360ed368f6765ed60a6f0d1a98ce5cbddfebbc5656610e",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testTriggerHandlers:sessionOnCreateUpdater",
-      "kind": "component",
-      "path": "testTriggerHandlers:sessionOnCreateUpdater",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testTriggerHandlers.ts",
-      "visibility": "internal"
-    },
-    {
-      "argsDigest": "03d6e228b9b6164aca813f39d1099e55284153088d302f2127636b0588f75b98",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testTriggerHandlers:sessionOnUpdateUpdater",
-      "kind": "component",
-      "path": "testTriggerHandlers:sessionOnUpdateUpdater",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testTriggerHandlers.ts",
-      "visibility": "internal"
-    },
-    {
-      "argsDigest": "03d6e228b9b6164aca813f39d1099e55284153088d302f2127636b0588f75b98",
-      "component": "betterAuth",
-      "functionKind": "mutation",
-      "id": "component:betterAuth/testTriggerHandlers:userOnUpdateMarker",
-      "kind": "component",
-      "path": "testTriggerHandlers:userOnUpdateMarker",
-      "returnsDigest": "e4a9e697514ec57da98fa77135666bb22c6ad6088b1272db313dbca9fb3f6f70",
-      "source": "npm:@convex-dev/better-auth/src/component/testTriggerHandlers.ts",
-      "visibility": "internal"
     },
     {
       "id": "convex-http:GET /.well-known/openid-configuration",
@@ -9471,6 +8745,21 @@
       "source": "server/middleware/convex-token.ts"
     },
     {
+      "id": "nitro-error-handler:npm:@nuxt/nitro-server/dist/runtime/handlers/error",
+      "kind": "nitro-error-handler",
+      "source": "npm:@nuxt/nitro-server/dist/runtime/handlers/error"
+    },
+    {
+      "id": "nitro-error-handler:npm:nitropack/dist/runtime/internal/error/prod",
+      "kind": "nitro-error-handler",
+      "source": "npm:nitropack/dist/runtime/internal/error/prod"
+    },
+    {
+      "id": "nitro-plugin:npm:@nuxt/nitro-server/dist/runtime/plugins/route-rules",
+      "kind": "nitro-plugin",
+      "source": "npm:@nuxt/nitro-server/dist/runtime/plugins/route-rules"
+    },
+    {
       "id": "nitro:ANY /**",
       "kind": "nitro",
       "lazy": true,
@@ -9727,360 +9016,6 @@
       "source": "server/api/rag/search.post.ts"
     },
     {
-      "id": "scheduled:component:betterAuth/adapter:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/adapter:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/adapter:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/adapter:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/adapter:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/adapter:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/adapter:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/adapter.ts",
-      "target": "component:betterAuth/adapter:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterAdditionalFields:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterAdditionalFields.ts",
-      "target": "component:betterAuth/testProfiles/adapterAdditionalFields:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterConvexSemantics:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterConvexSemantics.ts",
-      "target": "component:betterAuth/testProfiles/adapterConvexSemantics:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterOrganizationJoins:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterOrganizationJoins.ts",
-      "target": "component:betterAuth/testProfiles/adapterOrganizationJoins:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterPluginTable:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterPluginTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterPluginTable:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameField:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameField.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameField:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserCustom:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserCustom.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserCustom:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:consumeOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:consumeOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:create",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:create"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:deleteMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:deleteMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:deleteOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:deleteOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:incrementOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:incrementOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:updateMany",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:updateMany"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testProfiles/adapterRenameUserTable:updateOne",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testProfiles/adapterRenameUserTable.ts",
-      "target": "component:betterAuth/testProfiles/adapterRenameUserTable:updateOne"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testTriggerHandlers:sessionOnCreateUpdater",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testTriggerHandlers.ts",
-      "target": "component:betterAuth/testTriggerHandlers:sessionOnCreateUpdater"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testTriggerHandlers:sessionOnUpdateUpdater",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testTriggerHandlers.ts",
-      "target": "component:betterAuth/testTriggerHandlers:sessionOnUpdateUpdater"
-    },
-    {
-      "id": "scheduled:component:betterAuth/testTriggerHandlers:userOnUpdateMarker",
-      "kind": "scheduled",
-      "source": "npm:@convex-dev/better-auth/src/component/testTriggerHandlers.ts",
-      "target": "component:betterAuth/testTriggerHandlers:userOnUpdateMarker"
-    },
-    {
       "id": "scheduled:convex:accountDeletion:beginAccountDeletionForAuthUser",
       "kind": "scheduled",
       "source": "convex/accountDeletion.ts",
@@ -10171,52 +9106,10 @@
       "target": "convex:archiveMultiChat:archiveStaleConversations"
     },
     {
-      "id": "scheduled:convex:audioOverviewInterjections:create",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjections.ts",
-      "target": "convex:audioOverviewInterjections:create"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjections:deleteInterjection",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjections.ts",
-      "target": "convex:audioOverviewInterjections:deleteInterjection"
-    },
-    {
       "id": "scheduled:convex:audioOverviewInterjections:deleteInterjectionBatch",
       "kind": "scheduled",
       "source": "convex/audioOverviewInterjections.ts",
       "target": "convex:audioOverviewInterjections:deleteInterjectionBatch"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjections:getTurnUrlsDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjections.ts",
-      "target": "convex:audioOverviewInterjections:getTurnUrlsDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjections:listByOverviewDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjections.ts",
-      "target": "convex:audioOverviewInterjections:listByOverviewDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:cancelOrDelete",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:cancelOrDelete"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:claimRenderingAttempt",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:claimRenderingAttempt"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:claimScripting",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:claimScripting"
     },
     {
       "id": "scheduled:convex:audioOverviewInterjectionsV2:deleteInterjectionBatch",
@@ -10231,100 +9124,10 @@
       "target": "convex:audioOverviewInterjectionsV2:expireStaleAttempt"
     },
     {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:fail",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:fail"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:getForOwnerDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:getForOwnerDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:publish",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:publish"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:reserve",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:reserve"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:resolveMediaForOwnerDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:resolveMediaForOwnerDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:resolveMediaForOwnerPreparation",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:resolveMediaForOwnerPreparation"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewInterjectionsV2:startRendering",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewInterjectionsV2.ts",
-      "target": "convex:audioOverviewInterjectionsV2:startRendering"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobUploadActions:abortVerified",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobUploadActions.ts",
-      "target": "convex:audioOverviewJobUploadActions:abortVerified"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobUploadActions:completeVerified",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobUploadActions.ts",
-      "target": "convex:audioOverviewJobUploadActions:completeVerified"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:admitTeachingHelp",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:admitTeachingHelp"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:adoptLegacyRequest",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:adoptLegacyRequest"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:beginScriptGeneration",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:beginScriptGeneration"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:beginTurnSynthesis",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:beginTurnSynthesis"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:beginTurnUpload",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:beginTurnUpload"
-    },
-    {
       "id": "scheduled:convex:audioOverviewJobs:cancelForTask",
       "kind": "scheduled",
       "source": "convex/audioOverviewJobs.ts",
       "target": "convex:audioOverviewJobs:cancelForTask"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:claimProviderBudget",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:claimProviderBudget"
     },
     {
       "id": "scheduled:convex:audioOverviewJobs:cleanupStagedMedia",
@@ -10339,18 +9142,6 @@
       "target": "convex:audioOverviewJobs:cleanupTerminalJobs"
     },
     {
-      "id": "scheduled:convex:audioOverviewJobs:commitAlignment",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:commitAlignment"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:commitScript",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:commitScript"
-    },
-    {
       "id": "scheduled:convex:audioOverviewJobs:completeVerifiedTurn",
       "kind": "scheduled",
       "source": "convex/audioOverviewJobs.ts",
@@ -10363,88 +9154,10 @@
       "target": "convex:audioOverviewJobs:discardVerifiedTurnUpload"
     },
     {
-      "id": "scheduled:convex:audioOverviewJobs:fail",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:fail"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:finalize",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:finalize"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:prepareTurnUpload",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:prepareTurnUpload"
-    },
-    {
       "id": "scheduled:convex:audioOverviewJobs:reconcileStale",
       "kind": "scheduled",
       "source": "convex/audioOverviewJobs.ts",
       "target": "convex:audioOverviewJobs:reconcileStale"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:releaseScriptGeneration",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:releaseScriptGeneration"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:releaseTurnSynthesis",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:releaseTurnSynthesis"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:request",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:request"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewJobs:setProgress",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewJobs.ts",
-      "target": "convex:audioOverviewJobs:setProgress"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewRooms:create",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewRooms.ts",
-      "target": "convex:audioOverviewRooms:create"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewRooms:ensureLegacyImport",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewRooms.ts",
-      "target": "convex:audioOverviewRooms:ensureLegacyImport"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewRooms:remove",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewRooms.ts",
-      "target": "convex:audioOverviewRooms:remove"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewUploadActions:abortVerified",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewUploadActions.ts",
-      "target": "convex:audioOverviewUploadActions:abortVerified"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewUploadActions:completeVerified",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewUploadActions.ts",
-      "target": "convex:audioOverviewUploadActions:completeVerified"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewUploads:begin",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewUploads.ts",
-      "target": "convex:audioOverviewUploads:begin"
     },
     {
       "id": "scheduled:convex:audioOverviewUploads:cleanupExpired",
@@ -10459,12 +9172,6 @@
       "target": "convex:audioOverviewUploads:cleanupUserClaims"
     },
     {
-      "id": "scheduled:convex:audioOverviewUploads:discard",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewUploads.ts",
-      "target": "convex:audioOverviewUploads:discard"
-    },
-    {
       "id": "scheduled:convex:audioOverviewUploads:finalize",
       "kind": "scheduled",
       "source": "convex/audioOverviewUploads.ts",
@@ -10477,34 +9184,10 @@
       "target": "convex:audioOverviewUploads:finishVerifiedAbort"
     },
     {
-      "id": "scheduled:convex:audioOverviewUploads:prepare",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewUploads.ts",
-      "target": "convex:audioOverviewUploads:prepare"
-    },
-    {
       "id": "scheduled:convex:audioOverviewUploads:reserveVerifiedAbort",
       "kind": "scheduled",
       "source": "convex/audioOverviewUploads.ts",
       "target": "convex:audioOverviewUploads:reserveVerifiedAbort"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:appendAlignmentSegments",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:appendAlignmentSegments"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:completeAlignment",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:completeAlignment"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:createPlan",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:createPlan"
     },
     {
       "id": "scheduled:convex:audioOverviewV2:deleteEpisodeBatch",
@@ -10513,82 +9196,10 @@
       "target": "convex:audioOverviewV2:deleteEpisodeBatch"
     },
     {
-      "id": "scheduled:convex:audioOverviewV2:failAlignment",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:failAlignment"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:getPlaybackByShareTokenDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:getPlaybackByShareTokenDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:getPlaybackForOwnerDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:getPlaybackForOwnerDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:publishFinalArtifact",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:publishFinalArtifact"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:recordSceneEvaluation",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:recordSceneEvaluation"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:resolveMediaByShareTokenDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:resolveMediaByShareTokenDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:resolveMediaByShareTokenPreparation",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:resolveMediaByShareTokenPreparation"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:resolveMediaForOwnerDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:resolveMediaForOwnerDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviewV2:resolveMediaForOwnerPreparation",
-      "kind": "scheduled",
-      "source": "convex/audioOverviewV2.ts",
-      "target": "convex:audioOverviewV2:resolveMediaForOwnerPreparation"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:createCourseScopedOverview",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:createCourseScopedOverview"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:createWithTurns",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:createWithTurns"
-    },
-    {
       "id": "scheduled:convex:audioOverviews:deleteFolderOverviews",
       "kind": "scheduled",
       "source": "convex/audioOverviews.ts",
       "target": "convex:audioOverviews:deleteFolderOverviews"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:deleteOverview",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:deleteOverview"
     },
     {
       "id": "scheduled:convex:audioOverviews:deleteOverviewBatch",
@@ -10601,48 +9212,6 @@
       "kind": "scheduled",
       "source": "convex/audioOverviews.ts",
       "target": "convex:audioOverviews:deleteUserOverviews"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:getByShareTokenDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:getByShareTokenDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:getCourseScopedOverviewDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:getCourseScopedOverviewDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:getTurnUrlsByShareTokenDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:getTurnUrlsByShareTokenDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:getTurnUrlsDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:getTurnUrlsDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:getWithTurnsDelivery",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:getWithTurnsDelivery"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:publishOverview",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:publishOverview"
-    },
-    {
-      "id": "scheduled:convex:audioOverviews:unpublishOverview",
-      "kind": "scheduled",
-      "source": "convex/audioOverviews.ts",
-      "target": "convex:audioOverviews:unpublishOverview"
     },
     {
       "id": "scheduled:convex:calendarConnections:beginDisconnectForUser",
@@ -10681,22 +9250,10 @@
       "target": "convex:calendarConnections:recordDisconnectBatch"
     },
     {
-      "id": "scheduled:convex:calendarConnections:updatePreferences",
-      "kind": "scheduled",
-      "source": "convex/calendarConnections.ts",
-      "target": "convex:calendarConnections:updatePreferences"
-    },
-    {
       "id": "scheduled:convex:calendarConnections:updateTokens",
       "kind": "scheduled",
       "source": "convex/calendarConnections.ts",
       "target": "convex:calendarConnections:updateTokens"
-    },
-    {
-      "id": "scheduled:convex:calendarConnections:upsertConnection",
-      "kind": "scheduled",
-      "source": "convex/calendarConnections.ts",
-      "target": "convex:calendarConnections:upsertConnection"
     },
     {
       "id": "scheduled:convex:calendarEventCleanup:claim",
@@ -10819,12 +9376,6 @@
       "target": "convex:calendarEvents:deleteByUser"
     },
     {
-      "id": "scheduled:convex:calendarEvents:disconnectCalendar",
-      "kind": "scheduled",
-      "source": "convex/calendarEvents.ts",
-      "target": "convex:calendarEvents:disconnectCalendar"
-    },
-    {
       "id": "scheduled:convex:calendarEvents:reserveOperationAndCalendarSlot",
       "kind": "scheduled",
       "source": "convex/calendarEvents.ts",
@@ -10835,54 +9386,6 @@
       "kind": "scheduled",
       "source": "convex/calendarEvents.ts",
       "target": "convex:calendarEvents:startDisconnectForUser"
-    },
-    {
-      "id": "scheduled:convex:calendarEvents:syncCalendar",
-      "kind": "scheduled",
-      "source": "convex/calendarEvents.ts",
-      "target": "convex:calendarEvents:syncCalendar"
-    },
-    {
-      "id": "scheduled:convex:calendarEvents:updateStatus",
-      "kind": "scheduled",
-      "source": "convex/calendarEvents.ts",
-      "target": "convex:calendarEvents:updateStatus"
-    },
-    {
-      "id": "scheduled:convex:contentFlags:flagFlashcard",
-      "kind": "scheduled",
-      "source": "convex/contentFlags.ts",
-      "target": "convex:contentFlags:flagFlashcard"
-    },
-    {
-      "id": "scheduled:convex:contentFlags:flagQuizQuestion",
-      "kind": "scheduled",
-      "source": "convex/contentFlags.ts",
-      "target": "convex:contentFlags:flagQuizQuestion"
-    },
-    {
-      "id": "scheduled:convex:contentFlags:unflagFlashcard",
-      "kind": "scheduled",
-      "source": "convex/contentFlags.ts",
-      "target": "convex:contentFlags:unflagFlashcard"
-    },
-    {
-      "id": "scheduled:convex:contentFlags:unflagQuizQuestion",
-      "kind": "scheduled",
-      "source": "convex/contentFlags.ts",
-      "target": "convex:contentFlags:unflagQuizQuestion"
-    },
-    {
-      "id": "scheduled:convex:conversations:createConversation",
-      "kind": "scheduled",
-      "source": "convex/conversations.ts",
-      "target": "convex:conversations:createConversation"
-    },
-    {
-      "id": "scheduled:convex:conversations:deleteConversation",
-      "kind": "scheduled",
-      "source": "convex/conversations.ts",
-      "target": "convex:conversations:deleteConversation"
     },
     {
       "id": "scheduled:convex:courseDeletion:claimProviderBatch",
@@ -10921,48 +9424,6 @@
       "target": "convex:courseDeletion:start"
     },
     {
-      "id": "scheduled:convex:courseSections:completeSection",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:completeSection"
-    },
-    {
-      "id": "scheduled:convex:courseSections:create",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:create"
-    },
-    {
-      "id": "scheduled:convex:courseSections:finalizeSectionGeneration",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:finalizeSectionGeneration"
-    },
-    {
-      "id": "scheduled:convex:courseSections:getDelivery",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:getDelivery"
-    },
-    {
-      "id": "scheduled:convex:courseSections:getNextSectionDelivery",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:getNextSectionDelivery"
-    },
-    {
-      "id": "scheduled:convex:courseSections:getOfflineCachePayloadDelivery",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:getOfflineCachePayloadDelivery"
-    },
-    {
-      "id": "scheduled:convex:courseSections:listByCourseDelivery",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:listByCourseDelivery"
-    },
-    {
       "id": "scheduled:convex:courseSections:markReady",
       "kind": "scheduled",
       "source": "convex/courseSections.ts",
@@ -10973,120 +9434,6 @@
       "kind": "scheduled",
       "source": "convex/courseSections.ts",
       "target": "convex:courseSections:markSectionFailed"
-    },
-    {
-      "id": "scheduled:convex:courseSections:remove",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:remove"
-    },
-    {
-      "id": "scheduled:convex:courseSections:reviewSection",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:reviewSection"
-    },
-    {
-      "id": "scheduled:convex:courseSections:setOfflineAvailable",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:setOfflineAvailable"
-    },
-    {
-      "id": "scheduled:convex:courseSections:triggerPreFetch",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:triggerPreFetch"
-    },
-    {
-      "id": "scheduled:convex:courseSections:updateKnowledgeType",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:updateKnowledgeType"
-    },
-    {
-      "id": "scheduled:convex:courseSections:updateOrder",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:updateOrder"
-    },
-    {
-      "id": "scheduled:convex:courseSections:updateTitle",
-      "kind": "scheduled",
-      "source": "convex/courseSections.ts",
-      "target": "convex:courseSections:updateTitle"
-    },
-    {
-      "id": "scheduled:convex:courses:create",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:create"
-    },
-    {
-      "id": "scheduled:convex:courses:deleteCourse",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:deleteCourse"
-    },
-    {
-      "id": "scheduled:convex:courses:finalizeOutline",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:finalizeOutline"
-    },
-    {
-      "id": "scheduled:convex:courses:getDelivery",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:getDelivery"
-    },
-    {
-      "id": "scheduled:convex:courses:listByFolderDelivery",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:listByFolderDelivery"
-    },
-    {
-      "id": "scheduled:convex:courses:listByUserDelivery",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:listByUserDelivery"
-    },
-    {
-      "id": "scheduled:convex:courses:markFailed",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:markFailed"
-    },
-    {
-      "id": "scheduled:convex:courses:startCourse",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:startCourse"
-    },
-    {
-      "id": "scheduled:convex:courses:updateOutline",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:updateOutline"
-    },
-    {
-      "id": "scheduled:convex:courses:updatePace",
-      "kind": "scheduled",
-      "source": "convex/courses.ts",
-      "target": "convex:courses:updatePace"
-    },
-    {
-      "id": "scheduled:convex:dataExport:authorizePersonalExport",
-      "kind": "scheduled",
-      "source": "convex/dataExport.ts",
-      "target": "convex:dataExport:authorizePersonalExport"
-    },
-    {
-      "id": "scheduled:convex:dataExport:getResponseReceiptPage",
-      "kind": "scheduled",
-      "source": "convex/dataExport.ts",
-      "target": "convex:dataExport:getResponseReceiptPage"
     },
     {
       "id": "scheduled:convex:documentActions:ingestDocument",
@@ -11125,40 +9472,10 @@
       "target": "convex:documentActions:updateDocumentAiSearchMetadata"
     },
     {
-      "id": "scheduled:convex:documentImports:importDocumentFromUrl",
-      "kind": "scheduled",
-      "source": "convex/documentImports.ts",
-      "target": "convex:documentImports:importDocumentFromUrl"
-    },
-    {
       "id": "scheduled:convex:documents:assignDocumentIndexJob",
       "kind": "scheduled",
       "source": "convex/documents.ts",
       "target": "convex:documents:assignDocumentIndexJob"
-    },
-    {
-      "id": "scheduled:convex:documents:createDocument",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:createDocument"
-    },
-    {
-      "id": "scheduled:convex:documents:createDocumentFromSource",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:createDocumentFromSource"
-    },
-    {
-      "id": "scheduled:convex:documents:createDocumentFromText",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:createDocumentFromText"
-    },
-    {
-      "id": "scheduled:convex:documents:deleteDocument",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:deleteDocument"
     },
     {
       "id": "scheduled:convex:documents:enqueueFailedDocumentCleanup",
@@ -11171,24 +9488,6 @@
       "kind": "scheduled",
       "source": "convex/documents.ts",
       "target": "convex:documents:finalizeDocumentIndexing"
-    },
-    {
-      "id": "scheduled:convex:documents:generateUploadUrl",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:generateUploadUrl"
-    },
-    {
-      "id": "scheduled:convex:documents:moveDocument",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:moveDocument"
-    },
-    {
-      "id": "scheduled:convex:documents:prepareAudioOverviewSourceRepair",
-      "kind": "scheduled",
-      "source": "convex/documents.ts",
-      "target": "convex:documents:prepareAudioOverviewSourceRepair"
     },
     {
       "id": "scheduled:convex:documents:removeFailedDocument",
@@ -11209,82 +9508,10 @@
       "target": "convex:documents:updateDocumentStatus"
     },
     {
-      "id": "scheduled:convex:flashcardRooms:createCard",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:createCard"
-    },
-    {
       "id": "scheduled:convex:flashcardRooms:createCourseScopedRoom",
       "kind": "scheduled",
       "source": "convex/flashcardRooms.ts",
       "target": "convex:flashcardRooms:createCourseScopedRoom"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:createRoom",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:createRoom"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:deleteCard",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:deleteCard"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:deleteRoom",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:deleteRoom"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:generateRoomCards",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:generateRoomCards"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:getRoomDelivery",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:getRoomDelivery"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:getRoomVersionDelivery",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:getRoomVersionDelivery"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:listRoomVersionsDelivery",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:listRoomVersionsDelivery"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:renameRoom",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:renameRoom"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:reorderCards",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:reorderCards"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:restoreRoomVersion",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:restoreRoomVersion"
-    },
-    {
-      "id": "scheduled:convex:flashcardRooms:updateCard",
-      "kind": "scheduled",
-      "source": "convex/flashcardRooms.ts",
-      "target": "convex:flashcardRooms:updateCard"
     },
     {
       "id": "scheduled:convex:folders:backfillFolderDefaults",
@@ -11293,148 +9520,10 @@
       "target": "convex:folders:backfillFolderDefaults"
     },
     {
-      "id": "scheduled:convex:folders:createFolder",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:createFolder"
-    },
-    {
-      "id": "scheduled:convex:folders:createSubfolder",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:createSubfolder"
-    },
-    {
-      "id": "scheduled:convex:folders:deleteFolder",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:deleteFolder"
-    },
-    {
-      "id": "scheduled:convex:folders:renameFolder",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:renameFolder"
-    },
-    {
-      "id": "scheduled:convex:folders:setPreferredMainPane",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:setPreferredMainPane"
-    },
-    {
-      "id": "scheduled:convex:folders:setReferenceScope",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:setReferenceScope"
-    },
-    {
-      "id": "scheduled:convex:folders:updateFolder",
-      "kind": "scheduled",
-      "source": "convex/folders.ts",
-      "target": "convex:folders:updateFolder"
-    },
-    {
       "id": "scheduled:convex:learnActivityEventRetention:purgeExpiredLearnActivityEvents",
       "kind": "scheduled",
       "source": "convex/learnActivityEventRetention.ts",
       "target": "convex:learnActivityEventRetention:purgeExpiredLearnActivityEvents"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:applyOverride",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:applyOverride"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:convertContributionToActivity",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:convertContributionToActivity"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:decideReflectionNextMove",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:decideReflectionNextMove"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:deleteArtifact",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:deleteArtifact"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:endThread",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:endThread"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:getArtifactCanvasDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:getArtifactCanvasDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:getReflectionCanvasDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:getReflectionCanvasDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:leaveThread",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:leaveThread"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:recordContribution",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:recordContribution"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:requestPromotion",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:requestPromotion"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:requestThreadDeletion",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:requestThreadDeletion"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:resumeThread",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:resumeThread"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:saveArtifact",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:saveArtifact"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:setIntent",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:setIntent"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:setMemoryPreference",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:setMemoryPreference"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptive:submitResponse",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptive.ts",
-      "target": "convex:learnAdaptive:submitResponse"
     },
     {
       "id": "scheduled:convex:learnAdaptiveAccess:setCohortEntitlement",
@@ -11443,70 +9532,16 @@
       "target": "convex:learnAdaptiveAccess:setCohortEntitlement"
     },
     {
-      "id": "scheduled:convex:learnAdaptiveAccess:setLocalE2eEntitlement",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveAccess.ts",
-      "target": "convex:learnAdaptiveAccess:setLocalE2eEntitlement"
-    },
-    {
       "id": "scheduled:convex:learnAdaptiveActivities:commitActivityPlan",
       "kind": "scheduled",
       "source": "convex/learnAdaptiveActivities.ts",
       "target": "convex:learnAdaptiveActivities:commitActivityPlan"
     },
     {
-      "id": "scheduled:convex:learnAdaptiveCanvas:attachReadySession",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveCanvas.ts",
-      "target": "convex:learnAdaptiveCanvas:attachReadySession"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveCanvas:getCanvasDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveCanvas.ts",
-      "target": "convex:learnAdaptiveCanvas:getCanvasDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveCanvas:prepareCanvasSession",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveCanvas.ts",
-      "target": "convex:learnAdaptiveCanvas:prepareCanvasSession"
-    },
-    {
       "id": "scheduled:convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
       "kind": "scheduled",
       "source": "convex/learnAdaptiveCanvas.ts",
       "target": "convex:learnAdaptiveCanvas:recordCanvasSubmissionOutcome"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveCanvas:reportRenderFailure",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveCanvas.ts",
-      "target": "convex:learnAdaptiveCanvas:reportRenderFailure"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveCanvas:startCanvasSession",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveCanvas.ts",
-      "target": "convex:learnAdaptiveCanvas:startCanvasSession"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveCanvas:submitCanvasResponse",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveCanvas.ts",
-      "target": "convex:learnAdaptiveCanvas:submitCanvasResponse"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveClarifications:prepareInitialDecision",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveClarifications.ts",
-      "target": "convex:learnAdaptiveClarifications:prepareInitialDecision"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveClarifications:resolveClarification",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveClarifications.ts",
-      "target": "convex:learnAdaptiveClarifications:resolveClarification"
     },
     {
       "id": "scheduled:convex:learnAdaptiveCommands:detachV2CanvasHistory",
@@ -11533,24 +9568,6 @@
       "target": "convex:learnAdaptiveContributionRetention:purgeUnavailableContributions"
     },
     {
-      "id": "scheduled:convex:learnAdaptiveDrafts:createThreadDraft",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveDrafts.ts",
-      "target": "convex:learnAdaptiveDrafts:createThreadDraft"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveEvidence:getThreadActivityEvidenceDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveEvidence.ts",
-      "target": "convex:learnAdaptiveEvidence:getThreadActivityEvidenceDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveExperiment:assignForThread",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveExperiment.ts",
-      "target": "convex:learnAdaptiveExperiment:assignForThread"
-    },
-    {
       "id": "scheduled:convex:learnAdaptiveExperiment:evaluateGuardrails",
       "kind": "scheduled",
       "source": "convex/learnAdaptiveExperiment.ts",
@@ -11569,76 +9586,10 @@
       "target": "convex:learnAdaptiveExperiment:recordApproval"
     },
     {
-      "id": "scheduled:convex:learnAdaptiveRecovery:continueDraft",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveRecovery.ts",
-      "target": "convex:learnAdaptiveRecovery:continueDraft"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveRecovery:recordDiagnosticRendered",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveRecovery.ts",
-      "target": "convex:learnAdaptiveRecovery:recordDiagnosticRendered"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveRecovery:submitDiagnosticResponse",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveRecovery.ts",
-      "target": "convex:learnAdaptiveRecovery:submitDiagnosticResponse"
-    },
-    {
-      "id": "scheduled:convex:learnAdaptiveRouting:decideNextActivity",
-      "kind": "scheduled",
-      "source": "convex/learnAdaptiveRouting.ts",
-      "target": "convex:learnAdaptiveRouting:decideNextActivity"
-    },
-    {
-      "id": "scheduled:convex:learnProfile:setTimezone",
-      "kind": "scheduled",
-      "source": "convex/learnProfile.ts",
-      "target": "convex:learnProfile:setTimezone"
-    },
-    {
-      "id": "scheduled:convex:learnProfile:updateDailyReviewCap",
-      "kind": "scheduled",
-      "source": "convex/learnProfile.ts",
-      "target": "convex:learnProfile:updateDailyReviewCap"
-    },
-    {
       "id": "scheduled:convex:learnV2Access:setCohortEntitlement",
       "kind": "scheduled",
       "source": "convex/learnV2Access.ts",
       "target": "convex:learnV2Access:setCohortEntitlement"
-    },
-    {
-      "id": "scheduled:convex:learnV2Assessments:grantAssessmentDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnV2Assessments.ts",
-      "target": "convex:learnV2Assessments:grantAssessmentDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnV2Assistance:admitHelp",
-      "kind": "scheduled",
-      "source": "convex/learnV2Assistance.ts",
-      "target": "convex:learnV2Assistance:admitHelp"
-    },
-    {
-      "id": "scheduled:convex:learnV2Assistance:authorizeAssistance",
-      "kind": "scheduled",
-      "source": "convex/learnV2Assistance.ts",
-      "target": "convex:learnV2Assistance:authorizeAssistance"
-    },
-    {
-      "id": "scheduled:convex:learnV2Assistance:authorizePracticeAssistance",
-      "kind": "scheduled",
-      "source": "convex/learnV2Assistance.ts",
-      "target": "convex:learnV2Assistance:authorizePracticeAssistance"
-    },
-    {
-      "id": "scheduled:convex:learnV2Assistance:deliverHelp",
-      "kind": "scheduled",
-      "source": "convex/learnV2Assistance.ts",
-      "target": "convex:learnV2Assistance:deliverHelp"
     },
     {
       "id": "scheduled:convex:learnV2Blueprints:beginBlueprintGeneration",
@@ -11657,12 +9608,6 @@
       "kind": "scheduled",
       "source": "convex/learnV2Blueprints.ts",
       "target": "convex:learnV2Blueprints:commitBlueprintCandidate"
-    },
-    {
-      "id": "scheduled:convex:learnV2Blueprints:configureBlueprintIntent",
-      "kind": "scheduled",
-      "source": "convex/learnV2Blueprints.ts",
-      "target": "convex:learnV2Blueprints:configureBlueprintIntent"
     },
     {
       "id": "scheduled:convex:learnV2Blueprints:executeBlueprintGeneration",
@@ -11701,12 +9646,6 @@
       "target": "convex:learnV2Blueprints:resolveProviderOutcomeUnknown"
     },
     {
-      "id": "scheduled:convex:learnV2Blueprints:startBlueprintGeneration",
-      "kind": "scheduled",
-      "source": "convex/learnV2Blueprints.ts",
-      "target": "convex:learnV2Blueprints:startBlueprintGeneration"
-    },
-    {
       "id": "scheduled:convex:learnV2Blueprints:terminalizeBlueprintGeneration",
       "kind": "scheduled",
       "source": "convex/learnV2Blueprints.ts",
@@ -11741,12 +9680,6 @@
       "kind": "scheduled",
       "source": "convex/learnV2Calendar.ts",
       "target": "convex:learnV2Calendar:markProviderCreateAmbiguous"
-    },
-    {
-      "id": "scheduled:convex:learnV2Calendar:projectSession",
-      "kind": "scheduled",
-      "source": "convex/learnV2Calendar.ts",
-      "target": "convex:learnV2Calendar:projectSession"
     },
     {
       "id": "scheduled:convex:learnV2Calendar:reserveProjection",
@@ -11827,12 +9760,6 @@
       "target": "convex:learnV2CalendarReconciliation:recordExternalChange"
     },
     {
-      "id": "scheduled:convex:learnV2CalendarReconciliation:rejectProposal",
-      "kind": "scheduled",
-      "source": "convex/learnV2CalendarReconciliation.ts",
-      "target": "convex:learnV2CalendarReconciliation:rejectProposal"
-    },
-    {
       "id": "scheduled:convex:learnV2CalendarReconciliation:releaseSync",
       "kind": "scheduled",
       "source": "convex/learnV2CalendarReconciliation.ts",
@@ -11869,76 +9796,10 @@
       "target": "convex:learnV2FolderManifests:continueCapture"
     },
     {
-      "id": "scheduled:convex:learnV2FolderManifests:freezeManifest",
-      "kind": "scheduled",
-      "source": "convex/learnV2FolderManifests.ts",
-      "target": "convex:learnV2FolderManifests:freezeManifest"
-    },
-    {
-      "id": "scheduled:convex:learnV2Journey:getCurrentMissionDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnV2Journey.ts",
-      "target": "convex:learnV2Journey:getCurrentMissionDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnV2Journey:getMissionDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnV2Journey.ts",
-      "target": "convex:learnV2Journey:getMissionDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnV2Lifecycle:createBlueprintDraft",
-      "kind": "scheduled",
-      "source": "convex/learnV2Lifecycle.ts",
-      "target": "convex:learnV2Lifecycle:createBlueprintDraft"
-    },
-    {
-      "id": "scheduled:convex:learnV2Lifecycle:createLearningVoid",
-      "kind": "scheduled",
-      "source": "convex/learnV2Lifecycle.ts",
-      "target": "convex:learnV2Lifecycle:createLearningVoid"
-    },
-    {
-      "id": "scheduled:convex:learnV2Lifecycle:forkBlueprintDraft",
-      "kind": "scheduled",
-      "source": "convex/learnV2Lifecycle.ts",
-      "target": "convex:learnV2Lifecycle:forkBlueprintDraft"
-    },
-    {
-      "id": "scheduled:convex:learnV2Lifecycle:transitionBlueprintRevision",
-      "kind": "scheduled",
-      "source": "convex/learnV2Lifecycle.ts",
-      "target": "convex:learnV2Lifecycle:transitionBlueprintRevision"
-    },
-    {
-      "id": "scheduled:convex:learnV2Lifecycle:transitionLearningVoid",
-      "kind": "scheduled",
-      "source": "convex/learnV2Lifecycle.ts",
-      "target": "convex:learnV2Lifecycle:transitionLearningVoid"
-    },
-    {
-      "id": "scheduled:convex:learnV2Lifecycle:updateLearningVoidDraft",
-      "kind": "scheduled",
-      "source": "convex/learnV2Lifecycle.ts",
-      "target": "convex:learnV2Lifecycle:updateLearningVoidDraft"
-    },
-    {
-      "id": "scheduled:convex:learnV2MapCalibration:acceptBlueprintMap",
-      "kind": "scheduled",
-      "source": "convex/learnV2MapCalibration.ts",
-      "target": "convex:learnV2MapCalibration:acceptBlueprintMap"
-    },
-    {
       "id": "scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission",
       "kind": "scheduled",
       "source": "convex/learnV2MapCalibration.ts",
       "target": "convex:learnV2MapCalibration:acceptCalibrationSubmission"
-    },
-    {
-      "id": "scheduled:convex:learnV2MapCalibration:completeCalibration",
-      "kind": "scheduled",
-      "source": "convex/learnV2MapCalibration.ts",
-      "target": "convex:learnV2MapCalibration:completeCalibration"
     },
     {
       "id": "scheduled:convex:learnV2MapCalibration:finishCalibrationScoringFailure",
@@ -11959,34 +9820,16 @@
       "target": "convex:learnV2MapCalibration:recordCalibrationAttempt"
     },
     {
-      "id": "scheduled:convex:learnV2MapCalibration:replaceDraftMap",
-      "kind": "scheduled",
-      "source": "convex/learnV2MapCalibration.ts",
-      "target": "convex:learnV2MapCalibration:replaceDraftMap"
-    },
-    {
       "id": "scheduled:convex:learnV2MapCalibration:reserveCalibrationScoring",
       "kind": "scheduled",
       "source": "convex/learnV2MapCalibration.ts",
       "target": "convex:learnV2MapCalibration:reserveCalibrationScoring"
     },
     {
-      "id": "scheduled:convex:learnV2MapCalibration:submitCalibrationAttempt",
-      "kind": "scheduled",
-      "source": "convex/learnV2MapCalibration.ts",
-      "target": "convex:learnV2MapCalibration:submitCalibrationAttempt"
-    },
-    {
       "id": "scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission",
       "kind": "scheduled",
       "source": "convex/learnV2Mastery.ts",
       "target": "convex:learnV2Mastery:acceptCompatibilityMasterySubmission"
-    },
-    {
-      "id": "scheduled:convex:learnV2Mastery:acceptMasterySubmission",
-      "kind": "scheduled",
-      "source": "convex/learnV2Mastery.ts",
-      "target": "convex:learnV2Mastery:acceptMasterySubmission"
     },
     {
       "id": "scheduled:convex:learnV2Mastery:authorizeMasteryScoringIo",
@@ -12037,12 +9880,6 @@
       "target": "convex:learnV2Mastery:markMasteryScoringDispatched"
     },
     {
-      "id": "scheduled:convex:learnV2Mastery:recordAssistanceUse",
-      "kind": "scheduled",
-      "source": "convex/learnV2Mastery.ts",
-      "target": "convex:learnV2Mastery:recordAssistanceUse"
-    },
-    {
       "id": "scheduled:convex:learnV2Mastery:recordMasteryAttempt",
       "kind": "scheduled",
       "source": "convex/learnV2Mastery.ts",
@@ -12071,24 +9908,6 @@
       "kind": "scheduled",
       "source": "convex/learnV2Mastery.ts",
       "target": "convex:learnV2Mastery:registerSealedMasteryScoring"
-    },
-    {
-      "id": "scheduled:convex:learnV2Mastery:scoreMasterySubmission",
-      "kind": "scheduled",
-      "source": "convex/learnV2Mastery.ts",
-      "target": "convex:learnV2Mastery:scoreMasterySubmission"
-    },
-    {
-      "id": "scheduled:convex:learnV2Mastery:submitMasteryAttempt",
-      "kind": "scheduled",
-      "source": "convex/learnV2Mastery.ts",
-      "target": "convex:learnV2Mastery:submitMasteryAttempt"
-    },
-    {
-      "id": "scheduled:convex:learnV2Measurement:enrollProspect",
-      "kind": "scheduled",
-      "source": "convex/learnV2Measurement.ts",
-      "target": "convex:learnV2Measurement:enrollProspect"
     },
     {
       "id": "scheduled:convex:learnV2MeasurementDueWork:applyDelayedCheckWork",
@@ -12181,24 +10000,6 @@
       "target": "convex:learnV2MeasurementReports:dailyRefresh"
     },
     {
-      "id": "scheduled:convex:learnV2MeasurementReports:discoverReports",
-      "kind": "scheduled",
-      "source": "convex/learnV2MeasurementReports.ts",
-      "target": "convex:learnV2MeasurementReports:discoverReports"
-    },
-    {
-      "id": "scheduled:convex:learnV2MeasurementReports:downloadReportPage",
-      "kind": "scheduled",
-      "source": "convex/learnV2MeasurementReports.ts",
-      "target": "convex:learnV2MeasurementReports:downloadReportPage"
-    },
-    {
-      "id": "scheduled:convex:learnV2MeasurementReports:exportReportPage",
-      "kind": "scheduled",
-      "source": "convex/learnV2MeasurementReports.ts",
-      "target": "convex:learnV2MeasurementReports:exportReportPage"
-    },
-    {
       "id": "scheduled:convex:learnV2MeasurementReports:failReport",
       "kind": "scheduled",
       "source": "convex/learnV2MeasurementReports.ts",
@@ -12229,24 +10030,6 @@
       "target": "convex:learnV2MeasurementReports:purgeExpiredAccessAudits"
     },
     {
-      "id": "scheduled:convex:learnV2MeasurementReports:readReportCells",
-      "kind": "scheduled",
-      "source": "convex/learnV2MeasurementReports.ts",
-      "target": "convex:learnV2MeasurementReports:readReportCells"
-    },
-    {
-      "id": "scheduled:convex:learnV2MeasurementReports:readReportManifest",
-      "kind": "scheduled",
-      "source": "convex/learnV2MeasurementReports.ts",
-      "target": "convex:learnV2MeasurementReports:readReportManifest"
-    },
-    {
-      "id": "scheduled:convex:learnV2MeasurementReports:requestReport",
-      "kind": "scheduled",
-      "source": "convex/learnV2MeasurementReports.ts",
-      "target": "convex:learnV2MeasurementReports:requestReport"
-    },
-    {
       "id": "scheduled:convex:learnV2MeasurementReports:saveCellPage",
       "kind": "scheduled",
       "source": "convex/learnV2MeasurementReports.ts",
@@ -12265,54 +10048,6 @@
       "target": "convex:learnV2MeasurementReports:sealReport"
     },
     {
-      "id": "scheduled:convex:learnV2Plans:acceptPlanPreview",
-      "kind": "scheduled",
-      "source": "convex/learnV2Plans.ts",
-      "target": "convex:learnV2Plans:acceptPlanPreview"
-    },
-    {
-      "id": "scheduled:convex:learnV2Plans:createPlanPreview",
-      "kind": "scheduled",
-      "source": "convex/learnV2Plans.ts",
-      "target": "convex:learnV2Plans:createPlanPreview"
-    },
-    {
-      "id": "scheduled:convex:learnV2Plans:editPlanPreview",
-      "kind": "scheduled",
-      "source": "convex/learnV2Plans.ts",
-      "target": "convex:learnV2Plans:editPlanPreview"
-    },
-    {
-      "id": "scheduled:convex:learnV2Plans:markExpiredSessionsMissed",
-      "kind": "scheduled",
-      "source": "convex/learnV2Plans.ts",
-      "target": "convex:learnV2Plans:markExpiredSessionsMissed"
-    },
-    {
-      "id": "scheduled:convex:learnV2Plans:markStudySessionMissed",
-      "kind": "scheduled",
-      "source": "convex/learnV2Plans.ts",
-      "target": "convex:learnV2Plans:markStudySessionMissed"
-    },
-    {
-      "id": "scheduled:convex:learnV2Plans:reflowFutureIncomplete",
-      "kind": "scheduled",
-      "source": "convex/learnV2Plans.ts",
-      "target": "convex:learnV2Plans:reflowFutureIncomplete"
-    },
-    {
-      "id": "scheduled:convex:learnV2PostSealTeaching:openPractice",
-      "kind": "scheduled",
-      "source": "convex/learnV2PostSealTeaching.ts",
-      "target": "convex:learnV2PostSealTeaching:openPractice"
-    },
-    {
-      "id": "scheduled:convex:learnV2PostSealTeaching:publishFeedback",
-      "kind": "scheduled",
-      "source": "convex/learnV2PostSealTeaching.ts",
-      "target": "convex:learnV2PostSealTeaching:publishFeedback"
-    },
-    {
       "id": "scheduled:convex:learnV2PostSealTeaching:publishTeaching",
       "kind": "scheduled",
       "source": "convex/learnV2PostSealTeaching.ts",
@@ -12323,18 +10058,6 @@
       "kind": "scheduled",
       "source": "convex/learnV2PostSealTeaching.ts",
       "target": "convex:learnV2PostSealTeaching:purgeAccess"
-    },
-    {
-      "id": "scheduled:convex:learnV2Responses:acceptResponse",
-      "kind": "scheduled",
-      "source": "convex/learnV2Responses.ts",
-      "target": "convex:learnV2Responses:acceptResponse"
-    },
-    {
-      "id": "scheduled:convex:learnV2Responses:terminalizeResponse",
-      "kind": "scheduled",
-      "source": "convex/learnV2Responses.ts",
-      "target": "convex:learnV2Responses:terminalizeResponse"
     },
     {
       "id": "scheduled:convex:learnV2Retention:deleteFolderFoundation",
@@ -12481,12 +10204,6 @@
       "target": "convex:learnV2SearchActions:reconcileSearchReservation"
     },
     {
-      "id": "scheduled:convex:learnV2SearchActions:searchPublicWeb",
-      "kind": "scheduled",
-      "source": "convex/learnV2SearchActions.ts",
-      "target": "convex:learnV2SearchActions:searchPublicWeb"
-    },
-    {
       "id": "scheduled:convex:learnV2SessionContent:beginSessionContentGeneration",
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
@@ -12503,12 +10220,6 @@
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
       "target": "convex:learnV2SessionContent:executeSessionContentGeneration"
-    },
-    {
-      "id": "scheduled:convex:learnV2SessionContent:getSessionContentDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnV2SessionContent.ts",
-      "target": "convex:learnV2SessionContent:getSessionContentDelivery"
     },
     {
       "id": "scheduled:convex:learnV2SessionContent:leaseSessionContentGeneration",
@@ -12529,12 +10240,6 @@
       "target": "convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted"
     },
     {
-      "id": "scheduled:convex:learnV2SessionContent:recordMeaningfulActivityStarted",
-      "kind": "scheduled",
-      "source": "convex/learnV2SessionContent.ts",
-      "target": "convex:learnV2SessionContent:recordMeaningfulActivityStarted"
-    },
-    {
       "id": "scheduled:convex:learnV2SessionContent:recordSessionContentProviderResponse",
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
@@ -12547,40 +10252,10 @@
       "target": "convex:learnV2SessionContent:recoverExpiredSessionContentJobs"
     },
     {
-      "id": "scheduled:convex:learnV2SessionContent:retrySessionContentGeneration",
-      "kind": "scheduled",
-      "source": "convex/learnV2SessionContent.ts",
-      "target": "convex:learnV2SessionContent:retrySessionContentGeneration"
-    },
-    {
-      "id": "scheduled:convex:learnV2SessionContent:startStudySession",
-      "kind": "scheduled",
-      "source": "convex/learnV2SessionContent.ts",
-      "target": "convex:learnV2SessionContent:startStudySession"
-    },
-    {
       "id": "scheduled:convex:learnV2SessionContent:terminalizeSessionContentGeneration",
       "kind": "scheduled",
       "source": "convex/learnV2SessionContent.ts",
       "target": "convex:learnV2SessionContent:terminalizeSessionContentGeneration"
-    },
-    {
-      "id": "scheduled:convex:learnV2SourceActions:fetchAndPrepareSourceForReview",
-      "kind": "scheduled",
-      "source": "convex/learnV2SourceActions.ts",
-      "target": "convex:learnV2SourceActions:fetchAndPrepareSourceForReview"
-    },
-    {
-      "id": "scheduled:convex:learnV2SourceActions:fetchSource",
-      "kind": "scheduled",
-      "source": "convex/learnV2SourceActions.ts",
-      "target": "convex:learnV2SourceActions:fetchSource"
-    },
-    {
-      "id": "scheduled:convex:learnV2Sources:acceptSource",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:acceptSource"
     },
     {
       "id": "scheduled:convex:learnV2Sources:commitFetchResult",
@@ -12589,52 +10264,16 @@
       "target": "convex:learnV2Sources:commitFetchResult"
     },
     {
-      "id": "scheduled:convex:learnV2Sources:listSourceReviewDelivery",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:listSourceReviewDelivery"
-    },
-    {
-      "id": "scheduled:convex:learnV2Sources:markUnavailable",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:markUnavailable"
-    },
-    {
-      "id": "scheduled:convex:learnV2Sources:prepareFetchedSourceForReview",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:prepareFetchedSourceForReview"
-    },
-    {
       "id": "scheduled:convex:learnV2Sources:prepareFolderSource",
       "kind": "scheduled",
       "source": "convex/learnV2Sources.ts",
       "target": "convex:learnV2Sources:prepareFolderSource"
     },
     {
-      "id": "scheduled:convex:learnV2Sources:prepareFolderSourceForReview",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:prepareFolderSourceForReview"
-    },
-    {
       "id": "scheduled:convex:learnV2Sources:recordEvaluation",
       "kind": "scheduled",
       "source": "convex/learnV2Sources.ts",
       "target": "convex:learnV2Sources:recordEvaluation"
-    },
-    {
-      "id": "scheduled:convex:learnV2Sources:registerCandidate",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:registerCandidate"
-    },
-    {
-      "id": "scheduled:convex:learnV2Sources:rejectSource",
-      "kind": "scheduled",
-      "source": "convex/learnV2Sources.ts",
-      "target": "convex:learnV2Sources:rejectSource"
     },
     {
       "id": "scheduled:convex:learnV2Sources:releaseFetchLease",
@@ -12649,64 +10288,10 @@
       "target": "convex:learnV2Sources:replayOrAcquireFetch"
     },
     {
-      "id": "scheduled:convex:learnV2Upgrade:upgradeLegacyCourse",
-      "kind": "scheduled",
-      "source": "convex/learnV2Upgrade.ts",
-      "target": "convex:learnV2Upgrade:upgradeLegacyCourse"
-    },
-    {
-      "id": "scheduled:convex:messages:appendMessage",
-      "kind": "scheduled",
-      "source": "convex/messages.ts",
-      "target": "convex:messages:appendMessage"
-    },
-    {
-      "id": "scheduled:convex:messages:replayByConversation",
-      "kind": "scheduled",
-      "source": "convex/messages.ts",
-      "target": "convex:messages:replayByConversation"
-    },
-    {
       "id": "scheduled:convex:migrations:migrateLegacyFlashcards",
       "kind": "scheduled",
       "source": "convex/migrations.ts",
       "target": "convex:migrations:migrateLegacyFlashcards"
-    },
-    {
-      "id": "scheduled:convex:quizAnswerAssessments:claimBatch",
-      "kind": "scheduled",
-      "source": "convex/quizAnswerAssessments.ts",
-      "target": "convex:quizAnswerAssessments:claimBatch"
-    },
-    {
-      "id": "scheduled:convex:quizAnswerAssessments:claimShadowBatch",
-      "kind": "scheduled",
-      "source": "convex/quizAnswerAssessments.ts",
-      "target": "convex:quizAnswerAssessments:claimShadowBatch"
-    },
-    {
-      "id": "scheduled:convex:quizAnswerAssessments:recordAvailable",
-      "kind": "scheduled",
-      "source": "convex/quizAnswerAssessments.ts",
-      "target": "convex:quizAnswerAssessments:recordAvailable"
-    },
-    {
-      "id": "scheduled:convex:quizAnswerAssessments:recordShadowAvailable",
-      "kind": "scheduled",
-      "source": "convex/quizAnswerAssessments.ts",
-      "target": "convex:quizAnswerAssessments:recordShadowAvailable"
-    },
-    {
-      "id": "scheduled:convex:quizAnswerAssessments:recordShadowUnavailable",
-      "kind": "scheduled",
-      "source": "convex/quizAnswerAssessments.ts",
-      "target": "convex:quizAnswerAssessments:recordShadowUnavailable"
-    },
-    {
-      "id": "scheduled:convex:quizAnswerAssessments:recordUnavailable",
-      "kind": "scheduled",
-      "source": "convex/quizAnswerAssessments.ts",
-      "target": "convex:quizAnswerAssessments:recordUnavailable"
     },
     {
       "id": "scheduled:convex:quizGrading:claimBatch",
@@ -12751,58 +10336,10 @@
       "target": "convex:quizGrading:recoverBatch"
     },
     {
-      "id": "scheduled:convex:quizGrading:requestGradingRetry",
-      "kind": "scheduled",
-      "source": "convex/quizGrading.ts",
-      "target": "convex:quizGrading:requestGradingRetry"
-    },
-    {
-      "id": "scheduled:convex:quizGrading:selfAssess",
-      "kind": "scheduled",
-      "source": "convex/quizGrading.ts",
-      "target": "convex:quizGrading:selfAssess"
-    },
-    {
-      "id": "scheduled:convex:quizzes:abandonAttempt",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:abandonAttempt"
-    },
-    {
-      "id": "scheduled:convex:quizzes:addQuestion",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:addQuestion"
-    },
-    {
-      "id": "scheduled:convex:quizzes:completeAttempt",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:completeAttempt"
-    },
-    {
       "id": "scheduled:convex:quizzes:createCourseScopedQuiz",
       "kind": "scheduled",
       "source": "convex/quizzes.ts",
       "target": "convex:quizzes:createCourseScopedQuiz"
-    },
-    {
-      "id": "scheduled:convex:quizzes:createWithQuestions",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:createWithQuestions"
-    },
-    {
-      "id": "scheduled:convex:quizzes:deleteQuestion",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:deleteQuestion"
-    },
-    {
-      "id": "scheduled:convex:quizzes:deleteQuiz",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:deleteQuiz"
     },
     {
       "id": "scheduled:convex:quizzes:drainQuizDeletion",
@@ -12811,112 +10348,16 @@
       "target": "convex:quizzes:drainQuizDeletion"
     },
     {
-      "id": "scheduled:convex:quizzes:getAttemptResultsDelivery",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:getAttemptResultsDelivery"
-    },
-    {
-      "id": "scheduled:convex:quizzes:getWithQuestionsDelivery",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:getWithQuestionsDelivery"
-    },
-    {
-      "id": "scheduled:convex:quizzes:startAttempt",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:startAttempt"
-    },
-    {
-      "id": "scheduled:convex:quizzes:submitAllAnswers",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:submitAllAnswers"
-    },
-    {
-      "id": "scheduled:convex:quizzes:submitAnswer",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:submitAnswer"
-    },
-    {
-      "id": "scheduled:convex:quizzes:submitAttempt",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:submitAttempt"
-    },
-    {
-      "id": "scheduled:convex:quizzes:updateQuestion",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:updateQuestion"
-    },
-    {
-      "id": "scheduled:convex:quizzes:updateQuiz",
-      "kind": "scheduled",
-      "source": "convex/quizzes.ts",
-      "target": "convex:quizzes:updateQuiz"
-    },
-    {
       "id": "scheduled:convex:rateLimits:cleanupExpired",
       "kind": "scheduled",
       "source": "convex/rateLimits.ts",
       "target": "convex:rateLimits:cleanupExpired"
     },
     {
-      "id": "scheduled:convex:rateLimits:consume",
-      "kind": "scheduled",
-      "source": "convex/rateLimits.ts",
-      "target": "convex:rateLimits:consume"
-    },
-    {
-      "id": "scheduled:convex:reviewItems:completeReviewSession",
-      "kind": "scheduled",
-      "source": "convex/reviewItems.ts",
-      "target": "convex:reviewItems:completeReviewSession"
-    },
-    {
       "id": "scheduled:convex:reviewItems:extractFromSection",
       "kind": "scheduled",
       "source": "convex/reviewItems.ts",
       "target": "convex:reviewItems:extractFromSection"
-    },
-    {
-      "id": "scheduled:convex:reviewItems:listBySectionDelivery",
-      "kind": "scheduled",
-      "source": "convex/reviewItems.ts",
-      "target": "convex:reviewItems:listBySectionDelivery"
-    },
-    {
-      "id": "scheduled:convex:reviewItems:listDueForUserDelivery",
-      "kind": "scheduled",
-      "source": "convex/reviewItems.ts",
-      "target": "convex:reviewItems:listDueForUserDelivery"
-    },
-    {
-      "id": "scheduled:convex:reviewItems:listDueWithContextDelivery",
-      "kind": "scheduled",
-      "source": "convex/reviewItems.ts",
-      "target": "convex:reviewItems:listDueWithContextDelivery"
-    },
-    {
-      "id": "scheduled:convex:reviewItems:submitReview",
-      "kind": "scheduled",
-      "source": "convex/reviewItems.ts",
-      "target": "convex:reviewItems:submitReview"
-    },
-    {
-      "id": "scheduled:convex:tasks:cancel",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:cancel"
-    },
-    {
-      "id": "scheduled:convex:tasks:claimAudioOverviewGeneration",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:claimAudioOverviewGeneration"
     },
     {
       "id": "scheduled:convex:tasks:cleanupTerminalTasks",
@@ -12931,22 +10372,10 @@
       "target": "convex:tasks:complete"
     },
     {
-      "id": "scheduled:convex:tasks:create",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:create"
-    },
-    {
       "id": "scheduled:convex:tasks:createInternal",
       "kind": "scheduled",
       "source": "convex/tasks.ts",
       "target": "convex:tasks:createInternal"
-    },
-    {
-      "id": "scheduled:convex:tasks:dismiss",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:dismiss"
     },
     {
       "id": "scheduled:convex:tasks:fail",
@@ -12955,58 +10384,10 @@
       "target": "convex:tasks:fail"
     },
     {
-      "id": "scheduled:convex:tasks:failAudioOverviewGeneration",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:failAudioOverviewGeneration"
-    },
-    {
-      "id": "scheduled:convex:tasks:markComplete",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:markComplete"
-    },
-    {
-      "id": "scheduled:convex:tasks:markFailed",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:markFailed"
-    },
-    {
-      "id": "scheduled:convex:tasks:requestAudioOverview",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:requestAudioOverview"
-    },
-    {
-      "id": "scheduled:convex:tasks:retry",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:retry"
-    },
-    {
-      "id": "scheduled:convex:tasks:setProgress",
-      "kind": "scheduled",
-      "source": "convex/tasks.ts",
-      "target": "convex:tasks:setProgress"
-    },
-    {
       "id": "scheduled:convex:tasks:updateProgress",
       "kind": "scheduled",
       "source": "convex/tasks.ts",
       "target": "convex:tasks:updateProgress"
-    },
-    {
-      "id": "scheduled:convex:users:incrementDailyQuota",
-      "kind": "scheduled",
-      "source": "convex/users.ts",
-      "target": "convex:users:incrementDailyQuota"
-    },
-    {
-      "id": "scheduled:convex:users:upsertUser",
-      "kind": "scheduled",
-      "source": "convex/users.ts",
-      "target": "convex:users:upsertUser"
     }
   ],
   "schemaDigest": "f8bfb3fc22d5103168f65c0249ae6710c0cec4420e21fe2a7babb05fe2c8b282",

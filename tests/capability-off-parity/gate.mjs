@@ -26,11 +26,12 @@ function filesChanged(base) {
   ])].filter(Boolean)
 }
 
-function testTree(cwd, task) {
+function testTree(cwd, task, nuxtBuildDir) {
   const cli = join(cwd, 'node_modules/vitest/vitest.mjs')
   run(process.execPath, [cli, 'run', '--config', `${harness}/vitest.config.ts`], cwd, {
     PARITY_TASK: JSON.stringify(task),
     PARITY_MODE: task.mode,
+    ...(nuxtBuildDir ? { PARITY_NUXT_BUILD: nuxtBuildDir } : {}),
     VITE_CONFIG_NATIVE_IGNORE_WARNING: 'true',
     TZ: 'UTC',
   })
@@ -106,7 +107,7 @@ try {
         } else {
           assertCapturedArtifact(JSON.parse(readFileSync(golden, 'utf8')), captured, pin)
           testTree(replayHead ? root : checkout, { mode: 'check', effort, base: pin, input: fresh,
-            changed: replayHead ? changed : [] })
+            changed: replayHead ? changed : [] }, replayHead ? join(scratch, `nuxt-head-${effort}`) : undefined)
         }
       }
     } finally {

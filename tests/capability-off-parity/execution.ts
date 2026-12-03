@@ -4,7 +4,7 @@ import { ConvexError, convexToJson, jsonToConvex, type JSONValue, type Value } f
 import { vi } from 'vitest'
 import { backendState, currentTrace, observe, type Backend, type Snapshot } from './convex-test-adapter'
 import { canonicalJson, effects } from './compare'
-import { CLOCK, CONVEX, SITE, withPinnedEnvironment } from './environment'
+import { CLOCK, CONVEX, matchOutboundResponse, SITE, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import type { Case, Input, Observation, Outcome, RegisteredFunction, Registration } from './model'
 import type { discover } from './registry'
 import { reference } from './registry'
@@ -47,10 +47,13 @@ function convexHttpEntry(registry: Registry, pathname: string, method: string) {
 }
 
 function installFetch(registry: Registry, t: Backend, input: Input) {
+  validateOutboundResponders(input.outbound)
   vi.stubGlobal('fetch', async (incoming: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(incoming, init)
     const uri = new URL(request.url)
     if (uri.origin !== CONVEX) {
+      const matched = matchOutboundResponse(request, input.outbound)
+      if (matched) return matched
       currentTrace()?.unsupported.push(`unconfigured outbound request to ${uri.origin}`)
       throw new Error('Parity gates use synthetic transports')
     }
@@ -79,6 +82,9 @@ function installFetch(registry: Registry, t: Backend, input: Input) {
 }
 
 async function execute(registry: Registry, t: Backend, entry: Registration, input: Input) {
+  if (entry.kind === 'nitro-plugin' || entry.kind === 'nitro-module' || entry.kind === 'nitro-error-handler') {
+    throw new Error(`Cannot execute ${entry.kind} directly: ${entry.id}`)
+  }
   if (entry.kind === 'convex-http' || entry.kind === 'nitro' || entry.kind === 'middleware') {
     const request = input.request
     if (!request || !request.path.startsWith('/') || request.path.startsWith('//')) throw new Error(`Missing local HTTP request for ${entry.id}`)

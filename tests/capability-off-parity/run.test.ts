@@ -1,13 +1,14 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import nitro from '#parity-nitro-registry'
-import { backendState, type Backend, type Snapshot } from './convex-test-adapter'
+import nitro, { autoImports, runtime as nitroRuntime } from '#parity-nitro-registry'
+import { assertOrdinaryState, backendState, type Backend } from './convex-test-adapter'
 import { assertCaseInventory, assertCoverage, assertDisabled, canonicalJson, compareObservation, fingerprint } from './compare'
 import { CLOCK, environment, withPinnedEnvironment } from './environment'
 import type { Artifact, CapturedCase, Case, Input, Registration } from './model'
+import { createServerUnimport } from './nitro-config'
 import { dispositionResolver } from './reachability'
-import { assertAdditiveSchema } from './schema'
+import { assertAdditiveSchema, describeSchemaChanges } from './schema'
 
 // Convex's component-definition bundler attaches this path before evaluating
 // app.use(). Supply the same metadata and let app.use() populate the registry.
@@ -35,22 +36,9 @@ function isWriter(entry: Registration, entries: ReadonlyMap<string, Registration
     || evidence.some(item => item.definition.entry === entry.id && (item.base?.fields.length || item.base?.queue.length))
 }
 
-const measurementPurposes = new Set(['measurement_cold', 'measurement_delayed', 'retained_transfer', 'calibration'])
-
-function assertOrdinaryState(initial: Snapshot) {
-  const tables = initial.components['']?.tables ?? {}
-  for (const [table, rows] of Object.entries(tables)) {
-    if (table.startsWith('learnMeasurement') && Object.keys(rows).length) {
-      throw new Error(`Ordinary fixtures cannot start with stored measurement work in ${table}`)
-    }
-    for (const row of Object.values(rows)) {
-      const { assessmentPurpose, purpose } = row as { assessmentPurpose?: string, purpose?: { kind?: string } | string }
-      const kind = typeof purpose === 'string' ? purpose : purpose?.kind
-      if (measurementPurposes.has(assessmentPurpose ?? '') || measurementPurposes.has(kind ?? '')) {
-        throw new Error(`Ordinary fixtures cannot start with a measurement purpose in ${table}`)
-      }
-    }
-  }
+function isNitroInventory(entry: Registration) {
+  return entry.kind === 'nitro' || entry.kind === 'middleware'
+    || entry.kind === 'nitro-plugin' || entry.kind === 'nitro-module' || entry.kind === 'nitro-error-handler'
 }
 
 test('capture or replay registered capability-off cases', async () => {
@@ -102,12 +90,18 @@ test('capture or replay registered capability-off cases', async () => {
     else assertDisabled(definition, actual)
     evidence.push(item)
   }
-  const resolver = dispositionResolver(process.cwd(), request.changed ?? [], registry.entries)
-  const httpInventoryChanged = fingerprint(artifact.registrations.filter(entry => entry.kind === 'nitro' || entry.kind === 'middleware'))
-    !== fingerprint(ids.filter(entry => entry.kind === 'nitro' || entry.kind === 'middleware'))
+  const unimport = autoImports ? await createServerUnimport(autoImports) : undefined
+  const resolver = await dispositionResolver(process.cwd(), request.changed ?? [], registry.entries, {
+    unimport,
+    nitroRuntime: nitroRuntime ?? undefined,
+    schemaChanges: describeSchemaChanges(artifact.schema, registry.schemas),
+    baseRegistrations: before,
+  })
+  const httpInventoryChanged = fingerprint(artifact.registrations.filter(isNitroInventory))
+    !== fingerprint(ids.filter(isNitroInventory))
   function affected(entry: Registration) {
     if (fingerprint(entry) !== fingerprint(before.get(entry.id))) return 'registration metadata changed'
-    if (httpInventoryChanged && (entry.kind === 'nitro' || entry.kind === 'middleware')) return 'Nitro dispatch registry changed'
+    if (httpInventoryChanged && isNitroInventory(entry)) return 'Nitro dispatch registry changed'
     return resolver.affected(entry)
   }
   assertCoverage(before, registry.entries, evidence, affected,

@@ -29,7 +29,9 @@ export default defineConfig(async (): Promise<ViteUserConfig> => {
       }
     },
     async load(id) {
-      if (id === virtualPrefix + data) return `export default ${JSON.stringify(nitro?.registrations)}`
+      if (id === virtualPrefix + data) {
+        return `export default ${JSON.stringify(nitro?.registrations)};\nexport const autoImports = ${JSON.stringify(nitro?.autoImports ?? null)};\nexport const runtime = ${JSON.stringify(nitro?.runtime ?? null)};\n`
+      }
       if (id === virtualPrefix + registry) return nitro?.code
       if (id === '\0parity-renderer') {
         return `export { unsupportedRenderer as default } from ${JSON.stringify(resolve(folder, 'nitro-runtime.ts'))}`
@@ -71,7 +73,7 @@ export default defineConfig(async (): Promise<ViteUserConfig> => {
     envDir: false,
     envPrefix: 'PARITY_UNUSED_PREFIX_',
     resolve: { alias },
-    server: { fs: { allow: [root, ...(nitro ? [dirname(engine), dirname(nitro.runtime)] : [])] } },
+    server: { fs: { allow: [root, ...(build ? [build] : []), ...(nitro ? [dirname(engine), dirname(nitro.runtime)] : [])] } },
     ssr: { noExternal: inline },
     test: {
       include: [test ? 'tests/capability-off-parity/run.test.ts' : 'tests/capability-off-parity/sentinels.test.ts'],

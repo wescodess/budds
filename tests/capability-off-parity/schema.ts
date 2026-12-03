@@ -6,6 +6,13 @@ type Table = {
   documentType: JSONValue
 } & Record<string, JSONValue>
 type Schema = { schemaValidation: boolean, tables: Table[] }
+export type SchemaChanges = {
+  additive: boolean
+  tables: ReadonlySet<string>
+  indexes: ReadonlySet<string>
+  components: ReadonlySet<string>
+}
+const indexKeys = ['indexes', 'stagedDbIndexes', 'searchIndexes', 'stagedSearchIndexes', 'vectorIndexes', 'stagedVectorIndexes'] as const
 
 function object(value: JSONValue | undefined): Record<string, JSONValue> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
@@ -14,7 +21,25 @@ function object(value: JSONValue | undefined): Record<string, JSONValue> | undef
 function compatible(previous: JSONValue, current: JSONValue | undefined): boolean {
   if (isDeepStrictEqual(previous, current)) return true
   const old = object(previous), next = object(current)
-  if (old?.type !== 'object' || next?.type !== 'object') return false
+  if (!old || !next) return false
+  if (next.type === 'union' && Array.isArray(next.value)) {
+    if (old.type === 'union' && Array.isArray(old.value)) {
+      return old.value.every(branch => next.value.some(candidate => compatible(branch, candidate)))
+    }
+    return next.value.some(candidate => compatible(previous, candidate))
+  }
+  if (old.type === 'array' && next.type === 'array') {
+    return old.value !== undefined && compatible(old.value, next.value)
+  }
+  if (old.type === 'record' && next.type === 'record') {
+    const oldValues = object(old.values), nextValues = object(next.values)
+    return old.keys !== undefined && next.keys !== undefined
+      && !!oldValues?.fieldType && !!nextValues?.fieldType
+      && compatible(old.keys, next.keys)
+      && (oldValues.optional === nextValues.optional || nextValues.optional === true)
+      && compatible(oldValues.fieldType, nextValues.fieldType)
+  }
+  if (old.type !== 'object' || next.type !== 'object') return false
   const oldFields = object(old.value), nextFields = object(next.value)
   if (!oldFields || !nextFields) return false
   return Object.entries(oldFields).every(([name, field]) => {
@@ -48,4 +73,42 @@ export function assertAdditiveSchema(before: JSONValue, after: JSONValue) {
       }
     }
   }
+}
+
+export function describeSchemaChanges(before: JSONValue, after: JSONValue): SchemaChanges {
+  try {
+    assertAdditiveSchema(before, after)
+  } catch {
+    return { additive: false, tables: new Set(), indexes: new Set(), components: new Set() }
+  }
+  const previousSchemas = before as Record<string, Schema>
+  const currentSchemas = after as Record<string, Schema>
+  const tables = new Set<string>()
+  const indexes = new Set<string>()
+  const components = new Set<string>()
+  for (const [component, current] of Object.entries(currentSchemas)) {
+    const previous = previousSchemas[component]
+    if (component) {
+      if (!previous || !isDeepStrictEqual(previous, current)) components.add(component)
+      continue
+    }
+    const previousTables = new Map((previous?.tables ?? []).map(table => [table.tableName, table]))
+    for (const next of current.tables) {
+      const prior = previousTables.get(next.tableName)
+      if (!prior || !isDeepStrictEqual(prior, next)) {
+        tables.add(next.tableName)
+        for (const key of indexKeys) {
+          const nextList = Array.isArray(next[key]) ? next[key] : []
+          const priorList = Array.isArray(prior?.[key]) ? prior[key] : []
+          for (const item of nextList) {
+            const descriptor = object(item)?.indexDescriptor
+            if (typeof descriptor === 'string' && !priorList.some(existing => isDeepStrictEqual(existing, item))) {
+              indexes.add(descriptor)
+            }
+          }
+        }
+      }
+    }
+  }
+  return { additive: true, tables, indexes, components }
 }

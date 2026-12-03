@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer'
 import { convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/values'
 import type { TestConvex } from 'convex-test'
 import type schema from '../../convex/schema'
+import { isLearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 
 export type Backend = TestConvex<typeof schema>
 type Target = { componentPath: string, udfPath: string }
@@ -235,4 +236,22 @@ export async function observe<T>(run: () => Promise<T>) {
   const result = await active.run(trace, run)
   if (trace.unsupported.length) throw new Error(`Unsupported parity observation: ${trace.unsupported.join(', ')}`)
   return { result, trace }
+}
+
+const measurementPurposes = new Set(['measurement_cold', 'measurement_delayed', 'retained_transfer', 'calibration'])
+
+export function assertOrdinaryState(initial: Snapshot) {
+  const tables = initial.components['']?.tables ?? {}
+  for (const [table, rows] of Object.entries(tables)) {
+    if (isLearnMeasurementCollection(table) && Object.keys(rows).length) {
+      throw new Error(`Ordinary fixtures cannot start with stored measurement work in ${table}`)
+    }
+    for (const row of Object.values(rows)) {
+      const { assessmentPurpose, purpose } = row as { assessmentPurpose?: string, purpose?: { kind?: string } | string }
+      const kind = typeof purpose === 'string' ? purpose : purpose?.kind
+      if (measurementPurposes.has(assessmentPurpose ?? '') || measurementPurposes.has(kind ?? '')) {
+        throw new Error(`Ordinary fixtures cannot start with a measurement purpose in ${table}`)
+      }
+    }
+  }
 }

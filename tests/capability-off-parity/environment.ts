@@ -1,4 +1,6 @@
+import { Buffer } from 'node:buffer'
 import process from 'node:process'
+import type { OutboundResponder } from './model'
 
 export const SITE = 'https://budds.parity.invalid'
 export const CONVEX = 'https://backend.parity.invalid'
@@ -47,6 +49,11 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   LEARN_V2_BLUEPRINT_PROVIDER_ENABLED: 'false',
   LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED: 'false',
   LEARN_V2_TAVILY_SEARCH_ENABLED: 'false',
+  LEARN_V2_CALIBRATION_MODEL: null,
+  LEARN_V2_MASTERY_MODEL: null,
+  LEARN_V2_SESSION_CONTENT_MODEL: null,
+  LEARN_V2_BLUEPRINT_MODEL: null,
+  LEARN_V2_CALENDAR_WEBHOOK_URL: `${CONVEX}/learn-v2/calendar/webhook`,
   ADAPTIVE_ROUTING_EXPERIMENT_ENABLED: 'false',
   LEARN_ADAPTIVE_V2_PILOT_MANIFEST: null,
   BUDDS_E2E_MODE: 'false',
@@ -65,10 +72,24 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   CLOUDFLARE_AI_GATEWAY_ID: null,
   NUXT_CLOUDFLARE_AI_SEARCH_INSTANCE: null,
   CLOUDFLARE_AI_SEARCH_INSTANCE: null,
+  NUXT_CLOUDFLARE_AI_SEARCH_TOKEN: null,
+  CLOUDFLARE_AI_SEARCH_TOKEN: null,
+  NUXT_OPENROUTER_API_KEY: null,
+  OPENROUTER_API_KEY: null,
   NUXT_R2_ENDPOINT: null,
   R2_ENDPOINT: null,
+  NUXT_R2_ACCESS_KEY_ID: null,
+  R2_ACCESS_KEY_ID: null,
+  NUXT_R2_SECRET_ACCESS_KEY: null,
+  R2_SECRET_ACCESS_KEY: null,
   NUXT_R2_BUCKET_NAME: null,
   R2_BUCKET_NAME: null,
+  NUXT_CALENDAR_TOKEN_ENCRYPTION_KEY: null,
+  CALENDAR_TOKEN_ENCRYPTION_KEY: null,
+  NUXT_AUDIO_OVERVIEW_JOB_SECRET: null,
+  AUDIO_OVERVIEW_JOB_SECRET: null,
+  NUXT_QUIZ_ASSESSMENT_WRITE_SECRET: null,
+  QUIZ_ASSESSMENT_WRITE_SECRET: null,
   NUXT_DIA_SERVER_URL: null,
   DIA_SERVER_URL: null,
   NUXT_DIA_START_FUNCTION_URL: null,
@@ -161,4 +182,44 @@ export async function withPinnedEnvironment<T>(run: () => Promise<T>, pins = env
     result.ok ? undefined : { cause: result.error })
   if (!result.ok) throw result.error
   return result.value
+}
+
+const nullBodyStatuses = new Set([101, 103, 204, 205, 304])
+
+export function validateOutboundResponders(responders: OutboundResponder[] | undefined) {
+  if (!responders) return
+  if (!Array.isArray(responders)) throw new Error('Outbound responders must be an array')
+  for (const responder of responders) {
+    const hasUrl = typeof responder.url === 'string' && responder.url.length > 0
+    const hasPrefix = typeof responder.urlPrefix === 'string' && responder.urlPrefix.length > 0
+    if (hasUrl === hasPrefix) throw new Error('Outbound responder must specify exactly one of url or urlPrefix')
+    const target = hasUrl ? responder.url! : responder.urlPrefix!
+    const parsed = new URL(target)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`Unsupported outbound URL protocol: ${target}`)
+    if (parsed.origin === CONVEX) throw new Error('Outbound responders cannot intercept Convex backend requests')
+    if (!Number.isInteger(responder.status) || responder.status < 100 || responder.status > 599) {
+      throw new Error(`Invalid outbound HTTP status: ${responder.status}`)
+    }
+    if (responder.body !== undefined && responder.bodyBase64 !== undefined) {
+      throw new Error('Outbound responder cannot specify both body and bodyBase64')
+    }
+  }
+}
+
+export function matchOutboundResponse(request: Request, responders: OutboundResponder[] | undefined): Response | undefined {
+  if (!responders?.length) return
+  const method = request.method.toUpperCase()
+  for (const responder of responders) {
+    if (responder.method && responder.method.toUpperCase() !== method) continue
+    const matches = responder.url !== undefined
+      ? request.url === responder.url
+      : request.url.startsWith(responder.urlPrefix!)
+    if (!matches) continue
+    const body = nullBodyStatuses.has(responder.status)
+      ? null
+      : responder.bodyBase64 !== undefined
+        ? Buffer.from(responder.bodyBase64, 'base64')
+        : (responder.body ?? null)
+    return new Response(body, { status: responder.status, headers: responder.headers })
+  }
 }
