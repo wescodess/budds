@@ -20,6 +20,14 @@ paths = [
 ]
 
 [[allowlists]]
+description = "Deterministic idempotency keys in captured C4 parity state fixtures"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/fixtures/c4-off-parity/c5-state-dev-[0-9a-f]{8}\.json$''']
+regexes = ['''^\s*"idempotencyKey"\s*:''']
+
+[[allowlists]]
 description = "Scorer corpus fixtures hold SHA-256 content digests, not credentials"
 targetRules = ["generic-api-key"]
 paths = ['''(?:^|/)tests/fixtures/learn-v2-scorer/(?:corpus|manifest)\.v1\.json$''']
