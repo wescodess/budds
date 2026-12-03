@@ -69,8 +69,10 @@ describe('signed-out Void links', () => {
       },
     })
     cleanups.push(() => wrapper.unmount())
+    const callIndex = execute.mock.calls.length
     await wrapper.get('button').trigger('click')
-    await execute.mock.results.at(-1)?.value
+    expect(execute).toHaveBeenCalledTimes(callIndex + 1)
+    await execute.mock.results[callIndex]!.value
   }
 
   it.each([destination, `/app/learn/thread/thread_1${suffix}`])('returns from Google sign-in to the canonical destination from %s', async (entry) => {
@@ -94,17 +96,23 @@ describe('signed-out Void links', () => {
     const login = await openSignedOut(destination)
     const callbackURL = login.query.redirect
 
-    execute.mockImplementationOnce(async ({ errorCallbackURL }: { errorCallbackURL: string }) => {
-      const response = router.resolve(errorCallbackURL)
-      expect(response.path).toBe('/login')
-      expect(response.query.redirect).toBe(callbackURL)
-      await router.replace({ path: response.path, query: { ...response.query, error: 'access_denied' } })
-    })
+    execute
+      .mockImplementationOnce(async ({ errorCallbackURL }: { errorCallbackURL: string }) => {
+        const response = router.resolve(errorCallbackURL)
+        expect(response.path).toBe('/login')
+        expect(response.query.redirect).toBe(callbackURL)
+        await router.replace({ path: response.path, query: { ...response.query, error: 'access_denied' } })
+      })
+      .mockImplementationOnce(async ({ callbackURL }: { callbackURL: string }) => {
+        loggedIn.value = true
+        await router.replace(callbackURL)
+      })
 
     await signIn(login.fullPath)
     expect(router.currentRoute.value.query).toEqual({ error: 'access_denied', redirect: callbackURL })
     await signIn(router.currentRoute.value.fullPath)
-    expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'google', callbackURL }))
+    expect(execute).toHaveBeenNthCalledWith(2, expect.objectContaining({ provider: 'google', callbackURL }))
+    expect(router.currentRoute.value).toMatchObject(destinationRoute)
   })
 
   it('signs in to app home from a V1 Learn link', async () => {
@@ -140,6 +148,7 @@ describe('signed-out Void links', () => {
   it.each([
     '/app/learn/void/%74hread_1?q=%2520#history',
     '/app/learn/thread/%74hread_1?q=%2520#history',
+    '/app/learn/void/thread_1?label=discount%25AB#history',
     '/app/learn/void_1?q=%2520#history',
     '/app/learn/void_1/calibration',
     '/app/learn/void_1/sessions/session_1',
@@ -161,6 +170,7 @@ describe('signed-out Void links', () => {
     '/login?redirect=%2F%2Fexample.com#history',
     '/login?redirect=/app/learn&redirect=/app/learn/void/thread_1',
     '/login?redirect=/app/learn/void/thread_1/extra',
+    `/login?redirect=${encodeURIComponent('/app/learn/void/thread%5C1')}`,
     `/login?redirect=${encodeURIComponent(v1Link)}`,
   ])('uses app home for %s', async (login) => {
     await signIn(login)

@@ -8,6 +8,7 @@ const DOT_SEGMENT = /(?:^|\/)\.{1,2}(?:\/|$)/
 const ENCODED_SLASH = /%2f/i
 const UNSAFE_RAW_CHARACTERS = /[^!-~]|\\/
 const UNSAFE_DECODED_CHARACTERS = /[\\\p{Cc}]/u
+const ESCAPED_LITERAL_ASCII_CONTROL = /%25(?=0[a-f0-9]|1[a-f0-9]|7f)/gi
 const PERCENT_ESCAPE_RUN = /(?:%[a-f0-9]{2})+/gi
 
 function isVoidPath(path: string) {
@@ -15,11 +16,12 @@ function isVoidPath(path: string) {
 }
 
 function isSafeSuffix(suffix: string) {
-  // URL query and fragment text can contain a literal percent. Decode the escapes
-  // that are present, including nested ones, to rule out disguised controls.
-  let value = decodeURIComponent(suffix)
+  // An explicitly escaped percent before a bare ASCII control escape is literal text.
+  // Inspect the other nested escapes for disguised controls and backslashes.
+  let value = decodeURIComponent(suffix.replace(ESCAPED_LITERAL_ASCII_CONTROL, '~'))
   while (!UNSAFE_DECODED_CHARACTERS.test(value)) {
-    const decoded = value.replace(PERCENT_ESCAPE_RUN, escape => decodeURIComponent(escape))
+    // Forgiving decoding keeps a malformed UTF-8 escape from hiding adjacent controls.
+    const decoded = value.replace(PERCENT_ESCAPE_RUN, escape => new URLSearchParams(`value=${escape}`).get('value')!)
     if (decoded === value) return true
     value = decoded
   }
