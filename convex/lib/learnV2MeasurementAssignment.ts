@@ -48,6 +48,11 @@ export async function measurementWindowPolicyDigest(protocol: LearnMeasurementPr
   return await privacyDigest(parseLearnContract(learnMeasurementProtocolSchema, { ...protocol, todayPresentation: todayPresentationPolicy(protocol) }))
 }
 
+export async function matchesLearnMeasurementWindowPolicy(protocol: LearnMeasurementProtocol, digest: string) {
+  return digest === await measurementWindowPolicyDigest(protocol)
+    || protocol.todayPresentation === undefined && digest === await privacyDigest(parseLearnContract(learnMeasurementProtocolSchema, protocol))
+}
+
 export function allocateLearnMeasurementItems(items: LearnMeasurementItemPins[], horizonDays?: 7 | 30) {
   if (items.length !== 2 && items.length !== 3) throw new Error('Measurement core inventory is invalid')
   const count = items.length === 3 ? 6 : 2

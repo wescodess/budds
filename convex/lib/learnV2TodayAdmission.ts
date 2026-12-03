@@ -16,7 +16,7 @@ import { privacyRead } from './learnV2PrivacyReadContext'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
-import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
@@ -189,6 +189,11 @@ export function isTodayDelayedAssignment(assignment: AdmittedAssignment, row: Op
 }
 
 export async function usesTodayAdmission(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
+  if (row.todayAdmission === undefined && row.phase === 'test_open' && row.deliveryGrantId && row.contextPins.kind === 'session') return false
+  return await usesTodayAdmissionClose(ctx, row, assignment)
+}
+
+export async function usesTodayAdmissionClose(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
   if (row.purpose.kind !== 'measurement_delayed') return false
   if (row.todayAdmission !== undefined) return true
   if (!todayAdmissionEnabled()) return false
@@ -301,7 +306,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   ])
   if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
   if (!assignment || assignment.userId !== row.userId || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
-    || assignment.evidenceStatus !== 'available' || assignment.windowPolicyDigest !== entry.protocolDigest
+    || assignment.evidenceStatus !== 'available'
     || learnAssessmentBoundSurface(assignment, pins) !== entry.surface
     || !root || root.userId !== row.userId || root.learningVoidId !== row.learningVoidId
     || (row.workPlanPinId ? !await readLearnAssessmentPlanPin(ctx, row) : root.activeRevisionId !== authority.activePlanRevisionId)
@@ -317,6 +322,10 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     || content.studySessionId !== session._id || content.status !== 'published' || content.revision !== pins.contentRevision
     || content.studyPlanRevisionId !== pins.studyPlanRevisionId || content.blueprintRevisionId !== row.blueprintRevisionId || content.objectiveId !== row.objectiveId
     || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion) return 'assessment_unavailable'
+  if (assignment.windowPolicyDigest !== entry.protocolDigest) {
+    const protocol = todayDeliveryProtocol()
+    if (!protocol || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return 'assessment_unavailable'
+  }
   if (row.replacesOpportunityId && !await measurementAllocationMatches(ctx, row.userId, row, assignment)) return 'pins_mismatch'
   if (row.phase === 'ready') {
     if (row.deliveryGrantId !== undefined || entry.grantId !== undefined || session.status !== 'ready') return 'disclosure_unknown'
@@ -492,6 +501,7 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     if (!generation || generation.endedAt !== undefined) throw new Error('Learn Today availability is unavailable')
     const target = await checkSurface(row, { surface })
     const decision = await checkDeliverability(null, Date.now(), target)
+    const protocolDigest = await measurementWindowPolicyDigest(protocol)
     const playableUntil = surface === 'canvas' ? Date.parse(ADAPTIVE_V2_PILOT_MANIFEST.endsAt) : row.closeAt
     await appendTodayWindowEvent(ctx, {
       kind: 'admitted', userId, opportunityId: row._id, learningVoidId: row.learningVoidId, effectiveAt: Date.now(),
@@ -500,14 +510,14 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
       evidenceDigest: await privacyDigest([pins.sessionContentId, row.assessmentPins.itemPins, dependencyKeys]),
       indexingDocumentIds,
       availabilityGenerationId, generationStartedAt: generation.startedAt, resumedAfterShutdown: !!generation.resumedAfterShutdown,
-      surface, protocolDigest: assignment.windowPolicyDigest, canvasGateDigest: decision.canvasGateDigest, canvasSubject: target.canvasSubject, playableUntil,
+      surface, protocolDigest, canvasGateDigest: decision.canvasGateDigest, canvasSubject: target.canvasSubject, playableUntil,
     })
     revision++
     next = [...entries, { opportunityId: row._id, assignmentId: assignment._id, authorityId, authorityRevision: 1, availabilityGenerationId,
       revision, learningVoidId: row.learningVoidId, objectiveId: row.objectiveId, surface,
       studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, sessionRevision: pins.sessionRevision,
       bindingDigest: verifiedBinding, openAt: row.openAt, closeAt: row.closeAt, admittedAt: Date.now(),
-      minimumPlayableMs: todayPresentationPolicy(protocol).minimumPlayableMs, protocolDigest: assignment.windowPolicyDigest,
+      minimumPlayableMs: todayPresentationPolicy(protocol).minimumPlayableMs, protocolDigest,
       playableUntil,
       canvasGateDigest: decision.canvasGateDigest, canvasSubject: target.canvasSubject, canvasThreadId: pins.canvas?.threadId }]
   } else {

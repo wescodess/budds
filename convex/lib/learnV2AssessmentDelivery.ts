@@ -14,7 +14,7 @@ import {
 import { resolveAssessmentDisclosureContext } from './learnV2AssessmentDisclosure'
 import { getValidatedMeasurementFamily, measurementCanonical, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
 import { measurementCaseExposed, measurementItemReason, measurementPromptMatches, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
-import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
+import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
 import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -121,7 +121,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return deny('disabled')
     if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted'
       || assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
-      || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)
+      || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)
       || !protocol.flows.includes(assignment.flow)) return deny('not_admitted')
     if (!row.submissionId) try {
       const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)

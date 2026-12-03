@@ -990,6 +990,10 @@ function canvasAssessmentUngranted(opportunity: Doc<'learnAssessmentOpportunitie
   return !opportunity.deliveryGrantId && !opportunity.submissionId && opportunity.phase === 'ready'
 }
 
+function canvasAssessmentPaused({ thread, opportunity }: Pick<NonNullable<Awaited<ReturnType<typeof canvasAssessmentScope>>>, 'thread' | 'opportunity'>) {
+  return thread.lifecycle === 'paused' && opportunity.submissionId === undefined
+}
+
 async function canvasAssessmentReplayAllowed(scope: NonNullable<Awaited<ReturnType<typeof canvasAssessmentScope>>>) {
   if (scope.opportunity.assessmentPins.kind !== 'measurement' && !canvasAssessmentUngranted(scope.opportunity))
     return (await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok
@@ -1000,6 +1004,7 @@ async function canvasAssessmentStartReason(ctx: QueryCtx | MutationCtx, userId: 
   scope: NonNullable<Awaited<ReturnType<typeof canvasAssessmentScope>>>, expectedSessionRevision = scope.session.revision,
   attachment?: Awaited<ReturnType<typeof canvasAssessmentAttachmentScope>>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return 'disabled'
+  if (canvasAssessmentPaused(scope)) return 'lifecycle_unavailable'
   if (!canvasAssessmentUngranted(scope.opportunity)) return 'assessment_unavailable'
   const ready = attachment ?? await canvasAssessmentAttachmentScope(ctx, userId, scope.session._id)
   if (!ready.ok) return ready.reasonCode
@@ -1219,7 +1224,8 @@ async function hasCanvasAssessment(ctx: QueryCtx | MutationCtx, userId: string, 
 }
 
 type LegacyCanvasProjection = NonNullable<Awaited<ReturnType<typeof loadLegacyReadyCanvas>>>
-type CanvasProjection = Omit<LegacyCanvasProjection, 'session'> & {
+type CanvasProjection = Omit<LegacyCanvasProjection, 'session' | 'status'> & {
+  status: LegacyCanvasProjection['status'] | 'paused',
   session: Omit<LegacyCanvasProjection['session'], 'scheduledStartAt' | 'timezone'> & { scheduledStartAt: number | null, timezone: string | null },
   checkReceipt?: LearnCanvasCheckReceipt,
   declaredStimulus?: string | null,
@@ -1310,12 +1316,13 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     }) : 'not_admitted'
   const awaitingStart = startReason === null
   const delivered = assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
+  const paused = delivered !== null && canvasAssessmentPaused(scope)
   const state = options.includeSavedResponse !== false && allowed
     ? await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }) : null
   const work = state?.status === 'available' ? state.work : null
   const payload = work?.body.bodyAvailability === 'available' ? work.body.payload : null
   const primitive = delivered ? assessmentPrimitive(delivered.prompt) : null
-  const status = !delivered || !primitive?.ok ? 'blocked' as const
+  const status = paused ? 'paused' as const : !delivered || !primitive?.ok ? 'blocked' as const
     : opportunity.phase === 'test_open' ? 'started' as const
       : opportunity.phase === 'scored_pass' || opportunity.phase === 'scored_fail' ? 'feedback' as const
         : opportunity.phase === 'reconciliation_required' ? 'reconciling' as const
@@ -1332,22 +1339,23 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       evidenceScope: { version: 'learn-adaptive.canvas-evidence-scope.v1' as const, integrityState: status === 'blocked' ? 'blocked' as const : 'accepted' as const, sourceRefs: [] as string[] },
       controls: projectAdaptiveControls({ activityClass: 'factual', activityStatus: 'blocked', lifecycle: thread.lifecycle,
         evidenceReady: false, sourceCount: 0, currentTime: thread.availableTime, purpose, reasonCode: 'assessment_check', sourceState: 'blocked' }),
-      primitive: status !== 'blocked' && primitive?.ok ? primitive.value : null,
+      primitive: status !== 'blocked' && !paused && primitive?.ok ? primitive.value : null,
       fallback: { version: 'learn-adaptive.text-card-fallback.v1' as const, kind: 'text_card' as const,
         testId: 'learn-activity-fallback' as const, title: 'Assigned check', body: '', primaryAction: { type: 'continue_safe' as const, label: 'Continue' } },
-      requiredAction: { kind: 'submit_response' as const, label: 'Submit response' } },
+      requiredAction: paused ? { kind: 'resume_thread', label: 'Resume' } : { kind: 'submit_response', label: 'Submit response' } },
     session: { studySessionId: session._id, revision: session.revision, contentRevision: content.revision,
       planRecordRevision: opportunity.contextPins.kind === 'session' ? opportunity.contextPins.planRecordRevision : 1, blueprintRecordRevision: opportunity.blueprintRecordRevision,
       scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt ?? null, timezone: session.timezone ?? 'UTC' },
-    responsePrompt: delivered?.prompt ?? null, declaredStimulus: delivered?.declaredStimulus ?? null, responseSpec: delivered?.responseSpec ?? null,
+    responsePrompt: delivered?.prompt ?? null, declaredStimulus: delivered?.declaredStimulus ?? null, responseSpec: paused ? null : delivered?.responseSpec ?? null,
     savedResponse: work?.confidence !== undefined && (payload?.kind === 'text' || payload?.kind === 'source_comparison')
       ? { response: payload.kind === 'text' ? payload.text : encodeSourceComparisonResponse(payload.sourceRef, payload.comparison), confidence: work.confidence } : null,
     assessment: { assessmentOpportunityId: opportunity._id, phase: opportunity.phase, revision: opportunity.revision,
       ...canvasAssessmentPurpose(opportunity),
       ...await canvasCheckTiming(ctx, userId, opportunity),
       submissionId: opportunity.submissionId ?? null, bodyAvailability: work?.body.bodyAvailability ?? 'unavailable',
-      currentEligibility: work?.currentEligibility ?? 'unknown', reasonCode: delivered ? opportunity.reasonCode ?? null : awaitingStart ? 'awaiting_start' : 'not_admitted',
-      ...(delivered || awaitingStart ? {} : { observations: 'no_observations' as const }) },
+      currentEligibility: work?.currentEligibility ?? 'unknown',
+      reasonCode: paused ? 'paused' : delivered ? opportunity.reasonCode ?? null : awaitingStart ? 'awaiting_start' : 'not_admitted',
+      ...(delivered || awaitingStart || paused ? {} : { observations: 'no_observations' as const }) },
   }
 }
 
@@ -1621,7 +1629,7 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
     await recordCanvasResponseRefusal(ctx, userId, args)
     return unavailable
   }
-  if (scope.thread.lifecycle === 'paused' && !prior) return unavailable
+  if (canvasAssessmentPaused(scope)) return unavailable
   const { opportunity, activity } = scope
   if (activity.evaluationContract.kind !== 'server_scored' || !await canvasPilotAllowed(userId, scope)
     || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) {

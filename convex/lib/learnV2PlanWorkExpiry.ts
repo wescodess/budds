@@ -21,7 +21,7 @@ async function isCanvasPlanWork(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>,
 async function planWorkScopeLoss(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>, unanswered?: { row: Doc<'learnAssessmentOpportunities'> | null }) {
   const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', pin.userId)).unique()
   if (owner?.learnV2Entitlement?.enabled !== true) return LEARN_SYSTEM_DUE_WORK_LATE
-  if (unanswered && !pin.legacyCarry && owner.learnAdaptiveExperienceEntitlement?.enabled !== true && await isCanvasPlanWork(ctx, pin, unanswered.row))
+  if (unanswered && (!pin.legacyCarry || pin.fixed) && owner.learnAdaptiveExperienceEntitlement?.enabled !== true && await isCanvasPlanWork(ctx, pin, unanswered.row))
     return 'canvas_not_admitted'
   const learningVoid = await ctx.db.get(pin.learningVoidId)
   if (learningVoid?.userId !== pin.userId || learningVoid.status === 'archived') return LEARN_SYSTEM_DUE_WORK_LATE

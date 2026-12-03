@@ -1024,16 +1024,21 @@ export async function submitMasteryAttemptForOwner(
   ctx: ActionCtx,
   tokenIdentifier: string,
   args: MasteryAttemptRequest,
-  adaptiveAdmission?: AdaptiveAdmissionContext,
+  { adaptiveAdmission, assessmentOpportunityId }: {
+    adaptiveAdmission?: AdaptiveAdmissionContext, assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+  } = {},
 ): Promise<MasteryAttemptActionResult> {
     const submission = { tokenIdentifier, ...args, ...(adaptiveAdmission ? { adaptiveAdmission } : {}) }
-    const reservation = LEARN_MEASUREMENT_CAPABILITIES.scoring
-      ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
-      : await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
+    const reservation = assessmentOpportunityId
+      ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptStoredTodayMasterySubmission,
+        { ...submission, assessmentOpportunityId }) }
+      : LEARN_MEASUREMENT_CAPABILITIES.scoring
+        ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
+        : await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
     if (reservation.kind === 'sealed' || reservation.kind === 'stored_today') {
       const accepted = reservation.receipt
-      if (accepted.kind === 'retryable') return { status: 'blocked', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: true }
-      if (accepted.kind !== 'accepted') return { status: 'invalid', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: false }
+      if (accepted?.kind === 'retryable') return { status: 'blocked', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: true }
+      if (accepted?.kind !== 'accepted') return { status: 'invalid', code: accepted?.reasonCode ?? 'unavailable', message: 'The response could not be accepted.', retryable: false }
       const result = await scoreMasterySubmissionForOwner(ctx, tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION, submissionId: accepted.submissionId,
         idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })
       if (result.status !== 'scored') return { status: 'blocked', code: result.status, message: 'Scoring is pending.', retryable: result.status === 'retryable_failure' }
@@ -1405,14 +1410,8 @@ export const acceptStoredTodayMasterySubmission = internalMutation(storedTodayMa
 
 async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptRequest & { tokenIdentifier: string, adaptiveAdmission?: AdaptiveAdmissionContext },
   hasTodayAdmissions: boolean, session?: Doc<'studySessions'> | null): Promise<{ kind: 'stored_today', receipt: LearnResponseReceipt & { replayed?: boolean } } | null> {
-  if (LEARN_MEASUREMENT_CAPABILITIES.scoring) return null
+  if (LEARN_MEASUREMENT_CAPABILITIES.scoring || !hasTodayAdmissions) return null
   try {
-    if (!hasTodayAdmissions) {
-      if (process.env.LEARN_V2_ENABLED === 'true') return null
-      const markedOwner = await learnReadContext(ctx).db.query('users').withIndex('by_tokenIdentifier_and_hasTodayAdmissions', q =>
-        q.eq('tokenIdentifier', args.tokenIdentifier).eq('hasTodayAdmissions', true)).first()
-      if (!markedOwner) return null
-    }
     if (session === undefined) session = await getLearnSession(learnReadContext(ctx), args.studySessionId)
     if (session?.userId !== args.tokenIdentifier || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return null
     const receipt: LearnResponseReceipt & { replayed?: boolean } | null =
@@ -1577,11 +1576,11 @@ export const commitSealedMasteryAttempt = internalMutation({
 })
 
 export const submitMasteryAttempt = action({
-  args: masteryAttemptArgs, returns: masteryAttemptReturnValidator,
-  handler: async (ctx, args): Promise<MasteryAttemptActionResult> => {
+  args: { ...masteryAttemptArgs, assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) }, returns: masteryAttemptReturnValidator,
+  handler: async (ctx, { assessmentOpportunityId, ...args }): Promise<MasteryAttemptActionResult> => {
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new Error('Learn V2 access denied')
-    return await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, args)
+    return await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, args, { assessmentOpportunityId })
   },
 })
 

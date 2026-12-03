@@ -572,11 +572,11 @@ function traceCanvasDenialReads(reads: number[][]) {
   }
 }
 
-test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle', 'learn-revoked', 'canvas-revoked'] as const)(
-  'off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
-  const revoked = phase === 'learn-revoked' || phase === 'canvas-revoked'
+test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle', 'archived', 'learn-revoked', 'canvas-revoked', 'runtime-off'] as const)(
+  'Canvas %s from pinned dev state', async phase => {
+  const revoked = phase === 'learn-revoked' || phase === 'canvas-revoked' || phase === 'runtime-off'
   const reads: number[][] = []
-  const f = await fixture('learning', false, revoked || phase === 'lifecycle', revoked ? traceCanvasDenialReads(reads) : modules)
+  const f = await fixture('learning', false, revoked || phase === 'lifecycle' || phase === 'archived', revoked ? traceCanvasDenialReads(reads) : modules)
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
@@ -616,6 +616,20 @@ test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle', '
     return
   }
   await restoreDevState(f.t.run, 'canvas.start')
+  if (phase === 'archived') {
+    rollout.responses = true
+    const left = await f.owner.mutation(api.learnAdaptive.leaveThread, { threadId, expectedRevision: 2,
+      idempotencyKey: 'canvas_before_archiving' })
+    if (left.kind !== 'ok') throw new Error('Expected the attached Canvas to pause')
+    expect(await f.owner.mutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: f.ids.learningVoidId,
+      expectedRevision: 1, status: 'archived', idempotencyKey: 'archive_paused_canvas_void' })).toMatchObject({ status: 'archived' })
+    const before = await f.t.run(ctx => ctx.db.get(threadId))
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId })).toMatchObject({ status: 'blocked' })
+    expect(await f.owner.mutation(api.learnAdaptive.resumeThread, { threadId, expectedRevision: left.revision,
+      idempotencyKey: 'resume_archived_canvas_void' })).toMatchObject({ kind: 'blocked', code: 'lifecycle_unavailable' })
+    expect(await f.t.run(ctx => ctx.db.get(threadId))).toEqual(before)
+    return
+  }
   if (phase === 'lifecycle') {
     for (const [name, command, revision, lifecycle, bytes] of [
       ['leave', api.learnAdaptive.leaveThread, 2, 'paused', 8_996],
@@ -664,21 +678,25 @@ test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle', '
   await restoreDevState(f.t.run, 'canvas.stage')
   if (revoked) {
     if (phase === 'learn-revoked') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
-    else await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    else if (phase === 'canvas-revoked') await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    else vi.stubEnv('LEARN_V2_ENABLED', 'false')
     const submit = { threadId, activityId, studySessionId: f.ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
       expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1, response: stage.response, confidence: stage.confidence,
       idempotencyKey: 'canvas_revoked_scoring_12345' }
-    const learnRevoked = phase === 'learn-revoked'
-    const fallbackRoute = learnRevoked
+    const fallbackRoute = phase !== 'canvas-revoked'
       ? { href: '/', label: 'Open your folders for classic Voids', name: 'index' }
       : { href: '/app/learn?legacy=v2', label: 'Open V2 learning plans', name: 'app-learn' }
-    const devReads = learnRevoked ? [[243, 1, 2, 0, 0], [486, 2, 4, 0, 0]] : [[486, 2, 3, 0, 0], [729, 3, 5, 0, 0]]
+    const devReads = {
+      'learn-revoked': [[243, 1, 2, 0, 0], [486, 2, 4, 0, 0]],
+      'canvas-revoked': [[486, 2, 3, 0, 0], [729, 3, 5, 0, 0]],
+      'runtime-off': [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+    }
     for (let call = 0; call < 2; call++) {
       reads.length = 0
       expect(await f.owner.action(api.learnAdaptive.submitResponse, submit)).toEqual({
         code: 'adaptive_gate_unavailable', fallbackRoute, kind: 'denied', message: 'Adaptive Learn is unavailable.', retryable: false,
       })
-      expect(reads).toEqual(devReads)
+      expect(reads).toEqual(devReads[phase])
     }
     return
   }
@@ -891,7 +909,7 @@ test('four legacy carry rows in other Voids do not consume the addressed plan’
   expect(await f.t.run(ctx => Promise.all(otherCarries.map(row => ctx.db.get(row._id))))).toEqual(otherCarries)
 }, 30_000)
 
-test('five cancelled Canvas applications and five non-Canvas applications leave the legacy range empty', async () => {
+test('five cancelled Canvas applications and five unbound checks leave the legacy range empty', async () => {
   const f = await fixture('learning', false, true)
   vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
   await f.t.run(async ctx => {
@@ -914,8 +932,10 @@ test('five cancelled Canvas applications and five non-Canvas applications leave 
         purpose: { kind: 'independent_application' as const } }
       await ctx.db.insert('learnAssessmentOpportunities', { ...application, phase: 'cancelled', contextPins: { ...scope, canvas },
         delayedCheckId: `historical_canvas_application_${index}` })
-      await ctx.db.insert('learnAssessmentOpportunities', { ...application, phase: 'test_open', contextPins: scope,
-        delayedCheckId: `unbound_native_application_${index}` })
+      await ctx.db.insert('learnAssessmentOpportunities', { ...row, learningVoidId, blueprintRevisionId, objectiveId,
+        submissionId: undefined, phase: 'ready', contextPins: { kind: 'planned_measurement', studyPlanId, studyPlanRevisionId,
+          planRevision: scope.planRevision, planRecordRevision: scope.planRecordRevision },
+        delayedCheckId: `unbound_native_check_${index}` })
     }
   })
   const { result, metrics } = await f.owner.mutation(async ctx => ({

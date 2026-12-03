@@ -9,7 +9,7 @@ import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN
 import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
-import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
+import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
 import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementPromptMatches, measurementScopeReason,
   todayMeasurementCaseExposed, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
 import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
@@ -17,7 +17,7 @@ import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
-import { canvasPilotDecision, hasTodayReadRoom, isFrozenTodayMiss, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
+import { canvasPilotDecision, hasTodayReadRoom, isFrozenTodayMiss, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { isLearnReadIncomplete, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { validateAdaptiveActivityPrimitive } from '../../shared/learn-adaptive-activity-registry'
 
@@ -76,7 +76,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: row._id })
     await ctx.db.patch(row._id, { todayAdmission: 'closed' })
   }
-  if (!row.submissionId && !terminal && await usesTodayAdmission(ctx, row)) return null
+  if (!row.submissionId && !terminal && await usesTodayAdmissionClose(ctx, row)) return null
   const storedToday = row.todayAdmission !== undefined
   const missed = storedToday ? isFrozenTodayMiss(row, now) : row.phase === 'abandoned' || now >= row.closeAt
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
@@ -142,7 +142,7 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   if (!protocol) return 'protocol_not_frozen'
   if (assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined) return 'evidence_unavailable'
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
-    || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) return 'protocol_not_frozen'
+    || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return 'protocol_not_frozen'
   const cold = row.purpose.kind === 'measurement_cold' && assignment.checkSurface?.surface === 'canvas'
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id || row.purpose.kind !== 'measurement_delayed' && !cold
     || row.assessmentPins.kind !== 'measurement' || row.contextPins.kind === 'calibration') return 'pins_mismatch'
@@ -300,7 +300,7 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
     const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, basis.blueprintRevisionId, basis.objectiveId), protocol.epoch])
     const assignment = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()
     if (assignment?.status === 'admitted') {
-      if (assignment.protocolVersion !== protocol.version || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) reasonCode = 'protocol_not_frozen'
+      if (assignment.protocolVersion !== protocol.version || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) reasonCode = 'protocol_not_frozen'
       else {
         await materializeLearnMeasurementAssignment(ctx, assignment, protocol, Date.now())
         const originals = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id)).take(9)

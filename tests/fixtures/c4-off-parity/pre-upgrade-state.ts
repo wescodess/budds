@@ -3,6 +3,8 @@ import { jsonToConvex, type GenericId, type JSONValue, type Value } from 'convex
 import { expect, vi } from 'vitest'
 import type { MutationCtx } from '../../../convex/_generated/server'
 import { states } from './c5-state-dev-24532072.json'
+import coldCanvas from './c5-canvas-cold-dev-24532072.json'
+import delayedToday from './c5-today-delayed-dev-24532072.json'
 
 type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
   | { patch: string, value: Record<string, JSONValue> }
@@ -10,8 +12,10 @@ type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
   | { schedule: string, at: number, args: Record<string, JSONValue>, id: string }
   | { reserve: number }
 
-export async function restoreDevState<Key extends keyof typeof states>(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: Key) {
-  const state = states[key]
+const devStates = { ...states, 'canvas.dev-cold': coldCanvas, 'today.dev-delayed': delayedToday }
+
+export async function restoreDevState<Key extends keyof typeof devStates>(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: Key) {
+  const state = devStates[key]
   const { now, actions } = state as unknown as { now: number, actions: DevAction[] }
   vi.setSystemTime(now)
   await run(async ctx => {

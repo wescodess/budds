@@ -4355,6 +4355,19 @@ test.each(['resume and submit', 'reach the deadline'] as const)('a presented Can
     const pause = await f.owner.mutation(api.learnAdaptive.leaveThread, { threadId: attached.threadId,
       expectedRevision: canvas.thread.revision, idempotencyKey: 'pause_presented_canvas_check' })
     if (pause.kind !== 'ok') throw new Error('Expected the Canvas check to pause')
+    const args = { threadId: attached.threadId, checkReference: check.delayedCheckId }
+    const pausedProjection = {
+      status: 'paused', thread: { revision: pause.revision }, responsePrompt: canvas.responsePrompt, responseSpec: null,
+      session: canvas.session, activity: { id: canvas.activity.id, primitive: null },
+      assessment: { assessmentOpportunityId: check._id, reasonCode: 'paused' },
+    }
+    const paused = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+    expect(paused).toMatchObject(pausedProjection)
+    expect(paused?.activity.requiredAction.kind).not.toBe('submit_response')
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'deliver_paused_canvas' }))
+      .toMatchObject({ value: pausedProjection })
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { ...stage, expectedRevision: pause.revision }))
+      .toMatchObject({ kind: 'rejected', reasonCode: 'unavailable' })
     if (finish === 'reach the deadline') return
     const resumed = await f.owner.mutation(api.learnAdaptive.resumeThread, { threadId: attached.threadId,
       expectedRevision: pause.revision, idempotencyKey: 'resume_presented_canvas_check' })
@@ -4589,8 +4602,9 @@ test.each([['today', 'responses'], ['today', 'full'], ['canvas', 'full']] as con
   const args = { studySessionId: pins.studySessionId, expectedSessionRevision: pins.sessionRevision, expectedContentRevision: pins.contentRevision,
     expectedPlanRecordRevision: pins.planRecordRevision, expectedBlueprintRecordRevision: row.blueprintRecordRevision,
     response: 'A saved learner answer.', confidence: 3, idempotencyKey: 'compatibility_today_refusal_12345' }
-  const submit = async () => attached ? await f.owner.action(api.learnAdaptive.submitResponse, { ...args, threadId: attached.threadId, activityId: attached.activityId })
-    : await f.owner.action(api.learnV2Mastery.submitMasteryAttempt, args)
+  const addressed = rollback === 'full' ? { ...args, assessmentOpportunityId: row._id } : args
+  const submit = async () => attached ? await f.owner.action(api.learnAdaptive.submitResponse, { ...addressed, threadId: attached.threadId, activityId: attached.activityId })
+    : await f.owner.action(api.learnV2Mastery.submitMasteryAttempt, addressed)
   await sampleTodayWindow(f, check, () => duringTodayGateOutage('responses', async () => {
     const result = rollback === 'full' ? await duringTodayGateOutage('scoring', () => duringTodayGateOutage('LEARN_V2_ENABLED', submit)) : await submit()
     expect(result).toMatchObject({ ...(surface === 'canvas' ? { kind: 'invalid' } : { status: 'invalid' }), code: rollback === 'full' ? 'unavailable' : 'disabled' })

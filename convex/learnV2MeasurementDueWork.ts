@@ -9,7 +9,7 @@ import { enqueueLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispat
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readTodayAdmissionLedger, usesTodayAdmissionClose } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { readLearnPlanPinReleaseTarget, retireLearnPlanPinWork } from './lib/learnV2PlanPins'
@@ -385,7 +385,7 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
         const now = Date.now()
         const closeUnverified = work.kind === 'close' && work.todayVerificationExhausted
           && work.dueAt === opportunity.closeAt && now >= opportunity.closeAt
-        if (closeUnverified && await usesTodayAdmission(ctx, opportunity, assignment))
+        if (closeUnverified && await usesTodayAdmissionClose(ctx, opportunity, assignment))
           await finalizeExpiredTodayAdmission(ctx, work.userId, opportunity, true)
         else await processLearnMeasurementDueOpportunity(ctx, assignment, getFrozenLearnMeasurementProtocol()!, opportunity, now)
       } else await materializeLearnMeasurementAssignment(ctx, assignment, getFrozenLearnMeasurementProtocol()!, Date.now())

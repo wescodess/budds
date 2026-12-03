@@ -16,7 +16,7 @@ import { getScopedMasteryRecord, masteryScopeKey } from './learnV2MasteryScope'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readEarliestLearnFirstSlot, readLearnFirstSlotInventory, writeLearnMeasurementEnrollmentFact } from './learnV2MeasurementFacts'
 import {
   allocateLearnMeasurementItems, getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema,
-  measurementWindowPolicyDigest, LEARN_MEASUREMENT_ELIGIBILITY_VERSION, type LearnMeasurementProtocol,
+  matchesLearnMeasurementWindowPolicy, measurementWindowPolicyDigest, LEARN_MEASUREMENT_ELIGIBILITY_VERSION, type LearnMeasurementProtocol,
 } from './learnV2MeasurementAssignment'
 import {
   evaluateLearnMeasurementAdmission, learnMeasurementItemPinsSchema, learnCheckSurfaceBindingSchema,
@@ -29,7 +29,7 @@ import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2
 import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
-import { usesTodayAdmission } from './learnV2TodayAdmission'
+import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { measurementItemReason, measurementScopeReason } from './learnV2MeasurementChecks'
 
 export { measurementItemReason, measurementPromptMatches, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
@@ -195,7 +195,7 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
   if (work.kind === 'plan_pin_release') return await retireLearnPlanPinWork(ctx, work)
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
-    if (row?.userId === work.userId && await usesTodayAdmission(ctx, row) && Date.now() >= row.closeAt)
+    if (row?.userId === work.userId && await usesTodayAdmissionClose(ctx, row) && Date.now() >= row.closeAt)
       await finalizeExpiredTodayAdmission(ctx, work.userId, row)
     else if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.todayAdmission === undefined && !isLearnSystemMissingReason(row.reasonCode)
@@ -330,7 +330,7 @@ async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: Ad
   const blocked = (reasonCode: string) => ({ kind: 'blocked' as const, reasonCode })
   const protocol = getFrozenLearnMeasurementProtocol()
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
-  if (!protocol || protocol.version !== assignment.protocolVersion || await measurementWindowPolicyDigest(protocol) !== assignment.windowPolicyDigest) return blocked('protocol_not_frozen')
+  if (!protocol || protocol.version !== assignment.protocolVersion || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return blocked('protocol_not_frozen')
   if (!cold) return blocked('assessment_unavailable')
   const assigned = await measurementFlowReason(ctx, userId, assignment.flow, cold, protocol)
   if (assigned) return blocked(assigned)
@@ -389,7 +389,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return { kind: 'disabled' as const }
   if (!protocol || assignment?.status === 'admitted' && (protocol.version !== assignment.protocolVersion
-    || await measurementWindowPolicyDigest(protocol) !== assignment.windowPolicyDigest)) return { kind: 'protocol_not_frozen' as const }
+    || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest))) return { kind: 'protocol_not_frozen' as const }
   const blueprintRevisionId = basis.blueprintRevisionId
   const objectiveId = basis.objectiveId
   const blueprint = await ctx.db.get(blueprintRevisionId)

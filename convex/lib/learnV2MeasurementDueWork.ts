@@ -4,7 +4,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import {
   getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema, measurementClock,
-  measurementWindowPolicyDigest, LEARN_MEASUREMENT_ELIGIBILITY_VERSION, type LearnMeasurementProtocol,
+  matchesLearnMeasurementWindowPolicy, LEARN_MEASUREMENT_ELIGIBILITY_VERSION, type LearnMeasurementProtocol,
 } from './learnV2MeasurementAssignment'
 import {
   measurementScopeReason, measurementFlowReason, measurementItemReason, measurementCaseExposed,
@@ -26,7 +26,7 @@ import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
-  isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission,
+  isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
 import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
@@ -68,7 +68,7 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
 }
 
 export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
-  if (row.userId !== userId || !await usesTodayAdmission(ctx, row) || Date.now() < row.closeAt) return false
+  if (row.userId !== userId || !await usesTodayAdmissionClose(ctx, row) || Date.now() < row.closeAt) return false
   if (row.phase === 'abandoned' && row.todayAdmission === 'closed') return isFrozenTodayMiss(row)
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
@@ -117,7 +117,7 @@ export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: strin
     || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
   const assignment = await ctx.db.get(row.assignmentId)
   if (!assignment || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId || assignment.status !== 'admitted') return null
-  if (await usesTodayAdmission(ctx, row, assignment)) return await finalizeExpiredTodayAdmission(ctx, userId, row, verificationExhausted) ? 'missed' : 'closed'
+  if (await usesTodayAdmissionClose(ctx, row, assignment)) return await finalizeExpiredTodayAdmission(ctx, userId, row, verificationExhausted) ? 'missed' : 'closed'
   const reason = await closeExpiredLegacyCheck(ctx, assignment, row, getFrozenLearnMeasurementProtocol())
   return reason === 'missed_window' && row.contextPins.kind === 'session'
     && (await getLearnSession(ctx, row.contextPins.studySessionId))?.status === 'missed' ? 'missed' : 'closed'
@@ -127,7 +127,7 @@ export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: Ad
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id
     || row.submissionId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
   if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
-  if (await usesTodayAdmission(ctx, row, assignment)) {
+  if (await usesTodayAdmissionClose(ctx, row, assignment)) {
     if (Date.now() >= row.closeAt) { await finalizeExpiredTodayAdmission(ctx, row.userId, row); return }
     const blocker = row.todayAdmission === 'open' ? null : todaySystemMissingForBlocker(reasonCode) ?? todaySystemMissingForBlocker(row.reasonCode)
     await updateOpportunity(ctx, assignment, row, { phase: 'cancelled', operationalEligibility: 'blocked',
@@ -349,9 +349,9 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
-  if (await usesTodayAdmission(ctx, row, assignment)) {
+  if (await usesTodayAdmissionClose(ctx, row, assignment)) {
     if (observedAt >= row.closeAt) await finalizeExpiredTodayAdmission(ctx, row.userId, row)
-    else if (todayAdmissionEnabled()) await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
+    else if (todayAdmissionEnabled() && await usesTodayAdmission(ctx, row, assignment)) await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
     return
   }
   if (observedAt >= row.closeAt) {
@@ -392,7 +392,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!original || original.userId !== userId || !assignment || assignment.userId !== userId || assignment.status !== 'admitted') throw new Error('Learn replacement scope unavailable')
   if (!protocol || !LEARN_MEASUREMENT_CAPABILITIES.enrollment || protocol.version !== assignment.protocolVersion
-    || await measurementWindowPolicyDigest(protocol) !== assignment.windowPolicyDigest) return { status: 'protocol_not_frozen' as const }
+    || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return { status: 'protocol_not_frozen' as const }
   const delayedCheckId = await privacyDigest([original._id, 'reserve'])
   const previous = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q => q.eq('userId', userId).eq('delayedCheckId', delayedCheckId)).unique()
   if (previous) {
@@ -448,7 +448,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   if (!await liveResponseAggregate(ctx, assignment.userId, cold)) return 'aggregate_unavailable'
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
     || assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion
-    || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) return 'protocol_pins_mismatch'
+    || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)) return 'protocol_pins_mismatch'
   if (assignment.anchorKind === 'enrollment' && Date.now() >= cold.closeAt && !cold.submissionId) {
     await updateOpportunity(ctx, assignment, cold, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'missing_cold' })
   }

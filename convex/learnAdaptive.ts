@@ -1,6 +1,6 @@
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { matchesLearnCanvasActivity } from './lib/learnV2CanvasBinding'
-import { hasLearnSessionReflowAuthority } from './lib/learnV2FixedChecks'
+import { readLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import { isLearnReadIncomplete, learnReadContext } from './lib/learnV2AuthorityReads'
 import { recordTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
@@ -1043,9 +1043,8 @@ async function canvasLifecycleBinding(ctx: MutationCtx, thread: Doc<'learningThr
     const session = content?.userId === thread.userId ? await getLearnSession(ctx, content.studySessionId) : null
     if (resume && responses) {
       const plan = session?.userId === thread.userId ? await ctx.db.get(session.studyPlanRevisionId) : null
-      const root = plan?.userId === thread.userId && plan.learningVoidId === thread.learningVoidId ? await ctx.db.get(plan.studyPlanId) : null
-      if (!session || !plan || content?.studyPlanRevisionId !== plan._id || root?.userId !== thread.userId || root.learningVoidId !== thread.learningVoidId
-        || (root.activeRevisionId !== plan._id || plan.status !== 'accepted') && !await hasLearnSessionReflowAuthority(ctx, thread.userId, session, plan)) {
+      if (!session || !plan || content?.studyPlanRevisionId !== plan._id || plan.learningVoidId !== thread.learningVoidId
+        || !await readLearnActiveWorkPlan(ctx, thread.userId, plan, session)) {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
       }
     }
@@ -1515,6 +1514,7 @@ export function toAdaptiveSubmissionAdmission(result: MasteryAttemptActionResult
 export const submitResponse = action({
   args: {
     threadId: v.id('learningThreads'), activityId: v.string(), submissionId: v.optional(v.id('learnResponses')),
+    assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
     studySessionId: v.optional(masteryAttemptArgs.studySessionId), expectedSessionRevision: v.optional(masteryAttemptArgs.expectedSessionRevision),
     expectedContentRevision: v.optional(masteryAttemptArgs.expectedContentRevision), expectedPlanRecordRevision: v.optional(masteryAttemptArgs.expectedPlanRecordRevision),
     expectedBlueprintRecordRevision: v.optional(masteryAttemptArgs.expectedBlueprintRecordRevision), response: v.optional(masteryAttemptArgs.response),
@@ -1530,7 +1530,7 @@ export const submitResponse = action({
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) return { kind: 'denied' as const, code: 'adaptive_gate_unavailable', message: 'Adaptive Learn is unavailable.', retryable: false, fallbackRoute: CLASSIC_LEARN_FALLBACK_ROUTE }
     if (args.submissionId !== undefined) {
-      if ([args.studySessionId, args.expectedSessionRevision, args.expectedContentRevision, args.expectedPlanRecordRevision,
+      if ([args.assessmentOpportunityId, args.studySessionId, args.expectedSessionRevision, args.expectedContentRevision, args.expectedPlanRecordRevision,
         args.expectedBlueprintRecordRevision, args.response, args.confidence].some(value => value !== undefined)) {
         throw new Error('Saved Canvas scoring accepts only a submission reference')
       }
@@ -1556,11 +1556,8 @@ export const submitResponse = action({
       || expectedPlanRecordRevision === undefined || expectedBlueprintRecordRevision === undefined || response === undefined || confidence === undefined) throw new Error('Canvas scoring request is incomplete')
     const result = await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, {
       studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey,
-    }, {
-      threadId,
-      activityId,
-      manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '',
-    })
+    }, { assessmentOpportunityId: args.assessmentOpportunityId,
+      adaptiveAdmission: { threadId, activityId, manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '' } })
     const admission = toAdaptiveSubmissionAdmission(result)
     if (admission.kind === 'denied' && admission.code === 'adaptive_gate_unavailable') {
       const status: AdaptiveLearnPublicStatus = await ctx.runQuery(api.learnAdaptiveAccess.adaptiveStatus, {})

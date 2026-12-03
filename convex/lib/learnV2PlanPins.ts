@@ -125,11 +125,11 @@ export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: Assess
   { plan, boundSession = true, sourceSnapshotIds, catalog, legacyCarry }: AssessmentPinOptions = {}) {
   if (row.purpose.kind === 'calibration' || row.contextPins.kind === 'calibration' || ['invalid', 'cancelled', 'abandoned'].includes(row.phase)) return undefined
   if (legacyCarry) {
-    if (row.assessmentPins.kind !== 'session_application' || row.contextPins.kind !== 'session' || !boundSession || !plan) return undefined
+    if (row.assessmentPins.kind === 'calibration' || row.contextPins.kind !== 'session' || !boundSession || !plan) return undefined
   } else if (!await readLearnPlanPinCatalog(ctx, row.userId, catalog)) return undefined
   const ref = row.contextPins
   const now = Date.now()
-  const waiting = row.purpose.kind === 'measurement_delayed' && (!boundSession || now < row.openAt || now >= row.closeAt)
+  const waiting = row.purpose.kind === 'measurement_delayed' && (!boundSession || !row.submissionId && (now < row.openAt || now >= row.closeAt))
   const session = boundSession && ref.kind === 'session' ? {
     studySessionId: ref.studySessionId, threadId: ref.canvas?.threadId,
     fixed: row.purpose.kind === 'measurement_delayed' || row.purpose.kind === 'measurement_cold',

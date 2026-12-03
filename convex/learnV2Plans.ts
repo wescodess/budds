@@ -3,12 +3,12 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
-import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
+import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmissionClose } from './lib/learnV2TodayAdmission'
 import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
-import { convertLegacyCarries, hasLegacyApplicationReferences, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
+import { convertLegacyCarries, hasLegacyWorkReferences, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
@@ -358,7 +358,7 @@ const bulkExpiryOperation = {
         const measurement = opportunity && (LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.todayAdmission !== undefined) ? opportunity : null
         const assignment = measurement?.assignmentId ? await ctx.db.get(measurement.assignmentId) : null
         if (measurement?.assignmentId && assignment?.userId !== userId) continue
-        if (measurement && await usesTodayAdmission(ctx, measurement, assignment)) {
+        if (measurement && await usesTodayAdmissionClose(ctx, measurement, assignment)) {
           if (measurement.todayAdmission !== 'open' || !learningVoid.hasTodayAuthorities) {
             if (await finalizeExpiredTodayAdmission(ctx, userId, measurement)) missedSessionIds.push(session._id)
           }
@@ -492,7 +492,7 @@ const sessionExpiryOperation = {
       return response
     }
     if (fixed && opportunity && (opportunity.userId !== userId || opportunity.assignmentId && assignment?.userId !== userId)) return await unavailable()
-    const todayAdmission = fixed && opportunity && await usesTodayAdmission(ctx, opportunity, assignment) ? opportunity : null
+    const todayAdmission = fixed && opportunity && await usesTodayAdmissionClose(ctx, opportunity, assignment) ? opportunity : null
     if (session.revision !== args.expectedSessionRevision || (!['planned', 'ready'].includes(session.status)
       && !(todayAdmission && session.status === 'in_progress') && !carried && !ended)) throw new Error('Study Session revision conflict')
     if (todayAdmission ? now < todayAdmission.closeAt : (session.scheduledEndAt ?? session.scheduledStartAt) >= now)
@@ -561,7 +561,7 @@ const reflow = {
     }
     let inventory: Doc<'studySessions'>[] | undefined
     const converted = (shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
-      || !planRoot.legacyCarriesConverted && storedInput && hasLegacyApplicationReferences(plan, inventory = await readInventory()))
+      || !planRoot.legacyCarriesConverted && storedInput && hasLegacyWorkReferences(plan, inventory = await readInventory()))
       ? { legacyCarriesConverted: true as const, legacyCarryConversion: undefined } : undefined
     if (converted) {
       const conversion = await convertLegacyCarries(ctx, planRoot, plan, now)
