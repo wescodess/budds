@@ -33,7 +33,12 @@ describe('signed-out Void links', () => {
   })
 
   async function signIn(route: string) {
-    const wrapper = await mountSuspended(LoginPage, { route })
+    const wrapper = await mountSuspended(LoginPage, {
+      route,
+      global: {
+        stubs: { Motion: { props: ['as'], template: '<component :is="as || \'div\'"><slot /></component>' } },
+      },
+    })
     mounted.push(wrapper)
     await wrapper.get('button').trigger('click')
   }
