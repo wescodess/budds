@@ -4,7 +4,7 @@ import { getFunctionName, makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
-import { action, type ActionCtx } from './_generated/server'
+import { action, type ActionCtx, type MutationCtx, type QueryCtx } from './_generated/server'
 import schema from './schema'
 import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
@@ -547,8 +547,36 @@ test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery fee
   expect(mutations).toEqual(['learnV2Mastery:beginMasteryScoring'])
 })
 
-test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
-  const f = await fixture('learning', false, phase === 'lifecycle')
+function traceCanvasDenialReads(reads: number[][]) {
+  const trace = <T extends object>(fn: T) => new Proxy(fn, {
+    get(target, key) {
+      const original: unknown = Reflect.get(target, key)
+      if (key !== '_handler' || typeof original !== 'function') return original
+      return async (ctx: MutationCtx | QueryCtx, args: unknown) => {
+        const result: unknown = await Reflect.apply(original, target, [ctx, args])
+        const { bytesRead, documentsRead, databaseQueries, documentsWritten, functionsScheduled } = await ctx.meta.getTransactionMetrics()
+        reads.push([bytesRead.used, documentsRead.used, databaseQueries.used, documentsWritten.used, functionsScheduled.used])
+        return result
+      }
+    },
+  })
+  return { ...modules,
+    './learnV2Mastery.ts': async () => {
+      const mastery = await import('./learnV2Mastery')
+      return { ...mastery, beginMasteryScoring: trace(mastery.beginMasteryScoring) }
+    },
+    './learnAdaptiveAccess.ts': async () => {
+      const access = await import('./learnAdaptiveAccess')
+      return { ...access, adaptiveStatus: trace(access.adaptiveStatus) }
+    },
+  }
+}
+
+test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle', 'learn-revoked', 'canvas-revoked'] as const)(
+  'off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
+  const revoked = phase === 'learn-revoked' || phase === 'canvas-revoked'
+  const reads: number[][] = []
+  const f = await fixture('learning', false, revoked || phase === 'lifecycle', revoked ? traceCanvasDenialReads(reads) : modules)
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
@@ -634,6 +662,26 @@ test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle'] a
     return
   }
   await restoreDevState(f.t.run, 'canvas.stage')
+  if (revoked) {
+    if (phase === 'learn-revoked') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+    else await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    const submit = { threadId, activityId, studySessionId: f.ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+      expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1, response: stage.response, confidence: stage.confidence,
+      idempotencyKey: 'canvas_revoked_scoring_12345' }
+    const learnRevoked = phase === 'learn-revoked'
+    const fallbackRoute = learnRevoked
+      ? { href: '/', label: 'Open your folders for classic Voids', name: 'index' }
+      : { href: '/app/learn?legacy=v2', label: 'Open V2 learning plans', name: 'app-learn' }
+    const devReads = learnRevoked ? [[243, 1, 2, 0, 0], [486, 2, 4, 0, 0]] : [[486, 2, 3, 0, 0], [729, 3, 5, 0, 0]]
+    for (let call = 0; call < 2; call++) {
+      reads.length = 0
+      expect(await f.owner.action(api.learnAdaptive.submitResponse, submit)).toEqual({
+        code: 'adaptive_gate_unavailable', fallbackRoute, kind: 'denied', message: 'Adaptive Learn is unavailable.', retryable: false,
+      })
+      expect(reads).toEqual(devReads)
+    }
+    return
+  }
   expectPinned('canvas.stage.replay', await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage))
   expectPinned('canvas.submitted', await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId }))
   expectPinned('canvas.score.denied', await f.owner.action(api.learnAdaptive.submitResponse, { threadId, activityId,

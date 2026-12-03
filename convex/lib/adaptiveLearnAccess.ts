@@ -27,16 +27,15 @@ async function fallbackRoute(ctx: QueryCtx | MutationCtx, tokenIdentifier?: stri
     : CLASSIC_LEARN_FALLBACK_ROUTE
 }
 
-export async function hasAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string): Promise<boolean> {
-  if (hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-adaptive-access'], false,
+export async function hasAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string, observeOwner?: (owner: Doc<'users'> | null) => void): Promise<boolean> {
+  if (!observeOwner && hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-adaptive-access'], false,
     async scoped => await currentAdaptiveExperienceAccess(scoped, tokenIdentifier))
-  return await currentAdaptiveExperienceAccess(ctx, tokenIdentifier)
+  return await currentAdaptiveExperienceAccess(ctx, tokenIdentifier, observeOwner)
 }
 
 async function currentAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string, observeOwner?: (owner: Doc<'users'> | null) => void) {
-  if (!(await hasLearnV2Access(ctx, tokenIdentifier))) return false
+  if (!(await hasLearnV2Access(ctx, tokenIdentifier, observeOwner))) return false
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier)).unique()
-  observeOwner?.(user)
   return user?.learnAdaptiveExperienceEntitlement?.enabled === true
 }
 

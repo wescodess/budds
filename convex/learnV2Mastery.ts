@@ -695,23 +695,25 @@ export const beginMasteryScoring = internalMutation({
     adaptiveAdmission: v.optional(v.object({ threadId: v.id('learningThreads'), activityId: v.string(), manifestVersion: v.string() })),
   },
   handler: async (ctx, args) => {
-    if (!await hasLearnV2Access(ctx, args.tokenIdentifier)
-      || args.adaptiveAdmission && !await hasAdaptiveExperienceAccess(ctx, args.tokenIdentifier)) {
-      const today = await reserveStoredTodayMastery(ctx, args)
+    let hasTodayAdmissions = false
+    const observeOwner = (owner: Doc<'users'> | null) => { hasTodayAdmissions = owner?.hasTodayAdmissions === true }
+    const adaptiveDenied = args.adaptiveAdmission && !await hasAdaptiveExperienceAccess(ctx, args.tokenIdentifier, observeOwner)
+    if (adaptiveDenied || !await hasLearnV2Access(ctx, args.tokenIdentifier, observeOwner)) {
+      const today = await reserveStoredTodayMastery(ctx, args, hasTodayAdmissions)
       if (today) return today
       if (args.adaptiveAdmission) return { kind: 'denied' as const, code: 'adaptive_gate_unavailable' as const, message: 'Adaptive Learn is unavailable.', retryable: false }
       throw new Error('Learn V2 access denied')
     }
     validateAttemptRequest(args)
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) {
-      const today = await reserveStoredTodayMastery(ctx, args)
+      const today = await reserveStoredTodayMastery(ctx, args, hasTodayAdmissions)
       if (today) return today
       throw new Error('Saved submission and verified execution receipt required')
     }
     const fingerprints = await requestFingerprints(args)
     const readReservationScope = async () => {
       const session = await getLearnSession(ctx, args.studySessionId)
-      return (await reserveStoredTodayMastery(ctx, args, session))
+      return (await reserveStoredTodayMastery(ctx, args, hasTodayAdmissions, session))
         ?? { kind: 'session' as const, scope: await sessionScope(ctx, args.tokenIdentifier, session) }
     }
     let adaptiveActivity: Doc<'learningThreadActivities'> | undefined
@@ -1402,9 +1404,15 @@ export const acceptStoredTodayWithinBudget = internalMutation(storedTodayMastery
 export const acceptStoredTodayMasterySubmission = internalMutation(storedTodayMasterySubmission.public)
 
 async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptRequest & { tokenIdentifier: string, adaptiveAdmission?: AdaptiveAdmissionContext },
-  session?: Doc<'studySessions'> | null): Promise<{ kind: 'stored_today', receipt: LearnResponseReceipt & { replayed?: boolean } } | null> {
+  hasTodayAdmissions: boolean, session?: Doc<'studySessions'> | null): Promise<{ kind: 'stored_today', receipt: LearnResponseReceipt & { replayed?: boolean } } | null> {
   if (LEARN_MEASUREMENT_CAPABILITIES.scoring) return null
   try {
+    if (!hasTodayAdmissions) {
+      if (process.env.LEARN_V2_ENABLED === 'true') return null
+      const markedOwner = await learnReadContext(ctx).db.query('users').withIndex('by_tokenIdentifier_and_hasTodayAdmissions', q =>
+        q.eq('tokenIdentifier', args.tokenIdentifier).eq('hasTodayAdmissions', true)).first()
+      if (!markedOwner) return null
+    }
     if (session === undefined) session = await getLearnSession(learnReadContext(ctx), args.studySessionId)
     if (session?.userId !== args.tokenIdentifier || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return null
     const receipt: LearnResponseReceipt & { replayed?: boolean } | null =

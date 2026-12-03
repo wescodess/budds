@@ -43,10 +43,11 @@ function denied(): LearnV2PublicStatus {
 export async function hasLearnV2Access(
   ctx: QueryCtx | MutationCtx,
   tokenIdentifier: string,
+  observeOwner?: (owner: Doc<'users'> | null) => void,
 ): Promise<boolean> {
-  if (hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-v2-access'], false,
+  if (!observeOwner && hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-v2-access'], false,
     async scoped => await currentLearnV2Access(scoped, tokenIdentifier))
-  return await currentLearnV2Access(ctx, tokenIdentifier)
+  return await currentLearnV2Access(ctx, tokenIdentifier, observeOwner)
 }
 
 async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier: string, observeOwner?: (owner: Doc<'users'> | null) => void) {

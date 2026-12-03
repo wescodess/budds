@@ -2403,6 +2403,30 @@ const legacyApplicationMatrix = assessmentValidators.purpose.members.flatMap(mem
   return legacyApplicationSurfaces[purpose].flatMap(surface => [false, true].map(ancestor => ({ purpose, surface, ancestor })))
 })
 
+test.each([true, false])('an unpinned native Today application captured on dev still accepts after reflow with responses=%s', async responses => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(deliveryIdentity)
+  const state = await restoreDevState(t.run, 'native.dev-application')
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await configureFixtureScorer(false)
+  const studyPlanRevisionId = state.studyPlanRevisionId as Id<'studyPlanRevisions'>
+  const assessmentOpportunityId = state.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>
+  const row = (await t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  expect(row).toMatchObject({ purpose: { kind: 'independent_application' }, phase: 'test_open', deliveryGrantId: expect.any(String) })
+  expect(row.workPlanPinId).toBeUndefined()
+  policy.responses = responses
+  const reflow = await owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_captured_native_application' })
+  policy.responses = true
+  const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'answer_captured_native_application', response: {
+      target: { assessmentOpportunityId }, expectedRevision: row.revision,
+      payload: { kind: 'text', text: 'A supported native application.' }, confidence: 3 } } })
+  expect(accepted.kind, accepted.kind === 'rejected' ? accepted.reasonCode : undefined).toBe('accepted')
+  expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  expect(await t.run(ctx => ctx.db.get(assessmentOpportunityId))).toMatchObject({ workPlanPinId: expect.any(String) })
+}, 30_000)
+
 test.each(legacyApplicationMatrix)('legacy reflow pins $purpose on $surface with ancestor=$ancestor', async ({ purpose, surface, ancestor }) => {
   const f = surface === 'canvas' ? await restoreCapturedDevCanvasCarry(!ancestor) : await restoreNativeLegacyApplication(
     purpose === 'retained_transfer' ? purpose : 'independent_application', ancestor)
