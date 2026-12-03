@@ -309,7 +309,7 @@ async function selectThreadIntent(intent: Intent) {
     <LearnV2LearnHub v-else :snapshot="hub" @create="router.push('/app/learn/create')" @open-mission="openMission" @start-session="openMission" @continue-setup="openMission" @resume-draft="resumeDraft" />
     <nav v-if="!checkingAccess && !checkingAdaptiveAccess" aria-label="Existing learning routes" class="mx-auto w-full max-w-3xl px-4 pb-8 sm:px-6" data-testid="learn-legacy-handoffs">
       <h2 class="font-dm-sans text-lg font-semibold">Existing learning routes</h2>
-      <p class="mt-1 text-sm text-muted-foreground">Your existing courses and learning missions remain available.</p>
+      <p class="mt-1 text-sm text-muted-foreground">Your existing Voids remain available.</p>
       <div v-if="allowed" class="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-sm">
         <NuxtLink v-if="adaptiveAllowed && legacyV2Mode" to="/app/learn" class="min-h-11 content-center text-[var(--learn-action)] underline">Return to adaptive Learn</NuxtLink>
         <NuxtLink v-else-if="adaptiveAllowed" to="/app/learn?legacy=v2" data-testid="learn-legacy-v2-hub" class="min-h-11 content-center text-[var(--learn-action)] underline">Open V2 learning plans</NuxtLink>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '~~/shared/errors'
 import { buildV1CoursePath } from '~~/shared/learn-v1-routes'
+import { voidFailureMessage } from '~/utils/learn-v1-errors'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { api } from '#convex/api'
 import { toast } from 'vue-sonner'
@@ -44,7 +45,7 @@ async function handleStart() {
       toast.error(START_FAILED_MESSAGE)
     }
   } catch (e) {
-    toast.error(getErrorMessage(e, START_FAILED_MESSAGE))
+    toast.error(voidFailureMessage(getErrorMessage(e, ''), START_FAILED_MESSAGE))
   } finally {
     loading.value = false
   }

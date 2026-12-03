@@ -32,6 +32,14 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 
 ## Log
 
+### 2026-12-03 folder Learn and Learn home: Void wording for courses
+
+- Source: [#399](https://github.com/wescodess/budds/issues/399), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 12A
+- Words: "“Your existing Voids remain available,” with “Learn” and “Create Void,” plus aligned folder labels."
+- Type: not captured
+- Judges: not run
+- Promotion: mounted assertions on each label, listed in the [Phase B inventory](../verification/phase-b-void-contracts.md#folder-scoped-v1-labels-deferred-to-399)
+
 ### 2026-12-03 learn-delayed-check: terminal Canvas card promised a Today row
 
 - Source: [#609](https://github.com/wescodess/budds/issues/609), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 15A
