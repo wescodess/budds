@@ -30,6 +30,7 @@
     "audioOverviewV2:recordSceneEvaluation"
   ],
   "legacyParent": [
+    "dataExport:authorizePersonalExport",
     "audioOverviewInterjections:deleteInterjection",
     "audioOverviewInterjections:getTurnUrls",
     "audioOverviewInterjections:getTurnUrlsDelivery",
@@ -110,5 +111,64 @@
     "reviewItems:submitReview",
     "tasks:claimAudioOverviewGeneration",
     "tasks:requestAudioOverview"
-  ]
+  ],
+  "scopeForPilotOwner": {
+    "Adaptive history and Canvas resolve scope for requests with an idle pilot when the stored aggregate does not establish it.": [
+      "learnAdaptive:applyOverride",
+      "learnAdaptive:convertContributionToActivity",
+      "learnAdaptive:decideReflectionNextMove",
+      "learnAdaptive:deleteArtifact",
+      "learnAdaptive:endThread",
+      "learnAdaptive:getArtifactCanvas",
+      "learnAdaptive:getArtifactCanvasDelivery",
+      "learnAdaptive:getMemory",
+      "learnAdaptive:getReflectionCanvas",
+      "learnAdaptive:getReflectionCanvasDelivery",
+      "learnAdaptive:getThread",
+      "learnAdaptive:inspectContributionSource",
+      "learnAdaptive:leaveThread",
+      "learnAdaptive:listPromotionProposals",
+      "learnAdaptive:listThreadArtifacts",
+      "learnAdaptive:recordContribution",
+      "learnAdaptive:requestPromotion",
+      "learnAdaptive:resumeThread",
+      "learnAdaptive:saveArtifact",
+      "learnAdaptive:setIntent",
+      "learnAdaptive:setMemoryPreference",
+      "learnAdaptiveCanvas:attachReadySession",
+      "learnAdaptiveCanvas:getCanvas",
+      "learnAdaptiveCanvas:getCanvasDelivery",
+      "learnAdaptiveCanvas:reportRenderFailure",
+      "learnAdaptiveCanvas:startCanvasSession",
+      "learnAdaptiveCanvas:submitCanvasResponse",
+      "learnAdaptiveClarifications:getInitialDecision",
+      "learnAdaptiveClarifications:prepareInitialDecision",
+      "learnAdaptiveClarifications:resolveClarification",
+      "learnAdaptiveDrafts:getThreadDraft",
+      "learnAdaptiveEvidence:getThreadActivityEvidence",
+      "learnAdaptiveEvidence:getThreadActivityEvidenceDelivery",
+      "learnAdaptiveExperiment:assignForThread",
+      "learnAdaptiveExperiment:getGuardrailStatus",
+      "learnAdaptiveExperiment:getMyStatus",
+      "learnAdaptiveRecovery:continueDraft",
+      "learnAdaptiveRecovery:getDiagnosticCanvas",
+      "learnAdaptiveRecovery:recordDiagnosticRendered",
+      "learnAdaptiveRecovery:submitDiagnosticResponse",
+      "learnAdaptiveRouting:decideNextActivity",
+      "learnAdaptiveRouting:replayDecision"
+    ],
+    "A generation, manifest or replay command checks scope before its addressed Void or artifact has been loaded.": [
+      "learnV2Blueprints:getBlueprintGenerationJob",
+      "learnV2FolderManifests:freezeManifest",
+      "learnV2FolderManifests:getManifest",
+      "learnV2FolderManifests:listManifestEntries",
+      "learnV2FolderManifests:listManifestFolders",
+      "learnV2MapCalibration:replaceDraftMap",
+      "learnV2Plans:createPlanPreview",
+      "learnV2Sources:registerCandidate"
+    ],
+    "Proposal rejection verifies the addressed session scope after loading the proposal.": [
+      "learnV2CalendarReconciliation:rejectProposal"
+    ]
+  }
 }

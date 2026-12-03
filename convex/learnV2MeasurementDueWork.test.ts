@@ -13,6 +13,8 @@ import { enqueueLearnDueWork, hasUnresolvedLearnDueWork, learnDueWorkRecoveryBac
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { ordinaryDueWorkSweep as devSweep } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
+import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
 
 const policy = vi.hoisted(() => ({ protocol: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -58,7 +60,7 @@ test('ordinary scheduling reuses owner work first created by the pilot', async (
   expect(reused?.pilotScoped).toBeUndefined()
 })
 
-test('due-work dispatch for five ordinary owners matches dev', async () => {
+test(`${ORDINARY_PARITY_TEST} due-work dispatch for five ordinary owners matches dev`, async () => {
   const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
   for (let index = 0; index < 5; index++) {
     const subject = `due-parity-${index}`
@@ -80,7 +82,7 @@ test('due-work dispatch for five ordinary owners matches dev', async () => {
     const metrics = await ctx.meta.getTransactionMetrics()
     return { result, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
   })
-  expect(measured).toEqual(devSweep)
+  expectWorkerParity('ordinaryDueWorkSweep', measured, devSweep)
   for (const workId of workIds) {
     expect(await t.run(ctx => ctx.db.get(workId))).toMatchObject({ generation: 1, inFlight: true })
   }

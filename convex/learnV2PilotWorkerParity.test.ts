@@ -8,8 +8,9 @@ import { LEARN_V2_RESPONSE_CONTEXT_VERSION } from '../shared/learn-v2-responses'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
+import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
+import { expectWorkerParity, recordingOrdinaryParity } from '../tests/support/ordinary-parity-case'
 import { deriveAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
-import { registerPilotMember } from './lib/learnV2PilotBoundary'
 import schema from './schema'
 
 const policy = vi.hoisted(() => ({ protocol: null as unknown, responses: true }))
@@ -24,6 +25,8 @@ vi.mock('./lib/learnV2MeasurementAssignment', async original => ({
 }))
 
 const userId = deliveryIdentity.tokenIdentifier
+const pilotSetups = recordingOrdinaryParity ? [false] : [false, true]
+const audioWorkerModules = import.meta.glob('./**/*.ts')
 const start = Date.parse('2027-03-07T15:00:00Z')
 const enroll = makeFunctionReference<'mutation', { studySessionId: Id<'studySessions'>, familyId: Id<'learnMeasurementFamilies'>, entryPoint: 'today' }>('learnV2Measurement:enrollProspect')
 const apply = makeFunctionReference<'mutation', { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number }, null>('learnV2MeasurementDueWork:applyDelayedCheckWork')
@@ -43,7 +46,7 @@ async function measure<Result>(ctx: MutationCtx, run: () => Promise<Result>) {
 }
 
 function audioWorkerTest() {
-  return convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  return convexTest({ schema, modules: audioWorkerModules, transactionLimits: true })
 }
 
 async function staleAudioJob(hasPilot: boolean, t = audioWorkerTest(), tokenIdentifier = userId) {
@@ -77,21 +80,21 @@ async function staleAudioJob(hasPilot: boolean, t = audioWorkerTest(), tokenIden
   return { t, owner, pilotId, jobId, taskId }
 }
 
-test.each([false, true])('stale audio reconciliation matches pinned dev with responses off and idle pilot=%s', async hasPilot => {
+test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} stale audio reconciliation matches pinned dev with responses off and idle pilot=%s`, async hasPilot => {
   const { t, jobId, taskId } = await staleAudioJob(hasPilot)
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
-  expect(measured).toEqual(devGolden.ordinaryStaleAudioReconciliation)
+  expectWorkerParity('ordinaryStaleAudioReconciliation', measured, devGolden.ordinaryStaleAudioReconciliation, hasPilot)
   expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
   expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
 })
 
-test.each([false, true])('multiple stale audio jobs match pinned dev with responses off and idle pilot=%s', async hasPilot => {
+test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} multiple stale audio jobs match pinned dev with responses off and idle pilot=%s`, async hasPilot => {
   const t = audioWorkerTest()
   const first = await staleAudioJob(hasPilot, t)
   vi.setSystemTime(start)
   const second = await staleAudioJob(false, t, `${userId}-second`)
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
-  expect(measured).toEqual(devGolden.ordinaryStaleAudioBatch)
+  expectWorkerParity('ordinaryStaleAudioBatch', measured, devGolden.ordinaryStaleAudioBatch, hasPilot)
   for (const { jobId, taskId } of [first, second]) {
     expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
     expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
@@ -99,6 +102,7 @@ test.each([false, true])('multiple stale audio jobs match pinned dev with respon
 })
 
 test.each(['job', 'task'] as const)('stale audio reconciliation leaves a retiring pilot %s to retirement', async member => {
+  const { registerPilotMember } = await audioWorkerModules['./lib/learnV2PilotBoundary.ts']!() as typeof import('./lib/learnV2PilotBoundary')
   const { t, owner, pilotId, jobId, taskId } = await staleAudioJob(true)
   await t.run(async ctx => {
     const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', pilotId!)).unique())!
@@ -113,6 +117,7 @@ test.each(['job', 'task'] as const)('stale audio reconciliation leaves a retirin
 })
 
 test('stale audio reconciliation shares one retirement range across legacy rows', async () => {
+  const { registerPilotMember } = await audioWorkerModules['./lib/learnV2PilotBoundary.ts']!() as typeof import('./lib/learnV2PilotBoundary')
   const t = audioWorkerTest()
   const first = await staleAudioJob(true, t)
   vi.setSystemTime(start)
@@ -130,7 +135,7 @@ test('stale audio reconciliation shares one retirement range across legacy rows'
   for (const { taskId } of [first, second]) expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'pending' })
 })
 
-test.each([false, true])('registered ordinary assignment work matches pinned dev cost with pilot=%s', async hasPilot => {
+test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} registered ordinary assignment work matches pinned dev cost with pilot=%s`, async hasPilot => {
   const f = await assessmentDeliveryFixture({ transactionLimits: true })
   await publishDeliveryTeaching(f)
   await expect(f.owner.mutation(enroll, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' }))
@@ -146,11 +151,11 @@ test.each([false, true])('registered ordinary assignment work matches pinned dev
   const opportunities = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(8))
   expect(opportunities.map(row => row.horizonDays)).toEqual([undefined, 7, 30])
   expect(await f.t.run(ctx => ctx.db.get(work))).toBeNull()
-  expect(measured).toEqual(devGolden.ordinaryAssignmentWork)
+  expectWorkerParity('ordinaryAssignmentWork', measured, devGolden.ordinaryAssignmentWork, hasPilot)
 })
 
-const purgeSetups = [false, true].flatMap(responses => [false, true].map(hasPilot => ({ responses, hasPilot })))
-test.each(purgeSetups)('registered ordinary purges match pinned dev cost with responses=$responses and pilot=$hasPilot', async ({ responses, hasPilot }) => {
+const purgeSetups = [false, true].flatMap(responses => pilotSetups.map(hasPilot => ({ responses, hasPilot })))
+test.each(purgeSetups)(`${ORDINARY_PARITY_TEST} registered ordinary purges match pinned dev cost with responses=$responses and pilot=$hasPilot`, async ({ responses, hasPilot }) => {
   const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
   const fixture = await t.run(async ctx => {
     const f = await seedMeasurementStorage(ctx, userId)
@@ -175,5 +180,6 @@ test.each(purgeSetups)('registered ordinary purges match pinned dev cost with re
   expect(await t.run(ctx => ctx.db.get(fixture.rows.learnResponseBodies))).toBeNull()
   const source = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.learnV2Retention.purgeSourceEvidence, { userId, sourceIdentityId: fixture.sourceIdentityId })))
   expect(await t.run(ctx => ctx.db.get(fixture.sourceIdentityId))).toMatchObject({ tombstonedAt: start })
-  expect({ response, source }).toEqual(responses ? devGolden.ordinaryPurgesOn : devGolden.ordinaryPurgesOff)
+  const golden = responses ? 'ordinaryPurgesOn' : 'ordinaryPurgesOff'
+  expectWorkerParity(golden, { response, source }, devGolden[golden], hasPilot)
 })

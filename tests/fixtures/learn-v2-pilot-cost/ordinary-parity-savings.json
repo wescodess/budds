@@ -1,0 +1,127 @@
+{
+  "convex": {
+    "audioOverviews:deleteOverview": {
+      "ranges": 0,
+      "rows": 1,
+      "reason": "Deletion reuses the resolved overview instead of reading it again."
+    },
+    "learnV2Lifecycle:listLearningVoids": {
+      "ranges": 1,
+      "rows": 1,
+      "reason": "Void listing reuses the owner authority from its access check."
+    },
+    "learnV2SessionContent:getSessionContent": {
+      "ranges": 4,
+      "rows": 0,
+      "reason": "Teaching delivery reuses scope from its session and lineage reads."
+    },
+    "learnV2SessionContent:getSessionContentDelivery": {
+      "ranges": 8,
+      "rows": 0,
+      "reason": "Teaching delivery reuses scope from its session and lineage reads."
+    }
+  },
+  "convexNextSection": {
+    "getNextSection:-1": { "ranges": 4, "rows": 0, "reason": "The next-section lookup reuses course scope to select applicable help." },
+    "getNextSection:0": { "ranges": 4, "rows": 0, "reason": "The next-section lookup reuses course scope to select applicable help." },
+    "getNextSectionDelivery:-1": { "ranges": 4, "rows": 0, "reason": "The next-section lookup reuses course scope to select applicable help." },
+    "getNextSectionDelivery:0": { "ranges": 4, "rows": 0, "reason": "The next-section lookup reuses course scope to select applicable help." }
+  },
+  "http": {
+    "sectionCache.responsesOn.idle": {
+      "ranges": 9,
+      "rows": 2,
+      "reason": "Offline cache reuses the course and folder from scope authorization."
+    },
+    "sectionCache.responsesOn.unrelatedCheck": {
+      "ranges": 1,
+      "rows": 2,
+      "reason": "Offline cache reuses the course and folder from scope authorization."
+    },
+    "rag.files.answer.responsesOn": {
+      "ranges": 7,
+      "rows": 1,
+      "reason": "RAG reuses ordinary file and folder scope during live delivery checks."
+    },
+    "rag.files.stream.responsesOn": {
+      "ranges": 11,
+      "rows": 1,
+      "reason": "RAG reuses ordinary file and folder scope during live delivery checks."
+    },
+    "audio.generate.legacy.responsesOn": {
+      "ranges": 1,
+      "rows": 1,
+      "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
+    },
+    "audio.generate.folder": {
+      "ranges": 1,
+      "rows": 1,
+      "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
+    },
+    "audio.generate.explicit": {
+      "ranges": 1,
+      "rows": 1,
+      "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
+    },
+    "audio.generate.folder.responsesOn": {
+      "ranges": 14,
+      "rows": 10,
+      "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
+    },
+    "audio.generate.explicit.responsesOn": {
+      "ranges": 14,
+      "rows": 10,
+      "reason": "Audio launch uses the reservation scope and reuses frozen source authority."
+    },
+    "audio.interject.ready.responsesOn": {
+      "ranges": 40,
+      "rows": 18,
+      "reason": "Interjection reuses scope from the loaded artifact, overview and source lineage."
+    },
+    "audioInterjection.responsesOn": {
+      "ranges": 8,
+      "rows": 0,
+      "reason": "Interjection reuses scope from the loaded artifact, overview and source lineage."
+    },
+    "audio.step.existing.responsesOn": {
+      "ranges": 3,
+      "rows": 0,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.scene-context": {
+      "ranges": 1,
+      "rows": 1,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.scene-context.responsesOn": {
+      "ranges": 55,
+      "rows": 31,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.claim-render.responsesOn": {
+      "ranges": 2,
+      "rows": 1,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.commit-scene": {
+      "ranges": 1,
+      "rows": 1,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.commit-scene.responsesOn": {
+      "ranges": 53,
+      "rows": 31,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.publish.responsesOn": {
+      "ranges": 1,
+      "rows": 0,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    },
+    "audio.step.align.responsesOn": {
+      "ranges": 1,
+      "rows": 0,
+      "reason": "Audio worker replay reuses the loaded job, task and scene scope."
+    }
+  }
+}

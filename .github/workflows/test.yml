@@ -97,6 +97,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.suite == 'unit' && '0' || '1' }}
       - name: Install pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -123,6 +124,9 @@ jobs:
         run: |
           set -o pipefail
           pnpm test 2>&1 | tee test-output.log
+      - name: Verify pinned Learn parity goldens
+        if: matrix.suite == 'unit'
+        run: node scripts/verify-learn-v2-parity-goldens.mjs
       - name: Run component tests
         if: matrix.suite == 'component'
         run: |

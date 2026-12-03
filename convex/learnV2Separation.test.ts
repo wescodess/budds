@@ -2568,7 +2568,7 @@ test('a populated documents export reuses its ordinary folder and bounds legacy 
   const legacy = await read()
   expect(legacy.page).toEqual(baseline.page)
   expect(legacy.done).toBe(true)
-  expect(legacy.ranges).toBe(baseline.ranges + 1)
+  expect(legacy.ranges).toBe(baseline.ranges)
 })
 
 test('an open Canvas pilot leaves its thread, activity, and command receipts outside ordinary export pages', async () => {

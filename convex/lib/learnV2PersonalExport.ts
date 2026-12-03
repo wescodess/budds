@@ -6,7 +6,7 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectAttemptHistory } from '.
 import { learnAssistanceSnapshotSchema, learnValiditySnapshotSchema } from '../../shared/learn-v2-responses'
 import { activityResponseAvailable, legacyResponseAvailable, privacyDigest, privateFields, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import { PERSONAL_EXPORT_COLLECTION_POLICY, PERSONAL_EXPORT_CONTENT_COLLECTIONS, type PersonalExportContentCollection } from './learnV2PersonalExportCollections'
-import { assertStoredOrdinaryScope, hasStoredPilotScope } from './learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, hasStoredPilotScope, legacyPilotArchiveFolder, type PersonalArchiveAuthority } from './learnV2PilotBoundary'
 import { isInvalidPaginationCursor } from './ownerCursor'
 import { ordinaryExportRange } from './learnV2PersonalExportPage'
 
@@ -14,6 +14,10 @@ export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
 const AUTHORIZATION_CURSOR_PREFIX = 'learn-export:'
 const AUTHORIZATION_CURSOR_VERSION = `${AUTHORIZATION_CURSOR_PREFIX}v1:`
+
+function archiveFolderDigest(folderId: string) {
+  return privacyDigest([PERSONAL_EXPORT_POLICY, 'excluded-folder', folderId])
+}
 
 function restartExportAuthorization(): never {
   throw new ConvexError({ code: 'personal_export_cursor_restart', message: 'Export authorization cursor must restart' })
@@ -41,7 +45,7 @@ async function inventoryDigest(ctx: QueryCtx | MutationCtx, userId: string, docu
   return { digest: await privacyDigest([tables.map((table, index) => [table,
     table === 'learnAssessmentOpportunities' ? 'authority' : PERSONAL_EXPORT_COLLECTION_POLICY[table], latest[index]?._id ?? null]), documentId ?? null]),
   mayHelp: PERSONAL_EXPORT_CONTENT_COLLECTIONS.some((table, index) => PERSONAL_EXPORT_COLLECTION_POLICY[table] === 'content' && latest[index + 1] !== null),
-  ordinaryFolderId, ordinaryCourseId }
+  hasFolderContent: !!(course || latest[tables.indexOf('documents')]), ordinaryCourseId }
 }
 
 export async function authorizePersonalExportPage(ctx: MutationCtx, userId: string, args: {
@@ -59,13 +63,18 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   let authorizationId = args.authorizationId
   if (!authorizationId) {
     if (args.cursor !== undefined) throw new Error('Export authorization unavailable')
+    const excludedFolderId = !args.documentId && inventory.hasFolderContent
+      ? await legacyPilotArchiveFolder(ctx, userId) : undefined
+    const archiveExcludedFolderDigest = excludedFolderId === undefined ? undefined : await archiveFolderDigest(excludedFolderId)
     const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', completeReceiptHash)).order('desc').take(8)
     const reusable = previous.find(row => row.policyVersion === PERSONAL_EXPORT_POLICY && row.provenanceVersion === PERSONAL_EXPORT_POLICY
-      && row.status === 'granted' && row.projectionDigest === inventory.digest)
+      && row.status === 'granted' && row.projectionDigest === inventory.digest
+      && row.archiveExcludedFolderDigest === archiveExcludedFolderDigest)
     if (reusable) return { authorizationId: reusable._id, cursor: null, done: true }
     authorizationId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: Date.now(), purpose: 'imported', status: 'possible', projectionDigest: inventory.digest,
-      deliveryReceiptHash: await privacyDigest(null), serverTime: Date.now(), policyVersion: PERSONAL_EXPORT_POLICY, provenanceVersion: PENDING })
+      deliveryReceiptHash: await privacyDigest(null), serverTime: Date.now(), policyVersion: PERSONAL_EXPORT_POLICY, provenanceVersion: PENDING,
+      archiveExcludedFolderDigest })
   }
   const authorization = await ctx.db.get(authorizationId)
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
@@ -109,7 +118,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
 }
 
 export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: string, authorizationId: Id<'learnAssessmentExposures'> | undefined,
-  options?: { documentId?: Id<'documents'> }) {
+  options?: { documentId?: Id<'documents'> }): Promise<PersonalArchiveAuthority> {
   const documentId = options?.documentId
   const authorization = authorizationId && await ctx.db.get(authorizationId)
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
@@ -118,7 +127,13 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
   if (authorization.projectionDigest !== full.digest && (!documentId || authorization.projectionDigest !== (await inventoryDigest(ctx, userId, documentId)).digest)) {
     throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
   }
-  return { ordinaryFolderId: full.ordinaryFolderId, ordinaryCourseId: full.ordinaryCourseId }
+  const { archiveExcludedFolderDigest } = authorization
+  return {
+    ordinaryCourseId: full.ordinaryCourseId,
+    folderScopeVerified: true,
+    excludesFolder: archiveExcludedFolderDigest === undefined ? undefined
+      : async folderId => await archiveFolderDigest(folderId) === archiveExcludedFolderDigest,
+  }
 }
 
 export const PERSONAL_METADATA = {

@@ -219,6 +219,11 @@
       "rows": 3829,
       "writes": 3
     },
+    "personalZip.25Folders": {
+      "ranges": 7392,
+      "rows": 4840,
+      "writes": 3
+    },
     "quiz.success": {
       "ranges": 3,
       "rows": 2,

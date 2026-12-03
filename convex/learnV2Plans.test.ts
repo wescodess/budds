@@ -10,7 +10,9 @@ import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { deliveryRubric } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
-import type { FunctionArgs, FunctionReturnType } from 'convex/server'
+import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
+import { expectWorkerParity, recordingOrdinaryParity } from '../tests/support/ordinary-parity-case'
+import { getFunctionName, type FunctionArgs, type FunctionReturnType } from 'convex/server'
 
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|plan-owner', name: 'Plan Owner' }
@@ -165,7 +167,7 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     expect(await t.run(ctx => ctx.db.get(fallback!.args.jobId))).toMatchObject({ attempts: 1 })
   })
 
-  test('measures accepted-plan generation through both lessons and the deadline', async () => {
+  test(`${ORDINARY_PARITY_TEST} measures accepted-plan generation through both lessons and the deadline`, async () => {
     vi.useFakeTimers()
     vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
     vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
@@ -173,9 +175,13 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     const { t, owner, accept, scheduledWork, stubProvider } = await initialGenerationFixture()
     const fetch = stubProvider(2)
     const costs: Array<Awaited<ReturnType<typeof readTransactionCost>>> = []
-    const record = async <T>(ctx: QueryCtx, pending: Promise<T>) => {
+    const leases: typeof costs = []
+    const leaseFunction = getFunctionName(internal.learnV2SessionContent.leaseSessionContentGeneration)
+    const record = async <T>(ctx: QueryCtx, pending: Promise<T>, functionName?: string) => {
       const result = await pending
-      costs.push(await readTransactionCost(ctx))
+      const cost = await readTransactionCost(ctx)
+      costs.push(cost)
+      if (functionName === leaseFunction) leases.push(cost)
       return result
     }
     type Generation = typeof internal.learnV2SessionContent.executeSessionContentGeneration
@@ -185,7 +191,7 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     const handler = action._handler
     vi.spyOn(action, '_handler').mockImplementation((ctx, args) => handler({ ...ctx,
       runQuery: (ref, ...params) => t.query(tx => record(tx, tx.runQuery(ref, ...params))),
-      runMutation: (ref, ...params) => t.mutation(tx => record(tx, tx.runMutation(ref, ...params))),
+      runMutation: (ref, ...params) => t.mutation(tx => record(tx, tx.runMutation(ref, ...params), getFunctionName(ref))),
     }, args))
     const acceptance = await owner.mutation(async ctx => {
       expect(await ctx.runMutation(api.learnV2Plans.acceptPlanPreview, accept)).toMatchObject({ status: 'accepted' })
@@ -206,8 +212,10 @@ describe('Learn V2 study-plan preview and acceptance', () => {
     const secondLesson = await measure(successor!, 'ready')
     const deadline = fallback ? await measure(fallback, 'superseded') : null
     expect(fetch).toHaveBeenCalledTimes(4)
+    expectWorkerParity('initialSessionSecondLease', leases[1], devGolden.initialSessionSecondLease)
     const baseline = devGolden.initialSessionGenerationWorkflow
-    expect({ acceptance, firstLesson, secondLesson, deadline, scheduled: (await scheduledWork()).length }).toEqual({
+    const measured = { acceptance, firstLesson, secondLesson, deadline, scheduled: (await scheduledWork()).length }
+    expectWorkerParity('initialSessionGenerationWorkflow', measured, recordingOrdinaryParity ? baseline : {
       ...baseline,
       acceptance: { documents: baseline.acceptance.documents + 1, ranges: baseline.acceptance.ranges, writes: baseline.acceptance.writes + 1 },
       deadline: { documents: 1, ranges: 1, writes: 0, transactions: 1 },

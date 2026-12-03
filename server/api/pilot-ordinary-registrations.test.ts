@@ -20,17 +20,20 @@ import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canvas'
 import { expectIdlePilotParity, provisionParityPilot, seedParityPilotWork, type OrdinaryPilotCost as Cost } from '../../tests/fixtures/learn-v2-pilot-work'
+import { assertExecutedParityCases, assertOrdinaryParityCost, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
+import { recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
+import { ordinaryParitySuites, verifyPinnedParityObservations, workerParityRegistrations } from '../../tests/support/ordinary-parity-inventory'
 import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
 import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 import registrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-registrations.json'
 import golden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-registrations.json'
-import workerGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import httpGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import httpRoutes from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-http-routes.json'
 import dispositions from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-dispositions.json'
 import fallbacks from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-scope-fallbacks.json'
 import ownerMarkerFallbacks from '../../tests/fixtures/learn-v2-pilot-cost/owner-marker-fallbacks.json'
+import ordinarySavings from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-savings.json'
 
 const modules = import.meta.glob('../../convex/**/*.ts')
 const productionModules = import.meta.glob([
@@ -55,6 +58,7 @@ const pinned = golden.endpoints as Record<string, ExpectedResult>
 const completedPaths = new Set(golden.completedPaths)
 const needsScope = new Set([...fallbacks.indexedSelection, ...fallbacks.capabilityScope, ...fallbacks.legacyParent])
 const earlyRefusals = new Set(fallbacks.earlyRefusal)
+const scopeForPilotOwner = new Set(Object.values(fallbacks.scopeForPilotOwner).flat())
 const audioWorkflow = new Set([
   'audioOverviewJobs:admitTeachingHelp', 'audioOverviewJobs:adoptLegacyRequest', 'audioOverviewJobs:beginScriptGeneration',
   'audioOverviewJobs:claimProviderBudget', 'audioOverviewJobs:fail', 'audioOverviewJobs:getAlignmentContext', 'audioOverviewJobs:getStepContext',
@@ -127,13 +131,14 @@ async function setUpPilot(t: Test, setup: Setup) {
     const learningVoidId = await ctx.db.insert('learningVoids', { userId: owner, folderId, pilotScoped: true,
       title: 'Pilot fixture', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
     await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
-    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: owner, folderId, learningVoidId, creationKey: 'ordinary-parity' })
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: owner, folderId, learningVoidId,
+      creationKey: 'ordinary-parity', provisionedOnly: true })
     for (const [table, rowId] of [['folders', folderId], ['learningVoids', learningVoidId]] as const) {
       await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
     }
     if (setup === 'same owner') {
       const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', owner)).unique())!
-      await ctx.db.patch(user._id, { hasPilotAuthority: true })
+      await ctx.db.patch(user._id, { hasPilotAuthority: true, pilotLearningVoidId: learningVoidId })
     }
     return markerId
   })
@@ -393,24 +398,11 @@ async function registeredConvexFunctions(registry: typeof productionModules) {
   }))).flat()
 }
 
-const workerCases = {
-  'audioOverviewJobs:reconcileStale': ['ordinaryStaleAudioReconciliation', 'ordinaryStaleAudioBatch'],
-  'learnV2MeasurementDueWork:applyDelayedCheckWork': ['ordinaryAssignmentWork'],
-  'learnV2MeasurementDueWork:sweepDelayedCheckEligibility': ['ordinaryDueWorkSweep'],
-  'learnV2Retention:purgeResponseCopies': ['ordinaryPurgesOff', 'ordinaryPurgesOn'],
-  'learnV2Retention:purgeSourceEvidence': ['ordinaryPurgesOff', 'ordinaryPurgesOn'],
-  'learnV2SessionContent:executeSessionContentGeneration': ['initialSessionGenerationWorkflow'],
-  'learnV2SessionContent:leaseSessionContentGeneration': ['initialSessionSecondLease'],
-  'learnV2SessionContent:recoverExpiredSessionContentJobs': ['sessionContentRecovery'],
-}
-const convexParityCases = [...endpoints.map(({ endpoint }) => endpoint), ...Object.keys(workerCases)]
+const convexParityCases = [...endpoints.map(({ endpoint }) => endpoint), ...workerParityRegistrations]
 
 test('the pinned results cover the runtime Convex registrations', { timeout: 90_000 }, async () => {
   assertRegistrationCoverage(await registeredConvexFunctions(productionModules), convexParityCases, dispositions.convex)
   expect(endpoints.map(({ endpoint }) => endpoint).sort()).toEqual(Object.keys(pinned).sort())
-  for (const names of Object.values(workerCases)) {
-    for (const name of names) expect(Object.hasOwn(workerGolden, name), name).toBe(true)
-  }
   expect([...needsScope].every(endpoint => pinned[endpoint]?.status === 'ok')).toBe(true)
   expect([...earlyRefusals].every(endpoint => pinned[endpoint]?.status === 'error')).toBe(true)
   expect([...completedPaths].every(endpoint => pinned[endpoint]?.status === 'ok')).toBe(true)
@@ -426,6 +418,27 @@ test('an uncovered public registration fails the runtime inventory', { timeout: 
   }
   const actual = await registeredConvexFunctions(unlisted)
   expect(() => assertRegistrationCoverage(actual, convexParityCases, dispositions.convex)).toThrow('users:paritySentinel')
+  const listed = [...convexParityCases, 'users:paritySentinel']
+  assertRegistrationCoverage(actual, listed, dispositions.convex)
+  expect(() => assertExecutedParityCases(listed.map(name => `convex:${name}`),
+    convexParityCases.map(name => `convex:${name}`))).toThrow('convex:users:paritySentinel')
+})
+
+test.each([
+  ['server/api/disclosure-off-parity.test.ts', 'http:interjectionDelete'],
+  ['convex/learnV2PilotWorkerParity.test.ts', 'worker:ordinaryStaleAudioBatch'],
+])('a deleted parity test fails even when its entry is still listed (%s)', (file, removed) => {
+  const required = ordinaryParitySuites.get(file!)!
+  expect(required).toContain(removed)
+  expect(() => assertExecutedParityCases(required, required.filter(id => id !== removed))).toThrow(removed)
+})
+
+test('a relaxed folders:getFolder golden fails both the exact cost check and the baseline replay', () => {
+  const dev = pinned['folders:getFolder']!
+  const relaxed = { ...dev, ranges: dev.ranges + 1, rows: dev.rows + 1 }
+  expect(() => assertOrdinaryParityCost('folders:getFolder', dev, relaxed, 1)).toThrow('folders:getFolder')
+  expect(() => verifyPinnedParityObservations({ 'convex:folders:getFolder': relaxed }, { 'convex:folders:getFolder': dev }))
+    .toThrow('convex:folders:getFolder')
 })
 
 test('the idle-pilot comparison accounts for mounted HTTP routes', { timeout: 60_000 }, async () => {
@@ -496,7 +509,7 @@ test('each owner-wide marker lookup has an ordinary parity case or a pilot-only 
   }
 })
 
-test.each(Object.entries(golden.nextSectionResponses))('ordinary %s stays within the pinned responses-on cost with open pilot work', async (key, expected) => {
+test.each(Object.entries(golden.nextSectionResponses))(`${ORDINARY_PARITY_TEST} ordinary %s stays within the pinned responses-on cost with open pilot work`, async (key, expected) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
   capabilities.responses = true
@@ -514,19 +527,25 @@ test.each(Object.entries(golden.nextSectionResponses))('ordinary %s stays within
   })
   const args = { courseId: ids.courses!, currentOrder: Number(order), ...(registration.isMutation ? { idempotencyKey: 'ordinary_registration_fixture' } : {}) }
   let idleCost: Cost | undefined, markerId: Id<'learnPilotFolderTombstones'> | null = null
-  for (const setup of ['no pilot', 'same owner', 'open pilot work'] as const) {
+  const setups = recordingOrdinaryParity ? ['no pilot' as const] : ['no pilot', 'same owner', 'open pilot work'] as const
+  for (const setup of setups) {
     if (setup === 'same owner') markerId = await setUpPilot(t, setup)
     if (setup === 'open pilot work') await t.run(ctx => seedParityPilotWork(ctx, userId,
       ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, true, markerId ?? undefined))
     const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
     const result = await invoke(owner, endpoint, registration, args, cost)
+    const sha256 = createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')
+    if (recordingOrdinaryParity) {
+      recordOrdinaryParityCase(`convex-next-section:${key}`, { status: result.status, sha256, ...cost })
+      continue
+    }
     expect(result.status).toBe(expected.status)
-    expect(createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')).toBe(expected.sha256)
-    expect(cost.ranges).toBeLessThanOrEqual(expected.ranges + 1)
-    expect(cost).toMatchObject({ rows: expected.rows, writes: expected.writes })
+    expect(sha256).toBe(expected.sha256)
+    assertOrdinaryParityCost(endpoint, cost, expected, 1, (ordinarySavings.convexNextSection as Record<string, ParitySavings>)[key])
     if (setup !== 'no pilot') expect(cost, setup).toEqual(idleCost)
     else idleCost = cost
   }
+  if (!recordingOrdinaryParity) recordOrdinaryParityCase(`convex-next-section:${key}`)
 })
 
 test.each([0, 32])('Canvas due-check discovery reads only the %i ordinary phase entries', async ordinaryCount => {
@@ -559,7 +578,7 @@ test.each([0, 32])('Canvas due-check discovery reads only the %i ordinary phase 
   expect(await read()).toEqual(ordinary)
 })
 
-test.each(endpoints.map(registration => [registration.endpoint, registration] as const))('%s matches the pinned ordinary result', async (_, { module, name, endpoint }) => {
+test.each(endpoints.map(registration => [registration.endpoint, registration] as const))(`${ORDINARY_PARITY_TEST} %s matches the pinned ordinary result`, async (_, { module, name, endpoint }) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
   capabilities.responses = lessonReads.has(endpoint)
@@ -577,8 +596,9 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
   const fallbackRanges = needsScope.has(endpoint) || earlyRefusals.has(endpoint) ? 1 : 0
   let ordinaryCost: Cost | undefined
   let idlePilot: { cost: Cost, digest: string } | undefined
-  const scenarios = [...setups, 'registered idle' as const].map(setup => ({ setup, pilotWork: null as boolean | null }))
-  if (expected.status === 'ok') for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
+  const scenarios = (recordingOrdinaryParity ? ['no pilot' as const] : [...setups, 'registered idle' as const])
+    .map(setup => ({ setup, pilotWork: null as boolean | null }))
+  if (!recordingOrdinaryParity && expected.status === 'ok') for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
   for (const { setup, pilotWork } of scenarios) {
     const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
     const t = convexTest({ schema, modules: registered.isAction ? actionModules(cost) : modules, transactionLimits: true })
@@ -590,8 +610,10 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
     if (setup === 'registered idle')
       await provisionParityPilot(t, userId, ids.learnAssessmentCatalogs as Id<'learnAssessmentCatalogs'>, capabilities)
     const overrides: Record<string, Value> = { 'paginationOpts.cursor': null }
-    if (pilotWork !== null) await t.run(ctx => seedParityPilotWork(ctx, userId,
-      ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, pilotWork, markerId || undefined))
+    if (pilotWork !== null) await t.run(async ctx => {
+      await seedParityPilotWork(ctx, userId, ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, pilotWork, markerId || undefined)
+      if (markerId) await ctx.db.patch(markerId, { provisionedOnly: undefined })
+    })
     if (module === 'learnV2Assistance' && (name === 'admitHelp' || name === 'deliverHelp'))
       overrides.scope = { references: [{ kind: 'folder', id: ids.folders! }] }
     if (module === 'dataExport' && name !== 'authorizePersonalExport') overrides.authorizationId = await authorizeExport(owner)
@@ -612,6 +634,10 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
       else expect(result.value !== null || cost.writes > 0, setup).toBe(true)
     }
     const digest = createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')
+    if (recordingOrdinaryParity) {
+      recordOrdinaryParityCase(`convex:${endpoint}`, { status: result.status, sha256: digest, ...cost })
+      continue
+    }
     if (pilotWork !== null) {
       if (pilotWork) expect({ cost, digest }, 'same owner with open pilot work').toEqual(idlePilot)
       else idlePilot = { cost, digest }
@@ -622,9 +648,9 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
     if (setup === 'registered idle') expectIdlePilotParity(endpoint, ordinaryCost!, cost)
     if (setup === 'no pilot') ordinaryCost = cost
     if (setup === 'another owner') expect(cost, setup).toEqual(ordinaryCost)
-    const rangeAllowance = setup === 'same owner' ? 18 : setup === 'registered idle' ? 1 : fallbackRanges
-    expect.soft(cost.ranges, `${setup} ranges`).toBeLessThanOrEqual(expected.ranges + rangeAllowance)
-    expect.soft(cost.rows, `${setup} documents`).toBeLessThanOrEqual(expected.rows + (setup === 'same owner' ? 10 : 0))
-    if (setup === 'registered idle' || expected.status === 'ok') expect(cost.writes, `${setup} writes`).toBe(expected.writes)
+    const sameOwner = setup === 'same owner' || setup === 'registered idle'
+    const allowance = sameOwner && scopeForPilotOwner.has(endpoint) ? 1 : fallbackRanges
+    assertOrdinaryParityCost(`${endpoint} ${setup}`, cost, expected, allowance, (ordinarySavings.convex as Record<string, ParitySavings>)[endpoint])
   }
+  if (!recordingOrdinaryParity) recordOrdinaryParityCase(`convex:${endpoint}`)
 })

@@ -45,7 +45,7 @@
       "audioOverviews:deleteOverviewBatch",
       "audioOverviews:deleteUserOverviews"
     ],
-    "Calendar consent, provider synchronization and deletion have dedicated calendar connection and cleanup tests.": [
+    "OAuth connection state and credentials are read and written by the calendar consent, token refresh and disconnect operations.": [
       "calendarConnections:beginDisconnectForUser",
       "calendarConnections:beginOAuthRevoke",
       "calendarConnections:disconnect",
@@ -58,7 +58,9 @@
       "calendarConnections:getTokens",
       "calendarConnections:hasConnectionForUser",
       "calendarConnections:recordDisconnectBatch",
-      "calendarConnections:updateTokens",
+      "calendarConnections:updateTokens"
+    ],
+    "Scheduled compensation reserves and retries Calendar provider deletions by operation ID.": [
       "calendarEventCleanup:claim",
       "calendarEventCleanup:expedite",
       "calendarEventCleanup:getStatus",
@@ -69,7 +71,9 @@
       "calendarEventCleanup:recordSuccess",
       "calendarEventCleanup:reserve",
       "calendarEventCleanup:retryDeadLetter",
-      "calendarEventCleanup:sweepDue",
+      "calendarEventCleanup:sweepDue"
+    ],
+    "Legacy Calendar event creation, rescheduling and cleanup are provider workflows with durable cursors.": [
       "calendarEvents:checkMissedSessions",
       "calendarEvents:checkMissedSessionsForUser",
       "calendarEvents:commitCreateWithCompensation",
@@ -86,16 +90,18 @@
       "calendarEvents:getMissedCandidatesPage",
       "calendarEvents:getProjectionDisconnectBatch",
       "calendarEvents:reserveOperationAndCalendarSlot",
-      "calendarEvents:startDisconnectForUser",
-      "courses:getCalendarLinkTarget",
-      "courses:getCalendarSyncPage",
+      "calendarEvents:startDisconnectForUser"
+    ],
+    "Calendar projection claims and commits run inside the provider dispatch transaction sequence.": [
       "learnV2Calendar:claimProviderCreate",
       "learnV2Calendar:commitProjection",
       "learnV2Calendar:getProjectionInput",
       "learnV2Calendar:markProjectionFailed",
       "learnV2Calendar:markProjectionReconciliationNeeded",
       "learnV2Calendar:markProviderCreateAmbiguous",
-      "learnV2Calendar:reserveProjection",
+      "learnV2Calendar:reserveProjection"
+    ],
+    "Webhook leases, external changes and proposal expiry belong to the Calendar reconciliation worker.": [
       "learnV2CalendarReconciliation:acceptWebhookHint",
       "learnV2CalendarReconciliation:checkpointSyncPage",
       "learnV2CalendarReconciliation:clearStoppedWatch",
@@ -117,6 +123,9 @@
       "learnV2CalendarReconciliation:stopPendingWatches",
       "learnV2CalendarReconciliation:syncConnection"
     ],
+    "The Calendar link lookup uses the same owner-checked course target resolver exercised by courses:startCourse.": [
+      "courses:getCalendarLinkTarget"
+    ],
     "Course deletion and provider cleanup are covered by the course deletion suite.": [
       "courseDeletion:claimProviderBatch",
       "courseDeletion:get",
@@ -126,11 +135,13 @@
       "courseDeletion:runLocalBatch",
       "courseDeletion:start"
     ],
+    "The internal course lookup reads the identified course directly for generation and has no independent learner entry point.": [
+      "courses:getById"
+    ],
     "Course generation internals and linked artifact publication run within the section generation workflow.": [
       "courseSections:getForGeneration",
       "courseSections:markReady",
       "courseSections:markSectionFailed",
-      "courses:getById",
       "flashcardRooms:createCourseScopedRoom",
       "quizzes:createCourseScopedQuiz",
       "reviewItems:extractFromSection"
@@ -159,12 +170,14 @@
     "Adaptive Canvas and activity command internals run in registered workflow, evidence and thread deletion tests.": [
       "learnAdaptiveActivities:commitActivityPlan",
       "learnAdaptiveActivities:replayActivityPlan",
-      "learnAdaptiveCanvas:getCanvasSubmissionAuthority",
-      "learnAdaptiveCanvas:recordCanvasSubmissionOutcome",
       "learnAdaptiveCommands:detachV2CanvasHistory",
       "learnAdaptiveCommands:redactExpiredReceiptResults",
       "learnAdaptiveCommands:runThreadDeletionJob",
       "learnAdaptiveEvidence:getActivityEvidence"
+    ],
+    "Canvas submission authority and outcome callbacks require the responses capability and a stored matching submission.": [
+      "learnAdaptiveCanvas:getCanvasSubmissionAuthority",
+      "learnAdaptiveCanvas:recordCanvasSubmissionOutcome"
     ],
     "Operator controls for entitlement and adaptive measurement have separate entitlement and experiment tests.": [
       "learnAdaptiveAccess:setCohortEntitlement",
@@ -175,9 +188,11 @@
       "learnV2Access:setCohortEntitlement",
       "lib/adaptiveLearnAccess:checkAdaptiveJobAdmission"
     ],
-    "Teaching lineage verification runs through mounted teaching routes and the registered artifact lineage suite.": [
+    "Internal artifact lineage readers are measured as part of the teaching calls that resolve and verify their source projections.": [
       "learnV2ArtifactLineage:resolve",
-      "learnV2ArtifactLineage:resolveForRecord",
+      "learnV2ArtifactLineage:resolveForRecord"
+    ],
+    "Explicit-file RAG request cases measure this authorization mutation at admission and on delivery, including streamed chunks.": [
       "learnV2Assistance:authorizeFileChat"
     ],
     "Blueprint generation, source verification and search leases have dedicated provider workflow and lifecycle tests.": [

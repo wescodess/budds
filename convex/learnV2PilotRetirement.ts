@@ -552,7 +552,7 @@ export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, use
   if (marker.retirement) return
   await recordPilotEvidenceChange(ctx, userId, true)
   await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
-  await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now(), provisionedOnly: undefined })
+  await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   if (user) await ctx.db.patch(user._id, { hasRetiringPilot: true, hasPilotCanvasChecks: undefined })
   forgetOwnerPilotMarker(ctx, userId)

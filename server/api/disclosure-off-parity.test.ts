@@ -9,7 +9,10 @@ import { expectIdlePilotParity, provisionParityPilot, seedParityPilotWork, type 
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
+import { assertOrdinaryParityCost, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
+import { recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
 import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
+import ordinarySavings from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-savings.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { buildQuizPrompt, parseQuizResponse } from '../utils/quiz-prompt'
 import { buildFlashcardPrompt, parseFlashcardResponse } from '../utils/flashcard-prompt'
@@ -119,7 +122,7 @@ function withSameOwnerPilotWork<Args extends unknown[]>(run: (...args: Args) => 
       await resetFixture()
       pilotWork = { open: false, registeredIdle: true, idleCosts, idleResults }
       await run(...args)
-      for (const open of [false, true]) {
+      for (const open of recordingOrdinaryParity ? [] : [false, true]) {
         await resetFixture()
         pilotWork = { open, idleCosts, idleResults }
         await run(...args)
@@ -130,6 +133,14 @@ function withSameOwnerPilotWork<Args extends unknown[]>(run: (...args: Args) => 
 
 async function addPilotWork() {
   const state = pilotWork
+  if (recordingOrdinaryParity && state?.registeredIdle) {
+    await s.t.run(async ctx => {
+      for (let index = 0; index < 16; index++) {
+        await ctx.db.insert('folders', { userId: 'https://fixture.example|padding', name: 'Separate fixture folder', documentCount: 0 })
+      }
+    })
+    return
+  }
   if (state?.registeredIdle) return await provisionIdlePilot()
   if (state) await s.t.run(ctx => seedParityPilotWork(ctx, HELP_OWNER.tokenIdentifier, s.f.rows.learnAssessmentOpportunities, state.open))
 }
@@ -138,7 +149,8 @@ function expectPilotWorkResult(name: string, value: unknown, devShape = value) {
   if (!pilotWork) return
   if (pilotWork.registeredIdle) {
     const digest = createHash('sha256').update(JSON.stringify(devShape)).digest('hex')
-    expect(digest, `${name} idle pilot response`).toBe((devRequests.idlePilotResponseSha256 as Record<string, string>)[name])
+    if (recordingOrdinaryParity) recordOrdinaryParityCase(`http-idle:${name}`, digest)
+    else expect(digest, `${name} idle pilot response`).toBe((devRequests.idlePilotResponseSha256 as Record<string, string>)[name])
     return
   }
   const actual = createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -166,7 +178,11 @@ function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> =
   return cost
 }
 
-function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0, sharedBudget = false) {
+function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges: 0 | 1 = 0, sharedBudget = false) {
+  if (recordingOrdinaryParity) {
+    if (!pilotWork) recordOrdinaryParityCase(`http:${name}`, { ...cost })
+    return
+  }
   if (pilotWork && !pilotWork.registeredIdle && !sharedBudget) {
     if (pilotWork.open) expect(cost, `${name} with open pilot work`).toEqual(pilotWork.idleCosts.get(name))
     else pilotWork.idleCosts.set(name, cost)
@@ -178,9 +194,8 @@ function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestC
     expectIdlePilotParity(name, ordinary!, cost)
   } else ordinaryRequestCosts?.set(name, { ...cost })
   const baseline = (devRequests.requests as Record<string, typeof cost>)[name]!
-  expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + (pilotWork?.registeredIdle ? 1 : extraRanges))
-  expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
-  expect(cost.writes, `${name} writes`).toBe(baseline.writes)
+  assertOrdinaryParityCost(name, cost, baseline, extraRanges, (ordinarySavings.http as Record<string, ParitySavings>)[name])
+  if (pilotWork?.registeredIdle) recordOrdinaryParityCase(`http:${name}`)
 }
 
 function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>, sharedBudget = false) {
@@ -206,7 +221,7 @@ async function enableOrdinaryAudioResponses(responses: boolean) {
 
 test.each([
   ['owner', ownerMedia, () => r.artifactId], ['shared', sharedMedia, () => r.token], ['interjection', interjectionMedia, () => r.interjectionV2Id],
-] as const)('off-state %s media uses the registered dev query without delivery mutations', withSameOwnerPilotWork(async (_path, handler, parameter) => {
+] as const)(`${ORDINARY_PARITY_TEST} off-state %s media uses the registered dev query without delivery mutations`, withSameOwnerPilotWork(async (_path, handler, parameter) => {
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
   await addPilotWork()
   vi.mocked(getRouterParam).mockReturnValue(parameter())
@@ -230,7 +245,7 @@ test('off-state section cache uses the registered dev query and retains deleted-
   expect(await s.exposures()).toEqual(before)
 })
 
-test('off-state section cache keeps the dev payload and read budget for the page request', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state section cache keeps the dev payload and read budget for the page request`, withSameOwnerPilotWork(async () => {
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
   await addPilotWork()
   vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId, courseId: r.courseId, folderId: s.f.folderId })
@@ -265,7 +280,7 @@ async function fourBlockOfflineSection(unrelatedCheck: boolean) {
   })
 }
 
-test.each([false, true])('responses-on section cache reuses scope authority for all four blocks with unrelated check=%s', withSameOwnerPilotWork(async (unrelatedCheck: boolean) => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} responses-on section cache reuses scope authority for all four blocks with unrelated check=%s`, withSameOwnerPilotWork(async (unrelatedCheck: boolean) => {
   const { sectionId, courseId, folderId } = await fourBlockOfflineSection(unrelatedCheck)
   await addPilotWork()
   vi.mocked(getQuery).mockReturnValue({ sectionId })
@@ -280,7 +295,7 @@ test.each([false, true])('responses-on section cache reuses scope authority for 
   vi.mocked(getQuery).mockReturnValue({ sectionId, courseId, folderId })
   const scoped = measureRequestCost()
   const payload = await sectionCache(event)
-  expect(payload).toEqual({ ...ordinary, scope: { folderId, kind: 'ordinary' } })
+  expect(payload).toEqual(recordingOrdinaryParity ? ordinary : { ...ordinary, scope: { folderId, kind: 'ordinary' } })
   expect(scoped).toEqual(unscoped)
   const scenario = unrelatedCheck ? 'unrelatedCheck' : 'idle'
   const budget = `sectionCache.responsesOn.${scenario}`
@@ -289,7 +304,7 @@ test.each([false, true])('responses-on section cache reuses scope authority for 
   expectPilotWorkResult(budget, payload, ordinary)
 }))
 
-test('off-state interjection deletion accepts an ordinary ready answer with dev transaction costs', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state interjection deletion accepts an ordinary ready answer with dev transaction costs`, withSameOwnerPilotWork(async () => {
   await addPilotWork()
   vi.mocked(getRouterParam).mockReturnValue(r.interjectionV2Id)
   const cost = measureRequestCost()
@@ -299,7 +314,7 @@ test('off-state interjection deletion accepts an ordinary ready answer with dev 
 }))
 
 let ordinaryArchiveEntries: Record<string, string>
-test('off-state personal ZIP keeps dev data, entries and transaction costs', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state personal ZIP keeps dev data, entries and transaction costs`, withSameOwnerPilotWork(async () => {
   await addPilotWork()
   const storedExposures = new Set<string>((await s.exposures()).map(row => row._id))
   vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
@@ -329,7 +344,7 @@ test('off-state personal ZIP keeps dev data, entries and transaction costs', wit
   } else if (pilotWork.registeredIdle) for (const file of new Set([...Object.keys(entryDigests), ...Object.keys(ordinaryArchiveEntries)]))
     expect.soft(entryDigests[file], file).toBe(ordinaryArchiveEntries[file])
   expectPilotWorkResult('personalZip', Object.keys(entries).sort())
-  expectRequestCost('personalZip', cost)
+  expectRequestCost('personalZip', cost, 1)
 }))
 
 async function seedExportMessage(responses: boolean) {
@@ -358,7 +373,7 @@ async function readExportMessage() {
   })
 }
 
-test.each([false, true])('message export matches the ordinary page budget (responses=%s)', withSameOwnerPilotWork(async responses => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} message export matches the ordinary page budget (responses=%s)`, withSameOwnerPilotWork(async responses => {
   const content = await seedExportMessage(responses)
   if (pilotWork) vi.setSystemTime(Date.now() + 1)
   await addPilotWork()
@@ -369,10 +384,10 @@ test.each([false, true])('message export matches the ordinary page budget (respo
   expectRequestCost(fixture, cost)
   const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
   expect(cost.ranges).toBe(baseline.ranges)
-  expect(cost.rows).toBeLessThanOrEqual(baseline.rows + Number(Boolean(pilotWork)))
+  expect(cost.rows).toBe(baseline.rows)
 }))
 
-test('documents export across three folders shares one compact range', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} documents export across three folders shares one compact range`, withSameOwnerPilotWork(async () => {
   const documentIds = [s.f.documentId, ...await s.t.run(async ctx => {
     const result = []
     for (const index of [1, 2]) {
@@ -394,8 +409,54 @@ test('documents export across three folders shares one compact range', withSameO
   expect(result.page.map(row => row._id).sort()).toEqual(documentIds.sort())
   const fixture = 'documentExport.threeFolders'
   expectPilotWorkResult(fixture, result)
-  expectRequestCost(fixture, cost, 1, true)
+  expectRequestCost(fixture, cost, 0, true)
 }))
+
+test(`${ORDINARY_PARITY_TEST} personal ZIP shares one scope lookup across 25 folders and both document passes`, withSameOwnerPilotWork(async () => {
+  await s.t.run(async ctx => {
+    for (let index = 1; index < 25; index++) {
+      const userId = HELP_OWNER.tokenIdentifier
+      const folderId = await ctx.db.insert('folders', { userId, name: `Archive folder ${index}`, documentCount: 1 })
+      await ctx.db.insert('documents', { userId, folderId, filename: `Archive file ${index}.txt`, status: 'success', fileSize: 8 })
+    }
+  })
+  await addPilotWork()
+  vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
+  let bytes: Uint8Array | undefined
+  vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer())
+    return ''
+  })
+  const cost = measureRequestCost()
+  await personalExport(event)
+  const archive = unzipSync(bytes!)
+  const documents = JSON.parse(new TextDecoder().decode(archive['documents.json'])) as Array<{ filename: string }>
+  expect(documents).toHaveLength(25)
+  expect(documents.filter(row => row.filename.startsWith('Archive file'))).toHaveLength(24)
+  expectRequestCost('personalZip.25Folders', cost, 1)
+}), 30_000)
+
+test('retiring an unused pilot adds no document reads to the ordinary export page', async () => {
+  const pilotId = await provisionIdlePilot()
+  await s.t.run(async ctx => {
+    const userId = HELP_OWNER.tokenIdentifier
+    for (const index of [2, 3]) {
+      const folderId = await ctx.db.insert('folders', { userId, name: `Export folder ${index}`, documentCount: 1 })
+      await ctx.db.insert('documents', { userId, folderId, filename: `export-${index}.txt`, status: 'success', fileSize: 8 })
+    }
+  })
+  const read = async () => {
+    const authorizationId = await authorizeExport(s.owner)
+    return await s.owner.query(async ctx => {
+      const page = await ctx.runQuery(api.dataExport.getUserDataPage, { collection: 'documents', authorizationId, paginationOpts: { cursor: null, numItems: 8 } })
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { page, rows: metrics.documentsRead.used, ranges: metrics.databaseQueries.used }
+    })
+  }
+  const ordinary = await read()
+  await s.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId })
+  expect(await read()).toEqual(ordinary)
+})
 
 test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
   await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
@@ -483,7 +544,7 @@ async function outcome(run: () => Promise<unknown>) {
   catch (error) { const e = error as { message: string, statusCode?: number, data?: unknown }; return { error: { message: e.message, statusCode: e.statusCode, data: e.data } } }
 }
 
-test.each(['files', 'folders'] as const)('scoped RAG %s search keeps the dev search-then-filter order while off', withSameOwnerPilotWork(async scopeKind => {
+test.each(['files', 'folders'] as const)(`${ORDINARY_PARITY_TEST} scoped RAG %s search keeps the dev search-then-filter order while off`, withSameOwnerPilotWork(async scopeKind => {
   const { outsideId } = await s.t.run(async ctx => {
     const folderId = await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Other sources', documentCount: 1 })
     const outsideId = await ctx.db.insert('documents', { userId: HELP_OWNER.tokenIdentifier, folderId, filename: 'other.txt', fileSize: 1, status: 'success' })
@@ -515,7 +576,7 @@ const handlers = [
   ['search', search, () => ({ query: 'Question', folderId: s.f.folderId })],
 ] as const
 
-test.each(handlers)('real %s handler retains dev generation and return shape with the capability off', withSameOwnerPilotWork(async (name, handler, args) => {
+test.each(handlers)(`${ORDINARY_PARITY_TEST} real %s handler retains dev generation and return shape with the capability off`, withSameOwnerPilotWork(async (name, handler, args) => {
   if (name === 'outline') await s.t.run(ctx => ctx.db.patch(r.courseId, { status: 'generating' }))
   await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ ...args(), legacyClientField: true })
@@ -529,7 +590,7 @@ test.each(handlers)('real %s handler retains dev generation and return shape wit
   expect((await s.exposures()).filter(row => row.purpose === 'teaching')).toEqual([])
 }))
 
-test('off-state quiz wizard generation checks its folder and task in one compact range', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state quiz wizard generation checks its folder and task in one compact range`, withSameOwnerPilotWork(async () => {
   const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'quiz-generation', title: 'Generating quiz' })
   await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, taskId, questionCount: 8, questionTypes: ['multiple-choice'],
@@ -540,7 +601,7 @@ test('off-state quiz wizard generation checks its folder and task in one compact
   expectPilotWorkResult('quizWizard', result)
   expect(generateCompletion).toHaveBeenCalledOnce()
   expectRequestCost('quizWizard', cost, 1)
-  expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
+  if (!recordingOrdinaryParity) expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
     references: [], targets: [{ table: 'folders', id: s.f.folderId }, { table: 'tasks', id: taskId }],
   })
 }))
@@ -564,7 +625,7 @@ async function pendingQuizAssessment() {
   return { quizId, attemptId, assessment }
 }
 
-test('off-state quiz assessment claims and records a pending assessment with dev read counts', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state quiz assessment claims and records a pending assessment with dev read counts`, withSameOwnerPilotWork(async () => {
   const { attemptId, assessment } = await pendingQuizAssessment()
   await addPilotWork()
   evaluateTypedDecision.mockReset().mockImplementation(async (_event, { items }) => ({
@@ -579,7 +640,7 @@ test('off-state quiz assessment claims and records a pending assessment with dev
   expectRequestCost('quizAssessment', cost, 1)
 }))
 
-test('off-state advisory assessment queues a deleted attempt as on pinned dev', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state advisory assessment queues a deleted attempt as on pinned dev`, withSameOwnerPilotWork(async () => {
   const { quizId, attemptId, assessment } = await pendingQuizAssessment()
   await s.owner.mutation(api.quizzes.deleteQuiz, { quizId })
   await s.t.finishAllScheduledFunctions(vi.runAllTimers)
@@ -595,9 +656,10 @@ test('off-state advisory assessment queues a deleted attempt as on pinned dev', 
   await expect(waitUntil.mock.calls[0]![0]).rejects.toThrow(expected.queuedError)
   expect(evaluateTypedDecision).not.toHaveBeenCalled()
   expect(mutation).not.toHaveBeenCalled()
+  if (recordingOrdinaryParity || pilotWork?.registeredIdle) recordOrdinaryParityCase('http:quizAssessmentAfterDeletion')
 }))
 
-test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', withSameOwnerPilotWork(async name => {
+test.each(['outline', 'section'] as const)(`${ORDINARY_PARITY_TEST} real %s handler supports the dev 65-source course`, withSameOwnerPilotWork(async name => {
   await s.t.run(async ctx => {
     for (let index = 1; index <= 64; index++) await ctx.db.insert('courseSourceDocs', { userId: HELP_OWNER.tokenIdentifier, courseId: r.courseId, folderId: s.f.folderId, documentId: s.f.documentId })
   })
@@ -612,7 +674,7 @@ test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-
   expectRequestCost(`${name}.65sources`, cost, 1)
 }))
 
-test('off-state course generation completes the section task with one compact range', withSameOwnerPilotWork(async () => {
+test(`${ORDINARY_PARITY_TEST} off-state course generation completes the section task with one compact range`, withSameOwnerPilotWork(async () => {
   await s.t.run(ctx => ctx.db.patch(r.sectionId, { status: 'locked' }))
   const { taskId } = await s.owner.mutation(api.courses.startCourse, { courseId: r.courseId })
   await addPilotWork()
@@ -674,10 +736,10 @@ async function runRagWorkflow({ responses, stream, scoped, files }: typeof ragWo
   return { fixture, cost, result }
 }
 
-test.each(ragWorkflows)('real RAG success matches dev (responses=$responses stream=$stream scoped=$scoped)', withSameOwnerPilotWork(async workflow => {
+test.each(ragWorkflows)(`${ORDINARY_PARITY_TEST} real RAG success matches dev (responses=$responses stream=$stream scoped=$scoped)`, withSameOwnerPilotWork(async workflow => {
   const { fixture, cost, result } = await runRagWorkflow(workflow)
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
-  expectRequestCost(fixture, cost, Number(!workflow.responses))
+  expectRequestCost(fixture, cost, workflow.responses ? 0 : 1)
 }))
 
 async function provisionIdlePilot() {
@@ -692,7 +754,7 @@ test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (res
   expect(cost).toEqual({ ...baseline, ranges: baseline.ranges + Number(!workflow.responses && !workflow.scoped) })
 })
 
-test.each([false, true])('responses-on explicit-file RAG stays within the idle-pilot request budget (stream=%s)', withSameOwnerPilotWork(async stream => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} responses-on explicit-file RAG stays within the idle-pilot request budget (stream=%s)`, withSameOwnerPilotWork(async stream => {
   const { fixture, cost, result } = await runRagWorkflow({ responses: true, stream, scoped: true, files: true })
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
   expectRequestCost(fixture, cost, 1, true)
@@ -789,7 +851,7 @@ test.each(['provider', 'stream', 'streamPartial'] as const)('real rag handler pr
   expectDev(`nitro.rag.${mode}.error`, await outcome(() => rag(event)))
 })
 
-test.each([false, true])('real flashcard publication retains dev task requirement task=%s', withSameOwnerPilotWork(async task => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} real flashcard publication retains dev task requirement task=%s`, withSameOwnerPilotWork(async task => {
   const taskId = await s.t.run(async ctx => { const id = (await ctx.db.get(r.jobId))!.taskId; await ctx.db.patch(id, { type: 'flashcards-generation', status: 'running' }); return id })
   await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, roomId: r.roomId, ...(task ? { taskId } : {}) })
@@ -811,7 +873,7 @@ test.each(['flashcards', 'quiz'] as const)('real %s handler retains dev output a
   expectDev(`nitro.${name}.oversize`, result)
 })
 
-test.each([false, true])('real audio generate handler retains the completed legacy job result with responses=%s', withSameOwnerPilotWork(async (responses: boolean) => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio generate handler retains the completed legacy job result with responses=%s`, withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
   await addPilotWork()
   const { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } = await import('../utils/audio-overview-job-auth')
@@ -856,7 +918,7 @@ async function audioLaunch(mode: 'folder' | 'explicit', responses = false) {
 
 test.each([
   ['folder', false], ['explicit', false], ['folder', true], ['explicit', true],
-] as const)('ordinary audio launches from a fresh %s reservation with responses=%s within the pinned request budget', withSameOwnerPilotWork(async (mode, responses) => {
+] as const)(`${ORDINARY_PARITY_TEST} ordinary audio launches from a fresh %s reservation with responses=%s within the pinned request budget`, withSameOwnerPilotWork(async (mode, responses) => {
   disclosure.responses = responses
   const { body, launch, launchEvent } = await audioLaunch(mode, responses)
   await addPilotWork()
@@ -906,7 +968,7 @@ test.each(['destination', 'explicit source', 'secondary task', 'adopted task', '
   },
 )
 
-test.each([false, true])('real audio interject handler retains a ready answer with responses=%s', withSameOwnerPilotWork(async (responses: boolean) => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio interject handler retains a ready answer with responses=%s`, withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
   await addPilotWork()
   const key = 'fixture_interjection_key'
@@ -929,7 +991,7 @@ test.each([false, true])('real audio interject handler retains a ready answer wi
   expect(generateCompletion).not.toHaveBeenCalled()
 }))
 
-test.each([false, true])('audio interjection reserves, scripts and renders with responses=%s and dev read counts', withSameOwnerPilotWork(async (responses: boolean) => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} audio interjection reserves, scripts and renders with responses=%s and dev read counts`, withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
   await addPilotWork()
   const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
@@ -982,7 +1044,7 @@ async function audioWorkerCapability() {
   vi.mocked(getRequestHeader).mockReturnValue(capability)
 }
 
-test.each([false, true])('real audio step handler retains the existing workflow plan with responses=%s', withSameOwnerPilotWork(async (responses: boolean) => {
+test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio step handler retains the existing workflow plan with responses=%s`, withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
   await addPilotWork()
   await audioWorkerCapability()
@@ -1044,7 +1106,7 @@ async function audioReplay(stage: AudioReplayStage) {
 }
 
 test.each(audioReplayStages.flatMap(stage => [false, true].map(responses => [stage, responses] as const)))(
-  'ordinary audio %s replay with responses=%s stays within the pinned request budget', withSameOwnerPilotWork(async (stage, responses) => {
+  `${ORDINARY_PARITY_TEST} ordinary audio %s replay with responses=%s stays within the pinned request budget`, withSameOwnerPilotWork(async (stage, responses) => {
     await enableOrdinaryAudioResponses(responses)
     const { body, expected } = await audioReplay(stage)
     await addPilotWork()
@@ -1057,7 +1119,7 @@ test.each(audioReplayStages.flatMap(stage => [false, true].map(responses => [sta
     else {
       expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioReplaySha256[stage])
       expectRequestCost(`audio.step.${stage}`, cost, combined ? 0 : 1)
-      if (combined) expect(query).toHaveBeenCalledOnce()
+      if (combined) expect(query).toHaveBeenCalledTimes(recordingOrdinaryParity ? 2 : 1)
     }
     expect(generateCompletion).not.toHaveBeenCalled()
     expect(fetchMedia).not.toHaveBeenCalled()

@@ -266,7 +266,10 @@ export const assessmentExposureFields = {
   policyVersion: v.string(), provenanceVersion: v.string(),
 }
 const { assessmentOpportunityId: _assessmentOpportunityId, ...practiceExposureFields } = assessmentExposureFields
-const legacyExposureValidator = v.object(assessmentExposureFields)
+const legacyExposureValidator = v.object({
+  ...assessmentExposureFields,
+  archiveExcludedFolderDigest: v.optional(v.string()),
+})
 const practiceExposureValidator = v.object({
   ...practiceExposureFields, purpose: v.literal('practice'), status: v.literal('granted'),
   practiceHelp: practiceHelpExposureValidator,

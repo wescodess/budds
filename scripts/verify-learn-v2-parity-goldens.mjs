@@ -1,0 +1,60 @@
+import { spawn, spawnSync } from 'node:child_process'
+import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { fileURLToPath } from 'node:url'
+import { ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract.ts'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+const suites = [
+  'server/api/pilot-ordinary-registrations.test.ts',
+  'server/api/disclosure-off-parity.test.ts',
+  'convex/courses.test.ts',
+  'convex/learnV2PilotWorkerParity.test.ts',
+  'convex/learnV2MeasurementDueWork.test.ts',
+  'convex/learnV2Plans.test.ts',
+  'convex/learnV2SessionContent.test.ts',
+]
+const support = [
+  'vitest.config.ts',
+  'tests/support/ordinary-parity-case.ts',
+  'tests/support/ordinary-parity-contract.ts',
+  'tests/support/ordinary-parity-inventory.ts',
+  'tests/support/ordinary-parity-setup.ts',
+  'tests/fixtures/learn-v2-ordinary-canvas.ts',
+  'tests/fixtures/learn-v2-pilot-work.ts',
+  'tests/fixtures/learn-v2-pilot-cost',
+]
+
+function awaitProcess(child, name) {
+  return new Promise((ok, fail) => {
+    child.once('error', fail)
+    child.once('close', (code) => code === 0 ? ok() : fail(new Error(`${name} exited with status ${code}`)))
+  })
+}
+
+const tree = await mkdtemp(join(tmpdir(), 'budds-pinned-parity-'))
+try {
+  const archive = spawn('git', ['archive', ORDINARY_PARITY_DEV], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
+  const extract = spawn('tar', ['-xf', '-', '-C', tree], { stdio: ['pipe', 'ignore', 'inherit'] })
+  await Promise.all([awaitProcess(archive, 'git archive'), awaitProcess(extract, 'tar'), pipeline(archive.stdout, extract.stdin)])
+  for (const path of [...suites, ...support]) {
+    const target = resolve(tree, path)
+    await mkdir(dirname(target), { recursive: true })
+    await cp(resolve(root, path), target, { recursive: true })
+  }
+  await symlink(resolve(root, 'node_modules'), resolve(tree, 'node_modules'), 'dir')
+  await symlink(resolve(root, '.nuxt'), resolve(tree, '.nuxt'), 'dir')
+
+  const pattern = ORDINARY_PARITY_TEST.replaceAll('[', '\\[').replaceAll(']', '\\]')
+  const run = spawnSync(process.execPath, [resolve(tree, 'node_modules/vitest/vitest.mjs'), 'run',
+    '--reporter=dot', '--maxWorkers=1', '--testTimeout=30000', '--silent=true', '-t', pattern, ...suites], {
+    cwd: tree, stdio: 'inherit', env: { ...process.env, [ORDINARY_PARITY_RECORD_MODE]: ORDINARY_PARITY_DEV },
+  })
+  if (run.error) throw run.error
+  if (run.status !== 0) throw new Error(`Parity replay failed at pinned dev ${ORDINARY_PARITY_DEV}`)
+  console.log(`Verified ordinary parity goldens on dev ${ORDINARY_PARITY_DEV}`)
+} finally {
+  await rm(tree, { force: true, recursive: true })
+}
