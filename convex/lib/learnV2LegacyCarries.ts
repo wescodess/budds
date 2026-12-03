@@ -1,5 +1,6 @@
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
+import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../../shared/learn-adaptive-activity-plan'
 import { checkpointLearnPlanLineage, readLearnPlanLineage, readLearnStartedSessionBinding } from './learnV2FixedChecks'
 import { acceptedPlanRecordRevision, hasPublishedLearnAssessmentFeedback, retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates'
@@ -16,16 +17,16 @@ const CONVERSION_PAGE_BYTES = CONVERSION_PAGE_SIZE * 1024 * 1024
 
 export function shouldConvertLegacyCarries(root: Root, plan: Plan, hasCanvasHistory: boolean) {
   return !root.legacyCarriesConverted && (root.legacyCarryConversion?.headRevisionId === plan._id
-    || plan.changeReason === 'future_incomplete_reflow' && plan.parentRevisionId !== undefined
-      && (hasCanvasHistory || root.hasCarriedApplications === true || root.hasCanvasContinuations === true))
+    || hasCanvasHistory || root.hasCarriedApplications === true || root.hasCanvasContinuations === true)
 }
 
-async function readLegacyCarrySession(ctx: MutationCtx, root: Root, plan: Plan, row: Assessment, now: number) {
+async function readLegacyApplicationSession(ctx: MutationCtx, root: Root, plan: Plan, row: Assessment, now: number) {
   const pins = row.contextPins
   if (row.userId !== root.userId || row.learningVoidId !== root.learningVoidId || row.workPlanPinId
     || row.purpose.kind !== 'independent_application' || row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined
-    || pins.kind !== 'session' || pins.studyPlanId !== root._id || pins.planRevision >= plan.revision
-    || ['invalid', 'cancelled', 'abandoned', 'preparing'].includes(row.phase) || !row.submissionId && now >= row.closeAt) return null
+    || pins.kind !== 'session' || pins.canvas?.planVersion !== ADAPTIVE_ACTIVITY_PLAN_VERSION
+    || pins.studyPlanId !== root._id || pins.planRevision > plan.revision
+    || !isLegacyApplicationPhase(row.phase) || !row.submissionId && now >= row.closeAt) return null
   if (await hasPublishedLearnAssessmentFeedback(ctx, row)) return null
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
@@ -33,20 +34,28 @@ async function readLegacyCarrySession(ctx: MutationCtx, root: Root, plan: Plan, 
   const session = await getLearnSession(ctx, pins.studySessionId, legacy)
   if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
   if (session?.userId !== root.userId || session.studyPlanRevisionId !== pins.studyPlanRevisionId || session.assessmentOpportunityId !== row._id
-    || !session.carriedPlanRevisionId || session.carriedPlanRevisionId === session.studyPlanRevisionId
     || session.status !== 'in_progress' && !(row.submissionId && session.status === 'completed')) return null
   return session
 }
 
-async function pinLegacyCarry(ctx: MutationCtx, root: Root, plan: Plan, lineage: Lineage, row: Assessment, session: Doc<'studySessions'>) {
+const FIRST_LIVE_PHASE = 'ready'
+const LAST_LIVE_PHASE = 'test_open'
+function isLegacyApplicationPhase(phase: Assessment['phase']) {
+  return phase >= FIRST_LIVE_PHASE && phase <= LAST_LIVE_PHASE
+}
+
+async function pinLegacyApplication(ctx: MutationCtx, root: Root, plan: Plan, lineage: Lineage, row: Assessment, session: Doc<'studySessions'>) {
   const origin = lineage.revisions.get(session.studyPlanRevisionId)
-  const destination = lineage.revisions.get(session.carriedPlanRevisionId!)
-  if (!origin || !destination || destination.revision <= origin.revision) return false
-  const target = destination.id === plan._id ? plan : await readLearnAuthorityDocument(ctx, destination.id)
-  if (!target || target.userId !== root.userId || target.learningVoidId !== root.learningVoidId || target.studyPlanId !== root._id
-    || target.revision !== destination.revision || acceptedPlanRecordRevision(target) !== destination.acceptedRecordRevision
-    || !readPreservedReflowSessionIds(target.resultSnapshot)?.includes(session._id)) return false
-  const source = await readLearnAuthorityDocument(ctx, session.studyPlanRevisionId)
+  if (!origin) return false
+  if (session.carriedPlanRevisionId) {
+    const destination = lineage.revisions.get(session.carriedPlanRevisionId)
+    if (!destination || destination.revision <= origin.revision) return false
+    const target = destination.id === plan._id ? plan : await readLearnAuthorityDocument(ctx, destination.id)
+    if (!target || target.userId !== root.userId || target.learningVoidId !== root.learningVoidId || target.studyPlanId !== root._id
+      || target.revision !== destination.revision || acceptedPlanRecordRevision(target) !== destination.acceptedRecordRevision
+      || !readPreservedReflowSessionIds(target.resultSnapshot)?.includes(session._id)) return false
+  }
+  const source = origin.id === plan._id ? plan : await readLearnAuthorityDocument(ctx, origin.id)
   if (!source) return false
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
@@ -71,9 +80,10 @@ export async function convertLegacyCarries(ctx: MutationCtx, root: Root, plan: P
   let pinned = false
   try {
     if (!pending.length && (!progress || cursor !== null)) {
-      const result = await reads.db.query('learnAssessmentOpportunities').withIndex('byUserIdLearningVoidIdStudyPlanIdKindWorkPlanPinIdPlanRevision', q =>
+      const result = await reads.db.query('learnAssessmentOpportunities').withIndex('userIdLearningVoidIdStudyPlanIdKindWorkPlanPinIdPlanVersionPhase', q =>
         q.eq('userId', root.userId).eq('learningVoidId', root.learningVoidId).eq('contextPins.studyPlanId', root._id)
-          .eq('purpose.kind', 'independent_application').eq('workPlanPinId', undefined).lt('contextPins.planRevision', plan.revision))
+          .eq('purpose.kind', 'independent_application').eq('workPlanPinId', undefined)
+          .eq('contextPins.canvas.planVersion', ADAPTIVE_ACTIVITY_PLAN_VERSION).gte('phase', FIRST_LIVE_PHASE).lte('phase', LAST_LIVE_PHASE))
         .paginate({ cursor, numItems: CONVERSION_PAGE_SIZE, maximumRowsRead: CONVERSION_PAGE_SIZE, maximumBytesRead: CONVERSION_PAGE_BYTES })
       page = result.page
       pending.push(...page.map(row => row._id))
@@ -81,11 +91,11 @@ export async function convertLegacyCarries(ctx: MutationCtx, root: Root, plan: P
     }
     while (pending.length) {
       const row = page.find(candidate => candidate._id === pending[0]) ?? await readLearnAuthorityDocument(reads, pending[0]!)
-      const session = row && await readLegacyCarrySession(reads, root, plan, row, now)
+      const session = row && await readLegacyApplicationSession(reads, root, plan, row, now)
       if (row && session) {
         lineage ??= await readLearnPlanLineage(reads, root, plan)
         if (lineage?.legacyParentRevisionId) throwLearnReadBudgetExceeded()
-        if (lineage && await pinLegacyCarry(reads, root, plan, lineage, row, session)) {
+        if (lineage && await pinLegacyApplication(reads, root, plan, lineage, row, session)) {
           pinned = true
           scoped.afterWrite()
         }

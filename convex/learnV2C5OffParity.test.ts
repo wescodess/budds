@@ -3,6 +3,7 @@ import { convexTest } from 'convex-test'
 import { getFunctionName, makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
+import type { Doc } from './_generated/dataModel'
 import schema from './schema'
 import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
@@ -153,6 +154,21 @@ test('responses-off ordinary unavailable delivery matches dev outputs and reads'
   expect(value).toEqual({ admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' }, value: null })
   expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used]).toEqual([489, 2, 3])
   expect(metrics.functionsScheduled.used).toBe(0)
+})
+
+test.each(['admitHelp', 'deliverHelp'] as const)('two responses-off scoped %s calls match dev reads', async route => {
+  const f = await fixture('learning', false, true)
+  for (const attempt of [0, 1]) {
+    const { value, metrics } = await f.owner.mutation(async ctx => ({
+      value: await ctx.runMutation(api.learnV2Assistance[route], { version: 'learn-v2.help-admission.v1', kind: 'chat',
+        idempotencyKey: `ordinary_scoped_help_${attempt}_12345`,
+        scope: { references: [{ kind: 'learning_void', id: f.ids.learningVoidId }] } }),
+      metrics: await ctx.meta.getTransactionMetrics(),
+    }))
+    expect(value).toEqual({ version: 'learn-v2.help-admission.v1', status: 'ordinary' })
+    expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used,
+      metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 2, 0, 0])
+  }
 })
 
 async function legacyCheckFixture() {
@@ -674,7 +690,7 @@ test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'
     expect(value).toEqual(devReflows[`reflow.${mode}.${index}`])
     expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
     const [bytes, documents, ranges, scheduled] = dev[index]!
-    const legacyCarryLookup = hasCanvasEntitlement && index > 0 ? 1 : 0
+    const legacyCarryLookup = Number(hasCanvasEntitlement)
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
       .toEqual([bytes, documents, ranges + legacyCarryLookup, scheduled])
   }
@@ -691,7 +707,7 @@ test.each([false, true])('consecutive ordinary reflows preserve dev costs with s
     await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
     await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
   })
-  const dev = canvasHistory ? [[9_547, 10, 9, 1], [5_610, 9, 10, 1], [5_590, 9, 9, 1]]
+  const dev = canvasHistory ? [[9_547, 10, 10, 1], [5_658, 9, 9, 1], [5_590, 9, 9, 1]]
     : [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]]
   let head = f.ids.studyPlanRevisionId
   for (const index of [0, 1, 2] as const) {
@@ -704,9 +720,15 @@ test.each([false, true])('consecutive ordinary reflows preserve dev costs with s
     head = result.successorPlanRevisionId!
     const root = (await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId)))!
     expect(root.hasCarriedApplications).toBeUndefined()
-    expect(root.legacyCarriesConverted).toBe(canvasHistory && index > 0 ? true : undefined)
+    expect(root.legacyCarriesConverted).toBe(canvasHistory ? true : undefined)
   }
 }, 30_000)
+
+function legacyCanvasPins(activity: Doc<'learningThreadActivities'>) {
+  return { threadId: activity.threadId, threadRevision: 1, activityId: activity._id, activityRevision: activity.planRevision,
+    planVersion: activity.planVersion, replayVersion: activity.replayVersion, rendererVersion: activity.rendererVersion,
+    evaluationVersion: activity.evaluationContract.version, pilotConfigurationVersion: 'fixture.v1' }
+}
 
 test('four legacy carry rows in other Voids do not consume the addressed plan’s conversion budget', async () => {
   const f = await fixture('learning', false, true)
@@ -725,7 +747,9 @@ test('four legacy carry rows in other Voids do not consume the addressed plan’
       const other = await seedMeasurementStorage(ctx, userId)
       await ctx.db.patch(other.studyPlanRevisionId, { blueprintRevisionId: other.scope.blueprintRevisionId, blueprintRecordRevision: 1 })
       const successor = await seedPreDeferralReflow(ctx, other.studyPlanRevisionId, Date.now())
-      await ctx.db.patch(other.rows.learnAssessmentOpportunities, { purpose: { kind: 'independent_application' } })
+      const activity = (await ctx.db.get(other.activityId))!
+      await ctx.db.patch(other.rows.learnAssessmentOpportunities, { purpose: { kind: 'independent_application' }, phase: 'test_open',
+        submissionId: undefined, contextPins: { ...other.scope.contextPins, canvas: legacyCanvasPins(activity) } })
       await ctx.db.patch(other.studySessionId, { status: 'in_progress', assessmentPurpose: 'independent_application',
         assessmentOpportunityId: other.rows.learnAssessmentOpportunities, canvasColdCheckId: other.rows.learnAssessmentOpportunities,
         carriedPlanRevisionId: successor, auditReasonCode: 'x'.repeat(256 * 1024) })
@@ -741,6 +765,42 @@ test('four legacy carry rows in other Voids do not consume the addressed plan’
   expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([5_610, 9, 10, 1])
   expect(await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId))).toMatchObject({ legacyCarriesConverted: true })
   expect(await f.t.run(ctx => Promise.all(otherCarries.map(row => ctx.db.get(row._id))))).toEqual(otherCarries)
+}, 30_000)
+
+test('five cancelled Canvas applications and five non-Canvas applications leave the legacy range empty', async () => {
+  const f = await fixture('learning', false, true)
+  vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
+  await f.t.run(async ctx => {
+    const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: { enabled: false, updatedAt: 1_800_000_000_001 } })
+    await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
+    await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
+  })
+  await restoreDevState(f.t.run, 'reflow.preserved.0')
+  const head = (await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId)))!.activeRevisionId!
+  await f.t.run(async ctx => {
+    const seed = await seedMeasurementStorage(ctx, userId)
+    const activity = (await ctx.db.get(seed.activityId))!
+    const { _id, _creationTime, ...row } = (await ctx.db.get(seed.rows.learnAssessmentOpportunities))!
+    const { studyPlanId, studyPlanRevisionId, studySessionId, sessionContentId, learningVoidId, blueprintRevisionId, objectiveId } = f.ids
+    const scope = { ...seed.scope.contextPins, studyPlanId, studyPlanRevisionId, studySessionId, sessionContentId }
+    const canvas = legacyCanvasPins(activity)
+    for (let index = 0; index < 5; index++) {
+      const application = { ...row, learningVoidId, blueprintRevisionId, objectiveId, submissionId: undefined,
+        purpose: { kind: 'independent_application' as const } }
+      await ctx.db.insert('learnAssessmentOpportunities', { ...application, phase: 'cancelled', contextPins: { ...scope, canvas },
+        delayedCheckId: `historical_canvas_application_${index}` })
+      await ctx.db.insert('learnAssessmentOpportunities', { ...application, phase: 'test_open', contextPins: scope,
+        delayedCheckId: `unbound_native_application_${index}` })
+    }
+  })
+  const { result, metrics } = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+      expectedPlanRecordRevision: 1, idempotencyKey: 'historical_legacy_carry_reflow_12345' }), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(result).toMatchObject({ successorPlanRevisionId: expect.any(String) })
+  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([5_610, 9, 10, 1])
+  expect(await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId))).toMatchObject({ legacyCarriesConverted: true })
 }, 30_000)
 
 test('off-state ingestion failure verifies document status once and matches dev reads', async () => {

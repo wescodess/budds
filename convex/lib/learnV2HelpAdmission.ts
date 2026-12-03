@@ -234,9 +234,24 @@ async function recordInterveningLearning(ctx: MutationCtx, userId: string, rows:
 
 export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery = false, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
   if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
+  return admitOwnedLearnHelp(ctx, userId, input, delivery, baselineSessionContent)
+}
+
+export async function admitLearnHelpForCurrentUser(ctx: MutationCtx, input: LearnHelpRequest, delivery = false): Promise<LearnHelpAdmission> {
+  const userId = await requireAuth(ctx)
+  // The scoped rollback marker check uses the redundant authentication range.
+  return !LEARN_MEASUREMENT_CAPABILITIES.responses && input.scope
+    ? admitOwnedLearnHelp(ctx, userId, input, delivery, null) : admitLearnHelpForOwner(ctx, userId, input, delivery)
+}
+
+async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: LearnHelpRequest, delivery: boolean,
+  baselineSessionContent: Id<'sessionContent'> | null): Promise<LearnHelpAdmission> {
   if (input.scope) {
     try {
-      const candidates = await readTodayGateInterruptions(ctx, userId)
+      const hasTodayAdmissions = LEARN_MEASUREMENT_CAPABILITIES.responses || await learnReadContext(ctx).db.query('users')
+        .withIndex('by_tokenIdentifier_and_hasTodayAdmissions', q =>
+          q.eq('tokenIdentifier', userId).eq('hasTodayAdmissions', true)).first() !== null
+      const candidates = hasTodayAdmissions ? await readTodayGateInterruptions(ctx, userId) : []
       if (candidates.length) {
         const request = parsePublicLearnRequest(admitHelpSchema, input)
         const resolver = scopeResolver(ctx, userId, true)

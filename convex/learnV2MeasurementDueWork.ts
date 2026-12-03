@@ -64,9 +64,9 @@ async function reclaimExpiredPlanPinWork(ctx: MutationCtx, now: number) {
     q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now)).take(LEARN_DUE_WORK_PAGE_SIZE)
   let reclaimed = 0
   for (const work of expired) {
-    if (work.updatedAt >= now) continue
+    if (work.updatedAt > now) continue
     const receipt = work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
-    if (receipt?.state.kind === 'pending' || receipt?.state.kind === 'inProgress') continue
+    if (receipt?.state.kind === 'pending' || receipt?.state.kind === 'inProgress' || !receipt && work.updatedAt === now) continue
     await dispatchDueWork(ctx, work, now)
     reclaimed++
   }

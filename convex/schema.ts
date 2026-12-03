@@ -37,7 +37,8 @@ export default defineSchema({
     })),
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
     hasTodayAdmissions: v.optional(v.literal(true)),
-  }).index('by_tokenIdentifier', ['tokenIdentifier']),
+  }).index('by_tokenIdentifier', ['tokenIdentifier'])
+    .index('by_tokenIdentifier_and_hasTodayAdmissions', ['tokenIdentifier', 'hasTodayAdmissions']),
 
   folders: defineTable({
     userId: v.string(),
@@ -1934,7 +1935,7 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
-    .index('byUserIdLearningVoidIdStudyPlanIdKindWorkPlanPinIdPlanRevision', ['userId', 'learningVoidId', 'contextPins.studyPlanId', 'purpose.kind', 'workPlanPinId', 'contextPins.planRevision'])
+    .index('userIdLearningVoidIdStudyPlanIdKindWorkPlanPinIdPlanVersionPhase', ['userId', 'learningVoidId', 'contextPins.studyPlanId', 'purpose.kind', 'workPlanPinId', 'contextPins.canvas.planVersion', 'phase'])
     .index('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', ['userId', 'todayAdmission', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_openAt', ['userId', 'todayAdmission', 'openAt'])
