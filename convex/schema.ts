@@ -68,6 +68,7 @@ export default defineSchema({
     .index('by_learningVoidId', ['learningVoidId'])
     .index('by_userId_and_creationKey', ['userId', 'creationKey'])
     .index('by_userId_and_provisionedOnly', ['userId', 'provisionedOnly'])
+    .index('by_userId_and_provisionedOnly_and_folderId', ['userId', 'provisionedOnly', 'folderId'])
     .index('by_evidenceWithdrawal_updatedAt', ['evidenceWithdrawal.updatedAt'])
     .index('by_retirementUpdatedAt', ['retirementUpdatedAt']),
 

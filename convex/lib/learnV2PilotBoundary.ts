@@ -533,14 +533,15 @@ export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, user
   const owned = rows.filter(row => row.userId === userId)
   if (collection === 'courses' || collection === 'documents') {
     const candidates = owned.filter(row => !hasStoredPilotScope(row))
-    const unresolved = new Set(candidates.flatMap(row => 'folderId' in row && typeof row.folderId === 'string'
-      && row.folderId !== authority.ordinaryFolderId ? [row.folderId] : []))
-    for (const rawId of unresolved) {
-      const folderId = ctx.db.normalizeId('folders', rawId)
-      if (folderId && await pilotMarkerForOwner(ctx, userId, { folderId }))
-        return candidates.filter(row => !('folderId' in row) || row.folderId !== folderId)
-    }
-    return candidates
+    const legacyFolders = candidates.flatMap(row => {
+      if (!('folderId' in row) || typeof row.folderId !== 'string' || row.folderId === authority.ordinaryFolderId) return []
+      const id = ctx.db.normalizeId('folders', row.folderId)
+      return id ? [id] : []
+    }).sort()
+    if (!legacyFolders.length) return candidates
+    const marker = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_provisionedOnly_and_folderId', q =>
+      q.eq('userId', userId).eq('provisionedOnly', undefined).gte('folderId', legacyFolders[0]!).lte('folderId', legacyFolders.at(-1)!)).first()
+    return marker ? candidates.filter(row => !('folderId' in row) || row.folderId !== marker.folderId) : candidates
   }
   if (collection === 'courseSections') {
     const { ordinaryCourseId } = authority

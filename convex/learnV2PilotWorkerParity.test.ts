@@ -42,21 +42,25 @@ async function measure<Result>(ctx: MutationCtx, run: () => Promise<Result>) {
   return { result: result ?? null, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
 }
 
-async function staleAudioJob(hasPilot: boolean) {
-  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
-  const owner = t.withIdentity(deliveryIdentity)
+function audioWorkerTest() {
+  return convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+}
+
+async function staleAudioJob(hasPilot: boolean, t = audioWorkerTest(), tokenIdentifier = userId) {
+  const owner = t.withIdentity({ ...deliveryIdentity, tokenIdentifier })
   await owner.mutation(api.users.upsertUser, {})
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   const fixture = await t.run(async ctx => {
-    const f = await seedMeasurementStorage(ctx, userId)
+    const f = await seedMeasurementStorage(ctx, tokenIdentifier)
     await ctx.db.patch(f.documentId, { contentHash: 'a'.repeat(64), sourceRevision: `sha256:${'a'.repeat(64)}` })
     return f
   })
   let pilotId: Id<'learningVoids'> | null = null
   if (hasPilot) {
-    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    policy.responses = true
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier, enabled: true })
     await t.run(ctx => ctx.db.patch(fixture.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } }))
-    pilotId = await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'audio-worker-parity' })
+    pilotId = await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier, idempotencyKey: 'audio-worker-parity' })
     expect(pilotId).toBeTruthy()
   }
   policy.responses = false
@@ -65,7 +69,7 @@ async function staleAudioJob(hasPilot: boolean) {
   const jobSecret = 'stale-audio-job-parity-fixture'
   const idempotencyKey = 'audio_worker_parity_job'
   vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', jobSecret)
-  const capability = await deriveAudioOverviewJobCapability(jobSecret, userId, idempotencyKey)
+  const capability = await deriveAudioOverviewJobCapability(jobSecret, tokenIdentifier, idempotencyKey)
   const { jobId, taskId } = await owner.mutation(api.audioOverviewJobs.request, { folderId, roomId, idempotencyKey, capability,
     scope: { mode: 'folder' }, preferences: { lengthMinutes: 5, complexity: 'beginner' },
     voiceProfile: { hostA: 'asteria', hostB: 'orion' }, hostNames: { hostA: 'Maya', hostB: 'Leo' } })
@@ -81,6 +85,19 @@ test.each([false, true])('stale audio reconciliation matches pinned dev with res
   expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
 })
 
+test.each([false, true])('multiple stale audio jobs match pinned dev with responses off and idle pilot=%s', async hasPilot => {
+  const t = audioWorkerTest()
+  const first = await staleAudioJob(hasPilot, t)
+  vi.setSystemTime(start)
+  const second = await staleAudioJob(false, t, `${userId}-second`)
+  const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
+  expect(measured).toEqual(devGolden.ordinaryStaleAudioBatch)
+  for (const { jobId, taskId } of [first, second]) {
+    expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
+    expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
+  }
+})
+
 test.each(['job', 'task'] as const)('stale audio reconciliation leaves a retiring pilot %s to retirement', async member => {
   const { t, owner, pilotId, jobId, taskId } = await staleAudioJob(true)
   await t.run(async ctx => {
@@ -93,6 +110,24 @@ test.each(['job', 'task'] as const)('stale audio reconciliation leaves a retirin
   expect(await t.mutation(internal.audioOverviewJobs.reconcileStale, {})).toEqual({ failed: member === 'job' ? 0 : 1 })
   expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: member === 'job' ? 'accepted' : 'failed' })
   expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'pending' })
+})
+
+test('stale audio reconciliation shares one retirement range across legacy rows', async () => {
+  const t = audioWorkerTest()
+  const first = await staleAudioJob(true, t)
+  vi.setSystemTime(start)
+  const second = await staleAudioJob(true, t, `${userId}-second`)
+  for (const { owner, pilotId, taskId } of [first, second]) {
+    await t.run(async ctx => {
+      const marker = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_learningVoidId', q => q.eq('learningVoidId', pilotId!)).unique()
+      if (!marker?.userId) throw new Error('Missing pilot owner for the stale task')
+      await registerPilotMember(ctx, { userId: marker.userId, markerId: marker._id }, 'tasks', taskId)
+    })
+    await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: pilotId! })
+  }
+  const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
+  expect(measured).toMatchObject({ ranges: devGolden.ordinaryStaleAudioBatch.ranges + 1, writes: 2, result: { failed: 2 } })
+  for (const { taskId } of [first, second]) expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'pending' })
 })
 
 test.each([false, true])('registered ordinary assignment work matches pinned dev cost with pilot=%s', async hasPilot => {

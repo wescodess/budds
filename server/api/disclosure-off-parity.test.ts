@@ -134,8 +134,13 @@ async function addPilotWork() {
   if (state) await s.t.run(ctx => seedParityPilotWork(ctx, HELP_OWNER.tokenIdentifier, s.f.rows.learnAssessmentOpportunities, state.open))
 }
 
-function expectPilotWorkResult(name: string, value: unknown) {
-  if (!pilotWork || pilotWork.registeredIdle) return
+function expectPilotWorkResult(name: string, value: unknown, devShape = value) {
+  if (!pilotWork) return
+  if (pilotWork.registeredIdle) {
+    const digest = createHash('sha256').update(JSON.stringify(devShape)).digest('hex')
+    expect(digest, `${name} idle pilot response`).toBe((devRequests.idlePilotResponseSha256 as Record<string, string>)[name])
+    return
+  }
   const actual = createHash('sha256').update(JSON.stringify(value)).digest('hex')
   if (pilotWork.open) expect(actual, `${name} with open pilot work`).toBe(pilotWork.idleResults.get(name))
   else pilotWork.idleResults.set(name, actual)
@@ -162,24 +167,18 @@ function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> =
 }
 
 function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0, sharedBudget = false) {
-  if (pilotWork?.registeredIdle) {
-    const ordinary = ordinaryRequestCosts?.get(name)
-    expect(ordinary, name).toBeDefined()
-    expectIdlePilotParity(name, ordinary!, cost)
-    return
-  }
-  if (pilotWork && !sharedBudget) {
+  if (pilotWork && !pilotWork.registeredIdle && !sharedBudget) {
     if (pilotWork.open) expect(cost, `${name} with open pilot work`).toEqual(pilotWork.idleCosts.get(name))
     else pilotWork.idleCosts.set(name, cost)
     return
   }
-  if (pilotWork && sharedBudget) {
+  if (pilotWork) {
     const ordinary = ordinaryRequestCosts?.get(name)
     expect(ordinary, name).toBeDefined()
     expectIdlePilotParity(name, ordinary!, cost)
   } else ordinaryRequestCosts?.set(name, { ...cost })
   const baseline = (devRequests.requests as Record<string, typeof cost>)[name]!
-  expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + extraRanges)
+  expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + (pilotWork?.registeredIdle ? 1 : extraRanges))
   expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
   expect(cost.writes, `${name} writes`).toBe(baseline.writes)
 }
@@ -287,7 +286,7 @@ test.each([false, true])('responses-on section cache reuses scope authority for 
   const budget = `sectionCache.responsesOn.${scenario}`
   if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(ordinary)).digest('hex')).toBe(devRequests.sectionCacheResponsesOnSha256[scenario])
   expectRequestCost(budget, scoped)
-  expectPilotWorkResult(budget, payload)
+  expectPilotWorkResult(budget, payload, ordinary)
 }))
 
 test('off-state interjection deletion accepts an ordinary ready answer with dev transaction costs', withSameOwnerPilotWork(async () => {
@@ -371,6 +370,31 @@ test.each([false, true])('message export matches the ordinary page budget (respo
   const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
   expect(cost.ranges).toBe(baseline.ranges)
   expect(cost.rows).toBeLessThanOrEqual(baseline.rows + Number(Boolean(pilotWork)))
+}))
+
+test('documents export across three folders shares one compact range', withSameOwnerPilotWork(async () => {
+  const documentIds = [s.f.documentId, ...await s.t.run(async ctx => {
+    const result = []
+    for (const index of [1, 2]) {
+      const userId = HELP_OWNER.tokenIdentifier
+      const folderId = await ctx.db.insert('folders', { userId, name: `Archive folder ${index}`, documentCount: 1 })
+      result.push(await ctx.db.insert('documents', { userId, folderId, filename: `Archive file ${index}.txt`, status: 'success', fileSize: 8 }))
+    }
+    return result
+  })]
+  await addPilotWork()
+  const authorizationId = await authorizeExport(s.owner)
+  const { result, cost } = await s.owner.query(async ctx => {
+    const result = await ctx.runQuery(api.dataExport.getUserDataPage, { collection: 'documents', authorizationId,
+      paginationOpts: { numItems: 8, cursor: null } })
+    const meta = await ctx.meta.getTransactionMetrics()
+    return { result, cost: { ranges: meta.databaseQueries.used, rows: meta.documentsRead.used, writes: 0 } }
+  })
+  expect(result).toMatchObject({ isDone: true })
+  expect(result.page.map(row => row._id).sort()).toEqual(documentIds.sort())
+  const fixture = 'documentExport.threeFolders'
+  expectPilotWorkResult(fixture, result)
+  expectRequestCost(fixture, cost, 1, true)
 }))
 
 test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
@@ -565,7 +589,7 @@ test('off-state advisory assessment queues a deleted attempt as on pinned dev', 
   evaluateTypedDecision.mockReset()
   vi.mocked(readBody).mockResolvedValue({ attemptId })
   const waitUntil = vi.fn((task: Promise<unknown>) => { void task.catch(() => undefined) })
-  const expected = devRequests.quizAssessmentAfterDeletion
+  const expected = devRequests.requestResults.quizAssessmentAfterDeletion
   await expect(quizAssess({ context: { ...eventContext, waitUntil } } as never)).resolves.toEqual(expected.response)
   expect(waitUntil).toHaveBeenCalledTimes(expected.waitUntilCalls)
   await expect(waitUntil.mock.calls[0]![0]).rejects.toThrow(expected.queuedError)

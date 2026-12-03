@@ -19,7 +19,7 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
-import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, PILOT_SCOPE_READ_LIMIT, type PilotTarget } from './lib/learnV2PilotBoundary'
 import { readAudioOverviewWorkflow } from './audioOverviewV2'
 
 const voiceValidator = v.union(
@@ -804,6 +804,18 @@ export const reconcileStale = internalMutation({
   args: {},
   handler: async (ctx) => {
     const cutoff = Date.now() - STALE_JOB_MS
+    let retiringOwners: Promise<Set<string> | null> | undefined
+    const loadRetiringOwners = async () => {
+      const markers = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_retirementUpdatedAt', q =>
+        q.gt('retirementUpdatedAt', undefined)).take(PILOT_SCOPE_READ_LIMIT + 1)
+      if (markers.length > PILOT_SCOPE_READ_LIMIT) return null
+      return new Set(markers.flatMap(marker => marker.retirement && marker.userId ? [marker.userId] : []))
+    }
+    const retirementOwns = async (row: Doc<'audioOverviewJobs'> | Doc<'tasks'>) => {
+      if (!hasStoredPilotScope(row)) return false
+      const owners = await (retiringOwners ??= loadRetiringOwners())
+      return owners === null || owners.has(row.userId)
+    }
     let failed = 0
     let shouldContinue = false
     for (const status of ['accepted', 'running'] as const) {
@@ -813,7 +825,7 @@ export const reconcileStale = internalMutation({
         .take(JOB_CLEANUP_BATCH_SIZE)
       let advanced = false
       for (const job of jobs) {
-        if (hasStoredPilotScope(job) && await isRetiringPilotTarget(ctx, job.userId, { table: 'audioOverviewJobs', id: job._id })) continue
+        if (await retirementOwns(job)) continue
         advanced = true
         const task = await ctx.db.get(job.taskId)
         const now = Date.now()
@@ -825,7 +837,7 @@ export const reconcileStale = internalMutation({
         const error = 'Audio overview generation expired before completion'
         await ctx.db.patch(job._id, { status: 'failed', stage: 'failed', error, completedAt: now, updatedAt: now })
         if (task && (task.status === 'pending' || task.status === 'running')
-          && !(hasStoredPilotScope(task) && await isRetiringPilotTarget(ctx, task.userId, { table: 'tasks', id: task._id }))) {
+          && !await retirementOwns(task)) {
           await ctx.db.patch(task._id, { status: 'failed', error, completedAt: now, updatedAt: now })
         }
         await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })
