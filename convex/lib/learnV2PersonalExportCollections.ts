@@ -167,6 +167,7 @@ const PILOT_TAGGED_EXPORT_TABLES = [
   'learnJobs', 'learnLifecycleReceipts', 'learnPlanCommandReceipts', 'learnPlanAuditEvents', 'masteryAttempts', 'masteryRecords',
   'learningThreads', 'learningThreadActivities', 'learningThreadArtifacts', 'learnActivityEvidenceLinks', 'learnActivityDecisions',
   'learnActivityEvents', 'learnActivityCommandReceipts', 'learnAdaptiveThreadDeletionJobs',
+  'learnMeasurementDueWork',
 ] as const satisfies readonly PersonalExportCollection[]
 
 const taggedExportTables = new Set<string>(PILOT_TAGGED_EXPORT_TABLES)

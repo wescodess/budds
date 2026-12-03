@@ -42,6 +42,21 @@ const tick = async (f: Awaited<ReturnType<typeof fixture>>) => {
   return f.t.mutation(cron.reference, cron.args)
 }
 
+test('ordinary scheduling reuses owner work first created by the pilot', async () => {
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const input = { userId, key: 'owner', kind: 'owner' as const, dueAt: START }
+  const work = () => t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+    q.eq('userId', userId).eq('key', input.key)).unique())
+  await t.run(ctx => enqueueLearnDueWork(ctx, { ...input, pilotScoped: true }))
+  const first = await work()
+  expect(first).toMatchObject({ pilotScoped: true, dueAt: START })
+  await t.run(ctx => enqueueLearnDueWork(ctx, { ...input, dueAt: START + 1 }))
+  const reused = await work()
+  expect(reused).toMatchObject({ _id: first!._id, dueAt: START })
+  expect(reused?.pilotScoped).toBeUndefined()
+})
+
 async function materialized(options: Parameters<typeof fixture>[0] = {}) {
   const f = await fixture(options)
   expect(await f.enroll()).toMatchObject({ status: 'admitted' })

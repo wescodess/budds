@@ -91,7 +91,8 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     await ctx.db.insert('learnMeasurementSourceWatermarks', {
       ...state, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     })
-    await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: now })
+    await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: now,
+      pilotScoped: hasStoredPilotScope(source) ? true : undefined })
   }
   return sequence
 }
@@ -313,7 +314,8 @@ export async function writeLearnMeasurementEnrollmentFact(ctx: MutationCtx, user
     ? parseLearnContract(learnReportAssignmentSnapshotSchema, previous.fact.snapshot) : null
   if (previous?.fact.kind === 'enrollment' && previous.fact.status === assignment.status
     && JSON.stringify(previousSnapshot) === JSON.stringify(snapshot)) return previous.sequence
-  await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: Date.now() })
+  await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: Date.now(),
+    pilotScoped: hasStoredPilotScope(assignment) ? true : undefined })
   await enqueueLearnDueWork(ctx, { userId, learningVoidId: assignment.learningVoidId,
     assignmentId: assignment._id, key: `assignment:${assignment._id}`, kind: 'assignment', dueAt: Date.now() })
   const recordRevision = previous?.fact.kind === 'enrollment' ? previous.fact.recordRevision + 1 : 1

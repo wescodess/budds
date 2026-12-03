@@ -111,7 +111,7 @@ async function settlementFact(ctx: MutationCtx, row: Doc<'learnAssessmentOpportu
   if (novelty?.reasonCode === 'novel_item_unavailable') return 'stimulus_exposed'
   if (novelty?.reasonCode === 'evidence_unavailable') return 'evidence_lost'
   const cancelled = cancelledAt !== undefined && row.openAt <= cancelledAt && cancelledAt < row.closeAt
-  if (cancelled && await pilotDeliveryWindowLoss(ctx, row, cancelledAt)) return 'evidence_lost'
+  if (cancelled && await pilotDeliveryWindowLoss(ctx, row, 'cancellation')) return 'evidence_lost'
   if (novelty?.kind === 'retry') {
     if (event.kind !== 'expiry' || now < row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS) return 'verification_pending'
     return 'delivery_window_unavailable'

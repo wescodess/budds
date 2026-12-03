@@ -2079,6 +2079,7 @@ export default defineSchema({
   }).index('by_key', ['key']),
   learnMeasurementDueWork: defineTable({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(), updatedAt: v.number(),
+    pilotScoped: v.optional(v.literal(true)),
     learningVoidId: v.optional(v.id('learningVoids')), assignmentId: v.optional(v.id('learnMeasurementAssignments')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), key: v.string(),
     kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close')),
@@ -2094,6 +2095,7 @@ export default defineSchema({
     undeliveredDispatchAt: v.optional(v.number()),
     cursor: v.optional(v.string()), through: v.optional(v.number()), expectedSequence: v.optional(v.number()), coverageComplete: v.optional(v.boolean()),
   }).index('by_userId', ['userId'])
+    .index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_key', ['userId', 'key'])
     .index('by_userId_and_state_and_dueAt', ['userId', 'state', 'dueAt'])

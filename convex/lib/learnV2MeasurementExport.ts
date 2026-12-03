@@ -1,4 +1,5 @@
 import { personalArchiveRows } from './learnV2PilotBoundary'
+import { personalOwnerPage } from './learnV2PersonalExportPage'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -6,7 +7,6 @@ import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection> }
 type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResponseCommandReceipts'>
-type ReportSnapshotCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number], { retention: 'report_snapshot' }>['table']
 type WithheldCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number], { export: 'withheld' }>['table']
 const withheldCollections = new Set<string>(LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.export === 'withheld').map(entry => entry.table))
 
@@ -15,7 +15,6 @@ export function withholdsMeasurementExport(collection: string): collection is Wi
 }
 
 const metadataFields = {
-  learnMeasurementDueWork: [],
   learnPostSealTeachingSources: ['assessmentOpportunityId', 'submissionId', 'attemptId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealPracticeBindings: ['assessmentOpportunityId', 'submissionId', 'responseSlotId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealHelpReceipts: ['submissionId', 'responseSlotId', 'expectedRevision', 'kind', 'authorizationId', 'deliveredAt', 'assistanceSequence', 'evidenceStatus', 'invalidatedAt'],
@@ -46,8 +45,7 @@ const metadataFields = {
   learnScoringExecutions: ['submissionId', 'assessmentOpportunityId', 'outcome', 'committedAt', 'authoritativeAttemptId', 'evidenceStatus'],
   learnMeasurementReportFacts: ['learningVoidId', 'sequence', 'epoch', 'factVersion', 'occurredAt'],
   learnMeasurementSourceWatermarks: ['sequence', 'sourceVersion', 'historyCoverage'],
-  learnMeasurementReportViewerGrants: [],
-} as const satisfies Record<Exclude<MeasurementQueryCollection, ReportSnapshotCollection | 'learnPilotStimulusExposures'>, readonly string[]>
+} as const satisfies Record<Exclude<MeasurementQueryCollection, WithheldCollection | 'learnPilotStimulusExposures'>, readonly string[]>
 
 function projectResponseMetadata(row: Doc<'learnResponses'>) {
   const assistance = row.assistanceSnapshot
@@ -126,11 +124,16 @@ export async function exportMeasurementPage(
     const rows = await personalArchiveRows(ctx, userId, collection, result.page)
     return { ...result, page: rows.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
   }
-  if (withholdsMeasurementExport(collection)) {
+  if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows' || collection === 'learnMeasurementReportRuns') {
     return { page: [], isDone: true, continueCursor: '' }
+  }
+  if (collection === 'learnMeasurementDueWork') {
+    const result = await personalOwnerPage(ctx, userId, collection, paginationOpts)
+    return { ...result, page: [] }
   }
   const result = await ctx.db.query(collection)
     .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+  if (withholdsMeasurementExport(collection)) return { ...result, page: [] }
   const fields = metadataFields[collection]
   const page: ExportRow[] = []
   const rows = await personalArchiveRows(ctx, userId, collection, result.page)

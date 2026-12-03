@@ -35,7 +35,7 @@ export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWo
 }
 
 type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' | 'dueAt'>
-  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId'>>
+  & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'pilotScoped'>>
 
 export async function isRetiringLearnDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
   if (work.kind === 'owner') return false
@@ -48,7 +48,10 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
   if (!learnDueWorkEnabled()) return
   const previous = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', input.userId).eq('key', input.key)).unique()
-  if (previous) return
+  if (previous) {
+    if (input.kind === 'owner' && previous.pilotScoped && !input.pilotScoped) await ctx.db.patch(previous._id, { pilotScoped: undefined })
+    return
+  }
   const now = Date.now()
   if (input.learningVoidId) ctx = await withPilotMembership(ctx, input.userId, input.learningVoidId)
   await ctx.db.insert('learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,

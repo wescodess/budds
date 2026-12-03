@@ -1,6 +1,7 @@
 {
   "base": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
   "sha256": {
+    "withheld operational export pagination": "c149412150974d5189e64a6d692738f0a6b3be952dbfede6e76447354e8f391e",
     "ordinary thread history resume": "ef267f22deb71bfad694fbadc39f008253ee64abe97c7b8610f04681e6a35f69",
     "setReferenceScope with 512 references": "b6b05161528b27aadea6dc35d1ee741389b6d299e7a2ba4244f386ad14a6cb92",
     "setReferenceScope with 4,094 references": "d208185793756b7261af6a862c8abc2d9e81334460e43b38a6c3cdd4a094ef38",
@@ -32,6 +33,7 @@
     "Today resumes a dev cursor": "e11fea43d523649354972ee489df79705efebd3b5c55d80a2bae38e4f9af0c9c"
   },
   "reads": {
+    "withheld operational export pagination": { "ranges": 215, "rows": 24 },
     "ordinary thread history resume": { "ranges": 4, "rows": 10 },
     "setReferenceScope with 512 references": {
       "ranges": 514,

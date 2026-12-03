@@ -285,6 +285,42 @@ type Case = {
 
 const cases: Case[] = [
   {
+    endpoint: 'withheld operational export pagination',
+    setup: async (t, owner) => {
+      await t.run(async ctx => {
+        const base = { userId, storageVersion: 'learn-v2.measurement-storage.v1' as const, createdAt: now }
+        for (let i = 0; i < 9; i++) {
+          await ctx.db.insert('learnMeasurementDueWork', { ...base, key: `parity-assignment-${i}`, kind: 'assignment',
+            state: 'terminal', dueAt: now, nextAttemptAt: now, attempts: 0, generation: 1, updatedAt: now })
+          await ctx.db.insert('learnMeasurementReportViewerGrants', { ...base, cohortVersion: 'parity-cohort.v1', epoch: `parity-epoch-${i}`,
+            principalBindingVersion: 'parity-binding.v1', grantVersion: 'parity-grant.v1', status: 'active', grantedAt: now, expiresAt: now + 60_000 })
+        }
+      })
+      const legacyDueWork = await t.run(ctx => ctx.db.query('learnMeasurementDueWork')
+        .withIndex('by_userId', q => q.eq('userId', userId)).paginate({ cursor: null, numItems: 8 }))
+      return async () => {
+        const authorizationId = await authorizeExport(t.withIdentity(identity))
+        const results = []
+        for (const collection of ['learnMeasurementDueWork', 'learnMeasurementReportViewerGrants'] as const) {
+          const input = { collection, authorizationId }
+          const first = await owner.query(api.dataExport.getUserDataPage, { ...input, paginationOpts: { cursor: null, numItems: 8 } })
+          expect(first, collection).toMatchObject({ page: [], isDone: false, continueCursor: expect.any(String) })
+          expect(first.continueCursor, collection).not.toBe('')
+          const last = await owner.query(api.dataExport.getUserDataPage, { ...input, paginationOpts: { cursor: first.continueCursor, numItems: 8 } })
+          expect(last, collection).toMatchObject({ page: [], isDone: true })
+          expect(last.continueCursor, collection).not.toBe(first.continueCursor)
+          const metadata = ({ page, isDone, continueCursor }: typeof first) => ({ page, isDone, hasCursor: continueCursor !== '' })
+          results.push({ collection, first: metadata(first), last: metadata(last) })
+          if (collection === 'learnMeasurementDueWork') {
+            const legacy = await owner.query(api.dataExport.getUserDataPage, { ...input, paginationOpts: { cursor: legacyDueWork.continueCursor, numItems: 8 } })
+            expect(metadata(legacy)).toEqual(metadata(last))
+          }
+        }
+        return results
+      }
+    },
+  },
+  {
     endpoint: 'ordinary thread history resume',
     setup: async (t, owner) => {
       const ids = await t.run(async ctx => {

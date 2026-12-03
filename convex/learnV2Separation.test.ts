@@ -1182,7 +1182,10 @@ test.each([
 })
 
 test.each([
-  ['ready late then cancel', 1, 'cancel', 'abandoned', 'abandoned'],
+  ['cancel before readiness', 0, 'cancel before readiness', 'abandoned', 'abandoned'],
+  ['cancel at readiness', 1, 'cancel', 'abandoned', 'abandoned'],
+  ['cancel after readiness', 1, 'cancel after readiness', 'abandoned', 'abandoned'],
+  ['cancel before readiness then lose access', 0, 'cancel before readiness then revoke', 'evidence_unavailable', 'evidence_unavailable'],
   ['ready just before close then cancel', -2, 'cancel', 'abandoned', 'abandoned'],
   ['ready late then cancel then lose access', 1, 'cancel then revoke', 'evidence_unavailable', 'evidence_unavailable'],
   ['ready late then lose access then cancel', 1, 'revoke then cancel', 'evidence_unavailable', 'evidence_unavailable'],
@@ -1203,10 +1206,14 @@ test.each([
   const day7 = async () => (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
   const { openAt, closeAt } = await day7()
-  vi.setSystemTime((offset > 0 ? openAt : closeAt) + offset)
-  await materialize()
-  const ready = await day7()
-  expect(ready).toMatchObject({ phase: 'ready', pilotDeliveryWitness: { effectiveAt: Date.now() } })
+  const cancelBeforeReadiness = action === 'cancel before readiness' || action === 'cancel before readiness then revoke'
+  vi.setSystemTime((offset >= 0 ? openAt : closeAt) + offset)
+  if (!cancelBeforeReadiness) await materialize()
+  const check = await day7()
+  if (cancelBeforeReadiness) {
+    expect(check.phase).toBe('preparing')
+    expect(check.pilotDeliveryWitness).toBeUndefined()
+  } else expect(check).toMatchObject({ phase: 'ready', pilotDeliveryWitness: { effectiveAt: Date.now() } })
   const setAccess = (enabled: boolean) => f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled })
   const revokeAndRestore = async () => {
     vi.setSystemTime(Date.now() + 1)
@@ -1215,14 +1222,22 @@ test.each([
     await setAccess(true)
   }
   if (action === 'revoke then cancel') await revokeAndRestore()
+  if (action === 'cancel after readiness') vi.setSystemTime(Date.now() + 1)
   if (action !== 'none') {
     await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
-      version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: ready._id }, expectedRevision: ready.revision,
+      version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: check._id }, expectedRevision: check.revision,
       idempotencyKey: 'delayed_late_readiness_cancel', reason: 'cancelled',
     })).resolves.toMatchObject({ status: 'terminal', reason: 'cancelled' })
-    expect(await day7()).toMatchObject({ phase: 'ready', pilotLearnerCancelledAt: Date.now() })
+    expect(await day7()).toMatchObject({ phase: check.phase, pilotLearnerCancelledAt: Date.now() })
   }
-  if (action === 'cancel then revoke') await revokeAndRestore()
+  if (action === 'cancel then revoke' || action === 'cancel before readiness then revoke') await revokeAndRestore()
+  if (cancelBeforeReadiness) {
+    vi.setSystemTime(Date.now() + 1)
+    await materialize()
+    const cancelled = await day7()
+    expect(cancelled.phase).toBe('preparing')
+    expect(cancelled.pilotDeliveryWitness).toBeUndefined()
+  }
   vi.setSystemTime(closeAt)
   await materialize()
   expect(await day7()).toMatchObject({ phase: reason === 'evidence_unavailable' ? 'cancelled' : 'abandoned', reasonCode: reason })
