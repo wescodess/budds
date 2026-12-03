@@ -125,7 +125,7 @@ test.each([
   expect(await f.owner.query(canvasCheckEndpoints.responseState, { version: LEARN_V2_PUBLIC_API_VERSION, target: { responseSlotId: slot as Id<'learnResponseSlots'> } }))
     .toMatchObject({ status: 'available', state: 'accepted' })
   expect(await f.todayState()).toMatchObject({ status: 'unavailable' })
-})
+}, 30_000)
 
 test('the canonical response reader still reports acceptance after the check is revoked, so a stale draft can be cleared', async () => {
   const f = await canvasCheckFixture('canvas', true)

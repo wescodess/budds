@@ -10,7 +10,15 @@ function retryFrom() {
   handoff = true
   retry()
 }
-watch(status, async (next) => {
+let carried = false
+watch(() => session.value, (next, previous) => {
+  if (previous && next !== previous) carried = !!document.activeElement && document.activeElement !== document.body && !!root.value?.contains(document.activeElement)
+  if (next && carried) {
+    handoff = true
+    carried = false
+  }
+}, { flush: 'pre' })
+watch([status, () => session.value?.id], async ([next]) => {
   if (!handoff || next === 'waiting') return
   handoff = false
   await nextTick()

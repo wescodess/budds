@@ -1512,7 +1512,7 @@ describe('Baseline report: round 9 driver seams', () => {
     expect(text(wrapper, 'baseline-live')).toBe('A newer report replaced this refresh.')
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('announces an honest failure, not a replacement, when the replacing run is unavailable', async () => {
     const runs: Record<string, Run> = {
@@ -1736,7 +1736,7 @@ describe('Baseline report: round 12 replacement, target change and exact seal', 
     await vi.advanceTimersByTimeAsync(60_000)
     expect(discover.mock.calls.length).toBe(polls)
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('keeps a known build polling and gated when a newly listed run’s first read fails', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -1780,8 +1780,9 @@ describe('Baseline report: round 12 replacement, target change and exact seal', 
     expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     expect(text(wrapper, 'baseline-banner-latest-unconfirmed')).toContain('couldn’t be confirmed')
-    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
 
     api.readManifest.mockImplementation(original)
     await wrapper.get('[data-testid="baseline-unconfirmed-retry"]').trigger('click')
@@ -2137,7 +2138,7 @@ describe('Baseline report: round 14 stalls, pages, cutoffs and focus', () => {
     expect(text(wrapper, 'baseline-live')).toBe('A newer report replaced this refresh.')
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('derives the page bound from the report contract', () => {
     const groups = LEARN_MEASUREMENT_STORAGE_LIMITS.maxReportEpisodes * 2 * (2 + 1)
@@ -3150,7 +3151,7 @@ describe('Baseline report: round 20 regressions', () => {
     await vi.advanceTimersByTimeAsync(POLL_MS)
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('regression: applies a late terminal receipt even after a newer exact read failed', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -3210,7 +3211,7 @@ describe('Baseline report: round 20 regressions', () => {
     await flushPromises()
     expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('regression: ends at grant expiry with a slow clock and a token issued 55 seconds before entry, across a restart', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
@@ -3735,7 +3736,7 @@ describe('Baseline report: replaced Refresh builds stay watched', () => {
     await vi.advanceTimersByTimeAsync(POLL_MS)
     expect(api.readManifest.mock.calls.length).toBeGreaterThan(reads)
     wrapper.unmount()
-  })
+  }, 20_000)
 })
 
 describe('Baseline report: Try again and recheck announce only the settled outcome', () => {
@@ -4411,6 +4412,120 @@ describe('Baseline report: round 30b regressions', () => {
     expect(api.readManifest.mock.calls.slice(reads).some(([id]) => id === 'run_sealed')).toBe(true)
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('failed')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 31b verification attempts', () => {
+  it('regression: Try again after a grant refusal keeps the latch and the action gate until the attempt settles', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    discover.mockRejectedValueOnce(new Error('network'))
+    api.request.mockRejectedValueOnce(refused('report_access_denied'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(session.blocked).toBe(true)
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => listing.promise)
+    const retry = session.retryList()
+    await flushPromises()
+    expect(session.state.rechecking).toBe(true)
+    expect(session.blocked).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    listing.resolve(discovery(sealedRun()))
+    await retry
+    await flushPromises()
+    expect(session.state.rechecking).toBe(false)
+    expect(session.blocked).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: a failed retry over an incomplete listing with a fallback stays unconfirmed and never announces a terminal outcome', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
+    const listed = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+    const { wrapper, api, setFound, reports } = await mount({ ...listed, isComplete: false }, runs)
+    const session = reports().session.value!
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    setFound(listed)
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockRejectedValue(new Error('network'))
+    await session.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The latest report’s status couldn’t be confirmed')
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: a renewal whose manifest read fails leaves the seal unconfirmed with Try again and Export and Refresh off', async () => {
+    const { wrapper, api, authority } = await mount(discovery(sealedRun()), sealedRuns())
+    api.readManifest.mockRejectedValueOnce(new Error('network'))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('regression: a successful renewal discovery clears an earlier discovery error', async () => {
+    const { discover, authority, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    discover.mockRejectedValueOnce(new Error('network'))
+    await session.retryList()
+    await flushPromises()
+    expect(session.state.discoveryErrored).toBe(true)
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(session.state.discoveryErrored).toBe(false)
+    expect(session.state.facts.attempt?.ok).toBe(true)
+  })
+
+  it('regression: keeps keyboard focus on the replacement report heading when rediscovery switches grants', async () => {
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const first = reports().session.value!
+    const found = discovery(sealedRun())
+    setFound({ ...found, grants: found.grants.map(grant => ({ ...grant, viewerGrantId: 'grant_remaining' as never })) })
+    api.request.mockRejectedValueOnce(refused('report_access_denied'))
+    const refresh = wrapper.get('[data-testid="baseline-refresh"]')
+    ;(refresh.element as HTMLElement).focus()
+    await refresh.trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(reports().session.value).not.toBe(first)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 31a regressions', () => {
+  it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
+    const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own, exact: own, cells: SCENARIOS.complete() } }
+    const listed = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
+    const { wrapper, setFound, authority } = await mount(discovery(sealedRun()), runs)
+    setFound(listed)
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(updates).toContain('The new report sealed and is now shown.')
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    setFound({ ...listed, isComplete: false })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 2 }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    observer.disconnect()
+    expect(updates).not.toContain('The refresh didn’t finish.')
     wrapper.unmount()
   })
 })

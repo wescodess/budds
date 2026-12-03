@@ -51,7 +51,7 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
   const authority = computed<ReportAuthority | null>(() => {
     const id = account.value
     const token = credential.value
-    if (!id || !convexReady.value || !token || token.subject !== id) return null
+    if (!id || !token || token.subject !== id) return null
     return { principal: id, expiresAt: token.expiresAt, issuedAt: token.issuedAt }
   })
 

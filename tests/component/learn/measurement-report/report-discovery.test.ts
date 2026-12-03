@@ -264,6 +264,19 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
   })
 
+  it('regression: runs discovery with a matching installed credential while the profile write is still pending', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    session(user)
+    token(user)
+    convex.authenticated.value = true
+    convex.ready.value = false
+    const { page } = await mountPage()
+    await settle()
+    expect(calls(user, 'discoverReports').length).toBeGreaterThan(0)
+    expect(page.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+  })
+
   it('shows the mismatch state while Convex is authenticated for a different subject than the session user', async () => {
     server.discover = async () => grantFor()
     const user = nextUser()

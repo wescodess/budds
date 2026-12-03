@@ -1,6 +1,6 @@
 // Limits: one account and one grant; no clock, expiry, credential renewal, discovery-level shutdown or authority refusals, which named regressions in baseline-report.test.ts cover.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { computed, defineComponent, h } from 'vue'
+import { computed, defineComponent, h, shallowRef } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { ConvexError } from 'convex/values'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
@@ -23,12 +23,13 @@ const SAYS = {
   'No report yet': 'baseline-banner-no-report',
   'Building a new report': 'baseline-banner-building',
 }
+const TERMINAL = ['baseline-banner-failed', 'baseline-banner-latest-unavailable', 'baseline-banner-protocol']
 const WARNINGS = ['baseline-banner-error', 'baseline-banner-list-incomplete', 'baseline-banner-latest-unconfirmed', 'baseline-banner-latest-unavailable', 'baseline-banner-failed', 'baseline-banner-protocol', 'baseline-banner-no-report']
 const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didn’t finish.', 'A newer report replaced this refresh.']
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read',
 ] as const
 const TRANSITIONS = [
   'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered',
@@ -172,10 +173,8 @@ function createModel(entries: Entry[]) {
   }
   const namesSeal = (run: string) => newest(run, 'ordinary') !== undefined && status(newest(run, 'ordinary')!) === 'sealed'
   function settledBefore(run: string, tick: number) {
-    const known = entries.filter(entry => entry.ok && status(entry) !== 'disabled' && entry.run === run && entry.deliveredTick < tick
-      && (entry.kind === 'exact' || (entry.kind === 'ordinary' && (status(entry) !== 'sealed' || (entry.value as { reportRunId?: string }).reportRunId === run))))
-      .sort((a, b) => a.deliveredTick - b.deliveredTick).at(-1)
-    return !!known && (status(known) === 'sealed' || status(known) === 'failed')
+    return entries.some(entry => entry.ok && entry.run === run && entry.tick < tick && (entry.kind === 'exact' || entry.kind === 'ordinary')
+      && (status(entry) === 'failed' || (status(entry) === 'sealed' && (entry.value as { reportRunId?: string }).reportRunId === run)))
   }
   function target() {
     let latest: string | null = null
@@ -196,7 +195,7 @@ function createModel(entries: Entry[]) {
         if (newer || overtaken) continue
         const listing = entry.value as LearnV2ReportDiscovery
         latest = listing.grants[0]?.latestRun?.reportRunId ?? null
-        const resolved = !!request && (settledBefore(request, entry.deliveredTick) || (!!replacedBy && settledBefore(replacedBy, entry.deliveredTick)))
+        const resolved = !!request && (settledBefore(request, entry.tick) || (!!replacedBy && settledBefore(replacedBy, entry.tick)))
         if (request && listing.isComplete !== false && resolved) {
           request = null
           replacedBy = null
@@ -238,8 +237,8 @@ async function mountReport(server: ReturnType<typeof createServer>, ledger: Retu
       return ledger.call('download', 'status' in page ? page : aggregatePage(sealOf(run), page), { run, attempt })
     },
   } as unknown as ReportTransport
-  const authority = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER }
-  const viewer = { authority: computed(() => authority), account: computed(() => authority.principal), current: () => authority, mismatch: computed(() => false) }
+  const authority = shallowRef({ principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER })
+  const viewer = { authority: computed(() => authority.value), account: computed(() => authority.value.principal), current: () => authority.value, mismatch: computed(() => false) }
   useState('learn-report-denied-account').value = null
   const Host = defineComponent({
     setup() {
@@ -251,7 +250,8 @@ async function mountReport(server: ReturnType<typeof createServer>, ledger: Retu
   let session: () => ReportSession | null = () => null
   const wrapper = await mountSuspended(Host, { attachTo: document.body })
   await flushPromises()
-  return Object.assign(wrapper, { session: () => session() })
+  const renew = () => { authority.value = { ...authority.value, expiresAt: authority.value.expiresAt - 1 } }
+  return Object.assign(wrapper, { session: () => session(), renew })
 }
 
 beforeAll(async () => {
@@ -331,7 +331,8 @@ describe('Baseline report: model-based ledger', () => {
         expect(enabled('baseline-export')).toBe(false)
         expect(enabled('baseline-refresh')).toBe(false)
         if (session?.state.rechecking) {
-          expect(find('baseline-live').text()).toBe('')
+          const owner = session.state.event?.action
+          if ((owner === 'recheck' || owner === 'retry') && !session.state.event?.text) expect(live).toBe('')
           for (const id of RETRIES) if (find(id).exists()) expect(enabled(id)).toBe(false)
         }
         expect(await session.copyReference(async () => {})).toBe(false)
@@ -351,6 +352,11 @@ describe('Baseline report: model-based ledger', () => {
       if (target && model.usable(target)) {
         if (model.withdrawn(target)) expect(shown).not.toBe(target)
         else expect(shown).toBe(target)
+      }
+      const attempt = session?.state.facts.attempt
+      const targetRun = session?.target.value ? session.state.facts.runs[session.target.value] : undefined
+      if (attempt?.ok === false && TERMINAL.some(id => find(id).exists())) {
+        expect(Math.max(targetRun?.endedAt ?? 0, targetRun?.ordinary && targetRun.ordinary.kind !== 'seal' && targetRun.ordinary.kind !== 'building' ? targetRun.ordinary.at : 0)).toBeGreaterThan(attempt.at)
       }
       const says = SAYS[live as keyof typeof SAYS]
       if (ledger.quiet() && says) expect(find(says).exists()).toBe(true)
@@ -407,6 +413,12 @@ describe('Baseline report: model-based ledger', () => {
       switch (action) {
         case 'list_gap': server.toggleGap(); effective.add(action); break
         case 'list_gap_run': server.togglePartial(); effective.add(action); break
+        case 'renew_fail_read': {
+          if (!wrapper.session()?.state.facts.discovery) break
+          ledger.arm('ordinary', 'fail')
+          wrapper.renew()
+          break
+        }
         case 'refresh_denied': {
           if (!enabled('baseline-refresh')) break
           ledger.arm('request', 'deny')

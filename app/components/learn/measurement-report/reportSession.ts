@@ -5,9 +5,9 @@ import {
   type DiscoveredGrant, type PlaceholderKind, type ReportCell, type ReportDiscovery, type ReportManifest, type ReportTransport, type RunSummary,
   type SealedManifest, type UnavailableManifest,
 } from './model'
-import { resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
+import { ANNOUNCEMENTS, resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
 import {
-  EMPTY_FACTS, NO_READ, buildKnown, buildUnresolved, recheckFailed, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
+  EMPTY_FACTS, NO_READ, attemptFailed, buildKnown, buildUnresolved, recheckFailed, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
   type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type NoticeScope, type ReportAction, type ReportFacts, type RequestRecord, type TargetRead,
 } from './reportFacts'
 import { REPORT_PAGE_LIMIT } from './reportPages'
@@ -215,8 +215,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       return latest && latest.reportRunId === target.value ? { start: latest.enrollmentStartAt, end: latest.enrollmentEndAt } : null
     })
     const settledRead = computed(() => deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy }))
-    const retryUnlisted = computed(() => state.facts.retriedAt > 0 && state.discoveryErrored && state.facts.discoveryAt > state.facts.retriedAt)
-    const unconfirmable = computed(() => (unresolvedListing.value || retryUnlisted.value) && !!settledRead.value.seal && ['seal', 'fallback_ended'].includes(settledRead.value.state))
+    const unconfirmable = computed(() => unresolvedListing.value && !!settledRead.value.seal && ['seal', 'fallback_ended'].includes(settledRead.value.state))
     const read = computed(() => unconfirmable.value ? { ...settledRead.value, state: 'fallback_unknown' as const } : settledRead.value)
     view.read = read
     const relevant = computed(() => {
@@ -233,7 +232,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         discovery: discoveryState.value,
         requested: suspended(state.facts) || blocked ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
         manifest: blocked ? 'none' : read.value.state,
-        readFailed: blocked || readFailed(state.facts, target.value) || recheckFailed(state.facts),
+        readFailed: blocked || readFailed(state.facts, target.value) || recheckFailed(state.facts) || (attemptFailed(state.facts) && read.value.state === 'reading'),
         watching: !blocked && watching.value,
         stalled: state.facts.failures >= STALL_AFTER,
       }
@@ -297,7 +296,22 @@ export function createReportSession(deps: ReportSessionDeps) {
     const heard = shallowRef(new Set<string>())
     const showing = shallowRef<string | null>(null)
     const decisionKey = computed(() => decision.value.announcement ? `${state.facts.request?.id ?? target.value ?? ''}|${decision.value.announcement}` : null)
-    const decisionText = computed(() => decisionKey.value && (!heard.value.has(decisionKey.value) || showing.value === decisionKey.value) ? decision.value.announcement : null)
+    const settledRefreshes = shallowRef(new Set<string>())
+    const outcome = (text: string | null) => text === ANNOUNCEMENTS.sealed || text === ANNOUNCEMENTS.ended || text === ANNOUNCEMENTS.displaced
+    const decisionText = computed(() => {
+      const key = decisionKey.value
+      if (!key || (heard.value.has(key) && showing.value !== key)) return null
+      const request = state.facts.request?.id
+      if (outcome(decision.value.announcement) && request && settledRefreshes.value.has(request) && showing.value !== key) return null
+      return decision.value.announcement
+    })
+    const freshDecision = computed(() => {
+      const key = decisionKey.value
+      const request = state.facts.request?.id
+      if (!key || heard.value.has(key)) return null
+      if (outcome(decision.value.announcement) && request && settledRefreshes.value.has(request)) return null
+      return decision.value.announcement
+    })
     const announcement = computed(() => visibleEvent.value?.text ?? decisionText.value ?? '')
     watch(announcement, (text) => {
       const key = decisionKey.value
@@ -307,6 +321,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       }
       showing.value = key
       if (!heard.value.has(key)) heard.value = new Set([...heard.value, key])
+      const request = state.facts.request?.id
+      if (request && outcome(text) && !settledRefreshes.value.has(request)) settledRefreshes.value = new Set([...settledRefreshes.value, request])
     }, { flush: 'sync', immediate: true })
     const gated = computed(() => building.value !== null || state.requesting || buildUnresolved(state.facts, target.value))
     const displayedRange = computed(() => {
@@ -335,9 +351,9 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
-    const canRefresh = computed(() => !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking
+    const canRefresh = computed(() => !attemptFailed(state.facts) && !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking
       && !unresolvedListing.value)
-    const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking)
+    const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking && !attemptFailed(state.facts))
     const canExport = computed(() => settledSeal.value && !state.exporting)
     const opensAt = computed(() => {
       if (!grant.value) return null
@@ -355,12 +371,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     }, { flush: 'sync' })
     return {
       grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, building,
-      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, decisionKey, heard,
+      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision,
     }
   })!
   const {
     grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, building,
-    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, decisionKey, heard,
+    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision,
   } = derived
 
   const skewed = () => Math.abs((now() - anchor.wall) - (monotonic() - anchor.mono)) > MAX_CLOCK_SKEW_MS
@@ -404,13 +420,13 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!authorized()) return true
     if (reason === 'denied' && grantScoped) {
       const grantIn = grant.value?.viewerGrantId
+      const blocked = target.value
       invalidate()
-      state.rechecking = true
-      void rediscover().then((result) => {
-        if (alive) state.rechecking = false
+      void verification({ gate: true }, async () => {
+        const result = await rediscover()
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
-          blockedRun.value = target.value
+          blockedRun.value = blocked
           return
         }
         if (grant.value?.viewerGrantId === grantIn) destroy('denied')
@@ -421,7 +437,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       deniedRuns.add(run.id)
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
       invalidate()
-      void rediscover().then((result) => {
+      void verification({ gate: true }, async () => {
+        const result = await rediscover()
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
           blockedRun.value = run.id
@@ -481,7 +498,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (current.kind === 'sealed') {
       if (current.latestUnconfirmed) return { text: BANNER_TITLES.latestUnconfirmed }
       if (current.latestUnavailable) return { text: BANNER_TITLES.latestUnavailable }
-      return { text: decisionKey.value && !heard.value.has(decisionKey.value) ? decision.value.announcement! : BANNER_TITLES.checked }
+      return { text: freshDecision.value ?? BANNER_TITLES.checked }
     }
     if (current.kind === 'placeholder') {
       return { text: {
@@ -577,6 +594,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     clearTimeout(recheckTimer)
     expiryTimer = pollTimer = openingTimer = recheckTimer = undefined
     scope.stop()
+    gates = 0
     Object.assign(state, { facts: EMPTY_FACTS, selected: null, rechecking: false })
     deps.onEnd(session, reason)
   }
@@ -615,15 +633,17 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   async function start() {
     if (!commit(() => {})) return
-    const order = ++issued
-    let found: ReportDiscovery
-    try {
-      found = await discoverBounded((late) => { if (state.phase === 'failed') enter(late, order) })
-    } catch (error) {
-      if (!refuse(error)) commit(() => dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order }))
-      return
-    }
-    if (enter(found, order)) await load()
+    await verification({ gate: false }, async () => {
+      const order = ++issued
+      let found: ReportDiscovery
+      try {
+        found = await discoverBounded((late) => { if (state.phase === 'failed') enter(late, order) })
+      } catch (error) {
+        if (!refuse(error)) commit(() => dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order }))
+        return
+      }
+      if (enter(found, order)) await load()
+    })
   }
 
   function list(found: ReportDiscovery, requestId: string | null, order: number): 'current' | 'ended' {
@@ -820,32 +840,53 @@ export function createReportSession(deps: ReportSessionDeps) {
     return running
   }
 
+  function attemptSucceeded(at: number) {
+    if (!alive || state.discoveryErrored || state.facts.discoveryAt < at || state.facts.phase !== 'ready' || !grant.value || suspended(state.facts)) return false
+    const run = target.value ? state.facts.runs[target.value] : undefined
+    return !run || !(run.failed > at && run.failed > run.settled)
+  }
+  let gates = 0
+  let deferredOutcome: 'retry' | 'recheck' | null = null
+  async function verification(options: { action?: 'retry' | 'recheck', gate: boolean }, body: () => Promise<unknown>) {
+    if (!alive) return false
+    const at = ++issued
+    dispatch({ type: 'verify', at })
+    if (options.gate) state.rechecking = ++gates > 0
+    if (options.action) begin(options.action, null)
+    let ok = false
+    try {
+      await body()
+      await settle()
+      ok = attemptSucceeded(at)
+    } finally {
+      if (alive) {
+        dispatch({ type: 'verified', at, ok })
+        if (ok) {
+          blockedRun.value = null
+          deniedRuns.clear()
+        }
+        if (options.gate) state.rechecking = --gates > 0
+      }
+    }
+    if (options.action && state.rechecking) deferredOutcome = options.action
+    else if (options.action) await finish(options.action, { ...settledOutcome(), seal: null })
+    else if (!state.rechecking && deferredOutcome) {
+      const action = deferredOutcome
+      deferredOutcome = null
+      await finish(action, { ...settledOutcome(), seal: null })
+    }
+    return ok
+  }
   async function retryList() {
     if (state.rechecking) return
-    deniedRuns.clear()
-    blockedRun.value = null
-    const gated = suspended(state.facts)
+    const latched = suspended(state.facts) || blockedRun.value !== null || attemptFailed(state.facts)
     if (!commit(() => dispatch({ type: 'retry', at: ++issued }))) return
-    if (gated) state.rechecking = true
-    begin('retry', null)
-    try {
+    await verification({ action: 'retry', gate: latched }, async () => {
       if (await rediscover() === 'current') await load()
-      await settle()
-    } finally {
-      if (gated && alive) state.rechecking = false
-    }
-    await finish('retry', { ...settledOutcome(), seal: null })
+    })
   }
   async function recheck() {
-    state.rechecking = true
-    begin('recheck', null)
-    try {
-      await rediscover()
-      await settle()
-    } finally {
-      if (alive) state.rechecking = false
-    }
-    await finish('recheck', { ...settledOutcome(), seal: null })
+    await verification({ action: 'recheck', gate: true }, () => rediscover())
   }
 
   async function refresh() {
@@ -1025,10 +1066,10 @@ export function createReportSession(deps: ReportSessionDeps) {
     credential = authority
     syncToken()
     armExpiry()
-    void rediscover().then((result) => {
-      if (result !== 'current' || !alive) return
+    void verification({ gate: true }, async () => {
+      if (await rediscover() !== 'current' || !alive) return
       invalidate()
-      void load()
+      await load()
     })
   }
 

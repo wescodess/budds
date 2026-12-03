@@ -458,4 +458,19 @@ Resolve these against the real report API before building:
 - A run's terminal status is kept as a fact even when a later read returns a readable fallback seal, so a finished Refresh can't return to Building. An operational read failure never outranks it.
 - The announced state always matches the rendered state. "Try again" and the recheck derive their announcement only from the view on screen, and a scoped announcement drops when the view's banner changes. This replaces the 26b rule that a settled readable fallback announces "The latest report’s status couldn’t be confirmed" even when the latest run ended: the page now announces the banner it renders, "The latest report run isn’t available". The model-based harness checks that announcement and render agree, and that nothing is enabled while authority is unsettled.
 
+### 2026-12-03: one verification attempt (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new copy.
+
+**Rule:** a verification attempt is the only route that clears unconfirmed, suspended or latched states. Attempts are "Try again", the capability recheck, rediscovery after a grant or run refusal, credential renewal and startup discovery.
+- An attempt succeeds only when discovery confirms a live grant and every follow-up read verifies. Only then does it clear the refusal latch, the refused-run record and earlier error flags, including `discoveryErrored`.
+- A failed attempt always leaves the page unconfirmed with "Try again". Any seal still shown, whether the run's own or a fallback, becomes unconfirmed. A terminal outcome is shown only if the server confirmed it after the attempt started. Export and Refresh stay off until a later attempt succeeds.
+- Refusal checks, renewals and the recheck hold the action gate until they settle. "Try again" holds it when it starts from a latched state. A Try again or recheck outcome finished while another check holds the gate is announced once the gate is released.
+- An accepted initial discovery also clears `discoveryErrored`.
+- When rediscovery switches grants and focus was inside the report, focus moves to the replacement report's heading once it renders.
+- A listing records a replacement only if the Refresh hadn't been resolved by a fact issued before that listing. This uses issue order, like every other fact key, so it no longer depends on delivery timing. The harness oracle uses the same rule.
+- The model-based harness adds a renewal whose manifest read fails, and checks that no terminal banner shows after a failed attempt unless the server confirmed it after that attempt.
+- Once a Refresh outcome ("sealed", "didn't finish" or "replaced") has been announced, it stays settled. No later outcome is announced for that Refresh. A later incomplete listing speaks through the current state, the unconfirmed banner, and never says a successful Refresh failed.
+- The report viewer starts discovery with a matching installed credential even while the app's profile write is still pending or has stalled. The auth plugin is unchanged for other pages.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.
