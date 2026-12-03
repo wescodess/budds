@@ -452,6 +452,16 @@ describe('pure teaching dispatch', () => {
     expect(dispatch(existing)).toEqual({ kind: 'unavailable' })
   })
 
+  test.each([
+    ['different epochId', makeEpoch({ epochId: 'fixture.opaque.other' })],
+    ['same epochId with different digest', makeEpoch({ policies: { generator: 'generator.v2' } })],
+  ])('refuse validly digested mismatched snapshots returned from lookup (%s)', (_label, snapshot) => {
+    expect(learnTeachingEpochSchema.safeParse(snapshot).success).toBe(true)
+    config.lookup.mockReturnValue(snapshot)
+    expect(dispatch(root)).toEqual({ kind: 'unavailable' })
+    expect(dispatch(existing)).toEqual({ kind: 'unavailable' })
+  })
+
   test('refuse a validly digested baseline snapshot for a treatment execution reference', () => {
     const baselineEpoch = makeEpoch({ epochId: 'fixture.baseline.ref', arm: 'baseline' })
     const baselineRef = makeExecutionRef(baselineEpoch)
