@@ -292,6 +292,7 @@ describe('Baseline report against the registered report endpoints', () => {
   it('refreshes with the sealed range, keeps the sealed report visible while building, then shows the new report', async () => {
     const f = await seed({ learners: 5 })
     const first = await f.sealed()
+    vi.setSystemTime(REPORT_NOW + 60_000)
     const page = await mountPage()
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })

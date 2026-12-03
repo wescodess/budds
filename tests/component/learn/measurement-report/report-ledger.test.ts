@@ -1,3 +1,4 @@
+// Limits: one account and one grant; no clock, expiry, credential renewal, disabled receipts or authority refusals, which named regressions in baseline-report.test.ts cover.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { computed, defineComponent, h } from 'vue'
 import { flushPromises } from '@vue/test-utils'
@@ -137,7 +138,8 @@ function createModel(entries: Entry[]) {
   const terminal = (entry: Entry | undefined) => !!entry && status(entry) === 'failed'
   const withdrawn = (run: string) => [newest(run, 'ordinary'), newest(run, 'exact')].some(entry => terminal(entry) && entry!.tick > verifiedAt(run))
   function latestStatus(run: string) {
-    return entries.filter(entry => entry.ok && entry.run === run && (entry.kind === 'exact' || (entry.kind === 'ordinary' && status(entry) !== 'sealed'))).at(-1)
+    const ownSeal = (entry: Entry) => status(entry) !== 'sealed' || (entry.value as { reportRunId?: string }).reportRunId === run
+    return entries.filter(entry => entry.ok && entry.run === run && (entry.kind === 'exact' || (entry.kind === 'ordinary' && ownSeal(entry)))).at(-1)
   }
   const namesSeal = (run: string) => newest(run, 'ordinary') !== undefined && status(newest(run, 'ordinary')!) === 'sealed'
   function target() {

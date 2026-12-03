@@ -7,7 +7,7 @@ import {
 } from './model'
 import { resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
 import {
-  EMPTY_FACTS, NO_READ, buildKnown, buildUnresolved, recheckFailed, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
+  EMPTY_FACTS, NO_READ, buildKnown, buildUnresolved, ownSealKnown, recheckFailed, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
   type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type NoticeScope, type ReportFacts, type RequestRecord, type TargetRead,
 } from './reportFacts'
 import { REPORT_PAGE_LIMIT } from './reportPages'
@@ -25,7 +25,7 @@ export type ReportView =
 type Scope = NoticeScope
 export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
 export type { SessionPhase } from './reportFacts'
-export type ServerClock = { at: number, mono: number } | null
+export type ServerClock = { at: number, mono: number, received: number } | null
 export type SessionEnd = 'authority' | 'unauthorized' | 'expired' | 'token_expired' | 'clock' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
 export type ReportRequest = RequestRecord & { exact: DecisionRequested }
 type RunId = RunSummary['reportRunId']
@@ -73,6 +73,7 @@ export function currentDiscovery(value: ReportDiscovery, at: number): ReportDisc
   return grants.length === value.grants.length ? value : { ...value, grants }
 }
 const firstGrant = (value: ReportDiscovery | null): DiscoveredGrant | null => value?.status === 'available' ? value.grants[0] ?? null : null
+const earliestExpiry = (value: ReportDiscovery) => value.status === 'available' && value.grants.length ? Math.min(...value.grants.map(grant => grant.expiresAt)) : null
 
 let sequence = 0
 
@@ -90,16 +91,16 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!serverFloor || at > serverFloor.at + (mono - serverFloor.mono)) serverFloor = { at, mono }
   }
   function serverNow() {
-    const wall = now()
-    return Math.floor(serverFloor ? Math.min(wall, serverFloor.at + (monotonic() - serverFloor.mono)) : wall)
+    const mono = monotonic()
+    const floor = serverFloor ? serverFloor.at + (mono - serverFloor.mono) : null
+    if (shared.value) return Math.floor(Math.min(now(), Math.max(shared.value.at + (mono - shared.value.received), floor ?? -Infinity)))
+    return Math.floor(floor === null ? now() : Math.min(now(), floor))
   }
   function serverLatest() {
     const mono = monotonic()
-    const estimates = [now()]
-    if (serverFloor) estimates.push(serverFloor.at + (mono - serverFloor.mono))
-    if (shared.value) estimates.push(shared.value.at + (mono - shared.value.mono))
-    estimates.push(anchor.wall + (mono - anchor.mono))
-    return Math.max(...estimates)
+    const floor = serverFloor ? serverFloor.at + (mono - serverFloor.mono) : -Infinity
+    if (shared.value) return Math.max(shared.value.at + (mono - shared.value.mono), floor)
+    return Math.max(now(), floor, anchor.wall + (mono - anchor.mono))
   }
   observeServerTime(deps.authority.issuedAt)
   const view = { read: null as unknown as ComputedRef<TargetRead>, request: null as unknown as ComputedRef<ReportRequest | null>, building: null as unknown as ComputedRef<BuildingRun | null>, watching: null as unknown as ComputedRef<boolean> }
@@ -209,7 +210,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       authority: 'live',
       gate: state.requesting ? 'refresh' : 'none',
       discovery: discoveryState.value,
-      requested: suspended(state.facts) ? 'none' : request.value?.exact ?? 'none',
+      requested: suspended(state.facts) ? 'none' : request.value && ownSealKnown(state.facts, target.value) ? 'sealed' : request.value?.exact ?? 'none',
       manifest: read.value.state,
       readFailed: readFailed(state.facts, target.value) || recheckFailed(state.facts),
       watching: watching.value,
@@ -296,7 +297,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
-    const canRefresh = computed(() => !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading')
+    const canRefresh = computed(() => !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts))
     const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed')
     const canExport = computed(() => settledSeal.value && !state.exporting)
     const opensAt = computed(() => {
@@ -457,8 +458,8 @@ export function createReportSession(deps: ReportSessionDeps) {
   async function discoverBounded(late: (found: ReportDiscovery) => void) {
     const startedAt = monotonic()
     const call = deps.discover().then((found) => {
-      if (typeof found.serverTime === 'number' && Number.isFinite(found.serverTime) && alive) {
-        shared.value = { at: found.serverTime, mono: startedAt }
+      if (typeof found.serverTime === 'number' && Number.isFinite(found.serverTime) && alive && (!shared.value || startedAt >= shared.value.mono)) {
+        shared.value = { at: found.serverTime, mono: startedAt, received: monotonic() }
         armExpiry()
       }
       return found
@@ -475,7 +476,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const next = currentDiscovery(found, serverLatest())
     const received = firstGrant(next)
     if (!commit(() => {
-      grantExpiresAt = received?.expiresAt ?? null
+      grantExpiresAt = earliestExpiry(next)
       state.clock = serverNow()
       dispatch({ type: 'discovered', phase: received ? 'ready' : 'no_grant', discovery: next, at: order })
     })) return false
@@ -503,7 +504,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       return 'ended'
     }
     if (!commit(() => {
-      grantExpiresAt = received.expiresAt
+      grantExpiresAt = earliestExpiry(next)
       dispatch({ type: 'listed', requestId, latest: received.latestRun?.reportRunId ?? null, discovery: next, at: order })
     })) return 'ended'
     armExpiry()
@@ -834,10 +835,11 @@ export function createReportSession(deps: ReportSessionDeps) {
     commit(() => event(message))
   }
   function renew(authority: ReportAuthority) {
-    if (!alive || authority.principal !== principal || !commit(() => {})) return
+    if (!alive || authority.principal !== principal || credentialOf(authority) === credentialOf(credential) || !commit(() => {})) return
     observeServerTime(authority.issuedAt)
     credential = authority
     armExpiry()
+    void rediscover()
   }
 
   const session = {

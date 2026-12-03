@@ -302,4 +302,34 @@ Resolve these against the real report API before building:
 - **Authority facts:** an access denial, a sign-in refusal and `disabled` are authority facts. They apply whenever they come from the same account and grant, whatever action or generation issued the call. Only data-bearing results are fenced by order.
 - **Sealed runs:** a sealed run no longer counts as Building, whether or not its pages are verified. While its pages are read the page shows Loading; if the read fails, it shows the retryable error with "Try again", and never the Building banner.
 
+### 2026-12-02: client session findings under the report threat model (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No copy change. One visible change: while a sealed run's own pages are read, the page shows Loading.
+
+**Classification:** the report threat model (learners strict, viewers documented) applies to the client session.
+- **Blocking:**
+  - anything that reaches learners or principals without a grant;
+  - in ordinary use: stuck states with no in-page recovery, wrong data presented as current, misclassified errors, and controls wrongly enabled or disabled.
+- **Documented viewer residuals (P3):**
+  - cached data that stays visible to a viewer who held a grant until the next server check, Refresh or reload. This covers expiry precision, superseded authority refusals and slow clocks;
+  - staff-UI glitches that need a rare response ordering and recover on the next poll or a reload.
+  - Residuals are recorded in one line each and get no additional machinery.
+
+**Change:**
+- Once a server-time sample exists, it alone decides expiry, so a fast browser clock can't end a valid grant early. Samples are ordered by discovery issue order.
+- After a `disabled` receipt, every action stays suspended until a confirming discovery succeeds. A failed confirmation shows the retryable error with "Try again" only. A successful one clears stored `disabled` receipts and re-reads the target.
+- The displayed target's own sealed manifest resolves its build status, whatever an earlier exact read said. The page shows Loading, then the retryable error, and never Building. This includes a replaced Refresh whose replacement has sealed.
+- Grant expiry uses the earliest returned `expiresAt`.
+- Each same-account token renewal runs exactly one discovery.
+- The Refresh cutoff comes from the latest discovery sample, anchored when the response arrived, capped by the browser clock so that it never runs ahead of server time, and floored to a whole millisecond. Before any sample, the earlier rule applies: the earlier of the browser clock and the token's issue time plus elapsed time.
+- Refresh is gated on suspension, both the button and the command.
+
+**Documented residuals:**
+- A slow browser clock with an older server sample can keep a viewer's report visible until the next discovery corrects the deadline.
+- A refusal from a superseded discovery, or a listing that arrives out of order, can be ignored until the next poll, Refresh or reload.
+- An older Refresh attempt can block a newer success until the next poll or Refresh.
+- Before the first server sample, a token that has already expired can leave a neutral Loading state until discovery or a new credential arrives.
+- A late `disabled` export receipt that arrives after a newer `available` discovery can suspend the page until the next poll or server check.
+- A browser clock running behind the server makes the Refresh cutoff earlier than server time by that difference. The report shows the cutoff it used.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

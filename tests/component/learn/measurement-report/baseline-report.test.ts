@@ -247,7 +247,7 @@ describe('Baseline report: status chips', () => {
 
 describe('Baseline report: unavailable states keep the grid', () => {
   it.each([
-    ['protocol', unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']), 'baseline-banner-protocol', 'Protocol not frozen', 'Nothing to export until the protocol is frozen.'],
+    ['protocol', unavailableManifest('unavailable', ['protocol_not_frozen']), 'baseline-banner-protocol', 'Protocol not frozen', 'Nothing to export until the protocol is frozen.'],
     ['failed', failedReceipt(), 'baseline-banner-failed', 'Not available', 'Nothing to export: no sealed report.'],
     ['unaudited', unavailableManifest('unavailable', ['audited_access_required']), 'baseline-banner-failed', 'Not available', 'Nothing to export: no sealed report.'],
   ] as const)('%s', async (_name, manifest, banner, chip, note) => {
@@ -975,7 +975,7 @@ describe('Baseline report: drawer and hints follow the report', () => {
 
   it.each([
     ['failed', discovery({ reportRunId: 'run_x' }), { run_x: { manifest: failedReceipt() } }],
-    ['protocol', discovery({ reportRunId: 'run_x' }), { run_x: { manifest: unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) } }],
+    ['protocol', discovery({ reportRunId: 'run_x' }), { run_x: { manifest: unavailableManifest('unavailable', ['protocol_not_frozen']) } }],
     ['no report', discovery(), {}],
     ['building first', BUILDING_FOUND(), { run_next: { manifest: BUILDING } }],
   ] as const)('does not invite opening cells in the %s state', async (_name, found, runs) => {
@@ -1926,7 +1926,7 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     wrapper.unmount()
   })
 
-  it('keeps a refresh building when its seal’s pages fail while the exact read errors', async () => {
+  it('regression: shows the retryable error, not Building, when an own sealed manifest’s pages fail while the exact read errors', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const runs: Record<string, Run> = {
       ...sealedRuns(), run_next: { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() },
@@ -1945,12 +1945,14 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     })
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).not.toContain('Building')
     const polls = discover.mock.calls.length
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(discover.mock.calls.length).toBe(polls + 1)
-    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(discover.mock.calls.length).toBe(polls)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -2047,7 +2049,7 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     wrapper.unmount()
   })
 
-  it('installs a renewed token when the old deadline has not elapsed', async () => {
+  it('regression: installs a renewed token with exactly one discovery per renewal', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'performance'] })
     vi.setSystemTime(FIXTURE_NOW)
     const { wrapper, reports, discover, authority } = await mount(discovery(sealedRun()), sealedRuns(), () => Date.now(),
@@ -2059,7 +2061,13 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     vi.advanceTimersByTime(2_000)
     session.verify()
     expect(session.alive).toBe(true)
-    expect(discover).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(2)
+    authority.value = { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 7_200_000 }
+    await flushPromises()
+    authority.value = { ...authority.value }
+    await flushPromises()
+    expect(session.alive).toBe(true)
+    expect(discover).toHaveBeenCalledTimes(3)
     wrapper.unmount()
   })
 })
@@ -2189,6 +2197,17 @@ describe('Baseline report: round 14 stalls, pages, cutoffs and focus', () => {
     wrapper.unmount()
   })
 
+  it('regression: derives the Refresh cutoff from the discovery sample when the token is ten minutes old', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] })
+    const { wrapper, api } = await mount({ ...discovery(sealedRun()), serverTime: FIXTURE_NOW }, sealedRuns(), () => FIXTURE_NOW,
+      { authority: { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER, issuedAt: FIXTURE_NOW - 600_000 } })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const { cutoff } = api.request.mock.calls[0]![0] as unknown as { cutoff: number }
+    expect(cutoff).toBe(FIXTURE_NOW)
+    wrapper.unmount()
+  })
+
   it('moves focus to Refresh when a slow download disables the export trigger', async () => {
     exportSpies()
     const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
@@ -2275,7 +2294,7 @@ describe('Baseline report: round 13 confirmation, receipts and guards', () => {
     wrapper.unmount()
   })
 
-  it('keeps a refresh building when only a cell page returns a receipt and the manifest is still sealed', async () => {
+  it('regression: an own sealed manifest ends Building over an earlier building exact status, even when its pages are refused', async () => {
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: ownSeal('run_next'), exact: BUILDING, cells: SCENARIOS.complete() } }
     const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
     setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
@@ -2283,9 +2302,10 @@ describe('Baseline report: round 13 confirmation, receipts and guards', () => {
     api.readCells.mockImplementation(async (id, cursor) => id === 'run_next' ? failedReceipt() as never : cells(id, cursor))
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
-    expect(reports().session.value!.state.request!.exact).toBe('building')
-    expect(reports().session.value!.state.readFailed).toBe(true)
-    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(reports().session.value!.state.request!.exact).toBe('sealed')
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(text(wrapper, 'baseline-live')).not.toContain('Building')
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -3262,6 +3282,8 @@ describe('Baseline report: round 20 regressions', () => {
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
     expect(await reports().session.value!.copyReference(async () => {})).toBe(false)
+    await reports().session.value!.refresh()
+    expect(api.request).toHaveBeenCalledTimes(1)
     listing.resolve(discovery(sealedRun()))
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
@@ -3300,6 +3322,95 @@ describe('Baseline report: round 20 regressions', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: a fast browser clock never beats the server sample at grant expiry', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const value = discovery(sealedRun())
+    const expiring = { ...value, serverTime: FIXTURE_NOW, grants: value.grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, reports } = await mount(expiring, sealedRuns(), () => FIXTURE_NOW + 61_000)
+    const session = reports().session.value!
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(59_000)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: a fast browser clock never beats the server sample at token expiry', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW)
+    const { wrapper, reports } = await mount({ ...discovery(sealedRun()), serverTime: FIXTURE_NOW }, sealedRuns(), () => FIXTURE_NOW + 61_000,
+      { authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 120_000 } })
+    const session = reports().session.value!
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(119_000)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: orders server-time samples by discovery issue order', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const value = discovery(sealedRun())
+    const expiring = { ...value, serverTime: FIXTURE_NOW, grants: value.grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, reports, discover } = await mount(expiring, sealedRuns())
+    const session = reports().session.value!
+    const older = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => older.promise)
+    void session.retryList()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await session.retryList()
+    older.resolve({ ...expiring, serverTime: FIXTURE_NOW + 55_000 })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(session.alive).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: ends the session at the earliest returned grant expiry', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const value = discovery(sealedRun())
+    const [grant] = value.grants
+    const found = { ...value, grants: [{ ...grant!, expiresAt: FIXTURE_NOW + 120_000 }, { ...grant!, viewerGrantId: 'grant_second' as never, expiresAt: FIXTURE_NOW + 60_000 }] }
+    const { wrapper, reports } = await mount(found, sealedRuns())
+    const session = reports().session.value!
+    await vi.advanceTimersByTimeAsync(59_000)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps actions suspended after a disabled receipt when the confirming discovery fails, with Try again only', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    discover.mockRejectedValueOnce(new Error('network'))
+    api.request.mockResolvedValueOnce(unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) as never)
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    await reports().session.value!.refresh()
+    expect(api.request).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="baseline-error-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: clears a stored disabled manifest receipt and re-reads the target once discovery confirms reports', async () => {
+    const api = transport(sealedRuns())
+    api.readManifest.mockResolvedValueOnce(unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) as never)
+    const { wrapper, discover } = await mount(discovery(sealedRun()), api)
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="baseline-banner-protocol"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
