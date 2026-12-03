@@ -1,4 +1,4 @@
-import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
+import { insertLearnPinnedAssessment, patchLearnAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
 import { getLearnSession } from './learnV2SessionStates'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -191,6 +191,7 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
   const work = await ctx.db.get(reference._id)
   if (!work) return
   if (work.userId !== reference.userId) throw new Error('Learn due-work retirement scope conflicts')
+  if (work.kind === 'plan_pin_release') return await retireLearnPlanPinWork(ctx, work)
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
     if (row?.userId === work.userId && await usesTodayAdmission(ctx, row) && Date.now() >= row.closeAt)
@@ -317,7 +318,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     assessmentPins: { kind: 'measurement', itemPins: randomized.allocation.cold }, scoringBinding: protocol.scoringBinding, assignmentId,
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
     dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true },
-  { plan: revision, sourceSnapshotIds: itemSources.get(randomized.allocation.cold.itemId) })
+  { plan: revision, sourceSnapshotIds: itemSources.get(randomized.allocation.cold.itemId), catalog: history.catalog })
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(id))!)
   await enqueueLearnOpportunityEdges(ctx, (await ctx.db.get(id))!)
   return { status: 'admitted' as const, assignmentId, reasonCodes: [] }

@@ -50,6 +50,7 @@ vi.mock('./lib/learnV2MeasurementScorerInventory', () => ({ getLearnMeasurementS
 
 const originalManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
 const materializeDue = makeFunctionReference<'mutation', { userId: string, through: number }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
+const processDue = makeFunctionReference<'mutation', { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number }>('learnV2MeasurementDueWork:processDelayedCheckWork')
 const enrollProspect = makeFunctionReference<'mutation', { studySessionId: Id<'studySessions'>, familyId?: Id<'learnMeasurementFamilies'>,
   entryPoint: 'today' | 'session_deep_link' | 'canvas' }>('learnV2Measurement:enrollProspect')
 beforeEach(() => {
@@ -1596,7 +1597,10 @@ async function expectReflowAfterPinRelease(f: PinnedAssessment['f']) {
     expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_pin_release_12345' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
 }
 
-test.each(pinnedKinds.flatMap(kind => pinReleasePaths.flatMap(path => [true, false].map(responses => [kind, path, responses] as const))))(
+test.each(pinnedKinds.flatMap(kind => {
+  const paths = kind === 'measurement_cold' || kind === 'measurement_delayed' ? [...pinReleasePaths, 'Canvas entitlement revocation' as const] : pinReleasePaths
+  return paths.flatMap(path => [true, false].map(responses => [kind, path, responses] as const))
+}))(
   'the due sweep releases %s after %s with responses=%s', async (kind, path, responses) => {
     const { f, row, submit } = await startPinnedAssessment[kind]()
     const readRow = () => f.t.run(ctx => ctx.db.get(row._id))
@@ -1634,12 +1638,24 @@ test.each(pinnedKinds.flatMap(kind => pinReleasePaths.flatMap(path => [true, fal
     if (path === 'entitlement revocation') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, {
       tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: false,
     })
+    if (path === 'Canvas entitlement revocation') await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
     if (path === 'folder deletion') {
       const learningVoid = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!
       await f.owner.mutation(api.folders.deleteFolder, { id: learningVoid.folderId })
     }
     if (path === 'account deletion') {
       await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+      const leased = await f.t.run(async ctx => {
+        const work = (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+          q.eq('userId', deliveryIdentity.tokenIdentifier).eq('key', `plan-pin-release:${pinId}`)).unique())!
+        const generation = work.generation + 1
+        await ctx.db.patch(work._id, { inFlight: true, generation })
+        return { userId: work.userId, workId: work._id, generation }
+      })
+      await f.t.mutation(processDue, leased)
+      expect(await f.t.run(ctx => ctx.db.get(leased.workId))).toBeNull()
+      expect(await readPin()).toMatchObject({ releasedAt: Date.now() })
+      expect(await readRow()).not.toBeNull()
       for (let batch = 0; batch < 120 && await readPin(); batch++) {
         await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId: deliveryIdentity.tokenIdentifier })
       }
@@ -1659,6 +1675,10 @@ test.each(pinnedKinds.flatMap(kind => pinReleasePaths.flatMap(path => [true, fal
       return
     }
     expect((await readPin())?.releasedAt).toBeDefined()
+    if (path === 'Canvas entitlement revocation') {
+      expect(await readRow()).toMatchObject({ phase: 'cancelled', reasonCode: 'canvas_not_admitted' })
+      expect((await readRow())?.todayWindowOutcome?.reasonCode).not.toBe('missed_window')
+    }
     if (sealed) {
       expect(await readRow()).toEqual(record)
       expect(await f.t.run(ctx => ctx.db.get(sealed))).toEqual(response)
@@ -1668,6 +1688,34 @@ test.each(pinnedKinds.flatMap(kind => pinReleasePaths.flatMap(path => [true, fal
     })
     await expectReflowAfterPinRelease(f)
   }, 30_000)
+
+test.each([true, false])('a sealed Canvas answer stays pinned through revocation and scores after restore with responses=%s at the sweep', async responses => {
+  const { f, row, submit } = await startCanvasDelayedCheck()
+  const submissionId = await submit()
+  const sealed = (await f.t.run(ctx => ctx.db.get(row._id)))!
+  policy.responses = responses
+  await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  await runLearnDueCron(f.t)
+  expect((await f.t.run(ctx => ctx.db.get(sealed.workPlanPinId!)))?.releasedAt).toBeUndefined()
+  expect(await f.t.run(ctx => ctx.db.get(row._id))).toEqual(sealed)
+  policy.responses = true
+  await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+  expect(await f.score(submissionId)).toMatchObject({ status: 'scored' })
+})
+
+test.each([true, false])('Canvas entitlement revocation releases an unanswered application with responses=%s', async responses => {
+  const f = await startedCarry()
+  const pinId = f.application.workPlanPinId!
+  expect(pinId).toBeDefined()
+  policy.responses = responses
+  await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(pinId))).toMatchObject({ releasedAt: Date.now() })
+  expect(await f.t.run(ctx => ctx.db.get(f.application._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'canvas_not_admitted' })
+  expect(await f.t.run(ctx => getLearnSession(ctx, f.session._id))).toMatchObject({ status: 'cancelled' })
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_canvas_revocation_12345' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
+})
 
 const pinRollbackGates = ['delivery', 'enrollment', 'scoring', 'protocol', 'feature', 'pilot'] as const
 test.each(pinnedKinds.flatMap(kind => pinRollbackGates.map(gate => [kind, gate] as const)))(

@@ -15,6 +15,7 @@ import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
 import { deleteLearnCheckBatch } from './lib/learnV2DelayedDelivery'
+import { retireLearnPlanPinWork } from './lib/learnV2PlanPins'
 import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
@@ -356,6 +357,14 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
 }
 
 async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationCtx, table: TableName, userId: string) {
+  if (table === 'learnMeasurementDueWork') {
+    const rows = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+    for (const row of rows) {
+      if (row.kind === 'plan_pin_release') await retireLearnPlanPinWork(ctx, row)
+      else await ctx.db.delete(row._id)
+    }
+    return rows.length
+  }
   if (table === 'studySessions') {
     const sessions = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     for (const session of sessions) {

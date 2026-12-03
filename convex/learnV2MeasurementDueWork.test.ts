@@ -16,11 +16,11 @@ import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cr
 import { readLearnMeasurementWatermarkSnapshot } from './lib/learnV2MeasurementFacts'
 import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../shared/learn-v2-measurement-report'
 
-const policy = vi.hoisted(() => ({ protocol: null as unknown, responses: true, reports: false }))
+const policy = vi.hoisted(() => ({ protocol: null as unknown, responses: true, delivery: true, reports: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return policy.responses }, get reports() { return policy.reports }, enrollment: true, delivery: true } }
+    get responses() { return policy.responses }, get delivery() { return policy.delivery }, get reports() { return policy.reports }, enrollment: true } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -31,7 +31,7 @@ const userId = deliveryIdentity.tokenIdentifier
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(START)
-  Object.assign(policy, { protocol: syntheticDeliveryProtocol(START), responses: true, reports: false })
+  Object.assign(policy, { protocol: syntheticDeliveryProtocol(START), responses: true, delivery: true, reports: false })
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
@@ -112,6 +112,33 @@ test('enrollment and its due records roll back together when their mutation fail
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])
   expect(await f.enroll()).toMatchObject({ status: 'admitted' })
   expect((await f.work()).filter(row => row.kind === 'owner' || row.kind === 'assignment')).toHaveLength(2)
+})
+
+test.each(['responses', 'delivery', 'catalog'] as const)('legacy enrollment with %s off keeps the result and creates no plan pins', async gate => {
+  const f = await fixture({ transactionLimits: true })
+  if (gate === 'catalog') await f.t.run(ctx => ctx.db.patch(f.graph.catalogId, { measurementCapability: { enabled: false } }))
+  else policy[gate] = false
+  const result = await f.enroll()
+  expect(result).toMatchObject({ status: 'admitted', reasonCodes: [] })
+  expect(await f.enroll()).toEqual(result)
+  expect((await f.opportunities()).find(row => row.purpose.kind === 'measurement_cold')).toMatchObject({ phase: 'ready' })
+  expect(await f.t.run(ctx => ctx.db.query('learnPlanWorkPins').first())).toBeNull()
+  expect((await f.work()).filter(row => row.kind === 'plan_pin_release')).toEqual([])
+})
+
+test.each([true, false])('materializing delayed opportunities follows catalog pin authority enabled=%s', async enabled => {
+  const f = await fixture({ transactionLimits: true })
+  expect(await f.enroll()).toMatchObject({ status: 'admitted' })
+  await f.t.run(ctx => ctx.db.patch(f.graph.catalogId, { measurementCapability: { enabled } }))
+  await runLearnDueCron(f.t)
+  const delayed = (await f.opportunities()).filter(row => row.purpose.kind === 'measurement_delayed')
+  expect(delayed).toHaveLength(2)
+  for (const row of delayed) {
+    if (enabled) {
+      expect(row.workPlanPinId).toBeDefined()
+      expect(await f.t.run(ctx => ctx.db.get(row.workPlanPinId!))).toMatchObject({ releasedAt: expect.any(Number) })
+    } else expect(row.workPlanPinId).toBeUndefined()
+  }
 })
 
 test('an opportunity first materialized after openAt is drained in the same recovery chain', async () => {

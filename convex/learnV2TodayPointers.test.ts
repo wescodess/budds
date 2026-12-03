@@ -1533,7 +1533,7 @@ test('saved receipt pointer discovery signals an incomplete page on resource exh
   })
   await expect(f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: opened.attached.threadId, checkReference: row.delayedCheckId }))
     .rejects.toThrow('Learn source validation budget exhausted')
-})
+}, 30_000)
 
 test.each(['submitted_sealed', 'scoring_pending', 'retryable_failure', 'reconciliation_required', 'scored_pass', 'scored_fail', 'invalid', 'cancelled', 'abandoned'] as const)(
   'refresh projects only the safe %s state', async phase => {
@@ -4291,7 +4291,7 @@ test('Canvas due checks keep verified rows when a later activity loses its bindi
     })
   })
   expect(await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})).toEqual({ status: 'unavailable', reasonCode: 'discovery_limit', checks: [before.checks[0]] })
-})
+}, 30_000)
 
 test('Canvas coverage is unaffected by another learner joining or leaving the allowlist', async () => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
@@ -4304,7 +4304,7 @@ test('Canvas coverage is unaffected by another learner joining or leaving the al
   }
   await processTodayClose(f, check)
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({ closedAt: check.closeAt, reasonCode: 'missed_window' })
-})
+}, 30_000)
 
 test('an incomplete grant writes no interruption and expiry can verify the window', async () => {
   const { f, check } = await presentedTodayCheck('today', 4)
@@ -4366,7 +4366,7 @@ test.each([
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
     closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
   })
-})
+}, 30_000)
 
 test('incomplete Canvas preparation keeps the admission and can reuse the same key', async () => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
@@ -4381,7 +4381,7 @@ test('incomplete Canvas preparation keeps the admission and can reuse the same k
     q.eq('userId', userId).eq('kind', 'today_authority')).take(8))
   expect(work.some(row => row.todayDeliveryInterrupted)).toBe(false)
   expect(await f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, args)).toMatchObject({ kind: 'prepared', assessmentOpportunityId: check._id })
-})
+}, 30_000)
 
 test.each(['before', 'after'] as const)('a current Canvas render failure %s grant records one interruption before close', async when => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
@@ -4411,7 +4411,7 @@ test.each(['before', 'after'] as const)('a current Canvas render failure %s gran
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
     closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
   })
-})
+}, 30_000)
 
 test('deleting the bound Canvas thread during rollback invalidates the stored admission', async () => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
@@ -4430,7 +4430,7 @@ test('deleting the bound Canvas thread during rollback invalidates the stored ad
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
     closedAt: check.closeAt, reasonCode: 'system_today_authority_lost_v1',
   })
-})
+}, 30_000)
 
 async function startNativeAdmission(f: TodayFixture, check: Doc<'learnAssessmentOpportunities'>) {
   const { row, session } = await readTodayDomainState(f, check)

@@ -12,6 +12,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
+import { readLearnPlanPinReleaseTarget, retireLearnPlanPinWork } from './lib/learnV2PlanPins'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -294,11 +295,14 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
   ctx = learnReadContext(ctx)
   const work = await ctx.db.get(input.workId)
   if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
-  if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
+  if (await hasAccountDeletionTombstone(ctx, work.userId)) {
+    if (work.kind === 'plan_pin_release') await retireLearnPlanPinWork(ctx, work)
+    else await ctx.db.delete(work._id)
+    return null
+  }
   if (work.kind === 'plan_pin_release') {
-    const pin = work.workPlanPinId && await ctx.db.get(work.workPlanPinId)
-    if (!pin || pin.userId !== work.userId || pin.learningVoidId !== work.learningVoidId || pin.releaseDeadline !== work.dueAt || pin.releasedAt !== undefined)
-      await ctx.db.delete(work._id)
+    const pin = await readLearnPlanPinReleaseTarget(ctx, work)
+    if (!pin) await ctx.db.delete(work._id)
     else if (await finalizePinnedPlanWork(ctx, pin, Date.now(), { sweep: true, verificationExhausted: work.todayVerificationExhausted })) {
       if (await ctx.db.get(work._id)) await ctx.db.delete(work._id)
     }

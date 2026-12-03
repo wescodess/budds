@@ -341,6 +341,8 @@ test.each([7, 30] as const)('Today delivers and scores the recorded day-%s reser
     expectedSessionRevision: today.sessionRevision, expectedContentRevision: today.content.revision, idempotencyKey: 'reserve_today_start_1234567890' })
   expect(started).toMatchObject({ status: 'assessment', deliveryGrant: { status: 'granted' } })
   const opportunity = (await f.opportunities()).find(row => row._id === result.assessmentOpportunityId)!
+  expect(opportunity.workPlanPinId).toBeDefined()
+  expect(await f.t.run(ctx => ctx.db.get(opportunity.workPlanPinId!))).toMatchObject({ assessmentOpportunityId: opportunity._id, studySessionId: today.sessionId })
   const pins = opportunity.assessmentPins
   if (pins.kind !== 'measurement') throw new Error('Expected reserve pins')
   const item = (await f.t.run(ctx => ctx.db.get(pins.itemPins.itemId)))!

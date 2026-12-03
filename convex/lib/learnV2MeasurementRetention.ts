@@ -8,6 +8,7 @@ import { invalidateOpenTodayAdmissions } from './learnV2TodayAdmission'
 import { readPostSealSourceLinks, purgePostSealSourceLink } from './learnV2PostSealRetention'
 import { learnDueWorkEnabled } from './learnV2DueWorkQueue'
 import { isLearnReadIncomplete } from './learnV2AuthorityReads'
+import { retireLearnPlanPinWork } from './learnV2PlanPins'
 
 const BATCH_SIZE = LEARN_MEASUREMENT_STORAGE_LIMITS.pageSize
 const retireVoidCheckWork = makeFunctionReference<'mutation', {
@@ -182,17 +183,22 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
   if (events.length) return true
   for (const table of VOID_CHILDREN) {
     if ((table === 'learnMeasurementTodayAuthorities' || table === 'learnMeasurementTodayWindowEvents') && !hasTodayAuthorities) continue
-    if (table === 'learnMeasurementDueWork' && learnDueWorkEnabled()) {
-      const work = await ctx.db.query(table).withIndex('by_userId_and_learningVoidId', q =>
-        q.eq('userId', userId).eq('learningVoidId', learningVoidId)).first()
-      if (!work) continue
-      try {
-        await ctx.runMutation(retireVoidCheckWork, { userId, learningVoidId, workId: work._id })
-      } catch (error) {
-        if (!isLearnReadIncomplete(error)) throw error
-        await ctx.db.delete(work._id)
+    if (table === 'learnMeasurementDueWork') {
+      const enabled = learnDueWorkEnabled()
+      const rows = await ctx.db.query(table).withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(enabled ? 1 : BATCH_SIZE)
+      for (const work of rows) {
+        if (work.kind === 'plan_pin_release') await retireLearnPlanPinWork(ctx, work)
+        else if (!enabled) await ctx.db.delete(work._id)
+        else try {
+          await ctx.runMutation(retireVoidCheckWork, { userId, learningVoidId, workId: work._id })
+        } catch (error) {
+          if (!isLearnReadIncomplete(error)) throw error
+          await ctx.db.delete(work._id)
+        }
       }
-      return true
+      if (rows.length) return true
+      continue
     }
     if (table === 'learnAssessmentOpportunities') {
       const opportunities = await readVoidOpportunities(ctx, userId, learningVoidId)

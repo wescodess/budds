@@ -8,12 +8,23 @@ import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 const activePhases = new Set(['preparing', 'ready', 'test_open'])
 const activeSessions = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed'])
 
-async function lostPlanWorkScope(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>) {
+async function isCanvasPlanWork(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>, row?: Doc<'learnAssessmentOpportunities'> | null) {
+  if (pin.threadId || row?.contextPins.kind === 'session' && row.contextPins.canvas) return true
+  if (!row || row.contextPins.kind === 'calibration') return false
+  if (row.contextPins.checkSurface) return row.contextPins.checkSurface.surface === 'canvas'
+  const assignment = row.assignmentId && await ctx.db.get(row.assignmentId)
+  return assignment?.userId === pin.userId && assignment.learningVoidId === pin.learningVoidId && assignment.status === 'admitted'
+    && (assignment.checkSurface?.surface ? assignment.checkSurface.surface === 'canvas' : assignment.flow === 'v2_canvas')
+}
+
+async function planWorkScopeLoss(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>, unanswered?: { row: Doc<'learnAssessmentOpportunities'> | null }) {
   const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', pin.userId)).unique()
-  if (owner?.learnV2Entitlement?.enabled !== true) return true
+  if (owner?.learnV2Entitlement?.enabled !== true) return LEARN_SYSTEM_DUE_WORK_LATE
+  if (unanswered && owner.learnAdaptiveExperienceEntitlement?.enabled !== true && await isCanvasPlanWork(ctx, pin, unanswered.row))
+    return 'canvas_not_admitted'
   const learningVoid = await ctx.db.get(pin.learningVoidId)
-  if (learningVoid?.userId !== pin.userId || learningVoid.status === 'archived') return true
-  return (await ctx.db.get(learningVoid.folderId))?.userId !== pin.userId
+  if (learningVoid?.userId !== pin.userId || learningVoid.status === 'archived') return LEARN_SYSTEM_DUE_WORK_LATE
+  return (await ctx.db.get(learningVoid.folderId))?.userId === pin.userId ? null : LEARN_SYSTEM_DUE_WORK_LATE
 }
 
 async function lostAssessmentAuthority(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, pin: Doc<'learnPlanWorkPins'>) {
@@ -65,7 +76,7 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
       q.eq('userId', pin.userId).eq('submissionId', row.submissionId!)).first()
     const published = feedback && feedback.assessmentOpportunityId === row._id && feedback.attemptId === row.authoritativeAttemptId
       && feedback.content.status !== 'pending'
-    return published || await closedWorkThread(ctx, pin, true) || await lostPlanWorkScope(ctx, pin) || await lostAssessmentAuthority(ctx, row, pin)
+    return published || await closedWorkThread(ctx, pin, true) || await planWorkScopeLoss(ctx, pin) || await lostAssessmentAuthority(ctx, row, pin)
       ? await release() : null
   }
 
@@ -74,7 +85,8 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
   const closedTodayWindow = row?.todayAdmission !== undefined && now >= row.closeAt
   const inspectAuthority = sweep && !options.verificationExhausted && !(closedTodayWindow && expired)
   const threadClosed = inspectAuthority && await closedWorkThread(ctx, pin, false)
-  const authorityLost = inspectAuthority && (threadClosed || await lostPlanWorkScope(ctx, pin) || !!row && await lostAssessmentAuthority(ctx, row, pin))
+  const scopeLoss = inspectAuthority && !threadClosed ? await planWorkScopeLoss(ctx, pin, { row }) : null
+  const authorityLost = inspectAuthority && (threadClosed || !!scopeLoss || !!row && await lostAssessmentAuthority(ctx, row, pin))
   const unavailable = expired || authorityLost
   if (row && fixed) {
     if (now >= row.closeAt && (!sweep || closedTodayWindow && unavailable || expired && !authorityLost && !options.verificationExhausted)) {
@@ -84,7 +96,7 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
     if (!unavailable) return null
     const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
     if (assignment?.userId === pin.userId && assignment.learningVoidId === pin.learningVoidId && assignment.status === 'admitted') {
-      await closeUnplayableLearnCheck(ctx, assignment, row, LEARN_SYSTEM_DUE_WORK_LATE)
+      await closeUnplayableLearnCheck(ctx, assignment, row, scopeLoss ?? LEARN_SYSTEM_DUE_WORK_LATE)
       return 'closed'
     }
     if (row.todayAdmission !== undefined) return await release()
@@ -97,7 +109,7 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
   if (!unavailable && (!ownsSession || !activeSessions.has(session.status))) return !row && options.sweep ? await release() : null
   const sessionEnd = ownsSession ? session.scheduledEndAt ?? session.scheduledStartAt : undefined
   if (!unavailable && (row ? now < row.closeAt : sessionEnd === undefined || now <= sessionEnd)) return null
-  const reasonCode = threadClosed ? 'thread_ended' : unavailable ? LEARN_SYSTEM_DUE_WORK_LATE : 'session_expired'
+  const reasonCode = threadClosed ? 'thread_ended' : scopeLoss ?? (unavailable ? LEARN_SYSTEM_DUE_WORK_LATE : 'session_expired')
   if (row) await patchLearnAssessment(ctx, row, { phase: unavailable ? 'cancelled' : 'abandoned', reasonCode,
     operationalEligibility: 'blocked', revision: row.revision + 1 })
   if (ownsSession && activeSessions.has(session.status)) {

@@ -1,7 +1,7 @@
 import { patchLearnSession } from './learnV2SessionStates'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
@@ -10,12 +10,11 @@ import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import { insertLearnPinnedAssessment, releaseLearnPlanPin } from './learnV2PlanPins'
+import { insertLearnPinnedAssessment, readLearnPlanPinCatalog, releaseLearnPlanPin } from './learnV2PlanPins'
 
 export async function bindSessionApplication(ctx: MutationCtx, userId: string, session: Doc<'studySessions'>, content: Doc<'sessionContent'>, surface: 'today' | 'canvas' = 'today') {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.enrollment || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return
-  const catalog = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique()
-  if (!catalog?.measurementCapability?.enabled) return
+  const catalog = await readLearnPlanPinCatalog(ctx, userId)
+  if (!catalog) return
   const historyKnown = catalog.historyCompleteness === 'prospective_complete' && !!catalog.historyBasisVersion
     && !!catalog.historyCoverageWatermark && !!catalog.instrumentationEpoch && session._creationTime >= catalog.createdAt
   const existing = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
@@ -52,7 +51,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
     checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } },
-  { plan, boundSession: surface !== 'canvas', sourceSnapshotIds: [...sourceIds] })
+  { plan, boundSession: surface !== 'canvas', sourceSnapshotIds: [...sourceIds], catalog })
   await releaseLearnPlanPin(ctx, session.workPlanPinId, userId, { studySessionId: session._id })
   await patchLearnSession(ctx, session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
     assistanceRevision: session.assistanceRevision ?? (historyKnown ? 0 : undefined) })
