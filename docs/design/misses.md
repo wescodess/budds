@@ -32,6 +32,14 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 
 ## Log
 
+### 2026-12-03 app-wide: input borders below 3:1 non-text contrast
+
+- Source: [#659](https://github.com/wescodess/budds/issues/659), owner decision in [learn-session-flow](learn-session-flow/decision.md#round-2-decisions)
+- Words: "Raise the shared `--input` border token so that text-field and input borders reach at least 3:1 against both card and page backgrounds, in light and dark themes."
+- Type: measurable
+- Judges: not run
+- Promotion: the [input border contrast test](../../tests/component/global/input-border-contrast.test.ts) fails on the old tokens: light `oklch(0.87 0.006 73.6)` measured 1.28:1 on `--card` and 1.36:1 on `--background`, dark `oklch(1 0 0 / 15%)` 1.58:1 and 1.51:1, and the folder-tinted `--input` fell to 1.06:1 (Cerulean on dark `--muted`). It now checks the global page, card, popover, muted, secondary and sidebar surfaces and all 20 folder-tinted ones in both themes. Worst cases after: light 3.09:1 on `--muted`, dark 3.55:1 on the page, folder light 3.11:1 (Mantis on `--muted`), folder dark 3.14:1 (Sangria on `--muted`). Dark fills that used the token (`bg-input/30`, `/50`, the switch's `/80` and the active tab's border) were rescaled to keep their old look. Folder-tinted `--accent` hover fills are not a resting surface and stay below 3:1
+
 ### 2026-11-22 learner-map-editor: time range and Split below the map's 15-minute minimum
 
 - Source: [#514](https://github.com/wescodess/budds/pull/514)

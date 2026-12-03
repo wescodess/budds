@@ -85,8 +85,8 @@
   --destructive: oklch(0.577 0.245 27.325);
   --border: #ddd9d2;
   --border: oklch(0.87 0.006 73.6);
-  --input: #ddd9d2;
-  --input: oklch(0.87 0.006 73.6);
+  --input: #86827e;
+  --input: oklch(0.61 0.008 73.6);
   --ring: #d7a533;
   --ring: oklch(0.769 0.163 75.8);
   --chart-1: #d7a533;
@@ -180,8 +180,8 @@
   --destructive: oklch(0.704 0.165 11.2);
   --border: rgb(255 255 255 / 0.12);
   --border: oklch(1 0 0 / 12%);
-  --input: rgb(255 255 255 / 0.15);
-  --input: oklch(1 0 0 / 15%);
+  --input: rgb(255 255 255 / 0.38);
+  --input: oklch(1 0 0 / 38%);
   --ring: #d7a533;
   --ring: oklch(0.769 0.163 75.8);
   --chart-1: #d7a533;
