@@ -474,4 +474,6 @@ The stored-work tests cover eight states under enabled, disabled and restored ro
 
 The parity inventory discovers public Convex functions, Convex HTTP registrations and Nitro routes across the repository. It traces affected tables and modules to their registered callers and requires captured `dev` evidence or a named disposition for each affected entry point, including personal export and Calendar projection. A sentinel exercises an uncovered query and its HTTP caller. The ordinary accept, start and two-reflow chain compares the persisted plan, session, job, receipt and audit writes against `dev` at `640baa23`.
 
+With scoring off, reservation exits before reading. The existing ownership query rejects a deleted submission with `Learn access denied`. The off-state corpus verifies the result and both transactions against `dev` at `89c4fee7`. An owned submission with a committed attempt can still replay through the scoring evidence checks.
+
 Pull request CI runs Today Pointers and Post-Seal Transitions in separate 45-minute jobs. The workflow's `CI gate` requires both jobs to pass. Today Pointers uses three disjoint test runs with fresh workers. Both jobs and the general unit job use a 30-second default test timeout and publish their suite durations. The quality job runs both typechecks, and the beta gate retains the other Learn unit and component suites.

@@ -157,7 +157,6 @@
       "registrations": [
         "learnV2Mastery:acceptMasterySubmission",
         "learnV2Mastery:recordAssistanceUse",
-        "learnV2Mastery:scoreMasterySubmission",
         "learnV2Mastery:submitMasteryAttempt"
       ]
     },

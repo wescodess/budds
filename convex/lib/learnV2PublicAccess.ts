@@ -63,7 +63,8 @@ export async function requireOwnedSubmission(ctx: ReadContext, submissionId: Id<
   if (!submission || submission.userId !== userId || !('assessmentOpportunityId' in submission)) deny()
   await requireResponseScope(ctx, userId, submission)
   const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: submission.assessmentOpportunityId })
-  if (target.submissionId !== submission._id) deny()
+  if ('stage' in target || target.submissionId !== submission._id) deny()
+  return { userId, submission, opportunity: target }
 }
 
 function activeReportGrant(grant: Doc<'learnMeasurementReportViewerGrants'>, userId: string) {

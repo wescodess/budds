@@ -42,7 +42,7 @@ import { findCurrentAdaptiveActivityForSessionContent, writeLearnActivityEvent, 
 import { ADAPTIVE_PROVIDER_OPERATIONAL_STORAGE_MANIFEST } from '../shared/adaptive-learn-storage-manifest'
 
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
+import { disabledLearnV2Result, LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, learnTimezoneSchema } from '../shared/learn-v2-responses'
 import { isLearnRetainedPromotionTimeEligible } from '../shared/learn-v2-delayed-check'
 import { isLearnScoringReceiptCommittable, learnMeasurementItemPinsSchema, deriveLearnScorerConfiguration, LEARN_V2_SCORER_IDENTITY_POLICY_VERSION } from '../shared/learn-v2-measurement'
@@ -1218,8 +1218,9 @@ export const getMasterySubmissionScoringState = internalQuery({
   args: scoreMasterySubmissionArgs, returns: scoreMasterySubmissionValidator,
   handler: async (ctx, args): Promise<LearnV2SubmissionScore> => {
     const request = parsePublicLearnRequest(scoreMasterySubmissionSchema, args)
-    await requireOwnedSubmission(ctx, request.submissionId)
-    return await readSavedLearnScoringState(ctx, await requireAuth(ctx), request.submissionId)
+    const owned = await requireOwnedSubmission(ctx, request.submissionId)
+    if (!LEARN_MEASUREMENT_CAPABILITIES.scoring && !owned.opportunity.authoritativeAttemptId) return disabledLearnV2Result()
+    return await readSavedLearnScoringState(ctx, owned.userId, request.submissionId, owned)
   },
 })
 
@@ -1229,7 +1230,6 @@ export async function scoreMasterySubmissionForOwner(
   if (await requireAuth(ctx) !== tokenIdentifier) throw new Error('Learn access denied')
   const request = parsePublicLearnRequest(scoreMasterySubmissionSchema, args)
   const reservation = await ctx.runMutation(internal.learnV2Mastery.beginSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId })
-  if (reservation.kind === 'disabled') return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] }
   if (reservation.kind === 'receipt') {
     await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId: reservation.executionId })
   } else if (reservation.kind === 'acquired') {

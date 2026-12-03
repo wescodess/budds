@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { expect, test, vi } from 'vitest'
 import { query } from '../../convex/_generated/server'
 import captured from '../../tests/fixtures/c4-off-parity/c5-stored-work-dev-24532072.json'
+import staleScoringDev from '../../tests/fixtures/c4-off-parity/c5-stale-scoring-dev-89c4fee7.json'
 import coverage from '../../tests/fixtures/c4-off-parity/c5-registration-coverage.json'
 
 const registrations = import.meta.glob(['../../convex/**/*.{ts,js,mjs}', '!../../convex/_generated/**',
@@ -123,7 +124,7 @@ test('all affected public Convex and HTTP registrations have pinned parity or a 
     const modules = Object.fromEntries(Object.entries(registrations).map(([path, load]) => [path.slice(6), load]))
     const functions = [...await publicFunctions(modules), ...nitroRoutes(files), ...native]
     const affected = affectedSources(files)
-    const compared = new Set(Object.keys(captured.off))
+    const compared = new Set([...Object.keys(captured.off), ...Object.keys(staleScoringDev)])
     const entries = coverage.dispositions.flatMap(({ reason, registrations }) => registrations.map(name => [name, reason] as const))
     const dispositions = new Map(entries)
     const affectedNames = new Set(functions.filter(({ source }) => affected.has(source)).map(({ name }) => name))

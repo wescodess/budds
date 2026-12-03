@@ -12,6 +12,7 @@ import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import storedWorkDev from '../tests/fixtures/c4-off-parity/c5-stored-work-dev-24532072.json'
 import startedReflowDev from '../tests/fixtures/c4-off-parity/c5-started-reflow-dev-640baa23.json'
+import staleScoringDev from '../tests/fixtures/c4-off-parity/c5-stale-scoring-dev-89c4fee7.json'
 import { reflows as devReflows } from '../tests/fixtures/c4-off-parity/c5-state-dev-24532072.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
@@ -551,20 +552,59 @@ test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery fee
   expect(mutations).toEqual(['learnV2Mastery:beginMasteryScoring'])
 })
 
-function traceCanvasDenialReads(reads: number[][]) {
-  const trace = <T extends object>(fn: T) => new Proxy(fn, {
+function traceTransactionReads<T extends object>(fn: T, observe: (usage: number[], result: unknown) => void) {
+  return new Proxy(fn, {
     get(target, key) {
       const original: unknown = Reflect.get(target, key)
       if (key !== '_handler' || typeof original !== 'function') return original
       return async (ctx: MutationCtx | QueryCtx, args: unknown) => {
-        try { return await Reflect.apply(original, target, [ctx, args]) as unknown }
-        finally {
+        let result: unknown
+        try {
+          result = await Reflect.apply(original, target, [ctx, args])
+          return result
+        } finally {
           const { bytesRead, documentsRead, databaseQueries, documentsWritten, functionsScheduled } = await ctx.meta.getTransactionMetrics()
-          reads.push([bytesRead.used, documentsRead.used, databaseQueries.used, documentsWritten.used, functionsScheduled.used])
+          observe([bytesRead.used, documentsRead.used, databaseQueries.used, documentsWritten.used, functionsScheduled.used], result)
         }
       }
     },
   })
+}
+
+test('off-state scoring of a deleted submission matches dev ownership and reservation reads', async () => {
+  const calls: Array<{ name: string, usage: number[], result?: unknown }> = []
+  const trace = <T extends object>(name: string, fn: T) => traceTransactionReads(fn, (usage, result) => {
+    calls.push({ name, usage, ...(result === undefined ? {} : { result }) })
+  })
+  const f = await fixture('learning', false, true, {
+    ...modules,
+    './learnV2Mastery.ts': async () => {
+      const mastery = await import('./learnV2Mastery')
+      return { ...mastery,
+        beginSealedMasteryScoring: trace('beginSealedMasteryScoring', mastery.beginSealedMasteryScoring),
+        getMasterySubmissionScoringState: trace('getMasterySubmissionScoringState', mastery.getMasterySubmissionScoringState) }
+    },
+  })
+  const submissionId = await f.t.run(async ctx => {
+    const { rows } = await seedMeasurementStorage(ctx, 'https://auth.example|deleted-response-owner')
+    await ctx.db.delete(rows.learnResponses)
+    return rows.learnResponses
+  })
+  const request = { version: LEARN_V2_PUBLIC_API_VERSION, submissionId, idempotencyKey: 'deleted_submission_scoring' } as const
+  for (let attempt = 0; attempt < 2; attempt++) {
+    calls.length = 0
+    let error: string | null = null
+    try { await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, request) }
+    catch (cause) {
+      if (!(cause instanceof Error)) throw cause
+      error = cause.message
+    }
+    expect({ error, calls }).toEqual(staleScoringDev['learnV2Mastery:scoreMasterySubmission'])
+  }
+})
+
+function traceCanvasDenialReads(reads: number[][]) {
+  const trace = <T extends object>(fn: T) => traceTransactionReads(fn, usage => reads.push(usage))
   return { ...modules,
     './learnV2Mastery.ts': async () => {
       const mastery = await import('./learnV2Mastery')
