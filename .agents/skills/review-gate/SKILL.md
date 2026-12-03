@@ -22,7 +22,7 @@ Require each finding to include **file and line, severity, concrete failure scen
 
 ## Dark merge and activation
 
-Use this tier for work that ships behind capabilities that are off by default. Pin the effort's activation issue before starting review. Keep each PR to one ticket and about 1,000 changed lines outside tests. Split larger changes into separate tickets and PRs.
+Use the dark-merge tier only for default-off work in an effort the owner has placed under an activation issue. The current effort is Learn measurement, Phase C and then Phase D as it lands, under [#642](https://github.com/wescodess/budds/issues/642). Pin the activation issue before review. Other efforts use the full gate.
 
 ### Bar for merging to `dev`
 
@@ -40,12 +40,16 @@ Classify every finding as **merge-blocking** if it breaches this bar or **activa
 
 Close every issue that blocks activation, satisfy the existing activation holds, and pass the full gate on the integrated feature at the activation commit. Run Stage A to two clean rounds under the full Stage A bar, then Stage B on the full change. For Learn measurement, the holds include reviewing the documented viewer residuals before granting report access outside the core team. Enabling flags in production remains a human owner decision.
 
-### Review mechanics for both tiers
+Record the activation ledger on the activation issue. Enable the gated activation commit, or a commit whose delta `git range-diff` shows changes no behaviour. In that case, require a fresh Sol 6.2 high re-check of the delta and passing required checks at the new commit, and record both in the activation ledger. Any other delta requires the full gate at the new activation commit.
 
-- Two fresh, independent Stage A reviews may run in parallel at the same head. Rotate one reviewer's lens by risk and have the other cover the latest fix delta (the full diff before any fixes). If both are clean for the applicable bar, they count as the two consecutive clean rounds. Combine both reviews' findings that need fixes for this gate into one fixer brief and push the fixes once per round.
-- Cite the written rule each finding breaks in the spec, design decision record, standards doc or threat model. Send any proposed new rule to the orchestrator as a spec question. Decide it once, record it in the spec and use that decision in later rounds. A confirmed defect in behaviour that reaches learners still blocks the applicable gate when no written rule names it.
-- Stop the review loop and change the design before running more rounds if the count of confirmed medium-or-higher findings fails to decrease across three consecutive rounds or most new findings are in code added by the previous fix. The existing eight-round escalation still applies.
-- Reviewers run targeted tests and probes only. CI runs the full suite and applicable feature gates. Agents stop only processes they started, by PID. Pattern-based kills are prohibited.
+## Review mechanics for all work
+
+- Keep each PR to one ticket and about 1,000 changed lines outside tests. Split larger changes into separate tickets and PRs.
+- Two fresh, independent Stage A reviews may run in parallel at the same head. Rotate one reviewer's lens by risk and have the other cover the latest fix delta (the full diff before any fixes). Each review counts as one round toward the clean-round requirement, the eight-round budget and the three-round convergence window. A clean pair meets the two-round requirement. Combine the pair's findings that need fixes for this gate into one fixer brief and push once after the combined fix. Push once after fixes from a sequential review as well.
+- Cite the written rule each finding breaks in the spec, design decision record, standards doc or threat model. Send any proposed new rule to the orchestrator as a spec question. Decide it once, record it in the spec and use that decision in later rounds. A confirmed defect in behaviour that reaches learners or staff still blocks the applicable gate when no written rule names it.
+- Stop the review loop and change the design before running more rounds if the count of confirmed medium-or-higher findings fails to decrease across three consecutive rounds or most new findings are in code added by the previous fix. For a dark merge, count only merge-blocking findings and exclude filed activation blockers. The existing eight-round escalation still applies.
+- Reviewers run targeted tests and probes locally. CI runs the full suite and applicable feature gates.
+- Apply the standing orchestration practice from 2026-12-02 alongside the review workflow. Agents stop only processes they started, by PID. Pattern-based kills are prohibited.
 - Write briefs in neutral product-correctness terms so reviewers can complete them. Use the [Stage A review brief template](../../../docs/agents/review-brief-template.md) and point Learn reviewers to the [numbered standards](../../../docs/agents/learn-standards.md).
 
 ## Stage A: Sol loop
@@ -61,7 +65,7 @@ Run sequential, independent Sol 6.2 high reviews against the current head, subje
 
 Fix confirmed findings with Sol 6.2, except UI fixes use Opus 5.5. Then review the new head with a fresh reviewer. Keep low-risk rounds small; do not require every lens when the stop rule is already met.
 
-**For the full gate, high confidence requires two consecutive fresh rounds with no confirmed finding of medium severity or higher, at the same head SHA, and passing repository checks at that head.** Require `pnpm verify` plus relevant feature gates such as `pnpm verify:learn-v2-beta`. Use CI results for these checks in the two-tier workflow and run the checks as usual for other work. A failed, blocked, or unrun required check cannot pass. Any new commit resets the clean-round count; never carry it to another SHA.
+**For the full gate, high confidence requires two consecutive fresh rounds with no confirmed finding of medium severity or higher, at the same head SHA, and passing repository checks at that head.** Require CI coverage of `pnpm verify` plus relevant feature gates such as `pnpm verify:learn-v2-beta`. A failed, blocked, or unrun required check cannot pass. Any new commit resets the clean-round count; never carry it to another SHA.
 
 After **8 Stage A rounds** without high confidence, stop and escalate to the human dev. Fixes and head changes do not reset that budget. If the same confirmed finding returns after **two fix attempts** at any stage, stop and escalate. Never quietly pass a non-converging loop.
 

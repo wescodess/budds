@@ -55,4 +55,4 @@ The repository uses a single-context domain-doc layout. See `docs/agents/domain.
 ### Learn standards and review briefs
 
 - [Learn standards](docs/agents/learn-standards.md) for implementing or reviewing Learn measurement and the Void. Cite rules by number.
-- [Stage A review brief template](docs/agents/review-brief-template.md) for dispatching a two-tier review.
+- [Stage A review brief template](docs/agents/review-brief-template.md) for dispatching a review.
