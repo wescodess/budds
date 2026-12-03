@@ -139,7 +139,7 @@ function expected(input: DecisionInput): Decision & { row: string } {
   if (input.discovery === 'incomplete' && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
     result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'incomplete_list', settle: false, exportable: false, announcement: null, row: INCOMPLETE }
   }
-  else if (input.discovery === 'incomplete' && input.authority === 'live') result = { ...result, settle: false, announcement: null }
+  else if (input.discovery === 'incomplete' && input.authority === 'live') result = { ...result, settle: false, exportable: false, announcement: null }
   if (!input.stalled || !result.poll) return result
   return { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null, row: STALLED }
 }
@@ -262,7 +262,7 @@ describe('resolveReportView properties', () => {
       expect(['building_over_seal', 'building_placeholder']).not.toContain(decision.view)
       if (input.discovery !== 'run_other') {
         expect(decision.view).toBe('report_unconfirmed')
-        expect(decision.exportable).toBe(input.gate === 'none' && input.verification === 'ok')
+        expect(decision.exportable).toBe(input.gate === 'none' && input.verification === 'ok' && input.discovery !== 'incomplete')
       }
     }
   })

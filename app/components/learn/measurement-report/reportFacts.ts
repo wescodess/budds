@@ -231,6 +231,11 @@ export function exactOf(run: RunFacts | undefined): ExactFact | null {
 }
 
 export const refusedAt = (facts: ReportFacts, id: string) => facts.refusals[id] ?? 0
+export function confirmedSinceRefusal(facts: ReportFacts, id: string) {
+  const refused = refusedAt(facts, id)
+  const exact = facts.runs[id]?.exact
+  return !refused || (exact?.status === 'sealed' && exact.at > refused)
+}
 export function sealResolved(facts: ReportFacts, target: string | null) {
   const run = target ? facts.runs[target] : undefined
   if (!run) return false

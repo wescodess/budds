@@ -124,6 +124,7 @@ beforeEach(() => {
   token.iat = null
   authRef('convexToken', { subject: VIEWER.subject, expiresAt: 4_000_000_000_000, issuedAt: null })
   useState('learn-report-denied-account').value = null
+  useState('learn-report-refused-account').value = null
   LEARN_REPORT_APPROVALS.splice(0)
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(REPORT_NOW)

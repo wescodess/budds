@@ -300,6 +300,32 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     vi.useRealTimers()
   })
 
+  it('regression: a refused Refresh hides the report and its sidebar link until discovery confirms a grant', async () => {
+    const user = nextUser()
+    session(user)
+    token(user)
+    server.discover = async () => grantFor()
+    const { page, sidebar } = await mountPage()
+    await settle()
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    let release: (value: unknown) => void = () => {}
+    server.discover = () => new Promise((resolve) => { release = resolve })
+    server.deny = true
+    await page.get('[data-testid="baseline-refresh"]').trigger('click')
+    await settle()
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(false)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    server.deny = false
+    const renewed = grantFor()
+    server.discover = async () => ({ ...renewed, grants: renewed.grants.map(grant => ({ ...grant, viewerGrantId: 'grant_renewed' as never })) })
+    release(await server.discover(user))
+    await settle()
+    await settle()
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+  })
+
   it('regression: runs discovery once a rotated token is installed after the profile write left Convex unauthenticated', async () => {
     server.discover = async () => grantFor()
     const user = nextUser()

@@ -7,7 +7,7 @@ import {
 } from './model'
 import { ANNOUNCEMENTS, resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
 import {
-  EMPTY_FACTS, NO_READ, attemptFailed, pendingRead, usableSeal, withdrawalPending, buildKnown, buildUnresolved, heldRecheckFailed, heldSuspended, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
+  EMPTY_FACTS, NO_READ, attemptFailed, pendingRead, usableSeal, withdrawalPending, confirmedSinceRefusal, buildKnown, buildUnresolved, heldRecheckFailed, heldSuspended, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
   type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type NoticeScope, type ReportAction, type ReportFacts, type RequestRecord, type TargetRead,
 } from './reportFacts'
 import { REPORT_PAGE_LIMIT } from './reportPages'
@@ -40,6 +40,8 @@ export type ReportSessionDeps = {
   installed?: () => ReportAuthority | null
   onEnd: (session: ReportSession, reason: SessionEnd) => void
   onNoGrant?: () => void
+  onGrantRefused?: () => void
+  onGrantConfirmed?: () => void
 }
 
 export const POLL_MS = 15_000
@@ -329,7 +331,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       const text = decision.value.announcement
       const current = request.value
       const shown = reportView.value
-      const ownShown = !!current && shown.kind === 'sealed' && !shown.latestUnconfirmed && shown.manifest.reportRunId === current.id
+      const ownShown = !!current && shown.kind === 'sealed' && !shown.latestUnconfirmed && shown.manifest.reportRunId === current.id && confirmedSinceRefusal(state.facts, current.id)
       return text && OUTCOME_TEXTS.includes(text) && ownShown ? ANNOUNCEMENTS.sealed : text
     })
     const visibleEvent = computed(() => {
@@ -368,7 +370,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       const shown = reportView.value
       if (shown.kind === 'loading' || shown.kind === 'error' || shown.kind === 'denied' || (shown.kind === 'sealed' && shown.latestUnconfirmed)) return null
       if (shown.kind === 'placeholder' && shown.placeholder === 'list_incomplete') return null
-      if (shown.kind === 'sealed' && shown.manifest.reportRunId === current.id) return ANNOUNCEMENTS.sealed
+      if (shown.kind === 'sealed' && shown.manifest.reportRunId === current.id) return confirmedSinceRefusal(state.facts, current.id) ? ANNOUNCEMENTS.sealed : null
       return current.exact === 'unavailable' ? ANNOUNCEMENTS.ended : ANNOUNCEMENTS.displaced
     })
     const announcement = computed(() => visibleEvent.value?.text ?? decisionText.value ?? openOutcome.value ?? '')
@@ -487,11 +489,14 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!reason) return false
     if (!authorized()) return true
     refusedOrder = ++issued
+    if (reason === 'denied') {
+      heldView.value = null
+      state.grantRefused = true
+      deps.onGrantRefused?.()
+    }
     if (reason === 'denied' && grantScoped) {
       const grantIn = grant.value?.viewerGrantId
       const blocked = target.value
-      heldView.value = null
-      state.grantRefused = true
       invalidate()
       void verification({}, async (attempt) => {
         const result = await rediscover(attempt)
@@ -527,6 +532,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     if (reason === 'denied' && run) {
       commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+      if (!state.rechecking) void verification({}, attempt => rediscover(attempt))
       return true
     }
     destroy(reason)
@@ -936,6 +942,16 @@ export function createReportSession(deps: ReportSessionDeps) {
         }
         else if (exact.seal && !sealRefused(state.facts, reportRunId)) page = exact.seal
         else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
+        if (page.reportRunId !== reportRunId && !confirmedSinceRefusal(state.facts, page.reportRunId)) {
+          const candidate = await readExact(page.reportRunId, at)
+          if (!candidate.seal) {
+            manifest = await readManifest(reportRunId, at)
+            if (manifest.status === 'building') confirmed = true
+            if (manifest.status === 'sealed' && manifest.reportRunId === page.reportRunId) break
+            continue
+          }
+          page = candidate.seal
+        }
         if (await readCells(page, at) !== 'refused') break
         exact = null
         manifest = await readManifest(reportRunId, at)
@@ -1011,6 +1027,7 @@ export function createReportSession(deps: ReportSessionDeps) {
           blockedRun.value = null
           deniedRuns.clear()
           state.grantRefused = false
+          deps.onGrantConfirmed?.()
         }
         state.rechecking = --gates > 0
       }

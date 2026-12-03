@@ -715,4 +715,22 @@ Resolve these against the real report API before building:
   - a poll or recheck is scheduled whenever an outcome or withdrawal is open, including while suspended;
   - a failed attempt never outlives a later clean poll that confirms the seal.
 
+### 2026-12-03: one account-scoped refusal gate, and exact confirmation for every paged seal (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- Every access refusal from any request passes through one choke point. That includes startup, renewal, poll manifest and exact reads, pages, Refresh, Export, the recheck and "Try again".
+  - The choke point synchronously drops any held snapshot and sets a refusal gate. The gate is shared across the page and the sidebar through account-scoped state.
+  - If no recovery attempt is running, one starts.
+  - While the gate is set, the dashboard shows the neutral shell (no cells, no report heading) and the sidebar hides the report link.
+  - The gate reopens only when an attempt succeeds, meaning discovery has confirmed a live grant.
+  - A failed recovery shows the neutral "Couldn’t connect. Try again in a moment." screen. A grant that is still listed after a refusal becomes the existing account denial.
+- An incomplete listing now also keeps Export off, as well as Refresh, for every view.
+- The exact-read requirement is keyed to the seal being paged. A seal with a refused page, whether it is the target, the Refresh's own seal or another run's fallback, is paged again only after an exact "sealed" read of that seal issued after its latest refused page. The "sealed" announcement requires the same confirmation.
+- The model-based harness:
+  - drives access denials from manifest, exact and page reads, Refresh and Export;
+  - checks that after any refusal no cells or report heading render until a later discovery confirms a grant;
+  - checks, keyed on the paged seal, that a refused seal is never paged again without a later exact "sealed" read.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

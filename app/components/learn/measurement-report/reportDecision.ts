@@ -76,7 +76,7 @@ export function resolveReportView(input: DecisionInput): Decision {
   const decision = input.discovery !== 'incomplete' ? checked
     : BUILDING_VIEWS.includes(checked.view)
       ? { ...checked, view: checked.view === 'building_over_seal' ? 'report_unconfirmed' as const : 'incomplete_list' as const, settle: false, exportable: false, announcement: null }
-      : { ...checked, settle: false, announcement: null }
+      : { ...checked, settle: false, exportable: false, announcement: null }
   return input.stalled && decision.poll ? { ...idle, view: 'error' } : decision
 }
 

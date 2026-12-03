@@ -30,7 +30,7 @@ const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didnâ€
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry', 'deny_any',
 ] as const
 const TRANSITIONS = [
   'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling', 'denial_hides_report', 'own_seal_announces_sealed',
@@ -314,8 +314,9 @@ describe('Baseline report: model-based ledger', () => {
     const VERIFYING: Kind[] = ['discover', 'ordinary', 'exact', 'cells']
     const failedRead = (entry: Entry) => VERIFYING.includes(entry.kind) && entry.done
       && (!entry.ok || (entry.kind === 'cells' && (entry.value as { status?: string }).status === 'failed'))
-    const windows = new Map<number, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
-    const ends = new Map<number, number>()
+    const windows = new Map<string, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
+    const ends = new Map<string, number>()
+    const attemptKey = (at: number) => `${wrapper.session()?.id ?? 0}:${at}`
     let readsChecked = 0
     const cutoffShown = new Map<string, number>()
     const picked = (entry: Entry) => entry.done && entry.ok && (entry.kind === 'discover'
@@ -327,8 +328,8 @@ describe('Baseline report: model-based ledger', () => {
     }, () => {
       const attempt = wrapper.session()?.state.facts.attempt
       if (!attempt) return
-      const window = windows.get(attempt.at)
-      if (attempt.ok === null && !window) windows.set(attempt.at, { start: ledger.entries.length })
+      const window = windows.get(attemptKey(attempt.at))
+      if (attempt.ok === null && !window) windows.set(attemptKey(attempt.at), { start: ledger.entries.length })
       else if (attempt.ok !== null && window && window.ok === undefined) {
         const entries = ledger.entries.slice(window.start)
         const discovery = entries.find(entry => entry.kind === 'discover' && entry.done)
@@ -342,7 +343,7 @@ describe('Baseline report: model-based ledger', () => {
         const early = first?.done ? entries.filter(entry => ['ordinary', 'exact', 'cells'].includes(entry.kind) && entry.tick < first.deliveredTick
           && entry.at - first.at < READ_DEADLINE_MS).length : 0
         Object.assign(window, { ok: attempt.ok, failed, early })
-        ends.set(attempt.at, ledger.entries.length)
+        ends.set(attemptKey(attempt.at), ledger.entries.length)
       }
     }, { flush: 'sync' })
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
@@ -353,13 +354,15 @@ describe('Baseline report: model-based ledger', () => {
 
     async function check() {
       const session = wrapper.session()
-      const denial = ledger.entries.filter(entry => entry.kind === 'request' && entry.done && entry.code === 'report_access_denied').at(-1)
+      const denial = ledger.entries.filter(entry => entry.done && entry.code === 'report_access_denied').at(-1)
       if (denial && !ledger.entries.some(entry => entry.kind === 'discover' && entry.done && entry.ok && entry.deliveredTick > denial.deliveredTick
         && ((entry.value as LearnV2ReportDiscovery).grants?.length ?? 0) > 0)) {
         expect(wrapper.findAll('[data-testid^="baseline-tile-"]')).toHaveLength(0)
+        if (find('baseline-report-page').attributes('data-report-status') !== 'denied') expect(find('baseline-heading').exists()).toBe(false)
         reached.add('denial_hides_report')
       }
-      if (!find('baseline-report').exists()) {
+      if (!find('baseline-report').exists() || find('baseline-report').attributes('data-view') === 'denied') {
+        expect(wrapper.findAll('[data-testid^="baseline-tile-"]')).toHaveLength(0)
         lastView = null
         return
       }
@@ -401,6 +404,12 @@ describe('Baseline report: model-based ledger', () => {
       }
       for (const entry of ledger.entries.slice(readsChecked)) {
         if (entry.kind === 'cells' && !ledger.entries.some(other => other.kind === 'cells' && other.attempt === entry.attempt && other.tick < entry.tick)) {
+          const refusedPage = ledger.entries.filter(other => other.kind === 'cells' && other.run === entry.run && other.done && other.ok
+            && (other.value as { status?: string }).status === 'failed' && other.deliveredTick < entry.tick).at(-1)
+          if (refusedPage) {
+            expect(ledger.entries.some(other => other.kind === 'exact' && other.run === entry.run && other.done && other.ok && other.tick > refusedPage.deliveredTick
+              && other.deliveredTick < entry.tick && (other.value as { status?: string }).status === 'sealed')).toBe(true)
+          }
           const cycle = ledger.entries.filter(other => (other.kind === 'ordinary' || other.kind === 'exact') && other.tick < entry.tick).at(-1)
           if (cycle?.run === entry.run) {
             const exact = ledger.entries.filter(other => other.kind === 'exact' && other.run === entry.run && other.tick < entry.tick).at(-1)
@@ -499,7 +508,7 @@ describe('Baseline report: model-based ledger', () => {
       }
       if (session?.outcomeOpen) expect(enabled('baseline-refresh')).toBe(false)
       const lastAttempt = session?.state.facts.attempt
-      const failedEnd = lastAttempt?.ok === false ? ends.get(lastAttempt.at) : undefined
+      const failedEnd = lastAttempt?.ok === false ? ends.get(attemptKey(lastAttempt.at)) : undefined
       if (session && failedEnd !== undefined && ledger.quiet() && !session.state.rechecking) {
         const after = ledger.entries.slice(failedEnd)
         const current = session.target.value
@@ -534,7 +543,7 @@ describe('Baseline report: model-based ledger', () => {
       const attempt = session?.state.facts.attempt
       if (renewal && attempt?.at === renewal.at && attempt.ok !== null && ledger.quiet()) {
         const related = new Set([session?.target.value, session?.state.request?.id].filter(Boolean))
-        const exacts = ledger.entries.slice(renewal.mark, ends.get(renewal.at)).filter(entry => entry.kind === 'exact' && related.has(entry.run))
+        const exacts = ledger.entries.slice(renewal.mark, ends.get(attemptKey(renewal.at))).filter(entry => entry.kind === 'exact' && related.has(entry.run))
         if ([...new Set(exacts.map(entry => entry.run))].some(run => !exacts.filter(entry => entry.run === run).at(-1)!.ok)) {
           expect(attempt.ok).toBe(false)
           expect(enabled('baseline-export')).toBe(false)
@@ -726,6 +735,21 @@ describe('Baseline report: model-based ledger', () => {
           server.refusing.add(shown)
           ledger.arm('exact', 'fail')
           ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+          break
+        }
+        case 'deny_any': {
+          const session = wrapper.session()
+          if (!session || !find('baseline-report').exists()) break
+          const kind = (['ordinary', 'exact', 'cells', 'download', 'request'] as const)[pick(5)]!
+          ledger.arm(kind, 'deny')
+          ledger.queue('discover', [null, 'fail'])
+          if (kind === 'request' && enabled('baseline-refresh')) await find('baseline-refresh').trigger('click')
+          else if (kind === 'download' && enabled('baseline-export')) {
+            await find('baseline-export').trigger('keydown', { key: 'Enter' })
+            await flushPromises()
+            ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+          }
+          else if (!session.state.rechecking) void session.retryList()
           break
         }
         case 'export': {

@@ -27,6 +27,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const enabled = options.enabled ?? LEARN_MEASUREMENT_CAPABILITIES.reports
   const session = shallowRef<ReportSession | null>(null)
   const deniedAccount = useState<string | null>('learn-report-denied-account', () => null)
+  const refusedAccount = useState<string | null>('learn-report-refused-account', () => null)
   const invalidation = useState('learn-report-grant-invalidation', () => ({ epoch: 0, origin: 0 }))
   const active = enabled && import.meta.client
   const client = active && (!options.viewer || !options.discover) ? useConvex() : null
@@ -67,6 +68,8 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
       authority, discover, transport, now: options.now, onEnd: end, clock,
       owns: principal => viewer.current()?.principal === principal,
       onNoGrant: () => { invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id } },
+      onGrantRefused: () => { refusedAccount.value = viewer.account.value },
+      onGrantConfirmed: () => { if (refusedAccount.value === viewer.account.value) refusedAccount.value = null },
       installed: () => viewer.current(),
     })
     session.value = next
@@ -151,7 +154,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!current && signedOut.value && !mismatch.value) return 'signed_out'
     if (!current && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
     const phase = !current ? 'waiting'
-      : current.state.grantRefused && current.state.phase === 'ready'
+      : (current.state.grantRefused || (!!viewer?.account.value && refusedAccount.value === viewer.account.value)) && current.state.phase === 'ready'
         ? !current.state.rechecking && (current.state.discoveryErrored || current.state.facts.attempt?.ok === false) ? 'failed' : 'waiting'
         : ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase]
     return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus

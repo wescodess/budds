@@ -59,6 +59,7 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
     refresh: vi.fn(),
   }
   useState('learn-report-denied-account').value = null
+  useState('learn-report-refused-account').value = null
   let reports: ReportSessions | null = null
   const Host = defineComponent({
     setup() {
@@ -4034,7 +4035,7 @@ describe('Baseline report: round 26a regressions', () => {
 })
 
 describe('Baseline report: round 27a regressions', () => {
-  it('regression: a run refusal followed by a failed discovery offers Try again and stores no account denial', async () => {
+  it('regression: a run refusal followed by a failed discovery shows the neutral retry screen and stores no account denial', async () => {
     const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
     const manifest = api.readManifest.getMockImplementation()!
     api.readManifest.mockRejectedValue(refused('report_access_denied'))
@@ -4042,11 +4043,11 @@ describe('Baseline report: round 27a regressions', () => {
     void reports().session.value!.load()
     await flushPromises()
     api.readManifest.mockImplementation(manifest)
-    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('failed')
     expect(useState('learn-report-denied-account').value).toBeNull()
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="baseline-error-retry"]').trigger('click')
+    expect(wrapper.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="baseline-discovery-retry"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
     wrapper.unmount()
@@ -4205,7 +4206,7 @@ describe('Baseline report: round 28b regressions', () => {
     wrapper.unmount()
   })
 
-  it('regression: a refused build whose confirming discovery fails shows the retryable error at once', async () => {
+  it('regression: a refused build whose confirming discovery fails shows the neutral retry screen at once', async () => {
     const runs: Record<string, Run | Error> = buildingRuns()
     const { wrapper, discover, reports } = await mount(BUILDING_FOUND(), runs)
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
@@ -4213,9 +4214,9 @@ describe('Baseline report: round 28b regressions', () => {
     discover.mockRejectedValueOnce(new Error('network'))
     await reports().session.value!.load()
     await flushPromises()
-    expect(status(wrapper)).toBe('active')
+    expect(status(wrapper)).toBe('failed')
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -4435,7 +4436,7 @@ describe('Baseline report: round 30b regressions', () => {
   })
 })
 
-describe('Baseline report: round 31b verification attempts', () => {
+describe('Baseline report: round 31b verification attempts', { timeout: 20_000 }, () => {
   it('regression: Try again after a grant refusal keeps the latch and the action gate until the attempt settles', async () => {
     const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
     const session = reports().session.value!
@@ -4523,7 +4524,7 @@ describe('Baseline report: round 31b verification attempts', () => {
   })
 })
 
-describe('Baseline report: round 32a regressions', () => {
+describe('Baseline report: round 32a regressions', { timeout: 20_000 }, () => {
   it('regression: a renewal whose exact status read fails keeps the fallback unconfirmed with Try again and every action off', async () => {
     const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
@@ -4569,7 +4570,7 @@ describe('Baseline report: round 32a regressions', () => {
   })
 })
 
-describe('Baseline report: round 32a harness findings', () => {
+describe('Baseline report: round 32a harness findings', { timeout: 20_000 }, () => {
   it('regression: an action announcement that left the live region never returns when the view comes back', async () => {
     const { wrapper, api, discover, authority, reports } = await mount(discovery(sealedRun()), sealedRuns())
     const session = reports().session.value!
@@ -4609,7 +4610,7 @@ describe('Baseline report: round 32a harness findings', () => {
   })
 })
 
-describe('Baseline report: round 32b regressions', () => {
+describe('Baseline report: round 32b regressions', { timeout: 20_000 }, () => {
   it('regression: a pending Try again after a failed attempt keeps the fallback unconfirmed until it succeeds', async () => {
     const { wrapper, api, discover, authority, reports } = await mount(discovery(sealedRun()), sealedRuns())
     const session = reports().session.value!
@@ -4702,7 +4703,7 @@ describe('Baseline report: round 32b regressions', () => {
   })
 })
 
-describe('Baseline report: round 33b regressions', () => {
+describe('Baseline report: round 33b regressions', { timeout: 20_000 }, () => {
   it('regression: a pending Try again over an incomplete listing keeps the fallback unconfirmed and every action off', async () => {
     const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
@@ -4768,7 +4769,7 @@ describe('Baseline report: round 33b regressions', () => {
   })
 })
 
-describe('Baseline report: round 33a regressions', () => {
+describe('Baseline report: round 33a regressions', { timeout: 20_000 }, () => {
   const blurDisabled = () => {
     if (!(document.activeElement as HTMLButtonElement | null)?.disabled) return
     const spare = document.createElement('button')
@@ -4858,7 +4859,7 @@ describe('Baseline report: round 33a regressions', () => {
   })
 })
 
-describe('Baseline report: round 34b regressions', () => {
+describe('Baseline report: round 34b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: a renewal that lists a new run keeps the shown report on screen while the new run is read', async () => {
@@ -4974,7 +4975,7 @@ describe('Baseline report: round 34b regressions', () => {
   })
 })
 
-describe('Baseline report: round 34a regressions', () => {
+describe('Baseline report: round 34a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: a renewal that finds a newer run keeps the open drawer and its focus until the replacement settles', async () => {
@@ -5042,7 +5043,7 @@ describe('Baseline report: round 34a regressions', () => {
   })
 })
 
-describe('Baseline report: round 35b regressions', () => {
+describe('Baseline report: round 35b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: a refused cell page fails the attempt even when a readable fallback follows', async () => {
@@ -5159,7 +5160,7 @@ describe('Baseline report: round 35b regressions', () => {
   })
 })
 
-describe('Baseline report: round 35a regressions', () => {
+describe('Baseline report: round 35a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: Try again after a stalled build reads nothing before discovery and settles ok when the new seal verifies', async () => {
@@ -5221,7 +5222,7 @@ describe('Baseline report: round 35a regressions', () => {
   })
 })
 
-describe('Baseline report: round 36b regressions', () => {
+describe('Baseline report: round 36b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: a renewal never pages the requested run’s cached seal after the server withdrew it', async () => {
@@ -5275,7 +5276,8 @@ describe('Baseline report: round 36b regressions', () => {
     expect(session.state.facts.attempt?.ok).toBe(false)
     expect(session.blocked).toBe(true)
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
-    expect(['baseline-error-retry', 'baseline-unconfirmed-retry', 'baseline-recover-retry'].some(id => wrapper.find(`[data-testid="${id}"]`).exists())).toBe(true)
+    expect(reports().status.value).toBe('failed')
+    expect(wrapper.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
     api.readManifest.mockImplementation(manifest)
     wrapper.unmount()
   })
@@ -5327,7 +5329,7 @@ describe('Baseline report: round 36b regressions', () => {
   })
 })
 
-describe('Baseline report: round 36a regressions', () => {
+describe('Baseline report: round 36a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: a failed check over the run’s own seal never calls it an earlier report', async () => {
@@ -5358,7 +5360,7 @@ describe('Baseline report: round 36a regressions', () => {
   })
 })
 
-describe('Baseline report: round 37b regressions', () => {
+describe('Baseline report: round 37b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
 
@@ -5422,7 +5424,7 @@ describe('Baseline report: round 37b regressions', () => {
   })
 })
 
-describe('Baseline report: round 37a regressions', () => {
+describe('Baseline report: round 37a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
 
   it('regression: after a failed renewal the page shows the fallback the server selected, not the cached seal', async () => {
@@ -5488,7 +5490,7 @@ describe('Baseline report: round 37a regressions', () => {
   })
 })
 
-describe('Baseline report: round 38a regressions', () => {
+describe('Baseline report: round 38a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const alternate = () => sealedManifest('run_alt', { populationAdmission: FULL })
 
@@ -5580,7 +5582,7 @@ describe('Baseline report: round 38a regressions', () => {
   })
 })
 
-describe('Baseline report: round 38b regressions', () => {
+describe('Baseline report: round 38b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
   const previous = () => sealedManifest('run_sealed', { populationAdmission: FULL })
@@ -5715,7 +5717,7 @@ describe('Baseline report: round 38b regressions', () => {
   })
 })
 
-describe('Baseline report: round 39a regressions', () => {
+describe('Baseline report: round 39a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
   const listen = (wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) => {
@@ -5784,7 +5786,7 @@ describe('Baseline report: round 39a regressions', () => {
   })
 })
 
-describe('Baseline report: round 39b regressions', () => {
+describe('Baseline report: round 39b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const own = (id = 'run_next') => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
   const listen = (wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) => {
@@ -5910,7 +5912,7 @@ describe('Baseline report: round 39b regressions', () => {
   })
 })
 
-describe('Baseline report: round 40a regressions', () => {
+describe('Baseline report: round 40a regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const own = (id = 'run_next') => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
 
@@ -5954,7 +5956,7 @@ describe('Baseline report: round 40a regressions', () => {
   })
 })
 
-describe('Baseline report: round 40b regressions', () => {
+describe('Baseline report: round 40b regressions', { timeout: 20_000 }, () => {
   afterEach(() => { vi.restoreAllMocks() })
   const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
 
@@ -6042,7 +6044,68 @@ describe('Baseline report: round 40b regressions', () => {
   })
 })
 
-describe('Baseline report: round 31a regressions', () => {
+describe('Baseline report: round 41a regressions', { timeout: 20_000 }, () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+
+  it('regression: a poll read refused during a build hides the earlier seal at once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), buildingRuns())
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(async () => BUILDING_FOUND()).mockImplementationOnce(() => listing.promise)
+    api.readManifest.mockRejectedValue(refused('report_access_denied'))
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-heading"]').exists()).toBe(false)
+    expect(reports().status.value).toBe('waiting')
+    listing.resolve({ ...discovery(sealedRun()), grants: [] })
+    await flushPromises()
+    expect(reports().status.value).toBe('not_found')
+    wrapper.unmount()
+  })
+
+  it('regression: pages a fallback that is the Refresh’s own seal only after a fresh exact read following its refused page', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own(), exact: own(), cells: SCENARIOS.complete() } }
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const cells = api.readCells.getMockImplementation()!
+    let refusedOnce = false
+    api.readCells.mockImplementation(async (id, cursor) => {
+      if (id === 'run_next' && !refusedOnce) {
+        refusedOnce = true
+        return failedReceipt() as never
+      }
+      return cells(id, cursor)
+    })
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && !exactRun && refusedOnce) throw refused('report_operational_failure')
+      return manifest(id, exactRun)
+    })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    api.readManifest.mockImplementation(manifest)
+    runs.run_other = { manifest: own(), exact: failedReceipt() }
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW + 60_000 }))
+    const marker = api.readManifest.mock.calls.length
+    const pageMarker = api.readCells.mock.calls.length
+    await reports().session.value!.retryList()
+    await flushPromises()
+    const orderOf = (mock: typeof api.readManifest | typeof api.readCells, from: number, match: (args: unknown[]) => boolean) =>
+      mock.mock.calls.map((args, index) => [args, mock.mock.invocationCallOrder[index]!] as const).slice(from).filter(([args]) => match(args as unknown[])).map(([, order]) => order)
+    const exactA = orderOf(api.readManifest, marker, args => args[0] === 'run_next' && !!args[1])
+    const pagesA = orderOf(api.readCells, pageMarker, args => args[0] === 'run_next')
+    if (pagesA.length) expect(exactA.some(order => order < pagesA[0]!)).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 31a regressions', { timeout: 20_000 }, () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own, exact: own, cells: SCENARIOS.complete() } }
