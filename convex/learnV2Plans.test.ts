@@ -5,6 +5,8 @@ import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
+import { deliveryRubric } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
 
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|plan-owner', name: 'Plan Owner' }
@@ -44,6 +46,71 @@ function input() {
 }
 
 describe('Learn V2 study-plan preview and acceptance', () => {
+  test.each(['first lesson ready', 'prefetch deadline elapsed'] as const)('orders initial session generation until %s', async endOfWait => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2030-09-16T12:58:30Z'))
+    const { t, owner, learningVoid, blueprint, objectiveIds } = await setupPlan()
+    const { snapshotId, excerptId } = await t.run(async ctx => {
+      const userId = identity.tokenIdentifier
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: learningVoid._id,
+        origin: 'user_url', externalKey: 'https://source.example/study-material' })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId: learningVoid._id, sourceIdentityId,
+        blueprintRevisionId: blueprint._id, revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+      const excerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: snapshotId, locator: 'section:1',
+        excerpt: 'The sample explains the worked example.', rightsStatus: 'permitted' })
+      for (const objectiveId of objectiveIds) {
+        await ctx.db.patch(objectiveId, { assessmentContract: deliveryRubric })
+        await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId: snapshotId, coverage: 'strong' })
+      }
+      return { snapshotId, excerptId }
+    })
+    const preview = await owner.mutation(api.learnV2Plans.createPlanPreview, { learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id, expectedVoidRevision: 5, expectedBlueprintRecordRevision: 4,
+      idempotencyKey: 'ordered-prefetch-preview', schedulingInput: { ...input(), minRestMinutes: 720 } })
+    await owner.mutation(api.learnV2Plans.acceptPlanPreview, { studyPlanRevisionId: preview._id as Id<'studyPlanRevisions'>,
+      expectedVoidRevision: 5, expectedPlanRecordRevision: 1, idempotencyKey: 'ordered-prefetch-accept' })
+    const sessionRows = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))!.plan.sessions
+    const [first, later] = sessionRows
+    expect(later!.scheduledStartAt).toBeGreaterThan(first!.scheduledEndAt!)
+    const work = await t.run(async ctx => (await ctx.db.system.query('_scheduled_functions').take(8)).map(row =>
+      row.args[0] as { tokenIdentifier: string, jobId: Id<'learnJobs'>, expectedRevision: number }))
+    const [firstWork, laterWork] = work
+    expect(work).toHaveLength(2)
+
+    const deferred = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, laterWork!)
+    expect(deferred.kind).toBe('deferred')
+    if (endOfWait === 'prefetch deadline elapsed') {
+      vi.setSystemTime(Date.now() + 5 * 60_000)
+      await expect(t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, laterWork!)).resolves.toMatchObject({ kind: 'leased' })
+      expect(await t.run(ctx => ctx.db.get(firstWork!.jobId))).toMatchObject({ status: 'queued' })
+      return
+    }
+    const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, firstWork!)
+    if (lease.kind !== 'leased') throw new Error('Expected the first lesson to be leased')
+    const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, { ...firstWork!,
+      leaseToken: lease.leaseToken, expectedRevision: lease.revision })
+    const publication = await t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, { ...firstWork!,
+      leaseToken: lease.leaseToken, expectedRevision: begun.revision,
+      candidateJson: JSON.stringify({ version: 'learn-v2.session-content.v1', generatorVersion: 'ordered-prefetch-test', assessmentRubric: deliveryRubric,
+        blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({ kind, order, content: `${kind} example`, claimOrders: [0] })),
+        claims: [{ order: 0, claim: 'The sample explains the worked example.', supportSourceSnapshotIds: [snapshotId] }] }),
+      verifierDecisionsJson: JSON.stringify({ version: 'learn-v2.entailment.v2', decisions: [{ claimOrder: 0,
+        sourceSnapshotId: snapshotId, sourceExcerptId: excerptId, decision: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.99 }] }) })
+    expect(publication.status).toBe('ready')
+    await expect(t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, laterWork!)).resolves.toMatchObject({ kind: 'leased' })
+
+    vi.setSystemTime(first!.scheduledStartAt)
+    const selected = (await owner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))!.plan.sessions
+      .find(session => session.status === 'ready' || session.status === 'in_progress')!
+    expect(selected._id).toBe(first!._id)
+    expect(await owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: learningVoid._id, studySessionId: selected._id }))
+      .toMatchObject({ status: 'ready', scheduledStartAt: Date.now(), content: { revision: 1 } })
+    await expect(owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: selected._id,
+      expectedSessionRevision: selected.revision, expectedContentRevision: 1, idempotencyKey: 'ordered-prefetch-start' }))
+      .resolves.toMatchObject({ status: 'in_progress' })
+  })
+
   test.each(['draft', 'accepted'] as const)('source purge preserves %s scheduling snapshots, projection, acceptance and reflow', async state => {
     vi.useFakeTimers()
     vi.setSystemTime(Date.parse('2030-09-01T12:00:00Z'))

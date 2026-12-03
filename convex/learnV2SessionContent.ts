@@ -66,6 +66,7 @@ import { hasLearnSessionReflowAuthority, requireLearnActiveWorkPlan } from './li
 
 const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
+const PREFETCH_RETRY_MS = 5_000;
 const PROVIDER_TIMEOUT_MS = 90_000;
 const MAX_ATTEMPTS = 2;
 
@@ -391,12 +392,15 @@ async function inputs(
   return { session, plan, blueprint, retrieval, assessment };
 }
 
+const sessionContentWorkArgs = {
+  tokenIdentifier: v.string(),
+  jobId: v.id("learnJobs"),
+  expectedRevision: v.number(),
+  afterJobId: v.optional(v.id("learnJobs")),
+};
+
 export const leaseSessionContentGeneration = internalMutation({
-  args: {
-    tokenIdentifier: v.string(),
-    jobId: v.id("learnJobs"),
-    expectedRevision: v.number(),
-  },
+  args: sessionContentWorkArgs,
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
     if (
@@ -409,6 +413,15 @@ export const leaseSessionContentGeneration = internalMutation({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
       await block(ctx, job, "access_revoked");
       return { kind: "blocked" as const };
+    }
+    const prefetchTimeRemaining = (job.createdAt ?? job._creationTime) + LEASE_MS - Date.now();
+    if (args.afterJobId && job.status === "queued" && prefetchTimeRemaining > 0) {
+      const earlier = await ctx.db.get("learnJobs", args.afterJobId);
+      if (earlier && earlier.userId === job.userId && earlier.type === TYPE && earlier.studyPlanRevisionId === job.studyPlanRevisionId
+        && earlier.studySessionId !== job.studySessionId && ["queued", "leased", "running"].includes(earlier.status)) {
+        await ctx.scheduler.runAfter(Math.min(PREFETCH_RETRY_MS, prefetchTimeRemaining), internal.learnV2SessionContent.executeSessionContentGeneration, args);
+        return { kind: "deferred" as const };
+      }
     }
     try {
       await inputs(ctx, args.tokenIdentifier, job);
@@ -1121,19 +1134,17 @@ export const publishPilotLesson = pilotInternalMutation({
 });
 
 export const executeSessionContentGeneration = internalAction({
-  args: {
-    tokenIdentifier: v.string(),
-    jobId: v.id("learnJobs"),
-    expectedRevision: v.number(),
-  },
-  handler: async (ctx, args): Promise<{ status: string }> => {
+  args: sessionContentWorkArgs,
+  handler: async (ctx, work): Promise<{ status: string }> => {
+    const { tokenIdentifier, jobId, expectedRevision } = work;
+    const args = { tokenIdentifier, jobId, expectedRevision };
     const lease:
       | { kind: "leased"; leaseToken: string; revision: number }
-      | { kind: "blocked" } = await ctx.runMutation(
+      | { kind: "blocked" | "deferred" } = await ctx.runMutation(
       internal.learnV2SessionContent.leaseSessionContentGeneration,
-      args,
+      work,
     );
-    if (lease.kind !== "leased") return { status: "blocked" };
+    if (lease.kind !== "leased") return { status: lease.kind };
     const begun: { status: "running" | "blocked"; revision: number } =
       await ctx.runMutation(
         internal.learnV2SessionContent.beginSessionContentGeneration,

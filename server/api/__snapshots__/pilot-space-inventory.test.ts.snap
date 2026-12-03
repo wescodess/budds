@@ -705,11 +705,11 @@ learnV2SearchActions
 learnV2SessionContent
   beginSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   commitSessionContentCandidate [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
-  executeSessionContentGeneration [shared guard]: jobId -> learnJobs
+  executeSessionContentGeneration [shared guard]: afterJobId -> learnJobs, jobId -> learnJobs
   getSessionContent [specific authority]: studySessionId -> studySessions
   getSessionContentDelivery [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
   getSessionContentGenerationInput [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
-  leaseSessionContentGeneration [shared guard]: jobId -> learnJobs
+  leaseSessionContentGeneration [shared guard]: afterJobId -> learnJobs, jobId -> learnJobs
   markSessionContentDispatchStarted [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   markSessionContentVerifierDispatchStarted [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   publishPilotLesson [specific authority]: studySessionId -> studySessions
