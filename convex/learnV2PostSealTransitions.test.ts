@@ -1503,17 +1503,35 @@ async function verifyUnboundSessionRollback(stage: RollbackStage) {
     await expectRollbackReflow(f, studySessionId, false)
     return
   }
-  if (stage === 'started') {
-    await expectRollbackReflow(f, studySessionId, false)
-    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toEqual(before)
-  }
   const response = 'A response to the original activity.'
-  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+  const submit = () => f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
     studySessionId, threadId: attached.threadId, activityId: attached.activityId, expectedRevision: before.thread.revision,
     expectedSessionRevision: before.session.revision, response, confidence: 3,
     idempotencyKey: 'unbound_canvas_rollback_submit_12345',
-  })).toMatchObject({ kind: 'ok', value: { status: 'submitted' } })
-  if (stage === 'submitted') await expectRollbackReflow(f, studySessionId, false)
+  })
+  const score = () => f.owner.action(api.learnAdaptive.submitResponse, {
+    studySessionId, threadId: attached.threadId, activityId: attached.activityId, expectedSessionRevision: before.session.revision,
+    expectedContentRevision: before.session.contentRevision, expectedPlanRecordRevision: before.session.planRecordRevision!,
+    expectedBlueprintRecordRevision: before.session.blueprintRecordRevision, response, confidence: 3, idempotencyKey: 'unbound_canvas_rollback_score_12345',
+  })
+  const expectBlockedAfterReflow = async () => {
+    await expectRollbackReflow(f, studySessionId, false)
+    const args = { threadId: attached.threadId }
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)).toMatchObject({ status: 'blocked', responsePrompt: null })
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'unbound_superseded_canvas_delivery' }))
+      .toMatchObject({ value: { status: 'blocked', responsePrompt: null } })
+  }
+  if (stage === 'started') {
+    await expectBlockedAfterReflow()
+    await expect(submit()).rejects.toThrow('Started Canvas activity is unavailable')
+    return
+  }
+  expect(await submit()).toMatchObject({ kind: 'ok', value: { status: 'submitted' } })
+  if (stage === 'submitted') {
+    await expectBlockedAfterReflow()
+    await expect(score()).rejects.toThrow('Started session pin is no longer current')
+    return
+  }
   await f.t.run(async ctx => ctx.db.insert('masteryRecords', {
     userId: deliveryIdentity.tokenIdentifier, blueprintRevisionId: f.graph.blueprintRevisionId, objectiveId: f.graph.objectiveId,
     scopeKey: await masteryScopeKey(deliveryIdentity.tokenIdentifier, f.graph.blueprintRevisionId, f.graph.objectiveId),
@@ -1524,13 +1542,9 @@ async function verifyUnboundSessionRollback(stage: RollbackStage) {
     choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({
       criterionResults: [{ key: 'accuracy', awarded: true }], misconceptionTags: [] }) } }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })))
-  expect(await f.owner.action(api.learnAdaptive.submitResponse, {
-    studySessionId, threadId: attached.threadId, activityId: attached.activityId, expectedSessionRevision: before.session.revision,
-    expectedContentRevision: before.session.contentRevision, expectedPlanRecordRevision: before.session.planRecordRevision!,
-    expectedBlueprintRecordRevision: before.session.blueprintRecordRevision, response, confidence: 3, idempotencyKey: 'unbound_canvas_rollback_score_12345',
-  })).toMatchObject({ kind: 'accepted', status: 'completed' })
-  if (stage === 'scored' || stage === 'fed back') await expectRollbackReflow(f, studySessionId, false)
+  expect(await score()).toMatchObject({ kind: 'accepted', status: 'completed' })
   expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ status: 'feedback' })
+  await expectBlockedAfterReflow()
 }
 
 const sessionValidators = schema.tables.studySessions.validator.fields

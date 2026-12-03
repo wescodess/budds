@@ -695,14 +695,25 @@ export const beginMasteryScoring = internalMutation({
     adaptiveAdmission: v.optional(v.object({ threadId: v.id('learningThreads'), activityId: v.string(), manifestVersion: v.string() })),
   },
   handler: async (ctx, args) => {
-    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+    if (!await hasLearnV2Access(ctx, args.tokenIdentifier)
+      || args.adaptiveAdmission && !await hasAdaptiveExperienceAccess(ctx, args.tokenIdentifier)) {
+      const today = await reserveStoredTodayMastery(ctx, args)
+      if (today) return today
       if (args.adaptiveAdmission) return { kind: 'denied' as const, code: 'adaptive_gate_unavailable' as const, message: 'Adaptive Learn is unavailable.', retryable: false }
       throw new Error('Learn V2 access denied')
     }
     validateAttemptRequest(args)
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) throw new Error('Saved submission and verified execution receipt required')
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q => q.eq('userId', args.tokenIdentifier).eq('contextPins.studySessionId', args.studySessionId)).first()) {
+      const today = await reserveStoredTodayMastery(ctx, args)
+      if (today) return today
+      throw new Error('Saved submission and verified execution receipt required')
+    }
     const fingerprints = await requestFingerprints(args)
-    let scope: Awaited<ReturnType<typeof sessionScope>> | undefined
+    const readReservationScope = async () => {
+      const session = await getLearnSession(ctx, args.studySessionId)
+      return (await reserveStoredTodayMastery(ctx, args, session))
+        ?? { kind: 'session' as const, scope: await sessionScope(ctx, args.tokenIdentifier, session) }
+    }
     let adaptiveActivity: Doc<'learningThreadActivities'> | undefined
     const attempt = await ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
     const existing = await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', args.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()
@@ -742,7 +753,9 @@ export const beginMasteryScoring = internalMutation({
         || existing.providerPilotManifestVersion || existing.providerProductPolicyVersion || existing.providerRollbackPolicyVersion)) {
         return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable' as const, message: 'Use the Adaptive Learn submission to continue this scoring request.', retryable: false }
       }
-      scope ??= await sessionScope(ctx, args.tokenIdentifier, args.studySessionId)
+      const resolved = await readReservationScope()
+      if (resolved.kind === 'stored_today') return resolved
+      const { scope } = resolved
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
       if (args.adaptiveAdmission) {
         const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
@@ -762,7 +775,9 @@ export const beginMasteryScoring = internalMutation({
       }
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken }
     }
-    scope ??= await sessionScope(ctx, args.tokenIdentifier, args.studySessionId)
+    const resolved = await readReservationScope()
+    if (resolved.kind === 'stored_today') return resolved
+    const { scope } = resolved
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
     if (args.adaptiveAdmission) {
       const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
@@ -1010,25 +1025,21 @@ export async function submitMasteryAttemptForOwner(
   adaptiveAdmission?: AdaptiveAdmissionContext,
 ): Promise<MasteryAttemptActionResult> {
     const submission = { tokenIdentifier, ...args, ...(adaptiveAdmission ? { adaptiveAdmission } : {}) }
-    const accepted = LEARN_MEASUREMENT_CAPABILITIES.scoring
-      ? await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission)
-      : await ctx.runMutation(internal.learnV2Mastery.acceptStoredTodayMasterySubmission, submission)
-    if (accepted) {
+    const reservation = LEARN_MEASUREMENT_CAPABILITIES.scoring
+      ? { kind: 'sealed' as const, receipt: await ctx.runMutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, submission) }
+      : await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, submission)
+    if (reservation.kind === 'sealed' || reservation.kind === 'stored_today') {
+      const accepted = reservation.receipt
       if (accepted.kind === 'retryable') return { status: 'blocked', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: true }
       if (accepted.kind !== 'accepted') return { status: 'invalid', code: accepted.reasonCode, message: 'The response could not be accepted.', retryable: false }
       const result = await scoreMasterySubmissionForOwner(ctx, tokenIdentifier, { version: LEARN_V2_PUBLIC_API_VERSION, submissionId: accepted.submissionId,
         idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7) })
       if (result.status !== 'scored') return { status: 'blocked', code: result.status, message: 'Scoring is pending.', retryable: result.status === 'retryable_failure' }
       const outcome = await ctx.runQuery(internal.learnV2Mastery.getSealedMasteryAttemptOutcome, { tokenIdentifier, attemptId: result.result.attemptId })
-      return { status: 'completed', ...outcome, scorePercent: result.result.scorePercent, replayed: accepted.replayed }
+      return { status: 'completed', ...outcome, scorePercent: result.result.scorePercent, replayed: accepted.replayed ?? false }
     }
-    if (adaptiveAdmission) {
-      const gate: { allowed: boolean } = await ctx.runQuery(internal.lib.adaptiveLearnAccess.checkAdaptiveJobAdmission, { tokenIdentifier })
-      if (!gate.allowed) return { status: 'denied', code: 'adaptive_gate_unavailable', message: 'Adaptive Learn is unavailable.', retryable: false }
-    }
-    const reservation = await ctx.runMutation(internal.learnV2Mastery.beginMasteryScoring, { tokenIdentifier, ...args, ...(adaptiveAdmission ? { adaptiveAdmission } : {}) })
     if (reservation.kind === 'denied' || reservation.kind === 'blocked') return { status: reservation.kind, code: reservation.code, message: reservation.message, retryable: reservation.retryable,
-      ...(adaptiveAdmission ? { admission: providerAdmissionMetadata('reservation') } : {}) }
+      ...(adaptiveAdmission && reservation.code !== 'adaptive_gate_unavailable' ? { admission: providerAdmissionMetadata('reservation') } : {}) }
     if (reservation.kind === 'replay') return { status: 'completed', attemptId: reservation.attemptId, scorePercent: reservation.scorePercent, state: reservation.state, nextReviewAt: reservation.nextReviewAt, feedback: reservation.feedback, replayed: true }
     if (reservation.kind === 'pending') {
       return { status: 'in_progress', replayed: false }
@@ -1377,13 +1388,11 @@ export const acceptCompatibilityWithinBudget = internalMutation(compatibilityMas
 export const acceptCompatibilityMasterySubmission = internalMutation(compatibilityMasterySubmission.public)
 
 const storedTodayMasterySubmission = budgetLearnMutation('learnV2Mastery:acceptStoredTodayWithinBudget', {
-  args: compatibilityMasteryArgs,
+  args: { ...compatibilityMasteryArgs, assessmentOpportunityId: v.id('learnAssessmentOpportunities') },
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
     ctx = learnReadContext(ctx)
-    const session = await getLearnSession(ctx, args.studySessionId)
-    if (session?.userId !== args.tokenIdentifier || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return null
-    const opportunity = await ctx.db.get(session.assessmentOpportunityId)
+    const opportunity = await ctx.db.get(args.assessmentOpportunityId)
     if (opportunity?.userId !== args.tokenIdentifier || opportunity.todayAdmission === undefined) return null
     validateAttemptRequest(args)
     return await acceptCompatibilityResponse(ctx, args, opportunity)
@@ -1391,6 +1400,21 @@ const storedTodayMasterySubmission = budgetLearnMutation('learnV2Mastery:acceptS
 }, retryableResponseReceipt, async (_ctx, _args, _result, error) => isLearnReadIncomplete(error))
 export const acceptStoredTodayWithinBudget = internalMutation(storedTodayMasterySubmission.internal)
 export const acceptStoredTodayMasterySubmission = internalMutation(storedTodayMasterySubmission.public)
+
+async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptRequest & { tokenIdentifier: string, adaptiveAdmission?: AdaptiveAdmissionContext },
+  session?: Doc<'studySessions'> | null): Promise<{ kind: 'stored_today', receipt: LearnResponseReceipt & { replayed?: boolean } } | null> {
+  if (LEARN_MEASUREMENT_CAPABILITIES.scoring) return null
+  try {
+    if (session === undefined) session = await getLearnSession(learnReadContext(ctx), args.studySessionId)
+    if (session?.userId !== args.tokenIdentifier || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return null
+    const receipt: LearnResponseReceipt & { replayed?: boolean } | null =
+      await ctx.runMutation(internal.learnV2Mastery.acceptStoredTodayMasterySubmission, { ...args, assessmentOpportunityId: session.assessmentOpportunityId })
+    return receipt ? { kind: 'stored_today', receipt } : null
+  } catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+    return { kind: 'stored_today', receipt: retryableResponseReceipt }
+  }
+}
 
 export const commitSealedMasteryAttempt = internalMutation({
   args: { ...sealedScoringArgs, executionId: v.id('learnScoringExecutions') },

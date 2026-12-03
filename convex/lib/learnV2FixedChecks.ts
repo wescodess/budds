@@ -180,6 +180,21 @@ export async function hasLearnReflowPlanAuthority(ctx: ReadCtx, userId: string, 
     && !!await readReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision, dependencies)
 }
 
+async function hasLearnSupersededWorkAuthority(ctx: ReadCtx, userId: string, source: Plan, work?: Doc<'studySessions'> | Assessment) {
+  if (!work) return hasLearnReflowPlanAuthority(ctx, userId, source)
+  if (!('contextPins' in work)) return hasLearnSessionReflowAuthority(ctx, userId, work, source)
+  const pins = work.contextPins
+  if (work.userId !== userId || work.learningVoidId !== source.learningVoidId || pins.kind === 'calibration'
+    || pins.studyPlanId !== source.studyPlanId || pins.studyPlanRevisionId !== source._id || pins.planRevision !== source.revision) return false
+  if (work.workPlanPinId) return !!await readLearnAssessmentPlanPin(ctx, work, source, true)
+  if (work.purpose.kind === 'measurement_cold' || work.purpose.kind === 'measurement_delayed')
+    return hasLearnReflowPlanAuthority(ctx, userId, source, pins.planRecordRevision, undefined, work.todayAdmission !== undefined)
+  if (pins.kind !== 'session' || work.purpose.kind !== 'independent_application') return false
+  const session = await getLearnSession(ctx, pins.studySessionId)
+  return session?.assessmentOpportunityId === work._id
+    && await hasLearnSessionReflowAuthority(ctx, userId, session, source, pins.planRecordRevision)
+}
+
 export async function requireLearnActiveWorkPlan(ctx: ReadCtx, userId: string, source: Plan, work?: Doc<'studySessions'> | Assessment) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !(work && source.status === 'superseded')) return source
   const [root, learningVoid, blueprint] = await Promise.all([ctx.db.get(source.studyPlanId), ctx.db.get(source.learningVoidId),
@@ -191,10 +206,10 @@ export async function requireLearnActiveWorkPlan(ctx: ReadCtx, userId: string, s
     || blueprint.learningVoidId !== learningVoid._id || learningVoid.activeBlueprintRevisionId !== blueprint._id
     || root.learningVoidId !== learningVoid._id || !active || active.status !== 'accepted' || !samePlanScope(source, active, userId)
     || active.blueprintRecordRevision !== blueprint.recordRevision
-    || active._id !== source._id && !(work && source.revision < active.revision && currentReflowAuthority(root, active)
-      && ('contextPins' in work ? await readLearnAssessmentPlanPin(ctx, work, source, true)
-        : await hasLearnSessionReflowAuthority(ctx, userId, work, source))
-      || await hasLearnReflowPlanAuthority(ctx, userId, source, undefined, undefined, !!work))) throw new Error('Learn follow-up active plan unavailable')
+    || active._id !== source._id && (source.revision >= active.revision
+      || !await hasLearnSupersededWorkAuthority(ctx, userId, source, work)
+      || work && !currentReflowAuthority(root, active) && !await hasLearnReflowPlanAuthority(ctx, userId, source, undefined, undefined, true)))
+    throw new Error('Learn follow-up active plan unavailable')
   const latest = await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q =>
     q.eq('userId', userId).eq('studyPlanId', root._id)).order('desc').first()
   if (!latest || latest._id !== active._id && latest.status !== 'draft') throw new Error('Learn follow-up active plan unavailable')
@@ -419,9 +434,6 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
       return !!binding
     }
   }
-  if (!session.assessmentOpportunityId && !session.workPlanPinId && !session.carriedPlanRevisionId && plan.status === 'superseded'
-    && plan.userId === userId && ['in_progress', 'completed'].includes(session.status) && session.startedSessionContentId
-    && session.startedSessionContentRevision !== undefined) return acceptedPlanRecordRevision(plan) !== undefined
   return isDedicatedLearnCheck(session) && await hasLearnReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision)
     || await hasLearnCarriedSessionAuthority(ctx, userId, session, plan, pinnedRecordRevision)
 }

@@ -81,7 +81,7 @@ async function leaseAndBegin(t: ReturnType<typeof convexTest>, jobId: Id<'learnJ
   return { lease, begun }
 }
 
-test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content follows the active plan after %s reflows for a %s', async (count, placementKind) => {
+test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content requires the current plan after %s reflows for a %s', async (count, placementKind) => {
   vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
   const f = await seedGenerationGraph()
   const { lease, begun } = await leaseAndBegin(f.t, f.graph.jobId)
@@ -112,7 +112,7 @@ test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content f
     expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toBeNull()
     expect(await f.t.run(ctx => ctx.db.get(f.graph.sessionId))).toMatchObject({ status: 'in_progress', studyPlanRevisionId: f.graph.planRevisionId })
     expect(await f.t.run(ctx => ctx.db.get(f.graph.planId))).toMatchObject({ activeRevisionId: head })
-    expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
+    await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).rejects.toThrow('Study session is not current')
   }
 })
 

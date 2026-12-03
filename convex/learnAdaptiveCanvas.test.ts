@@ -89,7 +89,7 @@ async function fixture() {
 }
 
 describe('ready V2 adaptive Canvas', () => {
-  test.each([false, true])('ordinary Canvas reports its original activity after a reflow attempt with responses=%s', async responses => {
+  test.each([false, true])('ordinary Canvas requires the current plan after reflow with responses=%s', async responses => {
     vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
     const { t, owner, ids } = await fixture()
     const planId = await t.run(async ctx => {
@@ -115,7 +115,8 @@ describe('ready V2 adaptive Canvas', () => {
       expectedPlanRecordRevision: 5, idempotencyKey: 'ordinary_canvas_reflow_12345' })
     expect(await t.run(ctx => ctx.db.get(ids.studySessionId))).not.toHaveProperty('carriedPlanRevisionId')
     expect(reflow.successorPlanRevisionId).toBeDefined()
-    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toEqual(before)
+    expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({
+      status: 'blocked', recoveryState: 'stale', responsePrompt: null })
     if (responses) {
       await t.run(ctx => ctx.db.patch(ids.studySessionId, { carriedPlanRevisionId: reflow.successorPlanRevisionId! }))
       expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({
@@ -126,7 +127,7 @@ describe('ready V2 adaptive Canvas', () => {
       expectedRevision: before.thread.revision, response: 'Earth attracts the apple.', confidence: 4,
       idempotencyKey: 'ordinary_canvas_after_reflow_submit_12345' })
     if (responses) await expect(submission).resolves.toEqual({ version: 'learn-v2.responses.v1', kind: 'rejected', reasonCode: 'unavailable' })
-    else await expect(submission).resolves.toMatchObject({ kind: 'ok', value: { status: 'submitted' } })
+    else await expect(submission).rejects.toThrow('Started Canvas activity is unavailable')
   })
 
   test('responses-off expiry rejects an ordinary Canvas session ended after its slot without writing audit or receipt rows', async () => {

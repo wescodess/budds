@@ -4,6 +4,7 @@ import { getFunctionName, makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
+import { action, type ActionCtx } from './_generated/server'
 import schema from './schema'
 import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
@@ -42,8 +43,8 @@ function expectPinned(key: string, value: unknown) {
   }
 }
 
-async function fixture(placementKind: 'learning' | 'retained_review' = 'learning', started = true, transactionLimits = false) {
-  const t = convexTest({ schema, modules, transactionLimits })
+async function fixture(placementKind: 'learning' | 'retained_review' = 'learning', started = true, transactionLimits = false, registeredModules = modules) {
+  const t = convexTest({ schema, modules: registeredModules, transactionLimits })
   const owner = t.withIdentity({ tokenIdentifier: userId })
   const ids = await t.run(async ctx => {
     const now = Date.now()
@@ -511,8 +512,27 @@ test.each(['learning', 'retained_review'] as const)('off-state %s help delivery 
   }
 })
 
+function traceMasteryMutations(calls: string[]) {
+  return { ...modules, './learnV2Mastery.ts': async () => {
+    const mastery = await import('./learnV2Mastery')
+    const handler = Reflect.get(mastery.submitMasteryAttempt, '_handler')
+    if (typeof handler !== 'function') throw new Error('Mastery action handler is unavailable')
+    const submitMasteryAttempt = action({ args: mastery.masteryAttemptArgs, returns: mastery.masteryAttemptReturnValidator,
+      handler: (ctx, args): Promise<import('./learnV2Mastery').MasteryAttemptActionResult> => {
+        const runMutation: ActionCtx['runMutation'] = (reference, ...input) => {
+          calls.push(getFunctionName(reference))
+          return ctx.runMutation(reference, ...input)
+        }
+        return Reflect.apply(handler, undefined, [{ ...ctx, runMutation }, args])
+      },
+    })
+    return { ...mastery, submitMasteryAttempt }
+  } }
+}
+
 test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery feedback replay matches pinned dev', async kind => {
-  const f = await fixture()
+  const mutations: string[] = []
+  const f = await fixture('learning', true, true, traceMasteryMutations(mutations))
   const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, expectedContentRevision: 1, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1, response: 'My answer', confidence: 4, idempotencyKey: 'off_mastery_replay' }
   const projection = { templateVersion: 'learn-adaptive.feedback-templates.v1' as const, taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1' as const, criterionResults: [{ key: 'rule', label: 'Apply the rule correctly.', awarded: true, template: 'criterion_met', message: 'Apply the rule correctly.: criterion met.' }], misconceptionTags: [], misconceptionFeedback: [] }
   await f.t.run(ctx => ctx.db.insert('masteryAttempts', { userId, objectiveId: f.ids.objectiveId, blueprintRevisionId: f.ids.blueprintRevisionId, studySessionId: f.ids.studySessionId,
@@ -524,6 +544,7 @@ test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery fee
     if (kind !== 'invalid') throw error
     expectPinned(`feedback.${kind}`, { error: (error as Error).message })
   }
+  expect(mutations).toEqual(['learnV2Mastery:beginMasteryScoring'])
 })
 
 test.each(['attach', 'attached', 'started', 'submitted', 'ended'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
@@ -627,13 +648,18 @@ test('off-state Today learning start and replay match pinned dev', async () => {
   }
 }, 30_000)
 
-test('off-state content and delivery match dev for an ordinary started session on a superseded plan', async () => {
+async function ordinaryOffReflowFixture() {
   const f = await fixture('learning', false, true)
   await f.t.run(async ctx => {
     await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
     await ctx.db.patch(f.ids.studyPlanRevisionId, { acceptedAt: Date.now() - 1 })
     await ctx.db.patch(f.ids.studySessionId, { status: 'ready', missedAt: undefined })
   })
+  return f
+}
+
+test('off-state content and delivery match dev for an ordinary started session on a superseded plan', async () => {
+  const f = await ordinaryOffReflowFixture()
   const { baseline } = await restoreDevState(f.t.run, 'today.started.reflow')
   const args = { studySessionId: f.ids.studySessionId }
   const read = await f.owner.query(async ctx => {
@@ -648,6 +674,40 @@ test('off-state content and delivery match dev for an ordinary started session o
   })
   expect(read).toEqual(baseline.read)
   expect(delivery).toEqual(baseline.delivery)
+})
+
+test('chained off-state start and reflow reject ordinary superseded assistance like dev', async () => {
+  const f = await ordinaryOffReflowFixture()
+  const { studySessionId, studyPlanRevisionId } = f.ids
+  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+    studySessionId, expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'chain_off_state_study_start',
+  })
+  expect(started).toMatchObject({ status: 'in_progress' })
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'chain_off_state_reflow' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
+  const before = (await f.t.run(ctx => ctx.db.get(studySessionId)))!
+  const attempt = await f.owner.mutation(async ctx => {
+    let error
+    try {
+      await ctx.runMutation(api.learnV2Mastery.recordAssistanceUse, { studySessionId,
+        expectedSessionRevision: before.revision, kind: 'substantive_hint' })
+    } catch (failure) { error = (failure as Error).message }
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { error, reads: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used],
+      writes: metrics.documentsWritten.used, scheduled: metrics.functionsScheduled.used }
+  })
+  expect(attempt).toEqual({ error: 'Started session pin is no longer current', reads: [6_712, 10, 11], writes: 0, scheduled: 0 })
+  expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(before)
+  expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.ids.learningVoidId, studySessionId })).toBeNull()
+  await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId, expectedSessionRevision: before.revision,
+    expectedContentRevision: 1, idempotencyKey: 'chain_off_state_superseded_start' })).rejects.toThrow('Study session is not current')
+  await expect(f.owner.action(api.learnV2Mastery.submitMasteryAttempt, { studySessionId, expectedSessionRevision: before.revision,
+    expectedContentRevision: 1, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
+    response: 'My answer', confidence: 4, idempotencyKey: 'chain_off_state_superseded_submit' }))
+    .rejects.toThrow('Started session pin is no longer current')
+  await expect(f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId, expectedSessionRevision: before.revision,
+    idempotencyKey: 'chain_off_state_superseded_expiry' })).rejects.toThrow('Study-plan revision is not current')
+  expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(before)
 })
 
 test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement', 'preserved with Canvas entitlement revoked'] as const)(
