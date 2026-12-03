@@ -2219,14 +2219,26 @@ describe('Baseline report: round 14 stalls, pages, cutoffs and focus', () => {
     wrapper.unmount()
   })
 
-  it('moves focus to Refresh when a slow download disables the export trigger', async () => {
+  it('parks focus on the heading while a slow download runs, then returns it to Export', async () => {
     exportSpies()
     const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
-    api.download.mockImplementation(() => new Promise(() => {}))
+    const pages = cellPages('run_sealed', SCENARIOS.partial())
+    const held = deferred()
+    const download = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (...args) => {
+      await held.promise
+      return download(...args)
+    })
     await startExport(wrapper)
     await flushPromises()
+    expect(pages.length).toBeGreaterThan(0)
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
-    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-refresh"]').element)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    held.resolve()
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-export"]').element)
     wrapper.unmount()
   })
 
@@ -2384,7 +2396,7 @@ describe('Baseline report: inputs derived from raw endpoint responses', () => {
   afterEach(() => { vi.restoreAllMocks() })
   const previous = () => sealedManifest('run_sealed', { populationAdmission: FULL })
   const listed = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
-  const base = { authority: 'live', gate: 'none', discovery: 'run', requested: 'none', readFailed: false, watching: false, stalled: false, unverified: false }
+  const base = { authority: 'live', gate: 'none', discovery: 'run', requested: 'none', readFailed: false, watching: false, stalled: false, verification: 'ok' }
 
   it.each([
     ['its own seal', { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() }, null, { manifest: 'seal' }],
@@ -2393,8 +2405,8 @@ describe('Baseline report: inputs derived from raw endpoint responses', () => {
     ['a protocol receipt', { manifest: unavailableManifest('unavailable', ['protocol_not_frozen']) }, null, { manifest: 'protocol' }],
     ['an earlier seal while the run builds', { manifest: previous(), exact: BUILDING }, null, { manifest: 'fallback_building', watching: true }],
     ['an earlier seal after the run failed', { manifest: previous(), exact: failedReceipt() }, null, { manifest: 'fallback_ended' }],
-    ['an earlier seal with an exact read error', { manifest: previous(), exact: BUILDING }, 'exact', { manifest: 'fallback_unknown', unverified: true }],
-    ['an operational failure code', { manifest: previous() }, 'ordinary', { manifest: 'reading', readFailed: true, unverified: true }],
+    ['an earlier seal with an exact read error', { manifest: previous(), exact: BUILDING }, 'exact', { manifest: 'fallback_unknown', verification: 'failed' }],
+    ['an operational failure code', { manifest: previous() }, 'ordinary', { manifest: 'reading', readFailed: true, verification: 'failed' }],
   ] as const)('derives the inputs for %s', async (_name, run, failing, expected) => {
     const api = transport({ ...sealedRuns(), run_next: run as Run })
     const original = api.readManifest.getMockImplementation()!
@@ -4835,6 +4847,122 @@ describe('Baseline report: round 33a regressions', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-refresh"]').element)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 34b regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('regression: a renewal that lists a new run keeps the shown report on screen while the new run is read', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() } }
+    const { wrapper, api, setFound, authority, reports } = await mount(discovery(sealedRun()), runs)
+    const session = reports().session.value!
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    const manifest = api.readManifest.getMockImplementation()!
+    const held = deferred()
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_other') await held.promise
+      return manifest(id, exactRun)
+    })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBeNull()
+    expect(session.target.value).toBe('run_other')
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('sealed')
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    held.resolve()
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBe(true)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: a failed exact read stays a failure of the attempt after a later exact read and fallback succeed', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const alternate = sealedManifest('run_alt', { populationAdmission: FULL })
+    const api = transport({ ...sealedRuns(), run_alt: { manifest: alternate, cells: SCENARIOS.partial() }, run_next: { manifest: previous, exact: BUILDING } })
+    const manifest = api.readManifest.getMockImplementation()!
+    let exact = 0
+    let ordinary = 0
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && exactRun && ++exact === 1) throw refused('report_operational_failure')
+      if (id === 'run_next' && !exactRun && ++ordinary > 1) return alternate
+      return manifest(id, exactRun)
+    })
+    api.readCells.mockResolvedValueOnce(failedReceipt() as never)
+    const { reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), api)
+    expect(exact).toBeGreaterThanOrEqual(2)
+    expect(reports().session.value!.state.facts.attempt?.ok).toBe(false)
+  })
+
+  it('regression: a failed verification keeps the Refresh outcome open, and a later successful Try again announces the replacement', async () => {
+    const runs: Record<string, Run> = {
+      ...sealedRuns(),
+      run_next: { manifest: BUILDING, exact: BUILDING },
+      run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL }), cells: SCENARIOS.partial() },
+    }
+    const { wrapper, api, setFound, authority, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const session = reports().session.value!
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_CUTOFF }))
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && exactRun) throw refused('report_operational_failure')
+      return manifest(id, exactRun)
+    })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBe(false)
+    expect(updates).not.toContain('The refresh didn’t finish.')
+    expect(updates).not.toContain('A newer report replaced this refresh.')
+    api.readManifest.mockImplementation(manifest)
+    await session.retryList()
+    await flushPromises()
+    observer.disconnect()
+    expect(session.state.facts.attempt?.ok).toBe(true)
+    expect(updates).toContain('A newer report replaced this refresh.')
+    expect(updates).not.toContain('The refresh didn’t finish.')
+    wrapper.unmount()
+  })
+
+  it('regression: Copy parks focus on the heading while the clipboard write runs, then returns it to Export', async () => {
+    const { wrapper } = await mount(discovery(sealedRun()), sealedRuns())
+    const write = deferred()
+    const writeText = vi.fn(() => write.promise)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    await wrapper.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    ;(document.querySelector('[data-testid="baseline-export-reference"]') as HTMLElement).click()
+    await flushPromises()
+    expect(writeText).toHaveBeenCalled()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    write.resolve()
+    await flushPromises()
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-export"]').element)
+    wrapper.unmount()
+  })
+
+  it('regression: an Export refusal never tells the viewer to use a disabled Refresh', async () => {
+    exportSpies()
+    const { wrapper, api } = await mount(discovery(sealedRun(), 1, FIXTURE_END + 1), sealedRuns())
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    api.download.mockResolvedValueOnce(failedReceipt() as never)
+    const reload = deferred<LearnV2Report>()
+    api.readManifest.mockImplementationOnce(() => reload.promise)
+    await startExport(wrapper)
+    expect(text(wrapper, 'baseline-banner-notice')).toContain('Export stopped')
+    expect(text(wrapper, 'baseline-banner-notice')).not.toContain('Refresh this report')
+    reload.resolve(failedReceipt())
+    await flushPromises()
     wrapper.unmount()
   })
 })

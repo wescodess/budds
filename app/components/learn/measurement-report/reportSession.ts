@@ -23,7 +23,7 @@ export type ReportView =
   | { kind: 'placeholder', placeholder: PlaceholderKind, manifest: UnavailableManifest | null, run: RunSummary | null }
 
 type Scope = NoticeScope
-export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
+export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string, recovery?: 'refresh' }
 export type { SessionPhase } from './reportFacts'
 export type ServerClock = { at: number, mono: number, received: number } | null
 export type SessionEnd = 'authority' | 'unauthorized' | 'expired' | 'token_expired' | 'clock' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
@@ -236,7 +236,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         requested: heldSuspended(state.facts) || blocked ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
         manifest: blocked ? 'none' : read.value.state,
         readFailed: blocked || readFailed(state.facts, target.value) || heldRecheckFailed(state.facts) || (attemptFailed(state.facts) && read.value.state === 'reading'),
-        unverified: attemptFailed(state.facts),
+        verification: attemptFailed(state.facts) ? 'failed' : state.facts.attempt?.ok === null ? 'pending' : 'ok',
         watching: !blocked && watching.value,
         stalled: state.facts.failures >= STALL_AFTER,
       }
@@ -851,9 +851,9 @@ export function createReportSession(deps: ReportSessionDeps) {
 
   function attemptSucceeded(at: number) {
     if (!alive || state.discoveryErrored || state.facts.discoveryAt < at || state.facts.phase !== 'ready' || !grant.value || suspended(state.facts)) return false
-    if (Object.values(state.facts.runs).some(run => run.exactFailed > at && run.exactFailed > (run.exact?.at ?? 0))) return false
+    if (Object.values(state.facts.runs).some(run => run.exactFailed > at)) return false
     const run = target.value ? state.facts.runs[target.value] : undefined
-    return !run || !(run.failed > at && run.failed > run.settled)
+    return !run || run.failed <= at
   }
   let gates = 0
   let deferredOutcome: 'retry' | 'recheck' | null = null
@@ -1010,7 +1010,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         const page: Awaited<ReturnType<ReportTransport['download']>> = await bounded(call)
         if (page.status !== 'aggregate_page') {
           if (at === generation && owns()) {
-            await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }, refusal: order })
+            await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}.`, recovery: 'refresh' }, refusal: order })
           }
           return null
         }

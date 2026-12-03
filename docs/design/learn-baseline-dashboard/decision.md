@@ -523,4 +523,15 @@ Resolve these against the real report API before building:
   - When the action settles, if focus is still on the page body or on that heading, it returns to the same button if it's enabled, otherwise to an enabled "Try again", otherwise it stays on the heading.
   - This replaces the earlier rule that left focus on the heading after Refresh or Export was disabled.
 
+### 2026-12-03: held reports, sticky read failures, open Refresh outcomes and action focus (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording: notice text only switches between existing recovery sentences.
+
+**Change:**
+- A pending attempt keeps the report that was on screen when it started, for the whole attempt, subject to the existing authority, suspension and refusal checks. This holds even when the attempt moves to a new target. If the target changed, the held report shows as unconfirmed. The new target appears only after the attempt succeeds.
+- Read failures are sticky for the life of an attempt. A later successful exact read or cycle in the same attempt no longer clears an earlier failure.
+- The decision table's verification input is now `ok`, `pending` or `failed`. While verification is pending or has failed, no Refresh outcome is announced or settled, and the page announces only the warning it renders. After a later attempt succeeds, the settled outcome is announced once, for example "A newer report replaced this refresh." A failed build case still shows the unconfirmed or error state with "Try again".
+- Choosing Download or Copy in the Export menu uses the same focus path as the other actions, with the Export trigger as the origin. Focus moves to the heading while the action runs, including while the clipboard write is pending, and returns to Export when it settles. This replaces the earlier rule that sent focus to Refresh when a download disabled Export.
+- An Export refusal's notice picks its recovery sentence from the control that is enabled: "Refresh this report before exporting." when Refresh is enabled, "Try again in a moment." when an enabled "Try again" is on screen, and otherwise none. The harness rule that banner text never points at a disabled control now covers notices. A new harness check confirms that a pending attempt keeps the seal it started with.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

@@ -45,16 +45,14 @@ const refreshButton = useTemplateRef<{ $el: HTMLButtonElement }>('refreshButton'
 const root = useTemplateRef<HTMLElement>('root')
 const RETRY_BUTTONS = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry', 'baseline-recover-retry']
 const ACTION_BUTTONS = ['baseline-refresh', 'baseline-export', ...RETRY_BUTTONS]
-const settled = computed(() => !rechecking.value && !requesting.value && !exporting.value)
+const copying = ref(false)
+const settled = computed(() => !rechecking.value && !requesting.value && !exporting.value && !copying.value)
 const usableButton = (id: string) => {
   const button = root.value?.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)
   return button && !button.disabled ? button : null
 }
 let stranded: string | null = null
-watch([canRefresh, canExport, rechecking, requesting, exporting], async () => {
-  const active = document.activeElement as HTMLElement | null
-  if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active)) stranded = active.dataset.testid
-  await nextTick()
+function recoverFocus() {
   if (!stranded) return
   const now = document.activeElement as HTMLButtonElement | null
   const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
@@ -66,15 +64,32 @@ watch([canRefresh, canExport, rechecking, requesting, exporting], async () => {
   stranded = null
   if (!lost && now !== heading.value) return
   ;(usableButton(id) ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
+}
+watch([canRefresh, canExport, rechecking, requesting, exporting, copying], async () => {
+  const active = document.activeElement as HTMLElement | null
+  if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active)) stranded = active.dataset.testid
+  await nextTick()
+  recoverFocus()
 }, { flush: 'pre' })
 const exportMenuOpen = ref(false)
 watch(canExport, (now) => { if (!now) exportMenuOpen.value = false }, { flush: 'pre' })
-function exportMenuClosed(event: Event) {
-  if (!exportTrigger.value?.$el.disabled) return
+let menuSelection = false
+async function exportMenuClosed(event: Event) {
+  if (!menuSelection && !exportTrigger.value?.$el.disabled) return
+  menuSelection = false
   event.preventDefault()
-  const refresh = refreshButton.value?.$el
-  ;(refresh && !refresh.disabled ? refresh : heading.value)?.focus()
+  stranded = 'baseline-export'
+  heading.value?.focus()
+  await nextTick()
+  if (settled.value) recoverFocus()
 }
+const offersRetry = computed(() => view.value.kind === 'error' || listIncomplete.value || !!sealed.value?.latestUnconfirmed || recovery.value === 'retry')
+const noticeBody = computed(() => {
+  const current = notice.value
+  if (!current || current.recovery !== 'refresh') return current?.body ?? ''
+  if (canRefresh.value) return `${current.body} Refresh this report before exporting.`
+  return offersRetry.value && !rechecking.value ? `${current.body} Try again in a moment.` : current.body
+})
 const openableIn = (population: PopulationKey) => !!sealed.value
   && columns.value.find(column => column.population === population)?.kind === 'published'
   && [...grouped.value.measures.values()].some(measure => measure.population === population)
@@ -155,6 +170,7 @@ function openMeasure(id: string, element: HTMLElement) {
   session?.select(id)
 }
 async function downloadJson() {
+  menuSelection = true
   const result = await session?.collectExport()
   if (!result) return
   if (!result.deliverable()) {
@@ -174,7 +190,14 @@ function retryFrom() {
   void session?.retryList()
 }
 async function copyReference() {
-  await session?.copyReference(text => navigator.clipboard.writeText(text))
+  menuSelection = true
+  copying.value = true
+  try {
+    await session?.copyReference(text => navigator.clipboard.writeText(text))
+  }
+  finally {
+    copying.value = false
+  }
 }
 </script>
 
@@ -237,7 +260,7 @@ async function copyReference() {
     </div>
 
     <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" :live="!announcement && !announcing" />
-    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" :live="!announcement && !announcing" testid="baseline-banner-notice" />
+    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="noticeBody" :live="!announcement && !announcing" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
       <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-error-retry" @click="retryFrom">Try again</UiButton>
     </div>

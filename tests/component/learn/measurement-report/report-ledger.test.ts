@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -309,6 +309,10 @@ describe('Baseline report: model-based ledger', () => {
         const base = pendingFrom.view
         if (viewNow.current) expect(!!base?.current && base.shown === viewNow.shown).toBe(true)
         if (!base?.shown) expect(viewNow.shown).toBeNull()
+        else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && model.usable(base.shown)) {
+          expect(viewNow.shown).toBe(base.shown)
+          reached.add('pending_kept_seal')
+        }
         expect(enabled('baseline-export')).toBe(false)
         expect(enabled('baseline-refresh')).toBe(false)
         expect(await session!.copyReference(async () => {})).toBe(false)
@@ -316,7 +320,7 @@ describe('Baseline report: model-based ledger', () => {
       }
       else pendingFrom = null
       const banners = wrapper.findAll('[data-testid^="baseline-banner-"]')
-      if (banners.some(banner => /Refresh (to build|builds)/.test(banner.text()))) expect(enabled('baseline-refresh')).toBe(true)
+      if (banners.some(banner => /Refresh (to build|builds|this report)/.test(banner.text()))) expect(enabled('baseline-refresh')).toBe(true)
       if (!session?.state.rechecking && banners.some(banner => banner.attributes('data-testid') !== 'baseline-banner-notice' && banner.text().includes('Try again'))) {
         expect(RETRIES.some(id => enabled(id))).toBe(true)
       }

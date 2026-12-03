@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   ANNOUNCEMENTS, recoveryFor, resolveReportView, type DecisionView, type RecoveryView,
-  type Decision, type DecisionAuthority, type DecisionDiscovery, type DecisionGate, type DecisionInput, type DecisionManifest, type DecisionRequested,
+  type Decision, type DecisionAuthority, type DecisionVerification, type DecisionDiscovery, type DecisionGate, type DecisionInput, type DecisionManifest, type DecisionRequested,
 } from '~/components/learn/measurement-report/reportDecision'
 
 const AUTHORITIES: DecisionAuthority[] = ['live', 'mismatch', 'denied']
 const GATES: DecisionGate[] = ['none', 'refresh']
 const DISCOVERIES: DecisionDiscovery[] = ['run', 'run_other', 'empty', 'incomplete', 'errored']
 const REQUESTED: DecisionRequested[] = ['none', 'building', 'sealed', 'unavailable', 'unknown']
+const VERIFICATIONS: DecisionVerification[] = ['ok', 'pending', 'failed']
 const MANIFESTS: DecisionManifest[] = ['seal', 'fallback_building', 'fallback_unknown', 'fallback_ended', 'building', 'unavailable', 'protocol', 'reading', 'none']
 
 function reachable(input: DecisionInput) {
@@ -22,8 +23,8 @@ function reachable(input: DecisionInput) {
 const combinations: DecisionInput[] = []
 for (const authority of AUTHORITIES) for (const gate of GATES) for (const discovery of DISCOVERIES)
   for (const requested of REQUESTED) for (const manifest of MANIFESTS) for (const readFailed of [false, true]) for (const watching of [false, true])
-  for (const stalled of [false, true]) for (const unverified of [false, true]) {
-    const input = { authority, gate, discovery, requested, manifest, readFailed, watching, stalled, unverified }
+  for (const stalled of [false, true]) for (const verification of VERIFICATIONS) {
+    const input = { authority, gate, discovery, requested, manifest, readFailed, watching, stalled, verification }
     if (reachable(input)) combinations.push(input)
   }
 
@@ -123,9 +124,11 @@ const UNVERIFIED = 'after a failed verification a known build shows the unconfir
 function expected(input: DecisionInput): Decision & { row: string } {
   const row = ROWS.find(candidate => candidate.when(input))!
   const { reportable, ...rest } = row.then(input)
-  let result = { ...rest, exportable: reportable && input.gate === 'none' && !(input.unverified && input.authority === 'live'), row: row.name }
-  if (input.unverified && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
-    result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'error', settle: false, announcement: null, row: UNVERIFIED }
+  const checking = input.verification !== 'ok' && input.authority === 'live'
+  let result = { ...rest, exportable: reportable && input.gate === 'none' && !checking, row: row.name }
+  if (checking) result = { ...result, settle: false, announcement: null }
+  if (input.verification === 'failed' && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
+    result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'error', row: UNVERIFIED }
   }
   if (!input.stalled || !result.poll) return result
   return { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null, row: STALLED }
@@ -133,7 +136,7 @@ function expected(input: DecisionInput): Decision & { row: string } {
 
 describe('resolveReportView decision table', () => {
   it('covers a known number of reachable combinations', () => {
-    expect(combinations.length).toBe(10656)
+    expect(combinations.length).toBe(15984)
   })
 
   it.each(combinations.map(input => [JSON.stringify(input), input] as const))('%s', (_name, input) => {
@@ -150,8 +153,15 @@ describe('resolveReportView decision table', () => {
 describe('resolveReportView properties', () => {
   const results = combinations.map(input => ({ input, decision: resolveReportView(input) }))
 
+  it('while verification is pending keeps the view, and announces or settles nothing', () => {
+    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.verification === 'pending' && !input.stalled)) {
+      const settledView = resolveReportView({ ...input, verification: 'ok' })
+      expect(decision).toEqual({ ...settledView, settle: false, exportable: false, announcement: null })
+    }
+  })
+
   it('after a failed verification never shows a build as the primary state, and never exports', () => {
-    for (const { decision } of results.filter(({ input }) => input.authority === 'live' && input.unverified)) {
+    for (const { decision } of results.filter(({ input }) => input.authority === 'live' && input.verification === 'failed')) {
       expect(['building_over_seal', 'building_placeholder']).not.toContain(decision.view)
       expect(decision.exportable).toBe(false)
       if (decision.poll) expect(['report_unconfirmed', 'error']).toContain(decision.view)
@@ -209,7 +219,7 @@ describe('resolveReportView properties', () => {
   })
 
   it('settles a pending request whose replacing run ended, whatever the original run is doing', () => {
-    for (const { decision } of results.filter(({ input }) => input.authority === 'live' && !input.stalled && input.discovery === 'run_other'
+    for (const { decision } of results.filter(({ input }) => input.authority === 'live' && input.verification === 'ok' && !input.stalled && input.discovery === 'run_other'
       && ['unavailable', 'fallback_ended'].includes(input.manifest))) {
       expect(decision.settle).toBe(true)
       expect(decision.poll).toBe(false)
@@ -218,9 +228,9 @@ describe('resolveReportView properties', () => {
   })
 
   it('settles on a readable replacement seal before looking at the replaced request’s status', () => {
-    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.discovery === 'run_other' && input.manifest === 'seal')) {
+    for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.verification === 'ok' && input.discovery === 'run_other' && input.manifest === 'seal')) {
       expect(decision).toEqual({
-        view: 'report', latestUnavailable: false, poll: false, settle: true, exportable: input.gate === 'none' && !input.unverified, announcement: ANNOUNCEMENTS.displaced,
+        view: 'report', latestUnavailable: false, poll: false, settle: true, exportable: input.gate === 'none', announcement: ANNOUNCEMENTS.displaced,
       })
     }
   })
@@ -242,7 +252,7 @@ describe('resolveReportView properties', () => {
       expect(['building_over_seal', 'building_placeholder']).not.toContain(decision.view)
       if (input.discovery !== 'run_other') {
         expect(decision.view).toBe('report_unconfirmed')
-        expect(decision.exportable).toBe(input.gate === 'none' && !input.unverified)
+        expect(decision.exportable).toBe(input.gate === 'none' && input.verification === 'ok')
       }
     }
   })
@@ -280,7 +290,7 @@ describe('resolveReportView properties', () => {
   it('polls exactly while a building view is shown and settles only a pending request', () => {
     for (const { input, decision } of results) {
       const built = decision.view === 'building_over_seal' || decision.view === 'building_placeholder'
-      expect(decision.poll).toBe(built || (input.unverified && resolveReportView({ ...input, unverified: false }).poll))
+      expect(decision.poll).toBe(built || (input.verification === 'failed' && resolveReportView({ ...input, verification: 'ok' }).poll))
       if (decision.settle) expect(input.requested).not.toBe('none')
     }
   })

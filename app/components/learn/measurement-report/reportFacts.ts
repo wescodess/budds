@@ -14,7 +14,7 @@ export type RequestRecord = { id: string, cutoff: number, range: EnrollmentRange
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
 export type ReportAction = 'copy' | 'export' | 'refresh' | 'retry' | 'recheck'
 export type NoticeScope = { target: string | null, seal: string | null, building: boolean, view: string | null, refusal: number | null, action: ReportAction | null }
-export type ReportNotice = { tone: 'warning' | 'destructive', title: string, body: string } & NoticeScope
+export type ReportNotice = { tone: 'warning' | 'destructive', title: string, body: string, recovery?: 'refresh' } & NoticeScope
 export type ReportEvent = { text: string, after: string | null } & NoticeScope
 
 type ExactFact = { status: DecisionRequested, receipt: UnavailableManifest | null, at: number }
@@ -303,6 +303,8 @@ export function pendingRead(facts: ReportFacts, target: string | null, value: Ta
   const seal = value.seal?.reportRunId ?? null
   if (seal === held.seal && value.state === held.state) return value
   if (seal && seal === held.seal) return { ...value, state: 'fallback_unknown' }
+  const kept = usableSeal(facts, held.seal)
+  if (kept) return { target, state: 'fallback_unknown', seal: kept.manifest, receipt: null, cells: kept.cells }
   return { ...NO_READ, target, state: 'reading' }
 }
 
