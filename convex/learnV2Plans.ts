@@ -234,8 +234,9 @@ export const acceptPlanPreview = mutation({
       initialJobs.push(jobId)
     }
     const [firstJobId, successorJobId] = initialJobs
+    if (firstJobId && successorJobId) await ctx.db.patch('learnJobs', firstJobId, { initialSuccessorJobId: successorJobId })
     if (firstJobId) await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, {
-      tokenIdentifier: userId, jobId: firstJobId, expectedRevision: 1, successorJobId,
+      tokenIdentifier: userId, jobId: firstJobId, expectedRevision: 1,
     })
     if (successorJobId) {
       await ctx.scheduler.runAfter(INITIAL_CONTENT_PREFETCH_FALLBACK_MS, internal.learnV2SessionContent.executeSessionContentGeneration, {

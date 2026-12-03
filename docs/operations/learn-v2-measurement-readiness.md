@@ -176,6 +176,8 @@ ZIP authorization fingerprints use ordinary rows for collections that exclude pi
 
 Personal exports check scope on stored rows before applying field projections. Ordinary archive pages withhold pilot teaching content and Canvas activity, including on cursors issued before rollout. Active pilot participation metadata and eligible retained responses follow the personal export disclosure rules. Retirement withholds them immediately. Owner-scoped stimulus hashes remain exportable after retirement.
 
+The provisional initial lesson dispatch change addresses a Start race present on `dev`. Plan acceptance links the two initial jobs with one private job update. The pinned fixture uses one additional document read and write for that update and the same number of index ranges. The transaction settling the first job queues the second, so the first lesson normally becomes ready before generation of the second begins. The second lease matches pinned `dev` at 11 document reads, 12 index ranges and one write. A single fallback runs at five minutes. If the first job is still stalled then, the second can become ready first and the workspace can select it for Start by readiness. Schedule-order selection with the existing preparing state is a separate workspace change.
+
 ## Pending owner work before collection
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.

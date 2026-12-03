@@ -152,6 +152,7 @@
     "9": "2d0be853011852b79eba6a0f67df1c69313d0e2c0985cfd074d7204ab1ae82e0"
   },
   "legacyTodayResumeAfterDeletion": { "ranges": 203, "rows": 183 },
+  "initialSessionSecondLease": { "documents": 11, "ranges": 12, "writes": 1 },
   "personalExportAuthorizationPages": [
     { "ranges": 54, "rows": 12 },
     { "ranges": 46, "rows": 5 }

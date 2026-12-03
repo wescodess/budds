@@ -63,6 +63,7 @@ import { assertMeasurementScoringContract } from '../server/utils/learn-v2-measu
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits';
 import { readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery';
 import { hasLearnSessionReflowAuthority, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks';
+import { settleSessionContentJob } from './lib/learnV2SessionContentJobs';
 
 const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
@@ -310,7 +311,7 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
 }
 
 async function block(ctx: MutationCtx, job: Doc<"learnJobs">, reason: string) {
-  await ctx.db.patch(job._id, {
+  await settleSessionContentJob(ctx, job, {
     status: "blocked",
     terminalReason: reason,
     revision: job.revision + 1,
@@ -434,7 +435,7 @@ export const leaseSessionContentGeneration = internalMutation({
     )
       throw new LearnSessionContentInputError("Session-content job is not leaseable");
     if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
-      await ctx.db.patch(job._id, {
+      await settleSessionContentJob(ctx, job, {
         status: "failed",
         terminalReason: "attempt_limit_exhausted",
         revision: job.revision + 1,
@@ -708,7 +709,7 @@ export const terminalizeSessionContentGeneration = internalMutation({
           auditReasonCode: args.reason,
         });
     }
-    await ctx.db.patch(job._id, {
+    await settleSessionContentJob(ctx, job, {
       status: args.sessionStatus === "blocked" ? "blocked" : "failed",
       terminalReason: args.reason,
       revision: job.revision + 1,
@@ -736,7 +737,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
       recovered++;
       if ((job.attempts ?? 0) >= MAX_ATTEMPTS)
-        await ctx.db.patch(job._id, {
+        await settleSessionContentJob(ctx, job, {
           status: "failed",
           terminalReason: "attempt_limit_exhausted",
           revision: job.revision + 1,
@@ -776,7 +777,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
       if (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started") {
         if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
-          await ctx.db.patch(job._id, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
+          await settleSessionContentJob(ctx, job, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
           blocked++;
         } else {
           await ctx.db.patch(job._id, { status: "queued", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
@@ -795,7 +796,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
             auditReasonCode: "provider_outcome_unknown",
           });
       }
-      await ctx.db.patch(job._id, {
+      await settleSessionContentJob(ctx, job, {
         status: "blocked",
         terminalReason: "provider_outcome_unknown",
         revision: job.revision + 1,
@@ -859,7 +860,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
         createdAt: now, publishedAt: now,
       });
       await ctx.db.patch(input.session._id, { status: "ready", revision: input.session.revision + 1 });
-      await ctx.db.patch(job._id, { status: "succeeded", revision: job.revision + 1, leaseToken: undefined,
+      await settleSessionContentJob(ctx, job, { status: "succeeded", revision: job.revision + 1, leaseToken: undefined,
         leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
       return { status: "ready" as const, sessionContentId: contentId };
     }
@@ -880,7 +881,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
           revision: session.revision + 1,
           auditReasonCode: "candidate_validation_failed",
         });
-      await ctx.db.patch(job._id, {
+      await settleSessionContentJob(ctx, job, {
         status: "failed",
         terminalReason: "candidate_validation_failed",
         revision: job.revision + 1,
@@ -949,7 +950,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
         status: "generation_failed", revision: session.revision + 1,
         auditReasonCode: "entailment_verification_failed",
       });
-      await ctx.db.patch(job._id, {
+      await settleSessionContentJob(ctx, job, {
         status: "failed", terminalReason: "entailment_verification_failed",
         revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined,
         checkpoint: undefined, updatedAt: Date.now(),
@@ -1065,7 +1066,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
       await registerEqualGroupsSession(bounded, job, session);
     }
-    await ctx.db.patch(job._id, {
+    await settleSessionContentJob(ctx, job, {
       status: "succeeded",
       revision: job.revision + 1,
       leaseToken: undefined,
@@ -1128,26 +1129,17 @@ export const publishPilotLesson = pilotInternalMutation({
 });
 
 export const executeSessionContentGeneration = internalAction({
-  args: { ...sessionContentWorkArgs, successorJobId: v.optional(v.id("learnJobs")) },
+  args: sessionContentWorkArgs,
   handler: async (ctx, work): Promise<{ status: string }> => {
-    const { tokenIdentifier, jobId, expectedRevision, skipIfStarted, successorJobId } = work;
+    const { tokenIdentifier, jobId, expectedRevision, skipIfStarted } = work;
     const args = { tokenIdentifier, jobId, expectedRevision };
-    const dispatchSuccessor = async () => {
-      if (successorJobId) await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.executeSessionContentGeneration, {
-        tokenIdentifier, jobId: successorJobId, expectedRevision: 1, skipIfStarted: true,
-      });
-    };
-    const settled = async <T extends { status: string }>(result: T) => {
-      await dispatchSuccessor();
-      return result;
-    };
     const lease:
       | { kind: "leased"; leaseToken: string; revision: number }
       | { kind: "blocked" | "superseded" } = await ctx.runMutation(
       internal.learnV2SessionContent.leaseSessionContentGeneration,
       { ...args, skipIfStarted },
     );
-    if (lease.kind !== "leased") return lease.kind === "superseded" ? { status: lease.kind } : await settled({ status: lease.kind });
+    if (lease.kind !== "leased") return { status: lease.kind };
     const begun: { status: "running" | "blocked"; revision: number } =
       await ctx.runMutation(
         internal.learnV2SessionContent.beginSessionContentGeneration,
@@ -1157,7 +1149,7 @@ export const executeSessionContentGeneration = internalAction({
           expectedRevision: lease.revision,
         },
       );
-    if (begun.status !== "running") return await settled(begun);
+    if (begun.status !== "running") return begun;
     let input: ProviderInput;
     try {
       const generationInput = await ctx.runQuery(
@@ -1169,10 +1161,9 @@ export const executeSessionContentGeneration = internalAction({
         },
       );
       if ("kind" in generationInput && generationInput.kind === "validated_item") {
-        const result = await ctx.runMutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+        return await ctx.runMutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
           ...args, leaseToken: lease.leaseToken, expectedRevision: begun.revision, candidateJson: "", verifierDecisionsJson: "",
         });
-        return settled(result);
       }
       input = generationInput as ProviderInput;
     } catch (error) {
@@ -1187,7 +1178,7 @@ export const executeSessionContentGeneration = internalAction({
           sessionStatus: "blocked",
         },
       );
-      return await settled({ status: "blocked" });
+      return { status: "blocked" };
     }
     if (!input.providerEnabled || !input.model) {
       await ctx.runMutation(
@@ -1200,7 +1191,7 @@ export const executeSessionContentGeneration = internalAction({
           sessionStatus: "generation_failed",
         },
       );
-      return await settled({ status: "generation_failed" });
+      return { status: "generation_failed" };
     }
     const providerModel = input.model;
     const folderSources = input.sources.flatMap((source) => source.folderEvidence
@@ -1225,7 +1216,7 @@ export const executeSessionContentGeneration = internalAction({
           ...args, leaseToken: lease.leaseToken, expectedRevision: begun.revision,
           reason: "evidence_unavailable", sessionStatus: "blocked",
         });
-        return await settled({ status: "blocked" });
+        return { status: "blocked" };
       }
     }
     if (input.sources.some((source) => !source.excerpt.trim())) {
@@ -1233,7 +1224,7 @@ export const executeSessionContentGeneration = internalAction({
         ...args, leaseToken: lease.leaseToken, expectedRevision: begun.revision,
         reason: "evidence_unavailable", sessionStatus: "blocked",
       });
-      return await settled({ status: "blocked" });
+      return { status: "blocked" };
     }
     await ctx.runMutation(
       internal.learnV2SessionContent.markSessionContentDispatchStarted,
@@ -1295,7 +1286,7 @@ export const executeSessionContentGeneration = internalAction({
             : "provider_unavailable",
         sessionStatus: outcomeUnknown ? "blocked" : "generation_failed",
       });
-      return await settled({ status: outcomeUnknown ? "blocked" : "generation_failed" });
+      return { status: outcomeUnknown ? "blocked" : "generation_failed" };
     }
 
     await ctx.runMutation(
@@ -1343,7 +1334,7 @@ export const executeSessionContentGeneration = internalAction({
         reason: learnV2SessionCandidateFailureReason(error),
         sessionStatus: "generation_failed",
       });
-      return await settled({ status: "generation_failed" });
+      return { status: "generation_failed" };
     }
 
     const pairs = generated.claims.flatMap((claim) =>
@@ -1403,11 +1394,11 @@ export const executeSessionContentGeneration = internalAction({
             : "verifier_unavailable",
         sessionStatus: outcomeUnknown ? "blocked" : "generation_failed",
       });
-      return await settled({ status: outcomeUnknown ? "blocked" : "generation_failed" });
+      return { status: outcomeUnknown ? "blocked" : "generation_failed" };
     }
 
     try {
-      const result: { status: string } = await ctx.runMutation(
+      return await ctx.runMutation(
         internal.learnV2SessionContent.commitSessionContentCandidate,
         {
           ...args,
@@ -1417,13 +1408,11 @@ export const executeSessionContentGeneration = internalAction({
           verifierDecisionsJson: verifier.choices[0]!.message.content,
         },
       );
-      return settled(result);
     } catch (error) {
       await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
         ...args, leaseToken: lease.leaseToken, expectedRevision: begun.revision,
         reason: 'session_content_commit_failed', sessionStatus: 'generation_failed',
       });
-      await dispatchSuccessor();
       if (LEARN_MEASUREMENT_CAPABILITIES.responses) throw error;
       return { status: 'generation_failed' };
     }

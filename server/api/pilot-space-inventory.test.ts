@@ -341,6 +341,9 @@ const secondaryRetirementFixtures = {
     { path: 'purpose.clock.anchorEventId', target: 'learnResponses', values: { 'purpose.clock.anchorKind': 'sealed_cold' } },
     { path: 'pilotDeliverySessionId', target: 'studySessions' },
   ],
+  learnJobs: [
+    { path: 'initialSuccessorJobId', target: 'learnJobs' },
+  ],
   learnMeasurementAssignments: [
     { path: 'anchorEventId', target: 'learnResponses', values: { anchorKind: 'sealed_cold' } },
   ],

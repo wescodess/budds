@@ -705,7 +705,7 @@ learnV2SearchActions
 learnV2SessionContent
   beginSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   commitSessionContentCandidate [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
-  executeSessionContentGeneration [specific authority]: jobId -> learnJobs, successorJobId -> learnJobs
+  executeSessionContentGeneration [specific authority]: jobId -> learnJobs
   getSessionContent [specific authority]: studySessionId -> studySessions
   getSessionContentDelivery [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions
   getSessionContentGenerationInput [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
@@ -1165,6 +1165,7 @@ learnJobs [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   dispatchSupportingSourceSnapshotIds -> learnSourceSnapshots
   familyId -> learnMeasurementFamilies
+  initialSuccessorJobId -> learnJobs
   itemId -> learnMeasurementItems
   learningVoidId -> learningVoids
   publicationValidationId -> learnMeasurementValidations
