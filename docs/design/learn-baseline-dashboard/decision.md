@@ -269,3 +269,19 @@ Resolve these against the real report API before building:
 - Refresh stays disabled while a build is known and unresolved for the target, including after the five-failure stall; "Try again" resumes checking.
 - Notices and announcements also belong to the view they were raised in, and a retry clears them.
 - The initial "Try again" after a failed discovery hands focus to the report heading once the report renders.
+
+### 2026-12-02: session state and effects in the reducer (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No visual or copy change.
+
+**Change:** the reducer also holds the discovery result, the Refresh and export tokens, notices and announcements. A pure `nextEffects` decides when to read, list or poll, and runs after every event.
+- A read deadline frees the page to continue and counts toward the stall, but a result or refusal that arrives later in the same session still applies.
+- An operational failure never replaces a terminal status.
+- A newly requested run is first read after its listing attempt finishes, even if that attempt fails.
+- Grant expiry is measured from the server time in the discovery response, with the request’s round trip counted against the grant, and carries over when the session restarts.
+- The "Export stopped" notice belongs to the refusal and clears when newer pages verify the seal.
+- When the latest manifest names a seal whose pages can’t be verified, the page shows the retryable error with "Try again", not "This report isn’t available".
+- The last verified seal from the same enrollment range stays visible during a Refresh until a terminal result or a refusal of that seal. A fallback from another enrollment range is never shown.
+- No further pages are requested for a run the page has moved away from; a page already in flight still counts.
+
+Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

@@ -489,7 +489,7 @@ describe('viewer grants and current revocation', () => {
     expect(await discover()).toMatchObject({ status: 'available', grants: [{ viewerGrantId: f.grantId, expiresAt,
       latestRun: { reportRunId } }] })
     vi.setSystemTime(expiresAt)
-    expect(await discover()).toEqual({ version, status: 'available', grants: [], isComplete: true })
+    expect(await discover()).toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId })).rejects.toThrow('Learn access denied')
   })
 
@@ -510,7 +510,7 @@ describe('viewer grants and current revocation', () => {
   test('discovery stays identical through first publication and returns the latest refresh identity', async () => {
     const f = await fixture()
     const discover = () => f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version })
-    const discovery = { version, status: 'available', isComplete: true }
+    const discovery = { version, status: 'available', isComplete: true, serverTime: expect.any(Number) }
     const grant = { viewerGrantId: f.grantId, cohortVersion: 'cohort.v1', epoch: 'fixture-epoch', protocolVersion: 'protocol.fixture',
       enrollableFrom: REPORT_START - 1, expiresAt: REPORT_NOW + 10 * 86_400_000 }
     const noRun = await discover()
@@ -736,7 +736,7 @@ describe('viewer grants and current revocation', () => {
     await f.complete(runId)
     await expect(f.t.mutation(api.learnV2MeasurementReports.discoverReports, { version })).rejects.toThrow('Unauthenticated')
     expect(await f.t.withIdentity(FOREIGN).mutation(api.learnV2MeasurementReports.discoverReports, { version }))
-      .toEqual({ version, status: 'available', grants: [], isComplete: true })
+      .toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     capabilities.reports = false
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))
       .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
@@ -789,7 +789,7 @@ describe('viewer grants and current revocation', () => {
       : change === 'expired' ? { expiresAt: REPORT_NOW } : change === 'binding' ? { principalBindingVersion: 'forged' }
         : change === 'grantVersion' ? { grantVersion: 'forged' } : change === 'cohort' ? { cohortVersion: 'foreign.cohort' } : { epoch: 'foreign.epoch' }))
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))
-      .toEqual({ version, status: 'available', grants: [], isComplete: true })
+      .toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.requestReport, f.request)).rejects.toThrow('Learn access denied')
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).rejects.toThrow('Learn access denied')
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: runId, cursor: null })).rejects.toThrow('Learn access denied')

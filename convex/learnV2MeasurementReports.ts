@@ -230,6 +230,7 @@ export const discoverReports = mutation({
 async function discoverGrants(ctx: MutationCtx): Promise<LearnV2ReportDiscovery> {
   const userId = await requireAuth(ctx)
   if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return { version, status: 'disabled', grants: [], isComplete: true }
+  const serverTime = Date.now()
   const candidates = await ctx.db.query('learnMeasurementReportViewerGrants')
     .withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'active').gt('expiresAt', Date.now()))
     .order('desc').take(REPORT_DISCOVERY_GRANT_LIMIT + 1)
@@ -246,7 +247,7 @@ async function discoverGrants(ctx: MutationCtx): Promise<LearnV2ReportDiscovery>
       .order('desc'), approval, scopeDigest, budget)
     grants.push({ viewerGrantId: grant._id, cohortVersion, epoch, protocolVersion, enrollableFrom: frozenAt, expiresAt: grant.expiresAt, latestRun })
   }
-  return { version, status: 'available', grants, isComplete: budget.isComplete }
+  return { version, status: 'available', grants, isComplete: budget.isComplete, serverTime }
 }
 
 export const beginReportSnapshot = internalMutation({

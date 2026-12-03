@@ -7,8 +7,8 @@ import {
 } from './model'
 import { resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
 import {
-  EMPTY_FACTS, NO_READ, buildKnown, refusedSinceRead, unconfirmedTarget, deriveRead, exactStatus, hasFreshFacts, inFlight, readFailed, reduce, requestedStatus, sealRefused,
-  type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type ReportFacts, type RequestRecord, type TargetRead,
+  EMPTY_FACTS, NO_READ, buildKnown, buildUnresolved, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
+  type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type NoticeScope, type ReportFacts, type RequestRecord, type TargetRead,
 } from './reportFacts'
 import { REPORT_PAGE_LIMIT } from './reportPages'
 import type { ReportAuthority } from './useReportViewer'
@@ -22,11 +22,10 @@ export type ReportView =
   | { kind: 'sealed', manifest: SealedManifest, cells: ReportCell[], latestUnavailable: boolean, latestUnconfirmed: boolean }
   | { kind: 'placeholder', placeholder: PlaceholderKind, manifest: UnavailableManifest | null, run: RunSummary | null }
 
-type Scope = { target: string | null, seal: string | null, building: boolean, view: string | null }
+type Scope = NoticeScope
 export type RefreshNotice = { tone: 'warning' | 'destructive', title: string, body: string }
-type ScopedNotice = RefreshNotice & Scope
-type ScopedEvent = { text: string, after: string | null } & Scope
-export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
+export type { SessionPhase } from './reportFacts'
+export type ServerClock = { at: number, mono: number } | null
 export type SessionEnd = 'authority' | 'unauthorized' | 'expired' | 'clock' | 'suspended' | 'grant_changed' | 'denied' | 'invalidated' | 'closed'
 export type ReportRequest = RequestRecord & { exact: DecisionRequested }
 type RunId = RunSummary['reportRunId']
@@ -34,6 +33,7 @@ type RunId = RunSummary['reportRunId']
 export type ReportSessionDeps = {
   authority: ReportAuthority
   discover: () => Promise<ReportDiscovery>
+  clock?: { value: ServerClock }
   transport: ReportTransport | null
   now?: () => number
   owns: (principal: string) => boolean
@@ -79,33 +79,41 @@ export function createReportSession(deps: ReportSessionDeps) {
   const principal = deps.authority.principal
   const scope = effectScope(true)
   const monotonic = () => performance.now()
+  const shared = deps.clock ?? { value: null }
   let serverFloor: { at: number, mono: number } | null = null
   function observeServerTime(at: number | null | undefined) {
     if (typeof at !== 'number' || !Number.isFinite(at)) return
     const mono = monotonic()
     if (!serverFloor || at > serverFloor.at + (mono - serverFloor.mono)) serverFloor = { at, mono }
   }
+  function observeServerUpper(at: number, mono: number) {
+    const current = shared.value
+    if (!current || at - mono > current.at - current.mono) shared.value = { at, mono }
+  }
   function serverNow() {
     const wall = now()
     return Math.floor(serverFloor ? Math.min(wall, serverFloor.at + (monotonic() - serverFloor.mono)) : wall)
   }
   function serverLatest() {
-    const wall = now()
-    return serverFloor ? Math.max(wall, serverFloor.at + (monotonic() - serverFloor.mono)) : wall
+    const mono = monotonic()
+    const estimates = [now()]
+    if (serverFloor) estimates.push(serverFloor.at + (mono - serverFloor.mono))
+    if (shared.value) estimates.push(shared.value.at + (mono - shared.value.mono))
+    return Math.max(...estimates)
   }
   observeServerTime(deps.authority.issuedAt)
   const view = { read: null as unknown as ComputedRef<TargetRead>, request: null as unknown as ComputedRef<ReportRequest | null>, building: null as unknown as ComputedRef<BuildingRun | null>, watching: null as unknown as ComputedRef<boolean> }
   const state = shallowReactive({
-    phase: 'discovering' as SessionPhase,
-    discovery: null as ReportDiscovery | null,
-    discoveryErrored: false,
     facts: EMPTY_FACTS as ReportFacts,
-    requesting: false,
-    exporting: false,
-    notice: null as ScopedNotice | null,
-    event: null as ScopedEvent | null,
     clock: serverNow(),
     selected: null as string | null,
+    get phase() { return this.facts.phase },
+    get discovery() { return this.facts.discovery },
+    get discoveryErrored() { return this.facts.discoveryErrored },
+    get requesting() { return this.facts.requesting > 0 },
+    get exporting() { return this.facts.exporting > 0 },
+    get notice() { return this.facts.notice },
+    get event() { return this.facts.event },
     get request() { return alive ? view.request.value : null },
     get read() { return alive ? view.read.value : NO_READ },
     get readFailed() { return readFailed(this.facts, this.read.target) },
@@ -130,12 +138,20 @@ export function createReportSession(deps: ReportSessionDeps) {
   let running: Promise<void> | null = null
   let cycle = -1
   let again = false
-  let discovering = 0
+  let activeDiscovery = 0
   let superseded = cancellation()
   let lastShown: Carry = { read: NO_READ, build: null }
 
+  let driving = false
   function dispatch(event: FactEvent) {
-    if (alive) state.facts = reduce(state.facts, event)
+    if (!alive) return
+    state.facts = reduce(state.facts, event)
+    if (driving) return
+    driving = true
+    queueMicrotask(() => {
+      driving = false
+      drive()
+    })
   }
   function invalidate() {
     generation++
@@ -242,16 +258,19 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (value.kind === 'loading') return null
       return `${value.kind}:${value.kind === 'sealed' ? value.manifest.reportRunId : value.kind === 'placeholder' ? value.placeholder : ''}`
     })
-    const inScope = (value: Scope) => value.target === target.value && (shownSeal.value === null || value.seal === null || value.seal === shownSeal.value)
-      && (value.building || building.value === null) && (value.view === null || viewKey.value === null || value.view === viewKey.value)
+    const inScope = (value: Scope) => {
+      if (value.target !== target.value) return false
+      if (value.refusal !== null) return !!value.seal && (state.facts.seals[value.seal]?.verified ?? 0) < value.refusal && shownSeal.value === null
+      return (shownSeal.value === null || value.seal === null || value.seal === shownSeal.value)
+        && (value.building || building.value === null) && value.view === viewKey.value
+    }
     const notice = computed(() => state.notice && inScope(state.notice) ? state.notice : null)
     const visibleEvent = computed(() => {
       const value = state.event
       return value && value.after === decision.value.announcement && inScope(value) ? value : null
     })
     const announcement = computed(() => visibleEvent.value?.text ?? decision.value.announcement ?? '')
-    const unresolvedBuild = computed(() => resolveReportView({ ...inputs.value, stalled: false }).poll)
-    const gated = computed(() => building.value !== null || state.requesting || unresolvedBuild.value)
+    const gated = computed(() => building.value !== null || state.requesting || buildUnresolved(state.facts, target.value))
     const displayedRange = computed(() => {
       const current = reportView.value
       if (current.kind === 'sealed') return { start: current.manifest.query.enrollmentStartAt, end: current.manifest.query.enrollmentEndAt }
@@ -285,16 +304,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       const next = displayedRange.value ? displayedRange.value.end : grant.value.enrollableFrom + 1
       return next > state.clock ? next : null
     })
-    const needsLoad = computed(() => {
-      const current = target.value
-      if (state.phase !== 'ready' || !grant.value || !current) return false
-      if (hasFreshFacts(state.facts, current) && !refusedSinceRead(state.facts, current)
-        && (read.value.state !== 'reading' || readFailed(state.facts, current))) return false
-      const record = request.value
-      return !record || record.id !== current || record.discovered
-    })
     watch(opensAt, scheduleOpening)
-    watch(() => decision.value.poll, (poll) => { if (poll) schedulePoll(); else stopPoll() })
+    watch(() => decision.value.poll, (poll) => { if (!poll) stopPoll() })
     watch([read, building], ([nextRead, nextBuilding]) => { lastShown = { read: nextRead, build: nextBuilding } })
     watch(target, (next, previous) => {
       if (next === previous) return
@@ -302,7 +313,6 @@ export function createReportSession(deps: ReportSessionDeps) {
       invalidate()
       dispatch({ type: 'target', at: ++issued, carry: previous ? lastShown : null })
     }, { flush: 'sync' })
-    watch(() => [needsLoad.value, state.facts] as const, ([value]) => { if (value && !running) queueMicrotask(() => { void load() }) }, { immediate: true })
     return {
       grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, building,
       refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey,
@@ -342,18 +352,36 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (reason && commit(() => {})) destroy(reason)
     return reason !== null
   }
-  function scopeNow(seal: string | null = shownSeal.value): Scope {
-    return { target: target.value, seal, building: building.value !== null, view: viewKey.value }
+  function scopeNow(seal: string | null = shownSeal.value, refusal: number | null = null): Scope {
+    return { target: target.value, seal, building: building.value !== null, view: viewKey.value, refusal }
   }
-  function event(text: string, seal: string | null = null) {
-    state.event = { text, after: decision.value.announcement, ...scopeNow(seal) }
+  function event(text: string, seal: string | null = null, refusal: number | null = null) {
+    dispatch({ type: 'event', event: { text, after: decision.value.announcement, ...scopeNow(seal, refusal) } })
   }
-  function noticeFor(value: RefreshNotice, seal: string | null = shownSeal.value) {
-    state.notice = { ...value, ...scopeNow(seal) }
-    event(value.title, seal)
+  function noticeFor(value: RefreshNotice, seal: string | null = shownSeal.value, refusal: number | null = null) {
+    dispatch({ type: 'notice', notice: { ...value, ...scopeNow(seal, refusal) } })
+    event(value.title, seal, refusal)
+  }
+  function drive() {
+    if (!owns()) return
+    const effects = nextEffects({
+      facts: state.facts, target: target.value, read: read.value, poll: decision.value.poll, running: running !== null,
+      discovering: activeDiscovery !== 0 && activeDiscovery === discoverySequence, pollScheduled: pollTimer !== undefined, hasGrant: !!grant.value && !!deps.transport,
+    })
+    if (effects.rediscover) void rediscover()
+    if (effects.read) void load()
+    else if (effects.poll) schedulePoll()
   }
   function observe<T>(call: Promise<T>, apply: (value: T) => void, failed?: (error: unknown) => void) {
-    call.then(value => { if (owns()) apply(value) }, (error) => { if (failed && owns()) failed(error) })
+    const issuedIn = generation
+    call.then(value => { if (owns()) apply(value) }, (error) => {
+      if (!owns()) return
+      if (refusalOf(error)) {
+        if (issuedIn === generation) refuse(error)
+        return
+      }
+      failed?.(error)
+    })
     return call
   }
 
@@ -400,89 +428,120 @@ export function createReportSession(deps: ReportSessionDeps) {
     clearTimeout(openingTimer)
     expiryTimer = pollTimer = openingTimer = undefined
     scope.stop()
-    Object.assign(state, { discovery: null, facts: EMPTY_FACTS, notice: null, event: null, requesting: false, exporting: false, selected: null })
+    Object.assign(state, { facts: EMPTY_FACTS, selected: null })
     deps.onEnd(session, reason)
   }
 
-  async function start() {
-    if (!commit(() => {})) return
-    let found: ReportDiscovery
+  async function discoverBounded(late: (found: ReportDiscovery) => void) {
+    const startedAt = monotonic()
+    const call = deps.discover().then((found) => {
+      if (typeof found.serverTime === 'number') observeServerUpper(found.serverTime + (monotonic() - startedAt), monotonic())
+      return found
+    })
     try {
-      found = await bounded(deps.discover(), false)
+      return await bounded(call, false)
     } catch (error) {
-      if (!refuse(error)) commit(() => { state.phase = 'failed' })
-      return
+      if (error instanceof TimedOut) call.then((found) => { if (owns()) late(found) }, (cause) => { if (owns()) refuse(cause) })
+      throw error
     }
+  }
+
+  function enter(found: ReportDiscovery) {
     const next = currentDiscovery(found, serverLatest())
     const received = firstGrant(next)
     if (!commit(() => {
       grantDeadline = received ? deadlineAt(received.expiresAt) : null
-      state.discovery = next
       state.clock = serverNow()
-      state.phase = received ? 'ready' : 'no_grant'
-    })) return
-    if (!received) return
-    armExpiry()
-    await load()
+      dispatch({ type: 'discovered', phase: received ? 'ready' : 'no_grant', discovery: next })
+    })) return false
+    if (received) armExpiry()
+    return !!received
+  }
+  async function start() {
+    if (!commit(() => {})) return
+    let found: ReportDiscovery
+    try {
+      found = await discoverBounded((late) => { if (state.phase === 'failed') enter(late) })
+    } catch (error) {
+      if (!refuse(error)) commit(() => dispatch({ type: 'discovered', phase: 'failed', discovery: null }))
+      return
+    }
+    if (enter(found)) await load()
   }
 
-  async function rediscover(): Promise<'current' | 'superseded' | 'ended'> {
-    if (!commit(() => {})) return 'ended'
-    const ordinal = ++discoverySequence
-    const requestId = state.facts.request?.id ?? null
-    const before = grant.value?.viewerGrantId
-    let found: ReportDiscovery
-    discovering++
-    try {
-      found = await bounded(deps.discover(), false)
-    } catch (error) {
-      if (!alive) return 'ended'
-      if (ordinal !== discoverySequence) return 'superseded'
-      if (!refuse(error)) commit(() => { state.discoveryErrored = true })
-      return alive ? 'current' : 'ended'
-    } finally {
-      discovering--
-    }
-    if (!alive) return 'ended'
-    if (ordinal !== discoverySequence) return 'superseded'
+  function list(found: ReportDiscovery, requestId: string | null): 'current' | 'ended' {
     const next = currentDiscovery(found, serverLatest())
-    if (firstGrant(next)?.viewerGrantId !== before) {
+    const received = firstGrant(next)
+    if (!received || received.viewerGrantId !== grant.value?.viewerGrantId) {
       if (commit(() => {})) destroy('grant_changed')
       return 'ended'
     }
-    const expiresAt = firstGrant(next)!.expiresAt
     if (!commit(() => {
-      if (expiresAt !== grant.value?.expiresAt || !grantDeadline) grantDeadline = deadlineAt(expiresAt)
-      state.discovery = next
-      state.discoveryErrored = false
-      if (requestId) dispatch({ type: 'listed', requestId, latest: firstGrant(next)?.latestRun?.reportRunId ?? null })
+      if (received.expiresAt !== grant.value?.expiresAt || !grantDeadline) grantDeadline = deadlineAt(received.expiresAt)
+      dispatch({ type: 'listed', requestId, latest: received.latestRun?.reportRunId ?? null, discovery: next })
     })) return 'ended'
     armExpiry()
     return 'current'
   }
+  async function rediscover(): Promise<'current' | 'superseded' | 'ended'> {
+    if (!commit(() => {})) return 'ended'
+    const ordinal = ++discoverySequence
+    const requestId = state.facts.request?.id ?? null
+    activeDiscovery = ordinal
+    let found: ReportDiscovery
+    try {
+      found = await discoverBounded((late) => { if (ordinal === discoverySequence) list(late, requestId) })
+    } catch (error) {
+      if (!alive) return 'ended'
+      if (ordinal !== discoverySequence) return 'superseded'
+      if (!refuse(error)) commit(() => dispatch({ type: 'listed', requestId, latest: null, discovery: null }))
+      return alive ? 'current' : 'ended'
+    } finally {
+      if (activeDiscovery === ordinal) activeDiscovery = 0
+    }
+    if (!alive) return 'ended'
+    return ordinal === discoverySequence ? list(found, requestId) : 'superseded'
+  }
 
-  async function readCells(manifest: SealedManifest, at: number): Promise<ReportCell[] | 'refused'> {
+  async function pageChain(manifest: SealedManifest, at: number): Promise<ReportCell[] | 'refused'> {
     const cells: ReportCell[] = []
     const order = ++issued
     let cursor: string | null = null
     for (let page = 0; page < REPORT_PAGE_LIMIT; page++) {
-      guard()
+      guard(at)
       const pageOrder = ++issued
+      const collected = [...cells]
       const call: ReturnType<ReportTransport['readCells']> = observe(deps.transport!.readCells(manifest.reportRunId, cursor), (result) => {
         if ('status' in result) dispatch({ type: 'refused', seal: manifest.reportRunId, at: pageOrder })
       })
-      const result: Awaited<ReturnType<ReportTransport['readCells']>> = await bounded(call, false)
+      let result: Awaited<ReturnType<ReportTransport['readCells']>>
+      try {
+        result = await bounded(call, false)
+      } catch (error) {
+        if (error instanceof TimedOut) {
+          call.then((late) => {
+            if (!('status' in late) && late.isDone && owns()) dispatch({ type: 'cells', seal: manifest, at: order, cells: [...collected, ...late.cells] })
+          }, () => {})
+        }
+        throw error
+      }
       guard()
       if ('status' in result) return 'refused'
       cells.push(...result.cells)
       if (result.isDone) {
         dispatch({ type: 'cells', seal: manifest, at: order, cells })
-        guard(at)
         return cells
       }
       cursor = result.cursor
     }
     throw new Error('Report pages did not finish')
+  }
+  async function readCells(manifest: SealedManifest, at: number): Promise<ReportCell[] | 'refused'> {
+    const chain = pageChain(manifest, at)
+    chain.catch(() => {})
+    const result = await Promise.race([chain, superseded.promise])
+    guard(at)
+    return result
   }
   async function readManifest(reportRunId: string, at: number): Promise<ReportManifest> {
     guard(at)
@@ -525,16 +584,15 @@ export function createReportSession(deps: ReportSessionDeps) {
     const at = generation
     cycle = at
     const reportRunId = target.value
-    if (!reportRunId) return
-    const order = ++issued
     const current = view.request.value
+    if (!reportRunId || (current?.id === reportRunId && !current.listed)) return
     const pending = !!current && inFlight(current.exact)
     let confirmed = false
     let ok = true
     const finish = (result: boolean) => {
       commit(() => {
         state.clock = serverNow()
-        dispatch({ type: 'cycle', run: reportRunId, at: order, ok: result, confirmed })
+        dispatch({ type: 'cycle', run: reportRunId, at: ++issued, ok: result, confirmed })
       })
     }
     try {
@@ -546,12 +604,14 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (exactSeal && await readCells(exactSeal, at) !== 'refused') return finish(true)
       let manifest = await readManifest(reportRunId, at)
       if (manifest.status === 'building') confirmed = true
-      for (let attempt = 0; attempt < 3 && manifest.status === 'sealed'; attempt++) {
+      for (let attempt = 0; manifest.status === 'sealed'; attempt++) {
+        if (attempt === 3) throw new Error('Report page unavailable')
         let page: SealedManifest = manifest
         if (manifest.reportRunId !== reportRunId) {
           if (!ownExact && await readExact(reportRunId, at) === 'building') confirmed = true
           const own = state.facts.seals[reportRunId]
           if (own && !sealRefused(state.facts, reportRunId)) page = own.manifest
+          else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
         }
         if (await readCells(page, at) !== 'refused') break
         manifest = await readManifest(reportRunId, at)
@@ -573,6 +633,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       return running
     }
     stopPoll()
+    const started = state.facts
     running = (async () => {
       try {
         do {
@@ -581,18 +642,15 @@ export function createReportSession(deps: ReportSessionDeps) {
         } while (again && alive)
       } finally {
         running = null
-        schedulePoll()
+        if (state.facts !== started) drive()
+        else if (decision.value.poll) schedulePoll()
       }
     })()
     return running
   }
 
   async function retryList() {
-    if (!commit(() => {
-      dispatch({ type: 'retry' })
-      state.event = null
-      state.notice = null
-    })) return
+    if (!commit(() => dispatch({ type: 'retry' }))) return
     if (await rediscover() === 'current') await load()
   }
 
@@ -605,36 +663,48 @@ export function createReportSession(deps: ReportSessionDeps) {
     const token = ++refreshToken
     const owned = () => alive && token === refreshToken
     invalidate()
-    state.requesting = true
-    state.notice = null
+    dispatch({ type: 'requesting', token })
+    dispatch({ type: 'notice', notice: null })
     try {
       guard()
       const transport = deps.transport
+      const accept = (reportRunId: string) => commit(() => {
+        invalidate()
+        discoverySequence++
+        dispatch({ type: 'request', request: { id: reportRunId, cutoff, range, discovered: false, listed: false, replacedBy: null } })
+        dispatch({ type: 'requesting', token: 0 })
+        dispatch({ type: 'event', event: null })
+        dispatch({ type: 'notice', notice: null })
+      })
+      const send = async () => {
+        const call = transport.request(args)
+        try {
+          return await bounded(call, false)
+        } catch (error) {
+          if (error instanceof TimedOut) call.then((late) => {
+            if (owned() && owns() && late.status === 'requested' && state.facts.request?.id !== late.reportRunId) accept(late.reportRunId)
+          }, (cause) => { if (owns()) refuse(cause) })
+          throw error
+        }
+      }
       const args = { viewerGrantId: current.viewerGrantId, idempotencyKey: `baseline-refresh-${crypto.randomUUID()}`,
         enrollmentStartAt: range.start, enrollmentEndAt: range.end, cutoff }
       let result: Awaited<ReturnType<ReportTransport['request']>>
       try {
-        result = await bounded(transport.request(args), false)
+        result = await send()
       } catch (error) {
         if (!(error instanceof TimedOut)) throw error
         guard()
         if (!owned()) return
         await rediscover()
         guard()
-        if (!owned()) return
-        result = await bounded(transport.request(args), false)
+        if (!owned() || state.facts.requesting !== token) return
+        result = await send()
       }
       guard()
-      if (!owned()) return
+      if (!owned() || state.facts.requesting !== token) return
       if (result.status === 'requested') {
-        commit(() => {
-          invalidate()
-          discoverySequence++
-          dispatch({ type: 'request', request: { id: result.reportRunId, cutoff, range, discovered: false, replacedBy: null } })
-          state.requesting = false
-          state.event = null
-        })
-        if (await rediscover() !== 'ended') await load()
+        accept(result.reportRunId)
       } else {
         const reason = result.reasonCodes[0] ?? result.status
         const unfrozen = reason === 'protocol_not_frozen' && await protocolUnfrozen(range.start)
@@ -644,11 +714,11 @@ export function createReportSession(deps: ReportSessionDeps) {
           : { tone: 'warning', title: 'Refresh didn’t start', body: reason === 'protocol_not_frozen' ? 'The report couldn’t start. Try again in a moment.' : `${reasonText(reason)}.` }))
       }
     } catch (error) {
-      if (error instanceof Stopped || !owned()) return
+      if (error instanceof Stopped || !owned() || state.facts.requesting !== token) return
       if (refuse(error)) return
       commit(() => noticeFor({ tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed. Try again in a moment.' }))
     } finally {
-      if (owned()) state.requesting = false
+      if (owned() && state.facts.requesting === token) dispatch({ type: 'requesting', token: 0 })
     }
   }
 
@@ -664,7 +734,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const seal = current.manifest
     const at = generation
     const token = ++exportToken
-    state.exporting = true
+    dispatch({ type: 'exporting', token })
     const live = () => at === generation && owns() && settledSeal.value && reportView.value.kind === 'sealed' && reportView.value.manifest.reportRunId === seal.reportRunId
     try {
       const pages = []
@@ -680,7 +750,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         const page: Awaited<ReturnType<ReportTransport['download']>> = await bounded(call)
         if (page.status !== 'aggregate_page') {
           if (at === generation && owns()) {
-            commit(() => noticeFor({ tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }, seal.reportRunId))
+            commit(() => noticeFor({ tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }, seal.reportRunId, order))
           }
           return null
         }
@@ -702,7 +772,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       commit(() => noticeFor({ tone: 'destructive', title: 'Export failed', body: 'Nothing was downloaded.' }, seal.reportRunId))
       return null
     } finally {
-      if (alive && token === exportToken) state.exporting = false
+      if (alive && state.facts.exporting === token) dispatch({ type: 'exporting', token: 0 })
     }
   }
 
@@ -746,7 +816,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get alive() { return alive },
     get activeTimers() { return [expiryTimer, pollTimer, openingTimer].filter(timer => timer !== undefined).length },
     get reading() { return running !== null },
-    get busy() { return running !== null || discovering > 0 || state.requesting || exactPending },
+    get busy() { return running !== null || activeDiscovery !== 0 || state.requesting || exactPending },
     get polling() { return pollTimer !== undefined },
     grant: grant as ComputedRef<DiscoveredGrant | null>,
     latestRun,

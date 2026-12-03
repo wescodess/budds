@@ -1,0 +1,406 @@
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { computed, defineComponent, h } from 'vue'
+import { flushPromises } from '@vue/test-utils'
+import { ConvexError } from 'convex/values'
+import { mountSuspended } from '@nuxt/test-utils/runtime'
+import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
+import { formatDateTime, type ReportTransport } from '~/components/learn/measurement-report/model'
+import { POLL_MS, READ_DEADLINE_MS } from '~/components/learn/measurement-report/reportSession'
+import { useReportSessions } from '~/components/learn/measurement-report/useReportSessions'
+import type { LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
+import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, failedReceipt, sealedManifest, unavailableManifest } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
+
+const SEEDS = 256
+const STEPS = 40
+const SEED_TIMEOUT_MS = 30_000
+const ACTIONS = [
+  'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
+  'overlap_listing', 'export_during_read',
+] as const
+const TRANSITIONS = [
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh',
+] as const
+type Action = typeof ACTIONS[number]
+type Life = 'building' | 'sealed' | 'failed'
+type Page = Exclude<LearnV2ReportCells, { status: string }>
+type Kind = 'discover' | 'ordinary' | 'exact' | 'cells' | 'request' | 'download'
+type Fault = Kind | 'last_page'
+const FAULTY: Fault[] = ['discover', 'ordinary', 'exact', 'exact', 'cells', 'last_page', 'last_page', 'request', 'download']
+type Entry = {
+  tick: number, kind: Kind, run: string, attempt: number, last: boolean, key: string, value: unknown
+  done: boolean, ok: boolean, deliveredTick: number, settle: (ok: boolean) => void
+}
+
+const effective = new Set<Action>()
+const reached = new Set<typeof TRANSITIONS[number]>()
+const FULL = admission('published', 'not_admitted', 'not_admitted')
+const BUILDING = unavailableManifest('building', ['report_building'])
+const FAILED = failedReceipt()
+const RETRIES = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry']
+const PAGES = cellPages('run_0', SCENARIOS.partial())
+const seals = new Map<string, Extract<LearnV2Report, { status: 'sealed' }>>()
+const cutoffOf = (id: string) => FIXTURE_NOW - (100 - Number(id.slice(4))) * 60_000
+function sealOf(id: string) {
+  const cached = seals.get(id) ?? sealedManifest(id, { populationAdmission: FULL, cutoff: cutoffOf(id) }) as Extract<LearnV2Report, { status: 'sealed' }>
+  seals.set(id, cached)
+  return cached
+}
+function mulberry32(seed: number) {
+  let value = seed >>> 0
+  return () => {
+    value = (value + 0x6D2B79F5) >>> 0
+    let mixed = Math.imul(value ^ (value >>> 15), 1 | value)
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296
+  }
+}
+
+function createServer() {
+  const runs = new Map<string, Life>([['run_0', 'sealed']])
+  const refusing = new Set<string>()
+  const accepted = new Map<string, string>()
+  const ids = () => [...runs.keys()]
+  let gap = false
+  const create = () => {
+    const id = `run_${runs.size}`
+    runs.set(id, 'building')
+    return id
+  }
+  const receipt = (id: string): LearnV2Report => runs.get(id) === 'building' ? BUILDING : FAILED
+  return {
+    runs, refusing, create,
+    toggleGap: () => { gap = !gap },
+    exact: (id: string): LearnV2Report => runs.get(id) === 'sealed' ? sealOf(id) : receipt(id),
+    ordinary(id: string): LearnV2Report {
+      const candidates = ids().slice(0, ids().indexOf(id) + 1).reverse()
+      const readable = candidates.find(candidate => runs.get(candidate) === 'sealed')
+      return readable ? sealOf(readable) : receipt(id)
+    },
+    page(id: string, index: number, attempt: number): Page | LearnV2Report {
+      if (runs.get(id) !== 'sealed' || refusing.has(id)) return FAILED
+      const page = PAGES[index]!
+      return { ...page, reportRunId: id as never, cursor: page.isDone ? null : `${index + 1}#${attempt}` }
+    },
+    discover(): LearnV2ReportDiscovery {
+      const latest = ids().at(-1)!
+      return gap ? { ...discovery(), isComplete: false } : discovery({ reportRunId: latest, cutoff: cutoffOf(latest) })
+    },
+    request(key: string) {
+      const id = accepted.get(key) ?? create()
+      accepted.set(key, id)
+      return { version: 'learn-v2.measurement-report.v3' as const, status: 'requested' as const, reportRunId: id }
+    },
+  }
+}
+
+function createLedger() {
+  const entries: Entry[] = []
+  const held: Entry[] = []
+  let tick = 0
+  const plan = new Map<Fault, 'hold' | 'fail'>()
+  return {
+    entries, held,
+    arm: (fault: Fault, mode: 'hold' | 'fail') => { plan.set(fault, mode) },
+    disarm: () => plan.clear(),
+    quiet: () => entries.every(entry => entry.done),
+    call<T>(kind: Kind, value: T, detail: Partial<Pick<Entry, 'run' | 'attempt' | 'last' | 'key'>> = {}) {
+      return new Promise<T>((resolve, reject) => {
+        const entry: Entry = {
+          tick: ++tick, kind, run: '', attempt: 0, last: false, key: '', ...detail, value, done: false, ok: false, deliveredTick: 0,
+          settle(ok) {
+            if (entry.done) return
+            Object.assign(entry, { done: true, ok, deliveredTick: ++tick })
+            if (ok) resolve(value)
+            else reject(Object.assign(new ConvexError({ code: 'report_operational_failure' }), { message: 'Server Error' }))
+          },
+        }
+        entries.push(entry)
+        const fault = kind === 'cells' && detail.last ? 'last_page' : kind
+        const mode = plan.get(fault)
+        plan.delete(fault)
+        if (mode) effective.add(mode === 'hold' ? 'hold_next' : 'fail_next')
+        if (mode === 'hold') held.push(entry)
+        else queueMicrotask(() => entry.settle(mode !== 'fail'))
+      })
+    },
+  }
+}
+
+function createModel(entries: Entry[]) {
+  const status = (entry: Entry) => (entry.value as { status?: string }).status
+  const refusal = (entry: Entry) => entry.ok && (entry.kind === 'cells' || entry.kind === 'download') && status(entry) === 'failed'
+  const refusedAt = (seal: string) => Math.max(0, ...entries.filter(entry => refusal(entry) && entry.run === seal).map(entry => entry.tick))
+  const verifiedAt = (seal: string) => Math.max(0, ...entries.filter(entry => entry.kind === 'cells' && entry.run === seal && entry.last && entry.ok && !refusal(entry))
+    .map(entry => entries.find(first => first.kind === 'cells' && first.attempt === entry.attempt)!.tick))
+  const usable = (seal: string) => verifiedAt(seal) > refusedAt(seal)
+  const newest = (run: string, kind: Kind) => entries.filter(entry => entry.ok && entry.kind === kind && entry.run === run).at(-1)
+  const terminal = (entry: Entry | undefined) => !!entry && status(entry) === 'failed'
+  const withdrawn = (run: string) => [newest(run, 'ordinary'), newest(run, 'exact')].some(entry => terminal(entry) && entry!.tick > verifiedAt(run))
+  function latestStatus(run: string) {
+    return entries.filter(entry => entry.ok && entry.run === run && (entry.kind === 'exact' || (entry.kind === 'ordinary' && status(entry) !== 'sealed'))).at(-1)
+  }
+  const namesSeal = (run: string) => newest(run, 'ordinary') !== undefined && status(newest(run, 'ordinary')!) === 'sealed'
+  function target() {
+    let latest: string | null = null
+    let request: string | null = null
+    let replacedBy: string | null = null
+    let current: string | null = null
+    const acceptedKeys = new Map<string, number>()
+    for (const entry of [...entries].filter(entry => entry.ok).sort((a, b) => a.deliveredTick - b.deliveredTick)) {
+      if (entry.kind === 'request') {
+        const superseded = entries.some(other => other.kind === 'request' && other.key !== entry.key && other.tick > entry.tick && other.tick < entry.deliveredTick)
+        if (superseded || acceptedKeys.has(entry.key)) continue
+        acceptedKeys.set(entry.key, entry.deliveredTick)
+        request = (entry.value as { reportRunId: string }).reportRunId
+        replacedBy = null
+      } else if (entry.kind === 'discover') {
+        const newer = entries.some(other => other.kind === 'discover' && other.tick > entry.tick && other.tick < entry.deliveredTick)
+        const overtaken = [...acceptedKeys.values()].some(accepted => accepted > entry.tick && accepted < entry.deliveredTick)
+        if (newer || overtaken) continue
+        latest = (entry.value as LearnV2ReportDiscovery).grants[0]?.latestRun?.reportRunId ?? null
+        if (request && latest && latest !== request) replacedBy = latest
+      } else continue
+      current = request ? replacedBy ?? request : latest ?? current
+    }
+    return current
+  }
+  return { namesSeal, usable, withdrawn, latestStatus, terminal, target, isBuilding: (entry: Entry | undefined) => !!entry && status(entry) === 'building' }
+}
+
+async function mountReport(server: ReturnType<typeof createServer>, ledger: ReturnType<typeof createLedger>) {
+  let attempts = 0
+  const cursorOf = (cursor: string | null) => {
+    if (cursor === null) return { index: 0, attempt: ++attempts }
+    const [index, attempt] = cursor.split('#').map(Number)
+    return { index: index!, attempt: attempt! }
+  }
+  const transport = {
+    readManifest: (run: string, exactRun?: boolean) => ledger.call(exactRun ? 'exact' : 'ordinary', exactRun ? server.exact(run) : server.ordinary(run), { run }),
+    readCells(run: string, cursor: string | null) {
+      const { index, attempt } = cursorOf(cursor)
+      return ledger.call('cells', server.page(run, index, attempt), { run, attempt, last: PAGES[index]!.isDone })
+    },
+    request: ({ idempotencyKey }: { idempotencyKey: string }) => ledger.call('request', server.request(idempotencyKey), { key: idempotencyKey }),
+    download(run: string, cursor: string | null) {
+      const { index, attempt } = cursorOf(cursor)
+      const page = server.page(run, index, attempt)
+      return ledger.call('download', 'status' in page ? page : aggregatePage(sealOf(run), page), { run, attempt })
+    },
+  } as unknown as ReportTransport
+  const authority = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER }
+  const viewer = { authority: computed(() => authority), account: computed(() => authority.principal), current: () => authority, mismatch: computed(() => false) }
+  useState('learn-report-denied-account').value = null
+  const Host = defineComponent({
+    setup() {
+      const reports = useReportSessions({ full: true, enabled: true, viewer, discover: () => ledger.call('discover', server.discover()), transport, now: () => FIXTURE_NOW, reload: () => {} })
+      return () => h(ReportScreen, { reports })
+    },
+  })
+  const wrapper = await mountSuspended(Host, { attachTo: document.body })
+  await flushPromises()
+  return wrapper
+}
+
+beforeAll(async () => {
+  (await mountSuspended(defineComponent({ render: () => null }))).unmount()
+})
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  document.body.innerHTML = ''
+})
+
+describe('Baseline report: model-based ledger', () => {
+  it.each(Array.from({ length: SEEDS }, (_, seed) => [seed + 1]))('justifies everything the operator receives for seed %i', async (seed) => {
+    const random = mulberry32(seed * 2_654_435_761)
+    const pick = (count: number) => Math.floor(random() * count)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const downloads: Blob[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { downloads.push(blob as Blob); return 'blob:ledger' })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const server = createServer()
+    const ledger = createLedger()
+    const model = createModel(ledger.entries)
+    const wrapper = await mountReport(server, ledger)
+
+    const find = (id: string) => wrapper.find(`[data-testid="${id}"]`)
+    const enabled = (id: string) => find(id).exists() && find(id).attributes('disabled') === undefined
+    const retryButton = () => RETRIES.map(find).find(button => button.exists())
+    const onScreen = () => {
+      const meta = find('baseline-meta')
+      return meta.exists() ? [...server.runs.keys()].find(id => meta.text().includes(`Cutoff ${formatDateTime(cutoffOf(id))} `)) ?? 'unknown' : null
+    }
+    const picture = () => [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
+    let exported: string | null = null
+    let before: { shown: string | null, building: boolean } = { shown: null, building: false }
+
+    async function check() {
+      const shown = onScreen()
+      const target = model.target()
+      const status = target ? model.latestStatus(target) : undefined
+      const building = find('baseline-banner-building').exists()
+      const qualified = building || find('baseline-banner-latest-unavailable').exists() || find('baseline-banner-latest-unconfirmed').exists()
+      if (shown) {
+        expect(model.usable(shown)).toBe(true)
+        if (!qualified) expect(shown).toBe(target)
+        reached.add(shown === target ? 'own_seal_shown' : 'fallback_shown')
+      }
+      if (target && model.usable(target)) {
+        if (model.withdrawn(target)) expect(shown).not.toBe(target)
+        else expect(shown).toBe(target)
+      }
+      if (ledger.quiet()) {
+        expect(find('baseline-report').attributes('data-view')).not.toBe('loading')
+        const ended = !target || (model.terminal(status) && !model.namesSeal(target))
+        if (!shown && !building && !ended) expect(retryButton()).toBeDefined()
+      }
+      if (before.shown && !shown && !model.usable(before.shown)) reached.add('refused_seal_hidden')
+      if (model.terminal(status)) {
+        expect(building).toBe(false)
+        if (before.building) reached.add('terminal_ended_build')
+      }
+      if (model.isBuilding(status) && !model.usable(target!)) {
+        expect(enabled('baseline-refresh')).toBe(false)
+        reached.add('build_gated_refresh')
+      }
+      if (enabled('baseline-export')) expect(shown).not.toBeNull()
+      if (retryButton()) reached.add('retry_offered')
+      const notice = find('baseline-banner-notice')
+      if (notice.exists() && notice.text().includes('Export failed')) expect([null, exported]).toContain(shown)
+      if (notice.exists() && notice.text().includes('Export stopped')) expect(shown).toBeNull()
+      if (find('baseline-live').text()) expect(wrapper.findAll('[data-testid^="baseline-banner-"][role]')).toHaveLength(0)
+      for (const blob of downloads.splice(0)) {
+        const payload = JSON.parse(await blob.text()) as { manifest: { reportRunId: string }, pages: { isDone: boolean }[] }
+        expect(payload.manifest.reportRunId).toBe(exported)
+        expect(model.usable(exported!)).toBe(true)
+        expect(payload.pages.at(-1)!.isDone).toBe(true)
+        reached.add('export_delivered')
+      }
+      if (ledger.entries.some(entry => entry.kind === 'download' && entry.ok && (entry.value as { status: string }).status === 'failed')) reached.add('export_refused')
+      before = { shown, building }
+    }
+    const unfinished = () => [...server.runs].filter(([, life]) => life === 'building').map(([id]) => id)
+
+    await check()
+    for (let step = 0; step < STEPS; step++) {
+      const action = ACTIONS[pick(ACTIONS.length)]!
+      const picturedBefore = picture()
+      const issuedBefore = ledger.entries.length
+      switch (action) {
+        case 'list_gap': server.toggleGap(); effective.add(action); break
+        case 'seal_run': case 'fail_run': {
+          const id = unfinished()[pick(Math.max(unfinished().length, 1))]
+          if (!id) break
+          server.runs.set(id, action === 'seal_run' ? 'sealed' : 'failed')
+          effective.add(action)
+          break
+        }
+        case 'withdraw_run': {
+          const sealed = [...server.runs].filter(([id, life]) => life === 'sealed' && id !== 'run_0').map(([id]) => id)
+          if (!sealed.length) break
+          server.runs.set(sealed[pick(sealed.length)]!, 'failed')
+          effective.add(action)
+          break
+        }
+        case 'refuse_pages': {
+          const id = [...server.runs.keys()][pick(server.runs.size)]!
+          if (!server.refusing.delete(id)) server.refusing.add(id)
+          effective.add(action)
+          break
+        }
+        case 'new_run': server.create(); effective.add(action); break
+        case 'refresh': if (enabled('baseline-refresh')) await find('baseline-refresh').trigger('click'); break
+        case 'poll': await vi.advanceTimersByTimeAsync(POLL_MS); break
+        case 'retry': await retryButton()?.trigger('click'); break
+        case 'export': {
+          if (!enabled('baseline-export')) break
+          exported = onScreen()
+          await find('baseline-export').trigger('keydown', { key: 'Enter' })
+          await flushPromises()
+          ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+          break
+        }
+        case 'release': ledger.held.splice(pick(Math.max(ledger.held.length, 1)), 1)[0]?.settle(pick(4) > 0); break
+        case 'release_late': {
+          if (!ledger.held.length) break
+          await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS)
+          const late = picture()
+          ledger.held.splice(pick(ledger.held.length), 1)[0]!.settle(true)
+          await flushPromises()
+          if (picture() !== late) reached.add('late_fact_applied')
+          break
+        }
+        case 'fail_next': ledger.arm(FAULTY[pick(FAULTY.length)]!, 'fail'); break
+        case 'hold_next': ledger.arm(FAULTY[pick(FAULTY.length)]!, 'hold'); break
+        case 'deadline': await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS); break
+        case 'overlap_listing': {
+          const listings = () => ledger.entries.filter(entry => entry.kind === 'discover').length
+          const issued = listings()
+          ledger.arm('discover', 'hold')
+          await vi.advanceTimersByTimeAsync(POLL_MS)
+          await flushPromises()
+          const older = ledger.entries.filter(entry => entry.kind === 'discover' && !entry.done).at(-1)
+          if (!older || listings() === issued) break
+          server.runs.set(server.create(), 'sealed')
+          await vi.advanceTimersByTimeAsync(POLL_MS)
+          await flushPromises()
+          if (listings() < issued + 2) break
+          ledger.held.splice(ledger.held.indexOf(older), 1)
+          older.settle(true)
+          break
+        }
+        case 'export_during_read': {
+          const retry = retryButton()
+          const shown = onScreen()
+          if (!retry || !shown || !enabled('baseline-export')) break
+          ledger.arm('last_page', 'hold')
+          await retry.trigger('click')
+          await flushPromises()
+          if (ledger.quiet() || !enabled('baseline-export')) break
+          exported = shown
+          server.refusing.add(shown)
+          await find('baseline-export').trigger('keydown', { key: 'Enter' })
+          await flushPromises()
+          ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+          await flushPromises()
+          server.refusing.delete(shown)
+          for (const entry of ledger.held.splice(0)) entry.settle(true)
+          break
+        }
+      }
+      await flushPromises()
+      await check()
+      if (picture() !== picturedBefore || ledger.entries.length > issuedBefore) effective.add(action)
+    }
+
+    ledger.disarm()
+    for (const entry of ledger.held.splice(0)) entry.settle(true)
+    await flushPromises()
+    if (find('baseline-banner-building').exists()) {
+      const issued = ledger.entries.length
+      await vi.advanceTimersByTimeAsync(POLL_MS)
+      expect(ledger.entries.length).toBeGreaterThan(issued)
+      await flushPromises()
+    }
+    server.refusing.clear()
+    for (const id of unfinished()) server.runs.set(id, 'sealed')
+    const settled = () => onScreen() !== null && !find('baseline-banner-building').exists()
+    for (let round = 0; round < 8 && !(settled() && !ledger.held.length); round++) {
+      for (const entry of ledger.held.splice(0)) entry.settle(true)
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(POLL_MS)
+      await flushPromises()
+      if (!settled()) await retryButton()?.trigger('click')
+      await flushPromises()
+      await check()
+    }
+    expect(settled() || !!retryButton() || enabled('baseline-refresh')).toBe(true)
+    wrapper.unmount()
+  }, SEED_TIMEOUT_MS)
+
+  it('takes effect with every action and reaches every transition across the seeds', () => {
+    expect([...effective].sort()).toEqual([...ACTIONS].sort())
+    expect([...reached].sort()).toEqual([...TRANSITIONS].sort())
+  })
+})

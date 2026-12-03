@@ -4,7 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import type { ReportDiscovery, ReportTransport } from './model'
 import { screenFor } from './reportDecision'
-import { createReportSession, type ReportSession, type SessionEnd } from './reportSession'
+import { createReportSession, type ReportSession, type ServerClock, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
 
@@ -38,6 +38,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const denied = computed(() => !!viewer?.account.value && deniedAccount.value === viewer.account.value)
   const reload = options.reload ?? (() => window.location.reload())
   const hidden = ref(false)
+  const clock: { value: ServerClock } = { value: null }
   const mismatch = computed(() => viewer?.mismatch.value ?? false)
   let closed = false
 
@@ -55,7 +56,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     const authority = viewer.current()
     if (!authority) return
     const next = createReportSession({
-      authority, discover, transport, now: options.now, onEnd: end,
+      authority, discover, transport, now: options.now, onEnd: end, clock,
       owns: principal => viewer.current()?.principal === principal,
     })
     session.value = next
