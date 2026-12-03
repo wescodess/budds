@@ -128,6 +128,42 @@ describe('ready V2 adaptive Canvas', () => {
     else await expect(submission).resolves.toMatchObject({ kind: 'ok', value: { status: 'submitted' } })
   })
 
+  test('responses-off expiry rejects an ordinary Canvas session ended after its slot without writing audit or receipt rows', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
+    const { t, owner, ids } = await fixture()
+    const endsAt = Date.now() + 30 * 60_000
+    await t.run(async ctx => {
+      const session = (await ctx.db.get(ids.studySessionId))!
+      await ctx.db.patch(session.studyPlanRevisionId, { acceptedAt: Date.now() })
+      await ctx.db.patch(session._id, { scheduledEndAt: endsAt })
+    })
+    const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId,
+      expectedSessionRevision: 2, idempotencyKey: 'pre_pin_canvas_attach_12345' })
+    if (attached.kind !== 'attached') throw new Error('Expected ordinary Canvas attachment')
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId,
+      expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'pre_pin_canvas_start_12345' }))
+      .toMatchObject({ status: 'in_progress' })
+    const thread = (await t.run(ctx => ctx.db.get(attached.threadId)))!
+
+    vi.setSystemTime(endsAt + 1)
+    expect(await owner.mutation(api.learnAdaptive.endThread, { threadId: thread._id, expectedRevision: thread.revision,
+      idempotencyKey: 'pre_pin_canvas_end_12345' })).toMatchObject({ kind: 'ok', value: { lifecycle: 'ended' } })
+    const session = (await t.run(ctx => ctx.db.get(ids.studySessionId)))!
+    expect(session.status).toBe('in_progress')
+    expect(session.workPlanPinId).toBeUndefined()
+    const idempotencyKey = 'pre_pin_canvas_addressed_expiry_12345'
+    await expect(owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: session._id,
+      expectedSessionRevision: session.revision, idempotencyKey })).rejects.toThrow('Study Session revision conflict')
+    expect(await t.run(async ctx => ({
+      session: await ctx.db.get(session._id),
+      audit: await ctx.db.query('learnPlanAuditEvents').withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('learningVoidId', ids.learningVoidId)).first(),
+      receipt: await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', idempotencyKey)).unique(),
+    }))).toEqual({ session, audit: null, receipt: null })
+  })
+
   test('an ended Canvas session with a stored pin does not block rollback reflow or addressed expiry', async () => {
     vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
     const { t, owner, ids } = await fixture()

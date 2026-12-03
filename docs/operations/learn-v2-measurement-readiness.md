@@ -416,7 +416,7 @@ Bound sessions and assessments retain their original Study Plan revision through
 
 A live Today admission also reserves its origin in the 32-revision lineage. Reflow returns `unavailable` before changing the head or session state if the next revision would evict that origin. The same rule applies during responses, delivery or enrollment rollback. The learner can still submit on the original admission and retry reflow after the slot is released.
 
-An assessment retains its pin while a sealed response awaits scoring or feedback publication. Feedback resolves the original assessment and instructional publication, with current ownership and source authorization. Closing, expiring, terminalizing or ending work releases its active pin. A released reference can still establish the provenance of authorized historical feedback. Void and account deletion remove the pin with its owning record.
+Ending a thread releases only the session pin owned by that thread. An assessment retains its pin through scoring and releases it when feedback is published or the assessment reaches a terminal transition, including close or expiry. Feedback resolves the original assessment and instructional publication, with current ownership and source authorization. A released reference can still establish the provenance of authorized historical feedback. Void and account deletion remove the pin with its owning record.
 
 Opening work only counts as processed if it finished before the check's exclusive deadline. The close reason is the same when opening work dispatched in the window runs at the deadline before or after close.
 
