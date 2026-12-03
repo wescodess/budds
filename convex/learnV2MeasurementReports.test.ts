@@ -39,6 +39,15 @@ const modules = import.meta.glob('./**/*.ts')
 const originalSealReport = makeFunctionReference<'mutation', FunctionArgs<typeof internal.learnV2MeasurementReports.sealReport>, null>('measurementReportRecoveryOriginals:sealReport')
 beforeEach(() => { capabilities.reports = true; capabilities.responses = false; capabilities.maxInputBytes = 64 * 1024 * 1024; capabilities.maxEpisodes = 10_000; LEARN_REPORT_APPROVALS.splice(0); vi.useFakeTimers(); vi.setSystemTime(REPORT_NOW) })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); LEARN_REPORT_APPROVALS.splice(0) })
+async function drainScheduled(t: Awaited<ReturnType<typeof fixture>>['t']) {
+  for (let round = 0; round < 1000; round++) {
+    vi.runAllTimers()
+    const jobs = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    if (!jobs.some(job => job.state.kind === 'pending' || job.state.kind === 'inProgress')) return
+    await t.finishInProgressScheduledFunctions()
+  }
+  throw new Error('Scheduled functions did not drain')
+}
 async function fixture(count = 5, mode: 'scored' | 'missing' | 'unscored' = 'scored', overrides: Partial<typeof reportFunctions> = {}, transactionLimits = false) {
   const t = convexTest({ schema, transactionLimits, modules: { ...modules,
     './learnV2MeasurementReports.ts': async () => ({ ...reportFunctions, ...overrides }),
@@ -844,7 +853,7 @@ describe('viewer grants and current revocation', () => {
     const f = await fixture(reports ? 5 : 0, 'scored', {}, true)
     const reportRunId = reports ? await f.begin() : null
     if (reportRunId) expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed' })
-    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    await drainScheduled(f.t)
     const rootId = await f.t.run(async ctx => {
       const userId = OWNER
       const rootId = await ctx.db.insert('folders', { userId, name: 'Root', documentCount: 0 })
@@ -922,7 +931,7 @@ describe('viewer grants and current revocation', () => {
       await f.t.mutation(internal.learnV2MeasurementReports.failReport, { reportRunId, reason: 'progress_deadline_exceeded', stale: reportRunId === stale })
     }
     await f.t.withIdentity({ tokenIdentifier: OWNER }).mutation(api.documents.deleteDocument, { id: f.sources[0]!.documentId })
-    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    await drainScheduled(f.t)
     for (const [reportRunId, status] of [[failed, 'failed'], [stale, 'stale']] as const) {
       expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status, reasonCode: 'progress_deadline_exceeded' })
       const rows = await f.t.run(ctx => ctx.db.query('learnMeasurementReportRows')
@@ -1104,7 +1113,7 @@ describe('report continuation recovery', () => {
     if (state === 'canceled') {
       const current = await continuation(f, reportRunId)
       await f.t.run(ctx => ctx.scheduler.cancel(current.run.continuationId!))
-    } else await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    } else await drainScheduled(f.t)
     const before = await continuation(f, reportRunId)
     expect(before.run.status).toBe('building')
     expect(before.job?.state.kind).toBe(state)
@@ -1125,7 +1134,7 @@ describe('report continuation recovery', () => {
     }) })
     vi.spyOn(source, 'readLearnReportFactPage').mockRejectedValueOnce(new Error('source_read_interrupted'))
     const reportRunId = await f.begin()
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     const before = await continuation(f, reportRunId)
     expect(before.run.status).toBe('building')
     expect(before.job).toMatchObject({ name: 'learnV2MeasurementReports:buildReportBatch', state: { kind: 'failed' } })
@@ -1177,7 +1186,7 @@ describe('report continuation recovery', () => {
       },
     }) })
     const reportRunId = await f.begin()
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     const before = await continuation(f, reportRunId)
     expect(before.job?.state.kind).toBe('success')
     expect(before.run.status).toBe('building')
@@ -1204,7 +1213,7 @@ describe('report continuation recovery', () => {
     expect(progressed.run.progressDeadlineAt).toBe(Date.now() + 15 * 60 * 1000)
     vi.setSystemTime(initial.run.progressDeadlineAt! + 1)
     expect(await f.begin()).toBe(reportRunId)
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     const sealed = await continuation(f, reportRunId)
     expect(sealed.run.status).toBe('sealed')
     expect(sealed.job).toMatchObject({ name: 'learnV2MeasurementReports:finalizeReport', state: { kind: 'success' } })
@@ -1332,7 +1341,7 @@ describe('snapshot failure controls', () => {
 test('the registered scheduled pipeline completes without a model call', async () => {
   const f = await fixture()
   const runId = await f.begin()
-  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await drainScheduled(f.t)
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).toMatchObject({ status: 'sealed' })
 })
 
@@ -1423,7 +1432,7 @@ test('a source purge rebuilds excluded outcomes while the older report cache is 
   const next = await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { ...f.request, cutoff: REPORT_NOW + 1000 })
   if (next.status !== 'requested') throw new Error('Expected refresh')
   expect(await f.complete(next.reportRunId)).toMatchObject({ status: 'sealed' })
-  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  await drainScheduled(f.t)
   expect(await f.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'stale' })
   const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
   expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5, validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5 } })
@@ -1743,7 +1752,7 @@ describe('report access audits', () => {
     capabilities.reports = false
     await f.t.mutation(internal.learnV2MeasurementReports.purgeExpiredAccessAudits, {})
     expect(await reportAudits(f)).toHaveLength(reportAudit.REPORT_ACCESS_AUDIT_LIMIT - reportAudit.REPORT_ACCESS_AUDIT_BATCH)
-    await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    await drainScheduled(f.t)
     expect(await reportAudits(f)).toEqual([])
     expect(await f.t.run(ctx => ctx.db.get(other))).not.toBeNull()
   })

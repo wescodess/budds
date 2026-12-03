@@ -277,15 +277,22 @@ export function createReportSession(deps: ReportSessionDeps) {
       const value = reportView.value
       return value.kind === 'sealed' ? value.manifest.reportRunId : null
     })
+    const cutoffs = shallowRef(new Map<string, number>())
+    const confirm = (id: string, cutoff: number) => {
+      if (cutoffs.value.get(id) !== cutoff) cutoffs.value = new Map(cutoffs.value).set(id, cutoff)
+    }
+    watch(() => [request.value?.id, request.value?.cutoff] as const, ([id, cutoff]) => {
+      if (id && cutoff !== undefined && !cutoffs.value.has(id)) confirm(id, cutoff)
+    }, { immediate: true })
+    watch(latestRun, (latest) => { if (latest) confirm(latest.reportRunId, latest.cutoff) }, { immediate: true })
+    const cutoffOf = (id: string, fallback: number) => cutoffs.value.get(id) ?? fallback
     const liveBuilding = computed<BuildingRun | null>(() => {
       if (!decision.value.poll || !target.value) return null
       const current = request.value
-      if (current && inFlight(current.exact) && !current.replacedBy) return { reportRunId: current.id, cutoff: current.cutoff }
+      if (current && inFlight(current.exact) && !current.replacedBy) return { reportRunId: current.id, cutoff: cutoffOf(current.id, current.cutoff) }
       const carried = state.facts.carry?.build
-      if (carried && unconfirmedTarget(state.facts, target.value, read.value)) return carried
-      const latest = latestRun.value
-      if (latest?.reportRunId === target.value) return { reportRunId: latest.reportRunId, cutoff: latest.cutoff }
-      return { reportRunId: target.value, cutoff: read.value.seal?.query.cutoff ?? state.clock }
+      if (carried && unconfirmedTarget(state.facts, target.value, read.value)) return { ...carried, cutoff: cutoffOf(carried.reportRunId, carried.cutoff) }
+      return { reportRunId: target.value, cutoff: cutoffOf(target.value, read.value.seal?.query.cutoff ?? state.clock) }
     })
     const holding = computed(() => {
       const held = heldView.value

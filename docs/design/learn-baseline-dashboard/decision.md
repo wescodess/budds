@@ -586,4 +586,13 @@ Resolve these against the real report API before building:
 - A listing whose discovery timed out and that arrives after a Refresh has resolved no longer records a replacement for it, so a settled Refresh is never reclaimed. Listings delivered within the deadline still follow the issue-order rule.
 - The model-based harness adds a "Try again" whose read is denied, and checks that any refusal during an attempt makes it fail. Its renewal check now covers only reads in that attempt's scope.
 
+### 2026-12-03: handshake deadline, fallback wording and confirmed build cutoffs (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording: a banner drops its first sentence when it doesn't apply.
+
+**Change:**
+- If a signed-in account's Convex sign-in handshake hasn't completed within 15 seconds, measured on the monotonic clock, the page shows the existing neutral "Reload the page to continue." state. The state clears if the handshake later completes.
+- "An earlier sealed report for this range is shown instead." appears only when the shown seal is not the target run's own, meaning it really is a fallback. Over the run's own seal, the unconfirmed banner says only "Try again in a moment." while its "Try again" is enabled. The model-based harness checks the wording against whether the shown seal is the target's own.
+- The build banner's cutoff is kept per run, from the Refresh request and from listings that name the run. A poll whose listing is incomplete, or names another run, no longer changes it. The harness checks that a run's displayed cutoff changes only when a listing confirms the new value.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

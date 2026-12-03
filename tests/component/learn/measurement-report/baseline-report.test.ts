@@ -5320,6 +5320,37 @@ describe('Baseline report: round 36b regressions', () => {
   })
 })
 
+describe('Baseline report: round 36a regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('regression: a failed check over the run’s own seal never calls it an earlier report', async () => {
+    const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own, exact: own, cells: SCENARIOS.complete() } }
+    const { wrapper, api, authority } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    api.readManifest.mockRejectedValueOnce(new Error('network'))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-banner-latest-unconfirmed')).not.toContain('earlier sealed report')
+    expect(text(wrapper, 'baseline-banner-latest-unconfirmed')).toContain('Try again in a moment.')
+    wrapper.unmount()
+  })
+
+  it('regression: an incomplete poll keeps the confirmed cutoff shown for the same build', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const { wrapper, setFound } = await mount(BUILDING_FOUND(), buildingRuns())
+    const shown = text(wrapper, 'baseline-banner-building')
+    expect(shown).toContain('Started with cutoff 1 Dec 2026, 09:00 UTC')
+    setFound({ ...discovery(null), isComplete: false })
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-banner-building')).toBe(shown)
+    wrapper.unmount()
+  })
+})
+
 describe('Baseline report: round 31a regressions', () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })

@@ -91,6 +91,7 @@ async function exportMenuClosed(event: Event) {
   await nextTick()
   if (settled.value) recoverFocus()
 }
+const fallbackShown = computed(() => !!sealed.value && sealed.value.manifest.reportRunId !== session?.target.value)
 const retryHint = computed(() => rechecking.value ? '' : ' Try again in a moment.')
 const offersRetry = computed(() => view.value.kind === 'error' || listIncomplete.value || !!sealed.value?.latestUnconfirmed || recovery.value === 'retry')
 const noticeBody = computed(() => {
@@ -129,11 +130,11 @@ const banners = computed<Banner[]>(() => {
   if (build && !secondary) list.push(build)
   if (current.kind === 'sealed' && current.latestUnconfirmed) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: BANNER_TITLES.latestUnconfirmed,
-      body: `An earlier sealed report for this range is shown instead.${retryHint.value}` })
+      body: `${fallbackShown.value ? 'An earlier sealed report for this range is shown instead.' : ''}${retryHint.value}`.trim() })
   }
   if (current.kind === 'sealed' && current.latestUnavailable) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: BANNER_TITLES.latestUnavailable,
-      body: `An earlier sealed report for this range is shown instead.${canRefresh.value ? ' Refresh to build a new one.' : ''}` })
+      body: `${fallbackShown.value ? 'An earlier sealed report for this range is shown instead.' : ''}${canRefresh.value ? ' Refresh to build a new one.' : ''}`.trim() })
   }
   if (current.kind === 'denied') {
     list.push({ tone: 'destructive', icon: Lock, testid: 'baseline-banner-denied', title: BANNER_TITLES.denied,

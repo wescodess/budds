@@ -10,6 +10,7 @@ import type { LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract
 import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, sealedManifest } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
 import { SidebarProvider } from '~/components/ui/sidebar'
 import SidebarItem from '~/components/learn/measurement-report/SidebarItem.vue'
+import { HANDSHAKE_MS } from '~/components/learn/measurement-report/useReportViewer'
 import type { ConvexTokenClaims } from '~/utils/convex-token'
 
 type Session = { user: Ref<{ id: string } | null>, loggedIn: Ref<boolean>, ready: Ref<boolean> }
@@ -244,6 +245,32 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await page.get('[data-testid="baseline-auth-reload"]').trigger('click')
     expect(reload).toHaveBeenCalledTimes(1)
     expect(calls(user, 'discoverReports')).toHaveLength(0)
+  })
+
+  it('regression: offers Reload when the Convex sign-in handshake never completes for an installed credential', async () => {
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    convex.authenticated.value = false
+    convex.ready.value = false
+    const { page } = await mountPage()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    session(user)
+    install(user)
+    await settle()
+    expect(status(page)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS - 1)
+    await settle()
+    expect(status(page)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(1)
+    await settle()
+    expect(status(page)).toBe('auth_failed')
+    expect(page.find('[data-testid="baseline-auth-reload"]').exists()).toBe(true)
+    expect(calls(user, 'discoverReports')).toHaveLength(0)
+    convex.ready.value = true
+    convex.authenticated.value = true
+    await settle()
+    expect(status(page)).not.toBe('auth_failed')
+    vi.useRealTimers()
   })
 
   it('regression: runs discovery once a rotated token is installed after the profile write left Convex unauthenticated', async () => {

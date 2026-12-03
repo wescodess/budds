@@ -5,6 +5,9 @@ export default defineVitestConfig({
     // Nuxt's first environment bootstrap can exceed Vitest's 10s default in
     // this application even though individual component tests are fast.
     hookTimeout: 120_000,
+    // Each worker boots a Nuxt environment; fewer workers keep startup under
+    // Vitest's fixed 90s worker start limit when the machine is busy.
+    maxWorkers: '60%',
     setupFiles: ['tests/component/setup.ts'],
     include: ['tests/component/**/*.test.ts'],
     // Audio Overview has a dedicated browser-like harness with the exact

@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -310,6 +310,7 @@ describe('Baseline report: model-based ledger', () => {
     const windows = new Map<number, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
     const ends = new Map<number, number>()
     let readsChecked = 0
+    const cutoffShown = new Map<string, number>()
     const picked = (entry: Entry) => entry.done && entry.ok && (entry.kind === 'discover'
       ? (entry.value as LearnV2ReportDiscovery).grants?.[0]?.latestRun?.reportRunId
       : entry.kind === 'request' ? (entry.value as { reportRunId?: string }).reportRunId : undefined)
@@ -380,6 +381,23 @@ describe('Baseline report: model-based ledger', () => {
         windows.delete(at)
       }
       const banners = wrapper.findAll('[data-testid^="baseline-banner-"]')
+      const shownView = session?.view.value
+      const shownRun = shownView?.kind === 'sealed' ? shownView.manifest.reportRunId : null
+      for (const id of ['baseline-banner-latest-unconfirmed', 'baseline-banner-latest-unavailable']) {
+        if (!find(id).exists()) continue
+        expect(find(id).text().includes('earlier sealed report')).toBe(shownRun !== session?.target.value)
+        reached.add('banner_names_fallback')
+      }
+      const build = session?.building.value
+      if (build) {
+        const previous = cutoffShown.get(build.reportRunId)
+        if (previous !== undefined && previous !== build.cutoff) {
+          expect(ledger.entries.some(entry => entry.kind === 'discover' && entry.done && entry.ok
+            && (entry.value as LearnV2ReportDiscovery).grants?.[0]?.latestRun?.reportRunId === build.reportRunId
+            && (entry.value as LearnV2ReportDiscovery).grants?.[0]?.latestRun?.cutoff === build.cutoff)).toBe(true)
+        }
+        cutoffShown.set(build.reportRunId, build.cutoff)
+      }
       if (banners.some(banner => /Refresh (to build|builds|this report)/.test(banner.text()))) expect(enabled('baseline-refresh')).toBe(true)
       for (const banner of banners.filter(banner => banner.text().includes('Try again'))) {
         const retry = RETRIES.some(id => enabled(id))
