@@ -9,7 +9,7 @@ import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflow
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
-import { convertLegacyCarries, hasLegacyWorkReferences, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
+import { convertLegacyCarries, mayHaveLegacyWork, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
@@ -573,20 +573,21 @@ const reflow = {
       return sessions
     }
     let inventory: Doc<'studySessions'>[] | undefined
-    const hasLegacyReferences = shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
-      || !planRoot.legacyCarriesConverted && storedInput && hasLegacyWorkReferences(plan, inventory = await readInventory())
-    let converted: { legacyCarriesConverted: true, legacyCarryConversion: undefined } | undefined
-    if (hasLegacyReferences || LEARN_MEASUREMENT_CAPABILITIES.responses && !planRoot.legacyCarriesConverted) {
+    let conversionPatch: { legacyCarriesConverted?: true, legacyCarryConversion: undefined } | undefined
+    if (!planRoot.legacyCarriesConverted && (LEARN_MEASUREMENT_CAPABILITIES.responses
+      || shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
+      || storedInput && mayHaveLegacyWork(plan, inventory = await readInventory()))) {
       const conversion = await convertLegacyCarries(ctx, planRoot, plan, now)
       if (conversion === 'incomplete') return schedulingUnavailable
-      if (conversion !== 'empty' || hasLegacyReferences) converted = { legacyCarriesConverted: true, legacyCarryConversion: undefined }
-      if (conversion === 'pinned' || resumingConversion && await hasStoredMeasurementPlanPin(learnReadContext(ctx), userId, learningVoid, planRoot)) {
-        if (converted) await ctx.db.patch(planRoot._id, converted)
+      if (conversion.verified) conversionPatch = { legacyCarriesConverted: true, legacyCarryConversion: undefined }
+      else if (resumingConversion) conversionPatch = { legacyCarryConversion: undefined }
+      if (conversion.pinned || resumingConversion && await hasStoredMeasurementPlanPin(learnReadContext(ctx), userId, learningVoid, planRoot)) {
+        if (conversionPatch) await ctx.db.patch(planRoot._id, conversionPatch)
         return reflowDeferred
       }
     }
     if (!storedInput) {
-      if (converted) await ctx.db.patch(planRoot._id, converted)
+      if (conversionPatch) await ctx.db.patch(planRoot._id, conversionPatch)
       return schedulingUnavailable
     }
     inventory ??= await readInventory()
@@ -642,7 +643,7 @@ const reflow = {
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,
-      ...converted,
+      ...conversionPatch,
       reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
       updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,

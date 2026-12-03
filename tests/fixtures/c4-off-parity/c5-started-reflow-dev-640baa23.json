@@ -1,0 +1,52 @@
+[
+  {
+    "reads": [
+      6647,
+      10,
+      9
+    ],
+    "outcome": {
+      "result": {
+        "changedSessionIds": [
+          "0000000000000010018studySessions"
+        ],
+        "preservedSessionIds": [
+          "0000000000000010017studySessions"
+        ],
+        "recordRevision": 1,
+        "successorPlanRevisionId": "00000000010027studyPlanRevisions"
+      },
+      "writes": [
+        7775,
+        10,
+        1
+      ],
+      "persisted": "sha256:9a78637f5dfe0add5fa3992269d376c135d5d9c94117215291a88431a7d1a942"
+    }
+  },
+  {
+    "reads": [
+      5715,
+      10,
+      9
+    ],
+    "outcome": {
+      "result": {
+        "changedSessionIds": [
+          "0000000000000010028studySessions"
+        ],
+        "preservedSessionIds": [
+          "0000000000000010029studySessions"
+        ],
+        "recordRevision": 1,
+        "successorPlanRevisionId": "00000000010035studyPlanRevisions"
+      },
+      "writes": [
+        7295,
+        10,
+        1
+      ],
+      "persisted": "sha256:1e145f5a8fb1e97c3b685d11597c0b0014d38997f7b79fc1e1c13a0b2d7047f9"
+    }
+  }
+]

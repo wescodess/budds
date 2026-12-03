@@ -1,10 +1,10 @@
 import { api } from '../../convex/_generated/api'
 import { learnV2CanvasMeasurementApi } from '../../convex/learnV2ApiAdapters'
 import { assessmentAddress } from './learn-session-requests'
-import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../../shared/learn-v2-assessment-disclosure'
-import { LEARN_V2_ASSESSMENT_PHASES, type LearnAssessmentPhase } from '../../shared/learn-v2-delayed-check'
-import { LEARN_CANVAS_ASSESSMENT_PURPOSES, LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_TIMINGS, learnCanvasCheckReceiptSchema, type LearnCanvasCheckReceipt } from '../../shared/learn-v2-today-check'
-import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '#shared/learn-v2-assessment-disclosure'
+import { LEARN_V2_ASSESSMENT_PHASES, type LearnAssessmentPhase } from '#shared/learn-v2-delayed-check'
+import { LEARN_CANVAS_ASSESSMENT_PURPOSES, LEARN_CANVAS_CHECK_TIMING_VERSION, LEARN_TODAY_CHECK_TIMINGS, learnCanvasCheckReceiptSchema, type LearnCanvasCheckReceipt } from '#shared/learn-v2-today-check'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 export const LEARN_CANVAS_CHECK_API_VERSION = 'learn-v2.public-api.v1' as const
 

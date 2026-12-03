@@ -1612,6 +1612,7 @@ export default defineSchema({
     legacyCarryConversion: v.optional(v.object({
       headRevisionId: v.id('studyPlanRevisions'), cursor: v.union(v.string(), v.null()), pending: v.array(v.id('learnAssessmentOpportunities')),
       applicationIndex: v.optional(v.literal(true)), sessionWorkIndex: v.optional(v.literal(true)), awaitingPage: v.optional(v.literal(true)),
+      verified: v.optional(v.literal(true)),
     })),
     reflowAuthority: v.optional(v.object({
       headRevisionId: v.id('studyPlanRevisions'), blueprintRevisionId: v.id('learnBlueprintRevisions'), blueprintRecordRevision: v.number(),

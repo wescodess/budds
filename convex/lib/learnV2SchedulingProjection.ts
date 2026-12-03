@@ -31,7 +31,7 @@ export function readReflowSchedulingSnapshot(value: string | undefined) {
     const parsed = completeSchedulingInput.safeParse(input)
     if (!parsed.success) return null
     validateStudyPlanSchedulingInput(parsed.data)
-    return parsed.data
+    return storedOrder(input, parsed.data) as StudyPlanSchedulingInput
   } catch {
     return null
   }

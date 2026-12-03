@@ -30,7 +30,7 @@ export function shouldConvertLegacyCarries(root: Root, plan: Plan, hasCanvasHist
     || hasCanvasHistory || root.hasCarriedApplications === true || root.hasCanvasContinuations === true)
 }
 
-export function hasLegacyWorkReferences(plan: Plan, sessions: readonly Session[]) {
+export function mayHaveLegacyWork(plan: Plan, sessions: readonly Session[]) {
   return sessions.some(session => session.assessmentOpportunityId && !session.workPlanPinId
     && session.assessmentPurpose !== 'calibration' && ['ready', 'in_progress', 'completed'].includes(session.status))
     || plan.changeReason === 'future_incomplete_reflow' && sessions.some(session => session.status === 'in_progress'
@@ -147,7 +147,6 @@ export async function convertLegacyCarries(ctx: MutationCtx, root: Root, plan: P
           .eq('workPlanPinId', undefined).eq('contextPins.kind', 'session').gte('phase', FIRST_LIVE_PHASE).lte('phase', LAST_LIVE_PHASE))
         .paginate({ cursor, numItems: CONVERSION_PAGE_SIZE, maximumRowsRead: CONVERSION_PAGE_SIZE, maximumBytesRead: CONVERSION_PAGE_BYTES })
       page = result.page
-      if (!progress && result.isDone && !page.length) return 'empty'
       pending.push(...page.map(row => row._id))
       cursor = result.isDone ? null : result.continueCursor
       awaitingPage = false
@@ -170,10 +169,11 @@ export async function convertLegacyCarries(ctx: MutationCtx, root: Root, plan: P
   }
   if (lineage && lineage.revisions.size > (root.reflowAuthority?.ancestors.length ?? 0) + 1)
     await checkpointLearnPlanLineage(ctx, root, lineage)
+  const verified = pinned || progress?.verified === true
   if (pending.length || cursor !== null || awaitingPage) {
     await ctx.db.patch(root._id, { legacyCarryConversion: { headRevisionId: plan._id, sessionWorkIndex: true, cursor, pending,
-      ...(awaitingPage ? { awaitingPage: true } : {}) } })
+      ...(awaitingPage ? { awaitingPage: true } : {}), ...(verified ? { verified: true } : {}) } })
     return 'incomplete'
   }
-  return pinned ? 'pinned' : 'complete'
+  return { pinned, verified }
 }

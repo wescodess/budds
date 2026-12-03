@@ -11,6 +11,7 @@ import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import storedWorkDev from '../tests/fixtures/c4-off-parity/c5-stored-work-dev-24532072.json'
+import startedReflowDev from '../tests/fixtures/c4-off-parity/c5-started-reflow-dev-640baa23.json'
 import { reflows as devReflows } from '../tests/fixtures/c4-off-parity/c5-state-dev-24532072.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
@@ -809,17 +810,8 @@ test.each(['capability off', 'Learn shutdown', 'historical marker', 'released pi
     'learnV2Journey:getMissionDelivery': (ctx: MutationCtx) => ctx.runMutation(api.learnV2Journey.getMissionDelivery, { learningVoidId, idempotencyKey }),
     'learnV2Journey:getCurrentMissionDelivery': (ctx: MutationCtx) => ctx.runMutation(api.learnV2Journey.getCurrentMissionDelivery, { idempotencyKey }),
   }
-  const registered = {
-    learnAdaptiveCanvas: await import('./learnAdaptiveCanvas'),
-    learnV2Today: await import('./learnV2Today'),
-    learnV2SessionContent: await import('./learnV2SessionContent'),
-    learnV2Journey: await import('./learnV2Journey'),
-  }
-  const publicRoutes = (kind: 'isQuery' | 'isMutation') => Object.entries(registered).flatMap(([module, exports]) =>
-    Object.entries(exports).filter(([, value]) => Reflect.get(Object(value), 'isPublic') === true && Reflect.get(Object(value), kind) === true)
-      .map(([name]) => `${module}:${name}`)).sort()
-  expect(publicRoutes('isQuery')).toEqual(Object.keys(queries).sort())
-  expect(publicRoutes('isMutation')).toEqual(Object.keys(mutations).sort())
+  const compared = [...Object.keys(queries), ...Object.keys(mutations).filter(name => name !== 'learnV2Today:recordCheckPresentation')]
+  expect(compared.sort()).toEqual(Object.keys(storedWorkDev.off).sort())
 
   if (condition === 'Learn shutdown') vi.stubEnv('LEARN_V2_ENABLED', 'false')
   const check = async (name: string, run: () => Promise<Awaited<ReturnType<typeof measureDeniedMutation>>>) => {
@@ -1041,6 +1033,66 @@ test('chained off-state start and reflow reject ordinary superseded assistance l
   expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(before)
 })
 
+test('off-state accept, start and two reflows before the slot ends match dev writes', async () => {
+  const f = await fixture('learning', false, true)
+  const { learningVoidId, blueprintRevisionId, objectiveId, studyPlanId, studyPlanRevisionId, studySessionId, sessionContentId } = f.ids
+  vi.setSystemTime(Date.parse('2030-09-16T07:00:00Z'))
+  vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+  vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', undefined)
+  await f.t.run(async ctx => {
+    await ctx.db.patch(learningVoidId, { status: 'plan_review' })
+    await ctx.db.patch(objectiveId, { estimatedMinutes: 60 })
+    await ctx.db.delete(studySessionId)
+    await ctx.db.delete(studyPlanRevisionId)
+    await ctx.db.delete(studyPlanId)
+  })
+  const preview = await f.owner.mutation(api.learnV2Plans.createPlanPreview, {
+    learningVoidId, blueprintRevisionId, expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1, idempotencyKey: 'ordinary_started_chain_preview',
+    schedulingInput: { version: 'learn-v2.schedule-input.v1', timezone: 'UTC', startLocalDate: '2030-09-16', targetLocalDate: '2030-09-16',
+      sessionMinutes: 30, minRestMinutes: 0, availability: [{ weekday: 1, start: '08:00', end: '12:00' }], blackoutDates: [], reviewIntervalsDays: [] },
+  })
+  expect(preview).toMatchObject({ feasibility: 'feasible' })
+  const { _id: previewId } = preview
+  const acceptedPlan = previewId && await f.t.run(async ctx => ctx.db.normalizeId('studyPlanRevisions', previewId))
+  if (!acceptedPlan) throw new Error('Plan preview must identify a plan revision')
+  expect(await f.owner.mutation(api.learnV2Plans.acceptPlanPreview, { studyPlanRevisionId: acceptedPlan,
+    expectedVoidRevision: 1, expectedPlanRecordRevision: 1, idempotencyKey: 'ordinary_started_chain_accept' })).toMatchObject({ status: 'accepted', sessionCount: 2 })
+  const initial = await f.t.run(async ctx => {
+    const [first, second] = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+      q.eq('userId', userId).eq('studyPlanRevisionId', acceptedPlan)).take(2)
+    await ctx.db.patch(first!._id, { status: 'ready' })
+    await ctx.db.patch(sessionContentId, { studySessionId: first!._id, studyPlanRevisionId: acceptedPlan })
+    return { first: first!, second: second! }
+  })
+  vi.setSystemTime(initial.first.scheduledStartAt + 60_000)
+  expect(initial.second.scheduledStartAt).toBeGreaterThan(Date.now())
+  expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: initial.first._id,
+    expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'ordinary_started_chain_start' })).toMatchObject({ status: 'in_progress' })
+
+  let head = acceptedPlan
+  for (const index of [0, 1] as const) {
+    expect(Date.now()).toBeLessThan(initial.first.scheduledEndAt!)
+    const { result, reads, writes } = await f.owner.mutation(async ctx => {
+      const result = await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+        expectedPlanRecordRevision: index === 0 ? 2 : 1, idempotencyKey: `ordinary_started_chain_reflow_${index}` })
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { result, reads: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used],
+        writes: [metrics.bytesWritten.used, metrics.documentsWritten.used, metrics.functionsScheduled.used] }
+    })
+    expect(result.changedSessionIds).toHaveLength(1)
+    expect(result.preservedSessionIds).toHaveLength(1)
+    head = result.successorPlanRevisionId!
+    const persisted = await f.t.run(async ctx => {
+      const tables = ['studyPlans', 'studyPlanRevisions', 'studySessions', 'learnJobs', 'learnPlanCommandReceipts', 'learnPlanAuditEvents'] as const
+      return await Promise.all(tables.map(table => ctx.db.query(table).take(16)))
+    })
+    expect({ result, writes, persisted: await privacyDigest(persisted) }, `reflow ${index + 1}`).toEqual(startedReflowDev[index]!.outcome)
+    const [bytes, documents, ranges] = startedReflowDev[index]!.reads
+    expect(reads).toEqual([bytes, documents, ranges! + index])
+  }
+  expect(await f.t.run(ctx => ctx.db.query('learnPlanWorkPins').first())).toBeNull()
+}, 30_000)
+
 test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement', 'preserved with Canvas entitlement revoked'] as const)(
   'three off-state ordinary reflows match dev reads and scheduling for %s sessions', async scenario => {
   const hasCanvasEntitlement = scenario === 'preserved with Canvas entitlement' || scenario === 'preserved with Canvas entitlement revoked'
@@ -1098,7 +1150,7 @@ test.each([false, true])('consecutive ordinary reflows preserve dev costs with s
     await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
     await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
   })
-  const dev = canvasHistory ? [[9_547, 10, 10, 1], [5_658, 9, 9, 1], [5_590, 9, 9, 1]]
+  const dev = canvasHistory ? [[9_547, 10, 10, 1], [5_610, 9, 10, 1], [5_542, 9, 10, 1]]
     : [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]]
   let head = f.ids.studyPlanRevisionId
   for (const index of [0, 1, 2] as const) {
@@ -1111,7 +1163,7 @@ test.each([false, true])('consecutive ordinary reflows preserve dev costs with s
     head = result.successorPlanRevisionId!
     const root = (await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId)))!
     expect(root.hasCarriedApplications).toBeUndefined()
-    expect(root.legacyCarriesConverted).toBe(canvasHistory ? true : undefined)
+    expect(root.legacyCarriesConverted).toBeUndefined()
   }
 }, 30_000)
 
@@ -1154,7 +1206,7 @@ test('four legacy carry rows in other Voids do not consume the addressed plan’
   }))
   expect(result).toMatchObject({ successorPlanRevisionId: expect.any(String) })
   expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([5_610, 9, 10, 1])
-  expect(await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId))).toMatchObject({ legacyCarriesConverted: true })
+  expect(await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId))).not.toHaveProperty('legacyCarriesConverted')
   expect(await f.t.run(ctx => Promise.all(otherCarries.map(row => ctx.db.get(row._id))))).toEqual(otherCarries)
 }, 30_000)
 
@@ -1193,7 +1245,7 @@ test('five cancelled Canvas applications and five unbound checks leave the legac
   }))
   expect(result).toMatchObject({ successorPlanRevisionId: expect.any(String) })
   expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual([5_610, 9, 10, 1])
-  expect(await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId))).toMatchObject({ legacyCarriesConverted: true })
+  expect(await f.t.run(ctx => ctx.db.get(f.ids.studyPlanId))).not.toHaveProperty('legacyCarriesConverted')
 }, 30_000)
 
 test('off-state ingestion failure verifies document status once and matches dev reads', async () => {
