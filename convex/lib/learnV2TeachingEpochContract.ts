@@ -37,6 +37,26 @@ export const learnTeachingProtocolRefSchema = z.strictObject({
 export type LearnTeachingProtocolRef = z.infer<typeof learnTeachingProtocolRefSchema>
 
 const ownerDecisionSchema = z.enum(['refuse', 'allow'])
+export const LEARN_TEACHING_BASELINE_FALLBACK_REASONS = Object.freeze([
+  'controls_off',
+  'unsupported_registration',
+  'unstamped_parent',
+] as const)
+export const learnTeachingBaselineFallbackReasonSchema = z.enum(LEARN_TEACHING_BASELINE_FALLBACK_REASONS)
+export type LearnTeachingBaselineFallbackReason = z.infer<typeof learnTeachingBaselineFallbackReasonSchema>
+
+const treatmentBaselineFallbackSchema = z.union([
+  z.literal('refuse'),
+  z.strictObject({
+    mode: z.literal('allow'),
+    reasons: z.array(learnTeachingBaselineFallbackReasonSchema)
+      .min(1)
+      .max(LEARN_TEACHING_BASELINE_FALLBACK_REASONS.length)
+      .refine(reasons => new Set(reasons).size === reasons.length)
+      .readonly(),
+  }).readonly(),
+])
+
 export const LEARN_TEACHING_OWNER_DEFAULTS = Object.freeze({
   treatmentMeasurementEnrollment: 'refuse',
   sameEpochRepair: 'refuse',
@@ -46,7 +66,7 @@ export const LEARN_TEACHING_OWNER_DEFAULTS = Object.freeze({
 const ownerPolicySchema = z.strictObject({
   treatmentMeasurementEnrollment: ownerDecisionSchema.default(LEARN_TEACHING_OWNER_DEFAULTS.treatmentMeasurementEnrollment),
   sameEpochRepair: ownerDecisionSchema.default(LEARN_TEACHING_OWNER_DEFAULTS.sameEpochRepair),
-  treatmentBaselineFallback: ownerDecisionSchema.default(LEARN_TEACHING_OWNER_DEFAULTS.treatmentBaselineFallback),
+  treatmentBaselineFallback: treatmentBaselineFallbackSchema.default(LEARN_TEACHING_OWNER_DEFAULTS.treatmentBaselineFallback),
 }).readonly().prefault({})
 
 const teachingPoliciesSchema = z.strictObject({
