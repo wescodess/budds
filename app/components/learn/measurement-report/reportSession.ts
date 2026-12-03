@@ -200,7 +200,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       const current = request.value
       return current && (inFlight(current.exact) || !current.listed || !current.overtaken) ? current : null
     })
-    const unresolvedListing = computed(() => !deciding.value && state.discovery?.status === 'available' && state.discovery.isComplete === false)
+    const unresolvedListing = computed(() => state.discovery?.status === 'available' && state.discovery.isComplete === false)
     const discoveryState = computed<DecisionDiscovery>(() => {
       const current = deciding.value
       const replaced = request.value?.replacedBy
@@ -728,7 +728,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     } catch (error) {
       if (!alive) return 'ended'
       if (ordinal !== discoverySequence) return 'superseded'
-      if (!refuse(error)) commit(() => dispatch({ type: 'listed', requestId, latest: null, discovery: null, at: order }))
+      if (!refuse(error)) {
+        commit(() => {
+          dispatch({ type: 'listed', requestId, latest: null, discovery: null, at: order })
+          if (state.facts.phase === 'discovering') dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order })
+        })
+      }
       if (owner !== undefined) selected(owner)
       return alive ? 'current' : 'ended'
     } finally {
@@ -860,20 +865,27 @@ export function createReportSession(deps: ReportSessionDeps) {
     try {
       if (pending && reportRunId !== current.id) readReplacedExact(current.id, at)
       const ownExact = pending && reportRunId === current.id
-      const exact = ownExact ? await readExact(reportRunId, at) : null
+      let exact = ownExact ? await readExact(reportRunId, at) : null
       if (exact?.status === 'building') confirmed = true
       if (exact?.seal && await readCells(exact.seal, at) !== 'refused') return finish(true)
       let manifest = await readManifest(reportRunId, at)
       if (manifest.status === 'building') confirmed = true
       for (let attempt = 0; manifest.status === 'sealed'; attempt++) {
         if (attempt === 3) throw new Error('Report page unavailable')
+        if (!exact || attempt > 0) exact = await readExact(reportRunId, at)
+        if (exact.status === 'building') confirmed = true
         let page: SealedManifest = manifest
-        if (manifest.reportRunId !== reportRunId) {
-          const fresh = ownExact ? exact : await readExact(reportRunId, at)
-          if (fresh?.status === 'building') confirmed = true
-          if (fresh?.seal && !sealRefused(state.facts, reportRunId)) page = fresh.seal
-          else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
+        if (manifest.reportRunId === reportRunId) {
+          if (!exact.seal) {
+            manifest = await readManifest(reportRunId, at)
+            if (manifest.status === 'building') confirmed = true
+            if (manifest.status === 'sealed' && manifest.reportRunId === reportRunId) throw new Error('Report page unavailable')
+            continue
+          }
+          page = exact.seal
         }
+        else if (exact.seal && !sealRefused(state.facts, reportRunId)) page = exact.seal
+        else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
         if (await readCells(page, at) !== 'refused') break
         manifest = await readManifest(reportRunId, at)
         if (manifest.status === 'building') confirmed = true

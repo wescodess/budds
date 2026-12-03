@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -365,6 +365,14 @@ describe('Baseline report: model-based ledger', () => {
       }
       else pendingFrom = null
       for (const entry of ledger.entries.slice(readsChecked)) {
+        if (entry.kind === 'cells' && !ledger.entries.some(other => other.kind === 'cells' && other.attempt === entry.attempt && other.tick < entry.tick)) {
+          const cycle = ledger.entries.filter(other => (other.kind === 'ordinary' || other.kind === 'exact') && other.tick < entry.tick).at(-1)
+          if (cycle?.run === entry.run) {
+            const exact = ledger.entries.filter(other => other.kind === 'exact' && other.run === entry.run && other.tick < entry.tick).at(-1)
+            expect(!!exact && exact.done && exact.ok && exact.deliveredTick < entry.tick && (exact.value as { status?: string }).status === 'sealed').toBe(true)
+            reached.add('own_pages_after_exact')
+          }
+        }
         if (entry.kind !== 'ordinary' && entry.kind !== 'exact') continue
         expect(ledger.entries.some(earlier => earlier.deliveredTick < entry.tick && picked(earlier) === entry.run)).toBe(true)
         reached.add('read_after_pick')
@@ -380,6 +388,7 @@ describe('Baseline report: model-based ledger', () => {
         }
         windows.delete(at)
       }
+      if (session && ledger.quiet() && !session.busy && !session.state.rechecking) expect(session.state.phase).not.toBe('discovering')
       const banners = wrapper.findAll('[data-testid^="baseline-banner-"]')
       const shownView = session?.view.value
       const shownRun = shownView?.kind === 'sealed' ? shownView.manifest.reportRunId : null

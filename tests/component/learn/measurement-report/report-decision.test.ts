@@ -93,6 +93,11 @@ const ROWS: Row[] = [
     then: i => ({ ...plain({ ...i, watching: false }), announcement: null }),
   },
   {
+    name: 'a finished request whose own seal cannot be confirmed stays open and announces nothing',
+    when: i => i.requested === 'sealed' && i.manifest === 'fallback_unknown',
+    then: i => ({ ...plain({ ...i, watching: false }), announcement: null }),
+  },
+  {
     name: 'a finished request replaced by a building run settles and keeps the build state',
     when: i => i.discovery === 'run_other' && ['building', 'fallback_building'].includes(i.manifest),
     then: i => ({ ...plain({ ...i, watching: false }), settle: true, announcement: null }),

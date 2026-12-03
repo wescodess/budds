@@ -112,7 +112,7 @@ function resolveLive(input: DecisionInput): Decision {
     })
   }
 
-  if (waiting) return finish(input, { ...base, settle: false, announcement: null })
+  if (waiting || (input.requested === 'sealed' && input.manifest === 'fallback_unknown')) return finish(input, { ...base, settle: false, announcement: null })
   if (!ownsTarget) {
     if (BUILDING_VIEWS.includes(base.view)) return finish(input, { ...base, settle: true, announcement: null })
     return finish(input, { ...base, settle: true, announcement: ANNOUNCEMENTS.ended })

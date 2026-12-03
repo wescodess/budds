@@ -595,4 +595,16 @@ Resolve these against the real report API before building:
 - "An earlier sealed report for this range is shown instead." appears only when the shown seal is not the target run's own, meaning it really is a fallback. Over the run's own seal, the unconfirmed banner says only "Try again in a moment." while its "Try again" is enabled. The model-based harness checks the wording against whether the shown seal is the target's own.
 - The build banner's cutoff is kept per run, from the Refresh request and from listings that name the run. A poll whose listing is incomplete, or names another run, no longer changes it. The harness checks that a run's displayed cutoff changes only when a listing confirms the new value.
 
+### 2026-12-03: listing completeness on its own, exact-sealed paging and failed renewal discovery (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- Listing completeness is tracked on its own, separately from any Refresh record. An incomplete listing always puts any shown seal in the unconfirmed state with "Try again" and keeps Refresh off, even right after a successful Refresh.
+- In every read cycle, the requested run's own seal is paged only after a fresh exact read in that cycle returned "sealed". An ordinary manifest never authorises paging the requested run. If the exact read says "building" or anything else, nothing from that run is paged.
+- A Refresh whose own seal can't be confirmed, for example under an incomplete listing, stays open: nothing is announced or settled, and the unconfirmed banner speaks for the page. Its outcome is announced once the seal is confirmed. This replaces the earlier rule that showed and announced a sealed Refresh as current when discovery couldn't list it.
+- If the ordinary read names the requested run's own seal but no exact read has confirmed it, the cycle reads the ordinary manifest again to find a fallback, as it does after a refused page.
+- When the current attempt's discovery fails before any grant has been confirmed, the session moves to the neutral retry screen, whatever happens to superseded attempts.
+- The model-based harness checks that no page of the requested run is read unless an exact read in the same cycle returned "sealed", and that a session with nothing pending is never left discovering.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.
