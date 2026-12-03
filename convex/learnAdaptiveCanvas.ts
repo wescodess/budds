@@ -1,4 +1,4 @@
-import { deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession } from './lib/learnV2SessionStates'
+import { advanceLearnSessionBinding, deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession } from './lib/learnV2SessionStates'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
@@ -12,6 +12,7 @@ import { ConvexError, v } from 'convex/values'
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAdaptiveExperienceAccess, requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { mayHaveTodayAdmissions } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
@@ -28,8 +29,8 @@ import { ADAPTIVE_ACTIVITY_VALIDATION_ANALYTICS_VERSION, validateAdaptiveActivit
 import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '../shared/learn-adaptive-source-comparison-response'
 import { activityResponseAvailable, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
-import { acceptedPlanRecordRevision, matchesEndedSealedCanvasThread } from './lib/learnV2PlanPins'
+import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
+import { matchesEndedSealedCanvasThread } from './lib/learnV2PlanPins'
 import { carriedLearnCanvasThreadRevision, matchesLearnCanvasThreadRevision } from './lib/learnV2CanvasBinding'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../shared/adaptive-v2-pilot-policy'
 import type { LearnV2AssessmentDelivery } from './lib/learnV2PublicContract'
@@ -510,9 +511,9 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       const plan = await composeAdaptiveActivityPlan({ ...storedPlan(scope.activity), replacesActivityId: undefined, primitiveSequence: [],
         assessmentReference: { ...reference, deliveryGrantId: receipt.deliveryGrantId } })
       await ctx.db.patch(scope.activity._id, { canonicalInputSnapshot: plan.canonicalInputSnapshot, inputDigest: plan.inputDigest, status: 'started', updatedAt: Date.now() })
-      await patchLearnSession(ctx, session._id, { status: 'in_progress', revision: session.revision + 1,
-        startedSessionContentId: content._id, startedSessionContentRevision: content.revision })
-      await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } })
+      await advanceLearnSessionBinding(ctx, session, {
+        status: 'in_progress', startedSessionContentId: content._id, startedSessionContentRevision: content.revision,
+      }, [opportunity])
     }
     const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
     if (delivery.status !== 'delivered') {
@@ -573,9 +574,9 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
     return unavailable(receipt.status === 'unavailable' ? receipt.reasonCodes[0] ?? 'canvas_not_admitted' : 'disabled')
   }
   if (session.status === 'ready') {
-    await patchLearnSession(ctx, session._id, { status: 'in_progress', revision: session.revision + 1,
-      startedSessionContentId: content._id, startedSessionContentRevision: content.revision })
-    await ctx.db.patch(opportunity._id, { contextPins: { ...contextPins, sessionRevision: session.revision + 1 } })
+    await advanceLearnSessionBinding(ctx, session, {
+      status: 'in_progress', startedSessionContentId: content._id, startedSessionContentRevision: content.revision,
+    }, [{ ...opportunity, contextPins }])
   }
   const sealedPlan = await compose(receipt.deliveryGrantId)
   await ctx.db.patch(activityId, { canonicalInputSnapshot: sealedPlan.canonicalInputSnapshot, inputDigest: sealedPlan.inputDigest })
@@ -861,8 +862,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
       && scoredAttempt.sessionContentId === content._id && scoredAttempt.blueprintRevisionId === blueprint._id
       && scoredAttempt.objectiveId === objective._id && scoredAttempt.contentRevision === content.revision
       && session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision
-    const planCurrent = plan.status === 'accepted' && stablePlan.activeRevisionId === plan._id
-      || await hasLearnSessionReflowAuthority(ctx, userId, session, plan)
+    const planCurrent = await readLearnSessionPlanAuthority(ctx, userId, session, plan, stablePlan)
     const current = planCurrent && blueprint.status === 'accepted' && content.status === 'published'
       && bodyAuthority
       && activity.sessionContentId === content._id && activity.objectiveId === objective._id
@@ -904,7 +904,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
         primitive: status !== 'blocked' && replay.ok ? activity.primitivePlan[0] : null,
         fallback: bodyAuthority ? activity.fallback : { ...activity.fallback, title: 'Evidence unavailable', body: '', primaryAction: { type: 'continue_safe' as const, label: 'Continue' } }, requiredAction: activity.requiredAction },
       session: { studySessionId: session._id, revision: session.revision, contentRevision: content.revision,
-        planRecordRevision: acceptedPlanRecordRevision(plan) ?? plan.recordRevision, blueprintRecordRevision: blueprint.recordRevision,
+        planRecordRevision: planCurrent?.recordRevision ?? plan.recordRevision, blueprintRecordRevision: blueprint.recordRevision,
         scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt ?? null,
         timezone: session.timezone ?? plan.timezone ?? 'UTC' },
       responsePrompt: status === 'blocked' ? null : prompt ?? null,
@@ -1390,7 +1390,7 @@ async function hasResolvedTodayCanvas(ctx: QueryCtx | MutationCtx, args: { threa
   if (isLearnReadIncomplete(error)) return false
   if (resolvedTodayCanvas.get(ctx.meta)?.threadId !== args.threadId && todayDeliveryAccessDenied(error)) {
     const identity = await ctx.auth.getUserIdentity()
-    if (!identity) return false
+    if (!identity || !mayHaveTodayAdmissions(ctx, identity.tokenIdentifier)) return false
     try { await canvasAssessmentScope(learnReadContext(ctx), identity.tokenIdentifier, args.threadId, false) }
     catch (cause) {
       if (!isLearnReadIncomplete(cause)) throw cause
@@ -1500,29 +1500,29 @@ export const submitCanvasResponse = mutation({
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) return await canvasSubmission.public.handler(ctx, args)
     const canonicalResponse = args.response.trim()
     if (!canonicalResponse || canonicalResponse.length > 12_000 || !Number.isInteger(args.confidence) || args.confidence < 1 || args.confidence > 5) throw new Error('Canvas response is invalid')
-    const owner = (await ctx.auth.getUserIdentity())?.tokenIdentifier
-    const scoped = learnReadContext(ctx)
-    let session: Doc<'studySessions'> | null = null
-    if (owner) {
+    const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+    let observedSession: Doc<'studySessions'> | null | undefined
+    const storedResponse = async (userId: string) => {
+      if (!mayHaveTodayAdmissions(ctx, userId)) return null
+      const scoped = learnReadContext(ctx)
       try {
-        session = await getLearnSession(scoped, args.studySessionId)
-        if (session?.userId === owner && await storedTodayCanvasDuringRollback(scoped, owner, session)) {
-          if (!await hasAccountDeletionTombstone(scoped, owner)) await recordCanvasResponseRefusal(scoped, owner, args, session)
-          return disabledResponseReceipt()
-        }
+        observedSession = await getLearnSession(scoped, args.studySessionId)
+        if (observedSession?.userId !== userId || !await storedTodayCanvasDuringRollback(scoped, userId, observedSession)) return null
+        if (!await hasAccountDeletionTombstone(scoped, userId)) await recordCanvasResponseRefusal(scoped, userId, args, observedSession)
+        return disabledResponseReceipt()
       } catch (error) {
         if (!isLearnReadIncomplete(error)) throw error
         return retryableResponseReceipt
       }
     }
-    const responseHash = `sha256:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalResponse)))).map(byte => byte.toString(16).padStart(2, '0')).join('')}`
-    return await executeAdaptiveThreadCommand(ctx, {
+    const submit = () => executeAdaptiveThreadCommand(ctx, {
       threadId: args.threadId, expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey,
       commandName: 'submitCanvasResponse',
       payload: { activityId: args.activityId, studySessionId: String(args.studySessionId), expectedSessionRevision: args.expectedSessionRevision, responseHash, confidence: args.confidence },
       apply: async (commandCtx, thread, userId) => {
         const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)
         const content = activity?.sessionContentId && await commandCtx.db.get(activity.sessionContentId)
+        const session = observedSession === undefined ? await getLearnSession(commandCtx, args.studySessionId) : observedSession
         const plan = session && await commandCtx.db.get(session.studyPlanRevisionId)
         const stablePlan = plan && await commandCtx.db.get(plan.studyPlanId)
         const learningVoid = plan && await commandCtx.db.get(plan.learningVoidId)
@@ -1576,7 +1576,15 @@ export const submitCanvasResponse = mutation({
         await commandCtx.db.patch(thread._id, { revision, lifecycle: 'active', updatedAt: now })
         return { value: { status: 'submitted' as const, activityId: activity.activityId }, revision }
       },
-    })
+    }, storedResponse)
+    try { return await submit() }
+    catch (error) {
+      if (!todayDeliveryAccessDenied(error)) throw error
+      const identity = await ctx.auth.getUserIdentity()
+      const refusal = identity && await storedResponse(identity.tokenIdentifier)
+      if (refusal) return refusal
+      throw error
+    }
   },
 })
 

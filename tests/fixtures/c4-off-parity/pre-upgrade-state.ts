@@ -5,6 +5,7 @@ import type { MutationCtx } from '../../../convex/_generated/server'
 import { states } from './c5-state-dev-24532072.json'
 import coldCanvas from './c5-canvas-cold-dev-24532072.json'
 import delayedToday from './c5-today-delayed-dev-24532072.json'
+import nativeReflow from './c5-native-reflow-dev-24532072.json'
 
 type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
   | { patch: string, value: Record<string, JSONValue> }
@@ -12,7 +13,9 @@ type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
   | { schedule: string, at: number, args: Record<string, JSONValue>, id: string }
   | { reserve: number }
 
-const devStates = { ...states, 'canvas.dev-cold': coldCanvas, 'today.dev-delayed': delayedToday }
+const native = states['native.dev-application']
+const devStates = { ...states, 'canvas.dev-cold': coldCanvas, 'today.dev-delayed': delayedToday,
+  'native.dev-reflow': { ...native, ...nativeReflow, actions: [...native.actions, ...nativeReflow.actions] } }
 
 export async function restoreDevState<Key extends keyof typeof devStates>(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: Key) {
   const state = devStates[key]

@@ -3,7 +3,7 @@ import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { hasLearnSessionReflowAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
+import { readLearnSessionPlanAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
 import { internalMutation, query, mutation } from './_generated/server'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
@@ -372,8 +372,8 @@ export const getSessionCandidate = query({
     const plan = await ctx.db.get(session.studyPlanRevisionId)
     if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id) return null
     const stablePlan = await ctx.db.get(plan.studyPlanId)
-    if (!stablePlan || (stablePlan.activeRevisionId !== plan._id || plan.status !== 'accepted')
-      && !(await hasLearnSessionReflowAuthority(ctx, userId, session, plan))) return null
+    const authority = stablePlan && await readLearnSessionPlanAuthority(ctx, userId, session, plan, stablePlan)
+    if (!authority) return null
     if (!plan.blueprintRevisionId) return null
     const blueprint = await ctx.db.get(plan.blueprintRevisionId)
     const objective = await ctx.db.get(session.primaryObjectiveId)
@@ -394,6 +394,6 @@ export const getSessionCandidate = query({
       && content.objectiveId === objective._id
       && (session.status !== 'in_progress'
         || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision)
-    return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes ?? null }, plan: { recordRevision: plan.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: contentIsPinned ? { revision: content.revision } : null }
+    return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes ?? null }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: contentIsPinned ? { revision: content.revision } : null }
   }, null),
 })

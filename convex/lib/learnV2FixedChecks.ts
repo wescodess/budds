@@ -318,6 +318,7 @@ export async function readLearnStartedSessionScope(ctx: ReadCtx, userId: string,
     && isLiveLearnPlanWork(opportunity) && opportunity.phase !== 'preparing'
     && pins.kind === 'session'
     && pins.studySessionId === session._id && pins.studyPlanRevisionId === session.studyPlanRevisionId
+    && (opportunity.submissionId || pins.sessionRevision === session.revision)
     && opportunity.objectiveId === session.primaryObjectiveId && opportunity.blueprintRevisionId === lineage.blueprintRevisionId
     && opportunity.blueprintRecordRevision === lineage.blueprintRecordRevision && opportunity.learningVoidId === lineage.learningVoidId
     && (opportunity.workPlanPinId ? await readLearnAssessmentPlanPin(ctx, opportunity, source, true) : currentPlanPins(lineage, pins)))) return null
@@ -434,20 +435,20 @@ export async function hasLearnCarriedSessionAuthority(ctx: ReadCtx, userId: stri
   }
 }
 
-export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, pinnedRecordRevision?: number) {
-  if (session.userId !== userId || session.studyPlanRevisionId !== plan._id) return false
+async function readLearnSessionReflowRevision(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, pinnedRecordRevision?: number) {
+  if (session.userId !== userId || session.studyPlanRevisionId !== plan._id) return undefined
   if (session.workPlanPinId || session.assessmentOpportunityId && LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const pinned = await readLearnSessionPlanPin(ctx, session, plan, undefined, session.status === 'completed')
     if (pinned) {
-      if (pinnedRecordRevision !== undefined && pinned.planRecordRevision !== pinnedRecordRevision) return false
-      if (!isStoredLearnApplication(session)) return true
+      if (pinnedRecordRevision !== undefined && pinned.planRecordRevision !== pinnedRecordRevision) return undefined
+      if (!isStoredLearnApplication(session)) return pinned.planRecordRevision
       const legacy = legacyLearnSessionReads(ctx)
       const incomplete = legacy.incomplete
       const coldPlan = pinned.legacyCarry?.coldPlan
       if (coldPlan && coldPlan.id !== plan._id) {
         const historical = await readLearnAuthorityDocument(ctx, coldPlan.id)
         if (!historical || !samePlanScope(historical, plan, userId) || historical.revision !== coldPlan.revision
-          || acceptedPlanRecordRevision(historical) !== coldPlan.acceptedRecordRevision) return false
+          || acceptedPlanRecordRevision(historical) !== coldPlan.acceptedRecordRevision) return undefined
       }
       const binding = await readLearnStartedSessionBinding(ctx, userId, session, {
         studyPlanId: plan.studyPlanId, learningVoidId: plan.learningVoidId,
@@ -456,11 +457,24 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
           [plan._id, { id: plan._id, revision: plan.revision, acceptedRecordRevision: pinned.planRecordRevision }]]),
       }, plan, legacy)
       if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
-      return !!binding
+      return binding ? pinned.planRecordRevision : undefined
     }
   }
-  return isDedicatedLearnCheck(session) && await hasLearnReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision)
+  const verified = isDedicatedLearnCheck(session) && await hasLearnReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision)
     || await hasLearnCarriedSessionAuthority(ctx, userId, session, plan, pinnedRecordRevision)
+  return verified ? acceptedPlanRecordRevision(plan) : undefined
+}
+
+export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, pinnedRecordRevision?: number) {
+  return (await readLearnSessionReflowRevision(ctx, userId, session, plan, pinnedRecordRevision)) !== undefined
+}
+
+export async function readLearnSessionPlanAuthority(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, root: PlanRoot) {
+  if (session.userId !== userId || session.studyPlanRevisionId !== plan._id || plan.userId !== userId
+    || root.userId !== userId || root._id !== plan.studyPlanId || root.learningVoidId !== plan.learningVoidId) return null
+  if (root.activeRevisionId === plan._id && plan.status === 'accepted') return { recordRevision: plan.recordRevision }
+  const revision = await readLearnSessionReflowRevision(ctx, userId, session, plan)
+  return revision === undefined ? null : { recordRevision: revision }
 }
 
 async function* compactSessions(rows: AsyncIterable<Doc<'learnSessionStates'>>) {

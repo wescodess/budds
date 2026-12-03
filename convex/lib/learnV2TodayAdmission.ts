@@ -13,7 +13,7 @@ import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-ac
 import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
-import { hasLearnV2Access } from './learnV2Access'
+import { hasLearnV2Access, mayHaveTodayAdmissions } from './learnV2Access'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
@@ -613,6 +613,7 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
   const identity = await ctx.auth.getUserIdentity()
   if (!identity) return null
   const userId = identity.tokenIdentifier
+  if (!mayHaveTodayAdmissions(ctx, userId)) return null
   if (await hasAccountDeletionTombstone(ctx, userId)) return null
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   const delivery = !('presentationRevision' in target) && !('idempotencyKey' in target) && !('sessionRevision' in target)

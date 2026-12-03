@@ -1,4 +1,4 @@
-import { getLearnSession, patchLearnSession, readPreviouslyLoadedLearnSessionState } from './lib/learnV2SessionStates'
+import { advanceLearnSessionBinding, getLearnSession, patchLearnSession, readPreviouslyLoadedLearnSessionState } from './lib/learnV2SessionStates'
 import { isKnownAiGatewayFailure,
   classifyAiGatewayFailure,
   generateCompletion } from '../server/utils/ai-gateway'
@@ -1499,9 +1499,9 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
             expectedRevision: opportunity.revision, idempotencyKey: (await privacyDigest(args.idempotencyKey)).slice(7), flow: 'today' });
         if (grant.status === 'granted' && session.status === 'ready' && opportunity.contextPins.kind === 'session'
           && opportunity.contextPins.studySessionId === session._id) {
-          await patchLearnSession(ctx, session._id, { status: 'in_progress', revision: session.revision + 1,
-            startedSessionContentId: content._id, startedSessionContentRevision: content.revision });
-          await ctx.db.patch(opportunity._id, { contextPins: { ...opportunity.contextPins, sessionRevision: session.revision + 1 } });
+          await advanceLearnSessionBinding(ctx, session, {
+            status: 'in_progress', startedSessionContentId: content._id, startedSessionContentRevision: content.revision,
+          }, [opportunity]);
         }
         const current = await resolveTodayAssessment(ctx, userId, session);
         if (current.kind !== 'check' && grant.status === 'granted') throw new LearnSessionContentInputError('Learn assessment delivery authority changed');

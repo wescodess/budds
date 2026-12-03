@@ -12,6 +12,7 @@ export const MAX_LEARN_SESSION_STATE_BYTES = 2048
 type ReadCtx = QueryCtx | MutationCtx
 type Session = Doc<'studySessions'>
 type SessionFields = Omit<Session, '_id' | '_creationTime' | 'hasCompactState'>
+type AssessmentBinding = Pick<Doc<'learnAssessmentOpportunities'>, '_id' | 'userId' | 'contextPins' | 'objectiveId' | 'revision'>
 type Range = AsyncIterable<Session>
 type LegacyReads = { remaining: number, incomplete: number, sessions: Map<Session['_id'], Session>, fixedInventory?: boolean, compactOrdinaryInventory?: boolean }
 
@@ -212,6 +213,24 @@ export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessi
     const row = await ctx.db.get(id)
     if (row) await promoteLearnSession(ctx, row)
   }
+}
+
+export async function advanceLearnSessionBinding(ctx: MutationCtx, session: Session, patch: Partial<Omit<SessionFields, 'revision'>>,
+  assessments: AssessmentBinding[], advanceAssessment = false) {
+  const revision = session.revision + 1
+  const contentId = patch.startedSessionContentId ?? session.startedSessionContentId
+  const contentRevision = patch.startedSessionContentRevision ?? session.startedSessionContentRevision
+  const bindings = assessments.map(assessment => {
+    const pins = assessment.contextPins
+    if (assessment.userId !== session.userId || assessment.objectiveId !== session.primaryObjectiveId || pins.kind !== 'session'
+      || pins.studySessionId !== session._id || pins.studyPlanRevisionId !== session.studyPlanRevisionId || pins.sessionRevision !== session.revision
+      || pins.sessionContentId !== contentId || pins.contentRevision !== contentRevision) throw new Error('Learn application revision conflict')
+    return { id: assessment._id, contextPins: { ...pins, sessionRevision: revision }, revision: assessment.revision }
+  })
+  await patchLearnSession(ctx, session, { ...patch, revision })
+  for (const binding of bindings) await ctx.db.patch(binding.id, { contextPins: binding.contextPins,
+    ...(advanceAssessment ? { revision: binding.revision + 1 } : {}) })
+  return revision
 }
 
 export async function deleteLearnSession(ctx: MutationCtx, target: Id<'studySessions'> | Session, owner?: string) {

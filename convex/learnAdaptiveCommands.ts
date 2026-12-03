@@ -91,8 +91,11 @@ export class AdaptiveCommandRejection extends Error {
   }
 }
 
-export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: CommandInput<T>): Promise<AdaptiveResult<T>> {
+export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: MutationCtx, input: CommandInput<T>,
+  beforeCommand?: (userId: string) => Promise<Early | null>): Promise<AdaptiveResult<T> | Early> {
   const userId = await requireAdaptiveMutationAccess(ctx)
+  const early = await beforeCommand?.(userId)
+  if (early !== null && early !== undefined) return early
   const prepared = await prepareAdaptiveCommand({
     userId, commandName: input.commandName, targetId: String(input.threadId), expectedRevision: input.expectedRevision,
     idempotencyKey: input.idempotencyKey, payload: input.payload,

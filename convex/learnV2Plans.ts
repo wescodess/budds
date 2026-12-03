@@ -576,13 +576,15 @@ const reflow = {
       return schedulingUnavailable
     }
     inventory ??= await readInventory()
-    const sessions = measurementPlan ? inventory.filter(session => !(session.assessmentOpportunityId && session.status === 'cancelled')) : inventory
+    // Verified live work defers reflow before scheduling.
+    const sessions = inventory.filter(session => !isStoredDedicatedLearnCheck(session)
+      && (session.status === 'completed' || !session.assessmentOpportunityId && !session.workPlanPinId))
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
     const reflow = rescheduleStudySessions({
       version: 'learn-v2.session-reflow-input.v1',
       nowUtcMs: now,
       schedulingInput: storedInput,
-      ...(measurementPlan ? { preserveAcceptedReviewTiming: true } : {}),
+      ...(measurementPlan || sessions.length !== inventory.length ? { preserveAcceptedReviewTiming: true } : {}),
       sessions: sessions.map((session, index) => {
         if (!session.placementId || !session.scheduledEndAt || !session.placementKind || !session.schedulingPriority || !validPriorities.has(session.schedulingPriority as SchedulingPriority)) throw new Error('Study Session is missing its scheduling pin')
         return { id: String(session._id), placementId: session.placementId, objectiveId: String(session.primaryObjectiveId), objectiveOrder: index, kind: session.placementKind, priority: session.schedulingPriority as SchedulingPriority, status: session.status, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt }
@@ -608,7 +610,6 @@ const reflow = {
     for (const sessionId of reflow.preservedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session || session.scheduledEndAt === undefined || session.scheduledEndAt <= now || !carriedStatuses.has(session.status)) continue
-      if (session.assessmentOpportunityId) continue
       // Content belongs to the immutable old session identity. A successor
       // shell must regenerate rather than exposing `ready` without content.
       const retainedBlock = LEARN_MEASUREMENT_CAPABILITIES.responses && session.status === 'blocked'

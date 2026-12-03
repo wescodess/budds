@@ -3,6 +3,7 @@ import type { Doc } from '../_generated/dataModel'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 
 export type LearnV2PublicStatus =
   | {
@@ -25,6 +26,11 @@ export type LearnV2PublicStatus =
   }
 
 type AuthenticatedContext = QueryCtx | MutationCtx
+const observedTodayAdmissions = new WeakMap<AuthenticatedContext['meta'], Map<string, boolean>>()
+
+export function mayHaveTodayAdmissions(ctx: AuthenticatedContext, userId: string) {
+  return LEARN_MEASUREMENT_CAPABILITIES.responses || observedTodayAdmissions.get(ctx.meta)?.get(userId) !== false
+}
 
 function allowed(): LearnV2PublicStatus {
   return {
@@ -58,6 +64,11 @@ async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const observations = observedTodayAdmissions.get(ctx.meta) ?? new Map<string, boolean>()
+    observations.set(tokenIdentifier, user?.hasTodayAdmissions === true)
+    observedTodayAdmissions.set(ctx.meta, observations)
+  }
   observeOwner?.(user)
   return user?.learnV2Entitlement?.enabled === true
 }

@@ -1485,6 +1485,46 @@ async function verifyNativeApplicationRollback(stage: RollbackStage, placementKi
   await finishRollbackAssessment(f, stage, studySessionId, row._id, submit)
 }
 
+test.each(['substantive_hint', 'answer_reveal'] as const)('a pinned native application keeps its answer binding after rollback %s', async kind => {
+  const { f, row, studySessionId } = await startNativeApplication()
+  const before = (await f.t.run(ctx => getLearnSession(ctx, studySessionId)))!
+  expect(row.workPlanPinId).toBeDefined()
+  policy.responses = false
+  const request = { studySessionId, expectedSessionRevision: before.revision, kind }
+  expect(await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request))
+    .toMatchObject({ status: 'recorded', revision: before.revision + 1, replayed: false })
+  expect(await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request))
+    .toMatchObject({ status: 'recorded', revision: before.revision + 1, replayed: true })
+  const current = (await f.t.run(ctx => ctx.db.get(row._id)))!
+  if (current.contextPins.kind !== 'session') throw new Error('Expected a session binding')
+  policy.scoring = false
+  await expect(f.owner.action(api.learnV2Mastery.submitMasteryAttempt, {
+    studySessionId, expectedSessionRevision: before.revision + 1, expectedContentRevision: current.contextPins.contentRevision,
+    expectedPlanRecordRevision: current.contextPins.planRecordRevision, expectedBlueprintRecordRevision: current.blueprintRecordRevision,
+    response: 'A legacy scoring request against pinned work.', confidence: 3, idempotencyKey: 'legacy_score_after_rollback_assistance',
+  })).rejects.toThrow('Saved submission and verified execution receipt required')
+  policy.scoring = true
+  policy.responses = true
+  const response = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'answer_after_rollback_assistance',
+    response: { target: { assessmentOpportunityId: row._id }, expectedRevision: current.revision,
+      payload: { kind: 'text', text: 'An application after recorded assistance.' }, confidence: 3 },
+  } })
+  expect(response).toMatchObject({ kind: 'accepted' })
+  expect(current).toMatchObject({ revision: row.revision + 1, workPlanPinId: row.workPlanPinId,
+    contextPins: { sessionRevision: before.revision + 1 } })
+  if (response.kind !== 'accepted') throw new Error('Expected an accepted application')
+  expect(await f.t.run(ctx => ctx.db.get(response.submissionId))).toMatchObject({
+    assistanceSnapshot: { state: 'assisted', assistanceRevision: (before.assistanceRevision ?? 0) + 1 },
+  })
+  policy.responses = false
+  expect(await f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+    studySessionId, expectedSessionRevision: before.revision + 1, kind: kind === 'substantive_hint' ? 'answer_reveal' : 'substantive_hint',
+  })).toEqual({ status: 'denied', reasonCode: 'unavailable', revision: before.revision + 1 })
+  policy.responses = true
+  expect(await f.score(response.submissionId)).toMatchObject({ status: 'scored' })
+}, 30_000)
+
 async function verifyUnboundSessionRollback(stage: RollbackStage) {
   const f = await canvasTeachingFixture('canvas')
   await fillOrdinaryPlan(f, 2)
@@ -2364,6 +2404,33 @@ test('reflow pins a verified legacy Canvas application on an ancestor without a 
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
 }, 30_000)
 
+test.each([true, false])('ended pre-upgrade Canvas work does not reserve time in reflow with responses=%s', async responses => {
+  const f = await restoreCapturedDevCanvasCarry(true)
+  const canvas = (await f.read())!
+  expect(canvas).toMatchObject({ status: 'started' })
+  const { row, session } = await readCapturedCarryPin(f)
+  expect(row.workPlanPinId).toBeUndefined()
+  policy.responses = responses
+  expect(await f.owner.mutation(api.learnAdaptive.endThread, { threadId: canvas.thread.id, expectedRevision: canvas.thread.revision,
+    idempotencyKey: 'end_captured_legacy_canvas' })).toMatchObject({ kind: 'ok' })
+  const future = await f.t.run(async ctx => {
+    const sessions = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+      q.eq('userId', session.userId).eq('studyPlanRevisionId', f.studyPlanRevisionId)).take(8)
+    const replacement = sessions.find(value => value.placementId === 'ordinary-future')!
+    const scheduledStartAt = Date.now() + 60_000
+    await ctx.db.patch(replacement._id, { scheduledStartAt, scheduledEndAt: scheduledStartAt + 30 * 60_000 })
+    return { id: replacement._id, scheduledStartAt }
+  })
+  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_ended_legacy_canvas' })
+  expect(reflow).toMatchObject({ successorPlanRevisionId: expect.any(String), changedSessionIds: [future.id] })
+  expect(reflow.preservedSessionIds).not.toContain(f.studySessionId)
+  const replacements = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+    q.eq('userId', session.userId).eq('studyPlanRevisionId', reflow.successorPlanRevisionId!)).take(4))
+  expect(replacements).toEqual([expect.objectContaining({ placementId: 'ordinary-future', scheduledStartAt: future.scheduledStartAt })])
+  expect(await f.t.run(ctx => ctx.db.get(f.studySessionId))).toEqual(session)
+}, 30_000)
+
 const legacyApplicationSurfaces = {
   calibration: [],
   independent_application: ['today', 'canvas'],
@@ -2425,6 +2492,36 @@ test.each([true, false])('an unpinned native Today application captured on dev s
   expect(accepted.kind, accepted.kind === 'rejected' ? accepted.reasonCode : undefined).toBe('accepted')
   expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   expect(await t.run(ctx => ctx.db.get(assessmentOpportunityId))).toMatchObject({ workPlanPinId: expect.any(String) })
+}, 30_000)
+
+test('the native candidate and Today hand off the original binding after a captured dev reflow', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(deliveryIdentity)
+  const state = await restoreDevState(t.run, 'native.dev-reflow')
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await configureFixtureScorer(false)
+  const studySessionId = state.studySessionId as Id<'studySessions'>
+  const assessmentOpportunityId = state.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>
+  const learningVoidId = state.learningVoidId as Id<'learningVoids'>
+  const studyPlanRevisionId = state.studyPlanRevisionId as Id<'studyPlanRevisions'>
+  const original = (await t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  const pins = original.contextPins
+  if (pins.kind !== 'session') throw new Error('Expected the original assessment binding')
+  expect(await t.run(ctx => ctx.db.get(pins.studyPlanRevisionId)))
+    .toMatchObject({ status: 'superseded', recordRevision: pins.planRecordRevision + 1 })
+  expect(await owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'convert_reflowed_native_application' }))
+    .toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  const candidate = (await owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId, studySessionId }))!
+  expect(candidate).toMatchObject({ studySessionId, plan: { recordRevision: pins.planRecordRevision } })
+  expect(await owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: studySessionId, plan: candidate.plan })
+  await owner.action(api.learnV2Mastery.submitMasteryAttempt, {
+    studySessionId, expectedSessionRevision: candidate.sessionRevision, expectedContentRevision: candidate.content!.revision,
+    expectedPlanRecordRevision: candidate.plan.recordRevision, expectedBlueprintRecordRevision: candidate.blueprint.recordRevision,
+    response: 'A supported application from the historical handoff.', confidence: 3, idempotencyKey: 'submit_historical_application_handoff',
+  })
+  expect(await t.run(ctx => ctx.db.get(assessmentOpportunityId)))
+    .toMatchObject({ submissionId: expect.any(String), contextPins: original.contextPins })
 }, 30_000)
 
 test.each([true, false])('reflow protects a live cold Canvas check captured on dev with responses=%s', async responses => {

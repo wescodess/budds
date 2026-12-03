@@ -43,7 +43,7 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } fro
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasTodayReadRoom, queueTodayDeliveryInterruption, readTodayAdmission, readTodayGateInterruptions, readTodayPreparationRows,
-  recordTodayGateInterruptions, recordTodayResponseRefusal, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
+  recordTodayGateInterruptions, recordTodayResponseRefusal, todayDeliveryAccessDenied, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
 import { finalizeExpiredTodayAdmission } from './learnV2MeasurementDueWork'
 import { todayMeasurementCaseExposed } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
@@ -554,13 +554,14 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   const rows: Target[] = []
   for (const entry of entries) {
     let row: Target
+    let storedAdmission: Doc<'learnAssessmentOpportunities'> | undefined
     try {
-      row = await requireOwnedResponseTarget(ctx, userId, entry.target)
+      row = await requireOwnedResponseTarget(ctx, userId, entry.target, target => {
+        if ('todayAdmission' in target && target.todayAdmission === 'open') storedAdmission = target
+      })
     } catch (error) {
-      if (!(error instanceof LearnAccessError) || !('response' in request)
-        || !('assessmentOpportunityId' in entry.target) || (await ctx.auth.getUserIdentity())?.tokenIdentifier !== userId) throw error
-      const opportunity = await ctx.db.get(entry.target.assessmentOpportunityId)
-      if (!opportunity || !await recordTodayResponseRefusal(ctx, userId, opportunity, entry.expectedRevision, 'unavailable')) throw error
+      if (!(error instanceof LearnAccessError) || !('response' in request) || !storedAdmission
+        || !await recordTodayResponseRefusal(ctx, userId, storedAdmission, entry.expectedRevision, 'unavailable')) throw error
       return rejected('unavailable')
     }
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !await liveResponseAggregate(ctx, userId, row)) {
@@ -796,10 +797,13 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   return terminal
 }
 
-export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof authorizeAssistanceSchema>) {
+export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof authorizeAssistanceSchema>,
+  onOpenAdmission?: () => void) {
   const request = parsePublicLearnRequest(authorizeAssistanceSchema, input)
   const deny = (reasonCode: 'disabled' | 'unavailable' | 'test_open' | 'disclosure_unknown'): LearnV2AssistanceAuthorization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'denied', reasonCode })
-  const row = request.assessmentOpportunityId ? await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId }) : null
+  const row = request.assessmentOpportunityId ? await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId }, target => {
+    if ('todayAdmission' in target && target.todayAdmission === 'open') onOpenAdmission?.()
+  }) : null
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return deny('disabled')
   if (!row || 'stage' in row) return deny('disclosure_unknown')
   try {
@@ -840,7 +844,8 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
 }
 
 export async function authorizeLearnResponseAssistanceForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof authorizeAssistanceSchema>): Promise<LearnV2AssistanceAuthorization> {
-  if (input.assessmentOpportunityId) {
+  const interrupt = async (): Promise<LearnV2AssistanceAuthorization | null> => {
+    if (!input.assessmentOpportunityId) return null
     const bounded = learnReadContext(ctx)
     try {
       const candidates = await readTodayGateInterruptions(bounded, userId, input.assessmentOpportunityId)
@@ -852,9 +857,27 @@ export async function authorizeLearnResponseAssistanceForOwner(ctx: MutationCtx,
       if (!isLearnReadIncomplete(error)) throw error
       return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'denied', reasonCode: 'disclosure_unknown' }
     }
+    return null
   }
-  const prepared = await prepareLearnResponseAssistanceForOwner(ctx, userId, input)
-  return 'status' in prepared ? prepared : await prepared.commit()
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const unavailable = await interrupt()
+    if (unavailable) return unavailable
+  }
+  let observedAdmission = false
+  const observe = () => { observedAdmission = true }
+  try {
+    const prepared = await prepareLearnResponseAssistanceForOwner(ctx, userId, input, observe)
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && observedAdmission) {
+      const unavailable = await interrupt()
+      if (unavailable) return unavailable
+    }
+    return 'status' in prepared ? prepared : await prepared.commit()
+  } catch (error) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses || !observedAdmission || !todayDeliveryAccessDenied(error)) throw error
+    const unavailable = await interrupt()
+    if (unavailable) return unavailable
+    throw error
+  }
 }
 
 const integrityInputSchema = z.strictObject({ submissionId: learnIdSchema<'learnResponses'>(),

@@ -16,6 +16,7 @@ import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-s
 import { seedFixedCheckPlan, seedPreDeferralReflow } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { restoreDevState } from '../tests/fixtures/c4-off-parity/pre-upgrade-state'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
+import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses'
 
 const rollout = vi.hoisted(() => ({ responses: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -739,6 +740,84 @@ async function ordinaryOffReflowFixture() {
   })
   return f
 }
+
+async function measureDeniedMutation(ctx: MutationCtx, run: (ctx: MutationCtx) => Promise<unknown>) {
+  let outcome
+  try { outcome = { value: await run(ctx) } }
+  catch (error) { outcome = { error: (error as Error).message } }
+  const metrics = await ctx.meta.getTransactionMetrics()
+  return { outcome, usage: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used,
+    metrics.documentsWritten.used, metrics.functionsScheduled.used] }
+}
+
+test('consecutive off-state commands after Learn revocation match dev reads', async () => {
+  const f = await fixture('learning', false, true)
+  await restoreDevState(f.t.run, 'today.start')
+  const session = (await f.t.run(ctx => ctx.db.get(f.ids.studySessionId)))!
+  const threadId = await f.t.run(ctx => ctx.db.insert('learningThreads', { userId, authorityKind: 'v2_mission', intent: 'master',
+    originalNeed: 'Apply the rule', availableTime: '15', learningVoidId: f.ids.learningVoidId, sourceScope: { kind: 'none' },
+    lifecycle: 'active', evidenceState: 'ready', revision: 1, createdAt: Date.now(), updatedAt: Date.now() }))
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+  const args = { studySessionId: session._id, expectedSessionRevision: session.revision }
+  const keyed = { ...args, idempotencyKey: 'ordinary_after_learn_revocation' }
+  const study = { ...keyed, expectedContentRevision: 1 }
+  const lifecycle = { threadId, expectedRevision: 1, idempotencyKey: keyed.idempotencyKey }
+  const routes = {
+    assistance: (ctx: MutationCtx) => ctx.runMutation(api.learnV2Mastery.recordAssistanceUse, { ...args, kind: 'substantive_hint' }),
+    studyStart: (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.startStudySession, study),
+    studyDelivery: (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: session._id, idempotencyKey: keyed.idempotencyKey,
+    }),
+    meaningfulStart: (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, {
+      studySessionId: session._id, expectedContentRevision: 1,
+    }),
+    canvasPrepare: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.prepareCanvasSession, keyed),
+    canvasStart: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.startCanvasSession, study),
+    canvasAttach: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.attachReadySession, keyed),
+    canvasDelivery: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.getCanvasDelivery, { threadId, idempotencyKey: keyed.idempotencyKey }),
+    canvasSubmit: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+      ...keyed, threadId, expectedRevision: 1, activityId: 'ordinary-application', response: 'My answer', confidence: 3,
+    }),
+    canvasLeave: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptive.leaveThread, lifecycle),
+    canvasResume: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptive.resumeThread, lifecycle),
+    canvasEnd: (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptive.endThread, lifecycle),
+  }
+  const adaptiveError = JSON.stringify({ code: 'adaptive_access_denied', message: 'Adaptive Learn access denied',
+    fallbackRoute: { name: 'index', href: '/', label: 'Open your folders for classic Voids' } })
+  for (const [route, run] of Object.entries(routes)) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await f.owner.mutation(ctx => measureDeniedMutation(ctx, run))
+      if (route.startsWith('canvas')) expect(result, route).toEqual({ outcome: { error: adaptiveError }, usage: [356, 2, 4, 0, 0] })
+      else expect(result, route).toEqual({ outcome: { error: 'Learn V2 access denied' }, usage: [178, 1, 2, 0, 0] })
+    }
+  }
+  expect(await f.t.run(ctx => ctx.db.get(session._id))).toEqual(session)
+}, 30_000)
+
+test('off-state denials for an addressed legacy assessment match dev reads', async () => {
+  const f = await legacyCheckFixture()
+  await f.owner.mutation(ctx => ctx.runMutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false }))
+  const { assessmentOpportunityId } = f
+  const request = { version: LEARN_V2_PUBLIC_API_VERSION, idempotencyKey: 'revoked_legacy_assessment' } as const
+  const target = { assessmentOpportunityId }
+  const routes = {
+    grant: (ctx: MutationCtx) => ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      ...request, assessmentOpportunityId, expectedRevision: 1,
+    }),
+    authorizeAssistance: (ctx: MutationCtx) => ctx.runMutation(api.learnV2Assistance.authorizeAssistance, { ...request, assessmentOpportunityId, kind: 'hint' }),
+    terminalization: (ctx: MutationCtx) => ctx.runMutation(api.learnV2Responses.terminalizeResponse, {
+      ...request, target, expectedRevision: 1, reason: 'abandoned',
+    }),
+    masteryAcceptance: (ctx: MutationCtx) => ctx.runMutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: request.idempotencyKey,
+      response: { target, expectedRevision: 1, payload: { kind: 'text', text: 'My answer' } },
+    } }),
+  }
+  for (const [route, run] of Object.entries(routes)) {
+    const result = await f.owner.mutation(ctx => measureDeniedMutation(ctx, run))
+    expect(result, route).toEqual({ outcome: { error: 'Learn access denied' }, usage: [3_555, 5, 8, 0, 0] })
+  }
+}, 30_000)
 
 test('off-state content and delivery match dev for an ordinary started session on a superseded plan', async () => {
   const f = await ordinaryOffReflowFixture()
