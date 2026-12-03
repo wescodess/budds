@@ -223,6 +223,8 @@ jobs:
         run: |
           pnpm test:learn-v2:unit --exclude '**/learnV2TodayPointers.test.ts' --exclude '**/learnV2PostSealTransitions.test.ts'
           pnpm test:learn-v2:component
+      - name: Replay D1 parent goldens
+        run: pnpm exec vitest run --config tests/fixtures/c4-off-parity/d1.config.ts
 
   learn-v2-long-contracts:
     name: Learn V2 long contracts (${{ matrix.suite }})
