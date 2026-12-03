@@ -452,14 +452,24 @@ describe('pure teaching dispatch', () => {
     expect(dispatch(existing)).toEqual({ kind: 'unavailable' })
   })
 
+  const otherEpoch = makeEpoch({ epochId: 'fixture.opaque.other' })
   test.each([
-    ['different epochId', makeEpoch({ epochId: 'fixture.opaque.other' })],
-    ['same epochId with different digest', makeEpoch({ policies: { generator: 'generator.v2' } })],
-  ])('refuse validly digested mismatched snapshots returned from lookup (%s)', (_label, snapshot) => {
+    [
+      'different epochId with matching digest',
+      otherEpoch,
+      makeExecutionRef({ epochId: epoch.epochId, digest: otherEpoch.digest }),
+    ],
+    [
+      'same epochId with different digest',
+      makeEpoch({ policies: { generator: 'generator.v2' } }),
+      ref,
+    ],
+  ])('refuse validly digested mismatched snapshots returned from lookup (%s)', (_label, snapshot, targetRef) => {
     expect(learnTeachingEpochSchema.safeParse(snapshot).success).toBe(true)
     config.lookup.mockReturnValue(snapshot)
-    expect(dispatch(root)).toEqual({ kind: 'unavailable' })
-    expect(dispatch(existing)).toEqual({ kind: 'unavailable' })
+    expect(dispatch({ ...root, account: { kind: 'observed', membership: { arm: 'treatment', ref: targetRef } } }))
+      .toEqual({ kind: 'unavailable' })
+    expect(dispatch({ ...existing, ref: targetRef })).toEqual({ kind: 'unavailable' })
   })
 
   test('refuse a validly digested baseline snapshot for a treatment execution reference', () => {
