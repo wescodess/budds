@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, retiringPilotMarkerForObservedScope, withStoredPilotMembership, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership, type PilotTarget } from './lib/learnV2PilotBoundary'
 import { recordPilotCanvasSurfaceLoss } from './lib/learnV2PilotSurfaceFacts'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -325,8 +325,10 @@ export const runThreadDeletionJob = retentionMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job) return { state: 'complete' as const }
-    if (hasStoredPilotScope(job) && await retiringPilotMarkerForObservedScope(ctx, job.userId))
-      return { state: 'queued' as const, phase: job.phase }
+    if (hasStoredPilotScope(job)) {
+      const marker = await pilotMarkerForMember(ctx, job.userId, { table: 'learnAdaptiveThreadDeletionJobs', id: job._id })
+      if (!marker || marker.retirement) return { state: 'queued' as const, phase: job.phase }
+    }
     if (job.status === 'failed') return { state: 'failed' as const, attempts: job.attempts }
 
     try {

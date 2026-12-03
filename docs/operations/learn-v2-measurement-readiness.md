@@ -173,6 +173,8 @@ Canvas-native preparation and Today or session deep-link binding record readines
 
 Delayed pilot Canvas checks use the assignment's frozen configuration and current entitlement to bind their own session, content, thread and activity. Day 7 and a linked first check can open after deletion of the cold thread. Verify the new surface and readiness witness against the delayed check's own pins.
 
+Canvas and Today prompt delivery require a readiness witness for the current window. The grant records it atomically using the live delivery route. A Canvas manifest ending inside the window supplies a separate, effective-time route-loss fact for settlement. Today fallback and lesson delivery share the pilot instruction-admission decision. When Canvas instruction is unavailable, verified teaching can proceed without a measurement exposure, and the check remains available for settlement.
+
 | Pilot window | Stored reason | Episode and applicable first-check disposition |
 | --- | --- | --- |
 | Cancellation before readiness with no independent loss | `abandoned` | `abandoned` |
@@ -183,6 +185,7 @@ Delayed pilot Canvas checks use the assignment's frozen configuration and curren
 | Canvas-native or Today-bound cancellation followed by deletion of the bound surface before close, including a check without a readiness witness | `evidence_unavailable` | `evidence_unavailable` |
 | Canvas-native or Today-bound cold check remains playable through close without a grant or learner action | `missing_cold` | `missing_cold` |
 | An otherwise bound Canvas check has no discoverable route before close | `evidence_unavailable` | `evidence_unavailable` |
+| Canvas serves a witnessed prompt, then its manifest expires before close | `evidence_unavailable` | `evidence_unavailable` |
 | Today serves the cold prompt while the linked lesson is planned, with at least one minute before close and no learner action | `missing_cold` | `missing_cold` |
 | An ordinary grant exposes an ungranted pilot stimulus and the learner cancels, in either order | `novel_item_unavailable` | `invalid_item_novelty` |
 | Ready after opening, at least one minute of continuous playability, and no action | `missing_cold` or `missed_window` | `missing_cold` or `abandoned`, respectively |

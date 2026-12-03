@@ -4,7 +4,7 @@ import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary
 import { readPilotCheckDisposition, retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import { closePilotCheckForSeparation, recordPilotCheckDenial } from './learnV2MeasurementDueWork'
 import { recordPilotDeliveryDenial } from './learnV2PilotCheckDisposition'
-import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
+import { hasPilotDeliveryWitness, recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -213,7 +213,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
       const saved: unknown = JSON.parse(prior.response)
       if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
     }
-    await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: Date.now() })
+    if (!await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: Date.now() })) return unavailable('evidence_unavailable')
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted', assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId!,
       revision: prior ? request.expectedRevision + 1 : row.revision, phase: 'test_open' }
   }
@@ -227,10 +227,10 @@ export async function grantLearnAssessmentDeliveryForOwner(
   }
   const pins = row.assessmentPins
   const now = Date.now()
+  if (!await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: now })) return unavailable('evidence_unavailable')
   const scenarioFingerprint = authority.studyCase?.scenarioFingerprint ?? await normalizedInstructionalCaseFingerprint(projection.prompt)
   const stimulusHash = await stimulusExposureHash(userId, scenarioFingerprint)
   if (hasStoredPilotScope(row)) ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
-  await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: now })
   const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
@@ -262,6 +262,7 @@ export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, 
   ctx = measurementReadContext(ctx, userId)
   const authority = await deliveryAuthority(ctx, userId, id, flow)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
+  if (authority.row.deliveryGrantId && hasStoredPilotScope(authority.row) && !hasPilotDeliveryWitness(authority.row, flow)) return unavailable('evidence_unavailable')
   const projection = await assessmentProjection(ctx, userId, authority.row)
   if (!projection || !authority.context) return unavailable('evidence_unavailable')
   return projectDeliveredAssessment(projection, authority.context)

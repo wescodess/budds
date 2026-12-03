@@ -1407,7 +1407,7 @@ describe('snapshot failure controls', () => {
       rows: [{ ...row, snapshot: { ...row.snapshot, operationalEligibility: 'blocked' } }] })).rejects.toThrow('conflicting_source_page')
   })
 
-  test('saving an ordinary report page reads the owner pilot marker once for all scoped rows', async () => {
+  test('saving an ordinary report page reads the scope marker once for all rows in that scope', async () => {
     const f = await fixture(1, 'scored', {}, true)
     const sample = f.sources[0]!
     const { claim } = await f.t.run(ctx => seedOrdinaryReportClaim(ctx, sample))
@@ -1429,6 +1429,36 @@ describe('snapshot failure controls', () => {
       expect(stats.byTable['query:learnPilotFolderTombstones']).toBe(1)
     })
     expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ rowCount: rows.length + 1 })
+  })
+
+  test('saving an ordinary episode does not read an unrelated pilot marker', async () => {
+    const f = await fixture(1, 'scored', {}, true)
+    const sample = f.sources[0]!
+    capabilities.responses = true
+    capabilities.enrollment = true
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    await f.t.withIdentity({ tokenIdentifier: OWNER }).mutation(api.users.upsertUser, {})
+    await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER, enabled: true })
+    await f.t.run(ctx => ctx.db.patch(sample.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } }))
+    const factId = (await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+      q.eq('userId', OWNER).eq('fact.assignmentId', sample.rows.learnMeasurementAssignments)).first()))!._id
+    const save = async (idempotencyKey: string) => {
+      const reportRunId = await f.begin({ idempotencyKey, cutoff: Date.now() })
+      await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId })
+      const { rows } = await f.t.query(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId, ownerIndex: 0, factId })
+      expect(rows).toMatchObject([{ snapshot: { kind: 'episode', learningVoidId: sample.learningVoidId } }])
+      return await f.t.mutation(async ctx => {
+        await ctx.runMutation(internal.learnV2MeasurementReports.saveSourcePage, { reportRunId, sequence: 2, rows })
+        const cost = await ctx.meta.getTransactionMetrics()
+        return { ranges: cost.databaseQueries.used, documents: cost.documentsRead.used, writes: cost.documentsWritten.used }
+      })
+    }
+    const before = await save('report-page-before-pilot-0001')
+    expect(before.writes).toBe(2)
+    await expect(f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: OWNER, idempotencyKey: 'report-page-pilot' })).resolves.not.toBeNull()
+    vi.setSystemTime(REPORT_NOW + 1)
+    await f.t.run(ctx => ctx.db.patch(sample.watermarkId, { dueWorkThrough: Date.now() }))
+    expect(await save('report-page-after-pilot-0001')).toEqual(before)
   })
 
   test('a real table-backed history overflow fails incomplete', async () => {

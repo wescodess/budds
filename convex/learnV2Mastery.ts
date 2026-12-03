@@ -1,4 +1,4 @@
-import { hasStoredPilotScope, isRetiringPilot, outsidePilotSpace, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
@@ -1275,7 +1275,11 @@ export const getSealedMasteryAttemptOutcome = pilotInternalQuery({
   handler: async (ctx, args) => {
     if (await requireAuth(ctx) !== args.tokenIdentifier || !await hasLearnV2Access(ctx, args.tokenIdentifier)) throw new Error('Learn access denied')
     const attempt = await ctx.db.get(args.attemptId)
-    if (!attempt || attempt.userId !== args.tokenIdentifier || !(await outsidePilotSpace(ctx, 'masteryAttempts', [attempt], true)).length) throw new Error('Learn attempt unavailable')
+    if (!attempt || attempt.userId !== args.tokenIdentifier) throw new Error('Learn attempt unavailable')
+    if (hasStoredPilotScope(attempt)) {
+      const marker = await pilotMarkerForMember(ctx, attempt.userId, { table: 'masteryAttempts', id: attempt._id })
+      if (!marker || marker.retirement) throw new Error('Learn attempt unavailable')
+    }
     return { attemptId: attempt._id, state: attempt.masteryStateAfter, nextReviewAt: null }
   },
 })

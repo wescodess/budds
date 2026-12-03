@@ -1698,7 +1698,7 @@ export const startStudySession = pilotMutation({
       startedSessionContentId: content._id,
       startedSessionContentRevision: content.revision,
     });
-    await bindSessionApplication(ctx, userId, (await ctx.db.get(session._id))!, content);
+    if (!inPilot || resolved?.kind === 'teach') await bindSessionApplication(ctx, userId, (await ctx.db.get(session._id))!, content);
     const meaningfulAdaptive = adaptive?.activity.status === "eligible"
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content) ? adaptive : null;
     if (adaptive?.activity.boundaryOrdinal === 1) {

@@ -196,7 +196,8 @@ export async function closeUnplayableTodayChecks(ctx: MutationCtx, lesson: Today
 async function teachToday(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>,
   opportunity: Doc<'learnAssessmentOpportunities'>, assignment: AdmittedAssignment): Promise<TodayAssessment> {
   const teach = { kind: 'teach' as const, opportunity, assignment }
-  if (!todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return teach
+  if (!hasStoredPilotScope(assignment) && !hasStoredPilotScope(opportunity)
+    && !todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return teach
   return await learnMeasurementInstructionBlock(ctx, userId, assignment, session) ? { kind: 'ordinary' } : teach
 }
 

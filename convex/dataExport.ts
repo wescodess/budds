@@ -12,7 +12,7 @@ import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } 
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, ownerPilotMarkerForObservedScope, personalArchiveRows } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, personalArchiveRows, pilotMarkerForTargets } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
 
 // A single Convex document can approach 1 MiB. Keep pages comfortably below
@@ -105,7 +105,8 @@ export const getUserDataPage = pilotQuery({
     if (args.collection === 'documents') {
       const result = await personalOwnerPage(ctx, userId, 'documents', paginationOpts)
       const rows = result.page.filter(row => !row.pilotScoped)
-      const marker = rows.some(row => row.folderId !== ordinaryFolderId) ? await ownerPilotMarkerForObservedScope(ctx, userId) : null
+      const extraFolders = new Set(rows.filter(row => row.folderId !== ordinaryFolderId).map(row => row.folderId))
+      const marker = await pilotMarkerForTargets(ctx, userId, [...extraFolders].map(id => ({ table: 'folders', id })))
       return { ...result, page: rows.filter(row => row.folderId !== marker?.folderId) }
     }
     if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row))

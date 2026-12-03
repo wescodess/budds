@@ -1,6 +1,6 @@
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import { PILOT_GENERATION_OFF } from '../../shared/learn-v2-pilot-space'
-import { hasStoredPilotScope, isPilotTarget, ownerPilotMarkerForObservedScope, pilotTargets, readWithoutLegacyPilotRows, withStoredPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, matchesPilotTargets, pilotMarkerForTargets, pilotTargets, readWithoutLegacyPilotRows, withStoredPilotMembership, type PilotTarget } from './learnV2PilotBoundary'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -340,12 +340,9 @@ export type TeachingDisclosureChecks =
 // The open checks this guard considers for a teaching read. `resolved: false` rows fail scope resolution, which denies the read.
 // `unknown` denies every read; `unscoped` means the read has no current scope, which the guard denies whatever checks are open.
 export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string, baselineSessionContent: Id<'sessionContent'> | null,
-  readScope: () => Promise<LearnHelpRequest['scope']>, session: Id<'studySessions'> | Doc<'studySessions'>): Promise<TeachingDisclosureChecks> {
+  readScope: () => Promise<LearnHelpRequest['scope']>, session: Doc<'studySessions'>): Promise<TeachingDisclosureChecks> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { status: 'known', checks: [] }
-  const pilotVoid = typeof session === 'string' ? (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId : undefined
-  const includePilot = typeof session === 'string' ? pilotVoid && await isPilotTarget(ctx, [{ table: 'studySessions', id: session }], userId)
-    : hasStoredPilotScope(session)
-  const collected = await collectOpenChecks(ctx, userId, Date.now(), baselineSessionContent, includePilot ? 'all' : 'ordinary', includePilot ? undefined : pilotVoid)
+  const collected = await collectOpenChecks(ctx, userId, Date.now(), baselineSessionContent, hasStoredPilotScope(session) ? 'all' : 'ordinary')
   if (collected.kind === 'limit') return { status: 'unknown', reasonCode: 'disclosure_unknown', open: collected.open }
   if (!collected.open.length) return { status: 'known', checks: [] }
   const request = await readScope()
@@ -373,29 +370,32 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
 async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false,
   baselineSessionContent: Id<'sessionContent'> | null = null, ordinarySecondary?: LearnHelpReference[]): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
-  const requireOrdinary = async (references: LearnHelpReference[]) => {
-    if (await isPilotTarget(ctx, references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId)) throw new PilotHelpScope()
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !ordinarySecondary) return ordinary
+  const targets = (references: LearnHelpReference[]) => references.flatMap(reference => [...pilotTargets(helpReference, reference)])
+  const scopeTargets = targets(input.scope?.references ?? [])
+  const secondaryTargets = targets(ordinarySecondary ?? [])
+  const pilot = await pilotMarkerForTargets(ctx, userId, [...scopeTargets, ...secondaryTargets], ordinarySecondary !== undefined)
+  const requireOrdinary = async (inputs: PilotTarget[]) => {
+    if (pilot && inputs.length && await matchesPilotTargets(ctx, pilot, inputs)) throw new PilotHelpScope()
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    if (ordinarySecondary) await requireOrdinary([...(input.scope?.references ?? []), ...ordinarySecondary])
+    await requireOrdinary([...scopeTargets, ...secondaryTargets])
     return ordinary
   }
-  if (ordinarySecondary) await requireOrdinary(ordinarySecondary)
+  await requireOrdinary(secondaryTargets)
   const now = Date.now()
   const request = parsePublicLearnRequest(admitHelpSchema, input)
   const deny = (reasonCode: 'test_open' | 'disclosure_unknown' | 'unavailable'): LearnHelpAdmission => ({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode })
   const record = async (row: Doc<'learnAssessmentOpportunities'>, reason: string, scopeDigest: string) => {
     if (!readOnly && isMutationContext(ctx)) await recordDenial(ctx, userId, row, request, reason, scopeDigest)
   }
-  const pilot = await ownerPilotMarkerForObservedScope(ctx, userId)
   const pilotVoid = pilot?.learningVoidId
-  const includePilot = !ordinarySecondary && pilotVoid && request.scope && await isPilotTarget(ctx,
-    request.scope.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), userId)
+  const includePilot = !ordinarySecondary && pilot && pilotVoid && await matchesPilotTargets(ctx, pilot, scopeTargets)
   if (includePilot && pilot?.retirement) return deny('unavailable')
   const collected = await collectOpenChecks(ctx, userId, now, baselineSessionContent, includePilot ? 'all' : 'ordinary', includePilot ? undefined : pilotVoid)
   const { open, future } = collected
   if (collected.kind === 'limit' || !open.length && !future.length) {
-    if (ordinarySecondary && request.scope) await requireOrdinary(request.scope.references)
+    if (ordinarySecondary) await requireOrdinary(scopeTargets)
     return collected.kind === 'limit' ? deny('disclosure_unknown') : ordinary
   }
   if (!request.scope) {
@@ -412,7 +412,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     for (const row of open) if (await matchesOpenCheck(resolver, scope, row)) matches.push(row)
   } catch (error) {
     if (!(error instanceof ScopeUnknown || error instanceof ScopeUnavailable)) throw error
-    if (ordinarySecondary) await requireOrdinary(request.scope.references)
+    if (ordinarySecondary) await requireOrdinary(scopeTargets)
     if (!open.length) return ordinary
     const reason = error instanceof ScopeUnknown ? 'disclosure_unknown' : 'unavailable'
     const scopeDigest = await privacyDigest({ kind: request.kind, scope: request.scope })

@@ -51,7 +51,13 @@ export type MeasurementScope = Pick<Doc<'learnAssessmentOpportunities'>,
 
 export async function requireMeasurementSession(ctx: ReadCtx, userId: string, request: EnrollmentRequest) {
   if (!await hasLearnV2Access(ctx, userId)) throw new Error('Learn V2 access denied')
-  const session = await ctx.db.get(request.studySessionId)
+  const scope = await readMeasurementSession(ctx, userId, request.studySessionId)
+  if (!scope) throw new Error('Learn measurement scope unavailable')
+  return scope
+}
+
+async function readMeasurementSession(ctx: ReadCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'>) {
+  const session = typeof target === 'string' ? await ctx.db.get(target) : target
   const revision = session && await ctx.db.get(session.studyPlanRevisionId)
   const plan = revision && await ctx.db.get(revision.studyPlanId)
   const learningVoid = plan && await ctx.db.get(plan.learningVoidId)
@@ -60,7 +66,7 @@ export async function requireMeasurementSession(ctx: ReadCtx, userId: string, re
   const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
   if (!session || !revision || !plan || !learningVoid || !objective || !blueprint || !folder
     || [session, revision, plan, learningVoid, objective, blueprint, folder].some(row => row.userId !== userId)
-    || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) throw new Error('Learn measurement scope unavailable')
+    || revision.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id) return null
   return { session, revision, plan, learningVoid, objective, blueprint }
 }
 
@@ -481,9 +487,23 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   return { status: 'admitted' as const, assignmentId, reasonCodes: [] }
 }
 
-async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: AdmittedAssignment, session: Doc<'studySessions'>,
+async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: AdmittedAssignment, target: Id<'studySessions'> | Doc<'studySessions'>,
   flow: MeasurementFlow, canvasActivityId?: Id<'learningThreadActivities'>) {
-  const blocked = (reasonCode: string) => ({ kind: 'blocked' as const, reasonCode })
+  const blocked = (reasonCode: string, message = 'Learn measurement flow is not admitted') => ({ kind: 'blocked' as const, reasonCode, message })
+  if (assignment.checkSurface && assignment.flow !== flow) return blocked('flow_mismatch', 'Learn measurement teaching flow mismatch')
+  if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return blocked('disabled', 'Learn measurement is disabled')
+  let session: Doc<'studySessions'>
+  if (typeof target === 'string' || hasStoredPilotScope(assignment)) {
+    if (!await hasLearnV2Access(ctx, userId)) return blocked('not_admitted', 'Learn V2 access denied')
+    const authority = await readMeasurementSession(ctx, userId, target)
+    if (!authority) return blocked('pins_mismatch', 'Learn measurement scope unavailable')
+    if (authority.objective._id !== assignment.objectiveId || authority.blueprint._id !== assignment.blueprintRevisionId)
+      return blocked('pins_mismatch', 'Learn measurement instruction scope conflicts')
+    session = authority.session
+  } else {
+    session = target
+    if (session.userId !== userId || session.primaryObjectiveId !== assignment.objectiveId) return blocked('pins_mismatch')
+  }
   const protocol = getFrozenLearnMeasurementProtocol()
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
   if (!protocol || protocol.version !== assignment.protocolVersion || await measurementWindowPolicyDigest(protocol) !== assignment.windowPolicyDigest) return blocked('protocol_not_frozen')
@@ -495,9 +515,6 @@ async function instructionAdmission(ctx: ReadCtx, userId: string, assignment: Ad
 }
 
 export async function learnMeasurementInstructionBlock(ctx: ReadCtx, userId: string, assignment: AdmittedAssignment, session: Doc<'studySessions'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return 'disabled'
-  if (assignment.checkSurface && assignment.flow !== 'v2_today') return 'flow_mismatch'
-  if (session.userId !== userId || session.primaryObjectiveId !== assignment.objectiveId) return 'pins_mismatch'
   const admission = await instructionAdmission(ctx, userId, assignment, session, 'v2_today')
   return admission.kind === 'blocked' ? admission.reasonCode : null
 }
@@ -508,12 +525,8 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
 }) {
   const assignment = await ctx.db.get(input.assignmentId)
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') throw new Error('Learn measurement assignment unavailable')
-  if (assignment.checkSurface && assignment.flow !== input.flow) throw new Error('Learn measurement teaching flow mismatch')
-  if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) throw new Error('Learn measurement is disabled')
-  const authority = await requireMeasurementSession(ctx, userId, { studySessionId: input.studySessionId, entryPoint: input.flow === 'v2_today' ? 'today' : 'canvas' })
-  if (authority.objective._id !== assignment.objectiveId || authority.blueprint._id !== assignment.blueprintRevisionId) throw new Error('Learn measurement instruction scope conflicts')
-  const admission = await instructionAdmission(ctx, userId, assignment, authority.session, input.flow, input.canvasActivityId)
-  if (admission.kind === 'blocked') throw new Error('Learn measurement flow is not admitted')
+  const admission = await instructionAdmission(ctx, userId, assignment, input.studySessionId, input.flow, input.canvasActivityId)
+  if (admission.kind === 'blocked') throw new Error(admission.message)
   const { cold } = admission
   const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', input.deliveryReceiptHash)).unique()
   if (previous) {

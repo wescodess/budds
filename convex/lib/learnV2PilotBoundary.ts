@@ -26,12 +26,12 @@ type OwnerPilotState = 'ordinary' | 'active' | 'retiring'
 type ObservedPilotScope = { state: OwnerPilotState, hasProofs: boolean, hasCanvasChecks: boolean }
 
 function markerReads(ctx: ReadCtx) {
-  return Reflect.get(ctx, ownerMarkers) as Map<string, Promise<PilotMarker | null>> | undefined
+  return Reflect.get(ctx, ownerMarkers) as Map<string, Map<string, Promise<PilotMarker | null>>> | undefined
 }
 
 export function pilotMarkerReadContext<T extends ReadCtx>(ctx: T): T {
   if (markerReads(ctx)) return ctx
-  const reads = new Map<string, Promise<PilotMarker | null>>()
+  const reads = new Map<string, Map<string, Promise<PilotMarker | null>>>()
   const observed = new Map<string, ObservedPilotScope>()
   const registryOwners = new Map<string, Promise<void>>()
   return new Proxy(ctx, { get: (target, key) => key === ownerMarkers ? reads : key === observedOwners ? observed
@@ -86,13 +86,19 @@ export async function pilotMarker(ctx: ReadCtx, root: Root) {
 }
 
 export async function ownerPilotMarker(ctx: ReadCtx, userId: string) {
-  const read = () => ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first()
+  return await readMarker(ctx, userId, 'owner', () => ctx.db.query('learnPilotFolderTombstones')
+    .withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first())
+}
+
+async function readMarker(ctx: ReadCtx, userId: string, scope: string, read: () => Promise<PilotMarker | null>) {
   const reads = markerReads(ctx)
-  if (!reads) return await memoizedPrivacyRead(ctx, userId, ['pilot-owner'], read)
-  const existing = reads.get(userId)
+  if (!reads) return await memoizedPrivacyRead(ctx, userId, ['pilot-marker', scope], read)
+  const owner = reads.get(userId) ?? new Map<string, Promise<PilotMarker | null>>()
+  reads.set(userId, owner)
+  const existing = owner.get(scope)
   if (existing) return await existing
   const result = read()
-  reads.set(userId, result)
+  owner.set(scope, result)
   return await result
 }
 
@@ -107,12 +113,18 @@ export async function legacyPilotCourses(ctx: ReadCtx, marker: PilotMarker) {
 }
 
 export async function pilotMarkerForOwner(ctx: ReadCtx, userId: string, root: Root) {
-  const marker = await ownerPilotMarkerForObservedScope(ctx, userId)
-  if (!marker) return null
-  if ('folderId' in root) return marker.folderId === root.folderId ? marker : null
-  if (marker.learningVoidId) return marker.learningVoidId === root.learningVoidId ? marker : null
-  const space = await ctx.db.get(root.learningVoidId)
-  return space?.userId === userId && space.folderId === marker.folderId ? marker : null
+  if (observedOwnerScopes(ctx)?.get(userId)?.state === 'ordinary') return null
+  const scope = 'folderId' in root ? `folder:${root.folderId}` : `void:${root.learningVoidId}`
+  return await readMarker(ctx, userId, scope, async () => {
+    const observed = markerReads(ctx)?.get(userId)?.get('owner')
+    if (observed) {
+      const marker = await observed
+      const matches = 'folderId' in root ? marker?.folderId === root.folderId : marker?.learningVoidId === root.learningVoidId
+      return matches ? marker : null
+    }
+    const marker = await pilotMarker(ctx, root)
+    return marker?.userId === userId ? marker : null
+  })
 }
 
 export async function isRetiringPilot(ctx: ReadCtx, root: Root, userId: string) {
@@ -318,20 +330,56 @@ function pilotMatcher(ctx: ReadCtx & Partial<Pick<QueryCtx, 'meta'>>, marker: Pi
 
 type GuardCtx = ReadCtx & Partial<Pick<QueryCtx, 'auth' | 'meta'>>
 
+export async function pilotMarkerForMember(ctx: ReadCtx, userId: string, target: PilotTarget) {
+  if (observedOwnerScopes(ctx)?.get(userId)?.state === 'ordinary') return null
+  const id = normalizeTarget(ctx, target)
+  if (!id) return null
+  return await readMarker(ctx, userId, `member:${id}`, async () => {
+    const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
+    const marker = member?.table === target.table ? await ctx.db.get(member.markerId) : null
+    return marker?.userId === userId ? marker : null
+  })
+}
+
+export async function pilotMarkerForTargets(ctx: ReadCtx, userId: string, targets: readonly PilotTarget[], indexedSingleTarget = false) {
+  let only: { table: string, id: string } | undefined
+  for (const target of targets) {
+    const id = normalizeTarget(ctx, target)
+    if (!id) continue
+    if (only && (id !== only.id || target.table !== only.table)) return await ownerPilotMarkerForObservedScope(ctx, userId)
+    only = { table: target.table, id }
+  }
+  if (!only) return null
+  if (only.table === 'folders') {
+    const folderId = ctx.db.normalizeId('folders', only.id)
+    return folderId ? await pilotMarkerForOwner(ctx, userId, { folderId }) : null
+  }
+  if (only.table === 'learningVoids') {
+    const learningVoidId = ctx.db.normalizeId('learningVoids', only.id)
+    return learningVoidId ? await pilotMarkerForOwner(ctx, userId, { learningVoidId }) : null
+  }
+  if (indexedSingleTarget) return await pilotMarkerForMember(ctx, userId, only)
+  return await ownerPilotMarkerForObservedScope(ctx, userId)
+}
+
+export async function matchesPilotTargets(ctx: GuardCtx, marker: PilotMarker, inputs: readonly PilotTarget[]) {
+  const direct = inputs.every(({ table }) => table === 'folders' || table === 'tasks' || table === 'documents')
+  return direct || inputs.length > 8 ? await bulkHasPilotTarget(ctx, marker, inputs) : await pilotMatcher(ctx, marker)(inputs)
+}
+
 export async function isPilotTarget(ctx: GuardCtx, targets: Iterable<PilotTarget>, userId?: string) {
   const inputs = [...targets]
   if (!inputs.length) return false
   userId ??= (await ctx.auth?.getUserIdentity())?.tokenIdentifier
   if (!userId) return false
   const marker = await ownerPilotMarkerForObservedScope(ctx, userId)
-  if (!marker) return false
-  const direct = inputs.every(({ table }) => table === 'folders' || table === 'tasks' || table === 'documents')
-  return direct || inputs.length > 8 ? await bulkHasPilotTarget(ctx, marker, inputs) : await pilotMatcher(ctx, marker)(inputs)
+  return marker !== null && await matchesPilotTargets(ctx, marker, inputs)
 }
 
 export async function isRetiringPilotTarget(ctx: GuardCtx, userId: string, target: PilotTarget) {
   ctx = pilotMarkerReadContext(ctx)
-  return !!(await ownerPilotMarkerForObservedScope(ctx, userId))?.retirement && await isPilotTarget(ctx, [target], userId)
+  const marker = await ownerPilotMarkerForObservedScope(ctx, userId)
+  return !!marker?.retirement && await matchesPilotTargets(ctx, marker, [target])
 }
 
 export async function assertPilotGenerationAllowed(ctx: GuardCtx, targets: Iterable<PilotTarget>, userId?: string) {
@@ -360,8 +408,8 @@ export async function assertInternalPilotGenerationAllowed(ctx: GuardCtx, target
 }
 
 export async function assertPilotCleanupAuthority(ctx: ReadCtx, cleanup: OwnedPilot) {
-  const marker = await ownerPilotMarker(ctx, cleanup.userId)
-  if (marker?._id !== cleanup.markerId || !marker.retirement) throw new Error('Pilot cleanup authority unavailable')
+  const marker = await ctx.db.get(cleanup.markerId)
+  if (marker?.userId !== cleanup.userId || !marker.retirement) throw new Error('Pilot cleanup authority unavailable')
 }
 
 export async function readWithoutLegacyPilotRows<T extends Record<string, Value>>(
