@@ -9,7 +9,7 @@ The orchestrator runs the climb, triages findings and talks to the human dev. An
 ## Fixed rules
 
 - `DESIGN.md` wins. Palette and fonts are locked. A finding that needs a new token or rule goes to the human dev, never into code.
-- Opus 5.5 does all UI design, implementation and fixes. Sol 6.2 only judges screenshots, read-only.
+- Opus 5.5 does all UI design, implementation and fixes. Gemini 4 Neon only judges screenshots, read-only.
 - Judge output is never approval, whatever it scores.
 - Reference screenshots of NotebookLM and ChatGPT study mode live in the private Cloudflare R2 bucket `budds-design-anchors`, under `<product>/`, with a README per product. They are kept only while a run needs them and deleted when it ends; capture them again for the next run. Judges download each one with `wrangler r2 object get budds-design-anchors/<product>/<file> --remote --file <temporary-folder>/<file>` and delete it after their round. They never stay on a local disk. This repository is public, so they stay out of git, PRs, issues, candidates and taste cases.
 
@@ -60,7 +60,7 @@ Call `orchestrator_capabilities` once before the first delegation. Report an una
 
 | Judge | `target` | `role` |
 |---|---|---|
-| Sol | `{ providerInstanceId: "codex", model: "gpt-6.2-sol", options: { reasoningEffort: "high" } }` | `review` |
+| Neon | `{ providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }` | `review` |
 | Opus | `{ providerInstanceId: "claudeAgent", model: "claude-opus-5-5", options: { effort: "high" } }` | `review` |
 
 `delegate_task` has no read-only mode, so the prompt carries the constraint. After each judge returns, confirm `git status --porcelain` is unchanged and discard the result if it is not.
@@ -155,7 +155,7 @@ Return:
 Concepts are never ranked against each other, so five concepts stay different.
 
 1. Commit the options. Run the automated checks on each surface.
-2. Blind each option into its own folder. Run one fresh Sol judge per option with the concept critique task.
+2. Blind each option into its own folder. Run one fresh Neon judge per option with the concept critique task.
 3. Triage each option's findings against `DESIGN.md`. Opus fixes confirmed defects, seeing only that option's findings. Findings marked "changes concept" are not fixed; they go to the human dev as objections. Rerun automated checks after fixes. There is no second critique.
 4. Write the gate's recommendation from design reasoning, not from counting findings.
 5. Follow [Presentation](#presentation).
@@ -168,12 +168,12 @@ Measure noise once, before the first round that compares a candidate with a base
 
 1. **Noise.** For each judge, score the unchanged baseline set three times, fresh and reshuffled each time. The set is the baseline plus references in a revamp, and the baseline plus `TARGET` in fidelity. That judge's noise is the highest overall minus the lowest for the baseline. A change smaller than that spread does not count. Three runs give a rough floor, not a confidence interval. Reuse the figure only for the same surface, judge, effort, rubric and references.
 2. **Commit** the candidate. Run the automated checks until green.
-3. **Sol** judges the commit.
+3. **Neon** judges the commit.
 4. **Triage** every finding yourself against the screenshots, the 1:1 crops and `DESIGN.md`:
    - Dismiss with a reason: a scaling artefact, a preference, a contradiction of `DESIGN.md`, or in fidelity a request to differ from `approved.html`.
    - Send to the human dev: a finding that needs a new token or rule, or a real problem with `approved.html`.
    - Otherwise confirm it for fixing.
-5. **Opus** judges the same commit only if, after triage, Sol's result meets the [stop rule](#stop-rule) on its own. Triage its findings the same way. Each round therefore costs one judge until Sol is satisfied.
+5. **Opus** judges the same commit only if, after triage, Neon's result meets the [stop rule](#stop-rule) on its own. Triage its findings the same way. Each round therefore costs one judge until Neon is satisfied.
 6. **Stop** if the stop rule is met for every judge.
 7. **Fix** confirmed findings with a fresh Opus delegate: `claudeAgent`, `claude-opus-5-5`. Give it the findings, `DESIGN.md`, the surface, and `approved.html` in fidelity. Revamp fixes stay in HTML. Return to step 2 for the next round.
 
@@ -219,12 +219,12 @@ Keep one per run, in the PR, or in the ticket when there is no PR yet. Write tru
 - Target: docs/design/<slug>/approved.html | none
 - Rubric: docs/design/climb.md at <commit>
 - References: <file names> | none
-- Noise: Sol <spread> (<a>, <b>, <c>); Opus <spread> (<a>, <b>, <c>) | not needed
+- Noise: Neon <spread> (<a>, <b>, <c>); Opus <spread> (<a>, <b>, <c>) | not needed
 
 | Round | Judge | Model | Effort | Commit | Scores | Findings | Dismissals |
 |---|---|---|---|---|---|---|---|
-| noise 1 | Sol | gpt-6.2-sol | high | <sha> | baseline <n> | - | - |
-| 1 | Sol | gpt-6.2-sol | high | <sha> | candidate <n>, baseline <n>, <reference> <n> | F1 high: <failure> | F2: <reason> |
+| noise 1 | Neon | gemini-4-neon | high | <sha> | baseline <n> | - | - |
+| 1 | Neon | gemini-4-neon | high | <sha> | candidate <n>, baseline <n>, <reference> <n> | F1 high: <failure> | F2: <reason> |
 
 - Automated checks at final commit: ratchet <result>; capture <result>
 - Result: passed | inconclusive (<reason>) at <commit>
