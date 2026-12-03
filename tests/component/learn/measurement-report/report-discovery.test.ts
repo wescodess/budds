@@ -329,6 +329,35 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
   })
 
+  it('regression: a sidebar discovery started before a refusal never clears it, even when its response arrives during recovery', async () => {
+    const user = nextUser()
+    signIn(user)
+    const listed = (): LearnV2ReportDiscovery => ({ ...discovery(), grants: discovery().grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 30 * DAY })) })
+    let stale: ((value: unknown) => void) | null = null
+    let started = 0
+    server.discover = () => ++started === 2 ? new Promise((resolve) => { stale = resolve }) : Promise.resolve(listed())
+    const { page, sidebar } = await mountPage()
+    await settle()
+    expect(stale).not.toBeNull()
+    expect(page.find('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    let recovery: (value: unknown) => void = () => {}
+    server.discover = () => new Promise((resolve) => { recovery = resolve })
+    server.deny = true
+    await page.get('[data-testid="baseline-refresh"]').trigger('click')
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    stale!(listed())
+    await settle()
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(false)
+    recovery(empty())
+    await settle()
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(false)
+  })
+
   it('regression: runs discovery once a rotated token is installed after the profile write left Convex unauthenticated', async () => {
     server.discover = async () => grantFor()
     const user = nextUser()

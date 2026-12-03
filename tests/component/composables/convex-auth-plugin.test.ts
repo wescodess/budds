@@ -5,8 +5,12 @@ import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import type { ConvexTokenClaims } from '~/utils/convex-token'
 
 type Session = { user: Ref<{ id: string } | null>, loggedIn: Ref<boolean>, ready: Ref<boolean> }
-const state = vi.hoisted(() => ({ session: null as unknown as Session }))
+const state = vi.hoisted(() => ({ session: null as unknown as Session, reports: true }))
 mockNuxtImport('useUserSession', () => () => state.session)
+vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const original = await importOriginal<typeof import('~~/shared/learn-v2-measurement-storage-manifest')>()
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get reports() { return state.reports } } }
+})
 
 const HOUR = 3_600_000
 const jwt = (sub: string, expiresAt: number) => ['header', btoa(JSON.stringify({ sub, exp: Math.floor(expiresAt / 1000) })).replace(/=+$/, ''), 'signature'].join('.')
@@ -19,7 +23,7 @@ async function setup(userId = 'user-a') {
   const configs: { fetchToken: FetchToken, onChange: (value: boolean) => void }[] = []
   const convex = {
     client: { setAuth: (fetchToken: FetchToken, onChange: (value: boolean) => void) => { configs.push({ fetchToken, onChange }) }, clearAuth: vi.fn() },
-    getAuth: () => installed ? { token: installed, decoded: {} } : undefined,
+    getAuth: vi.fn(() => installed ? { token: installed, decoded: {} } : undefined),
     mutation: vi.fn(async () => null),
   }
   const app = createApp({})
@@ -32,7 +36,11 @@ async function setup(userId = 'user-a') {
 const fetched = (token: string) => vi.stubGlobal('$fetch', vi.fn(async () => ({ token })))
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
-afterEach(() => { vi.unstubAllGlobals() })
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  state.reports = true
+})
 
 describe('Convex auth plugin token claims', () => {
   it('publishes the claims of the installed token, not of the fetched one', async () => {
@@ -83,5 +91,24 @@ describe('Convex auth plugin token claims', () => {
     expect(provide.convexToken.value).toBeNull()
     expect(provide.convexAuthenticated.value).toBe(false)
     expect(convex.client.clearAuth).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Convex auth plugin while reports are off', () => {
+  it('schedules nothing after a token fetch and never reads token claims, like dev', async () => {
+    state.reports = false
+    const { provide, configs, install, convex } = await setup()
+    install(jwt('user-a', Date.now() + HOUR))
+    fetched(jwt('user-a', Date.now() + HOUR))
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    await configs[0]!.fetchToken({ forceRefreshToken: false })
+    await configs[0]!.fetchToken({ forceRefreshToken: true })
+    expect(timers).not.toHaveBeenCalled()
+    timers.mockRestore()
+    configs[0]!.onChange(true)
+    await tick()
+    expect(convex.getAuth).not.toHaveBeenCalled()
+    expect(provide.convexToken.value).toBeNull()
+    expect(provide.convexAuthenticated.value).toBe(true)
   })
 })

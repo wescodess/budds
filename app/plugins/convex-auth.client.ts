@@ -1,6 +1,7 @@
 import { CONVEX_INJECTION_KEY } from '@convex-vue/core'
 import { makeFunctionReference } from 'convex/server'
 import { inject } from 'vue'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { installedTokenClaims, type ConvexTokenClaims } from '~/utils/convex-token'
 
 const upsertUserRef = makeFunctionReference<'mutation'>('users:upsertUser')
@@ -23,6 +24,7 @@ export default defineNuxtPlugin({
       return { provide: { convexAuthReady, convexAuthenticated, convexToken } }
     }
 
+    const reports = LEARN_MEASUREMENT_CAPABILITIES.reports
     const readInstalled = () => {
       convexToken.value = convexAuthenticated.value ? installedTokenClaims(convexClient) : null
     }
@@ -39,7 +41,7 @@ export default defineNuxtPlugin({
       } catch {
         return null
       } finally {
-        setTimeout(readInstalled, 0)
+        if (reports) setTimeout(readInstalled, 0)
       }
     }
 
@@ -87,7 +89,7 @@ export default defineNuxtPlugin({
         convexAuthenticated.value = false
         convexClient.client.setAuth(fetchToken, (isAuthenticated: boolean) => {
           convexAuthenticated.value = isAuthenticated
-          readInstalled()
+          if (reports) readInstalled()
           if (isAuthenticated && !upsertDone) bootstrapProfile(epoch)
           else if (!upsertPending) convexAuthReady.value = true
         })

@@ -774,4 +774,26 @@ Resolve these against the real report API before building:
   - raises the per-step manifest read budget from 8 to 10 to fit the confirming listing. A loop still overruns it at once.
 - **Test runs:** the focused report suites and the touched files run locally. The stock component run is left to CI.
 
+### 2026-12-03: dark-merge bar: reports-off behaviour matches dev, and only a later discovery clears a refusal (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. The dark-merge bar (#642) applies: with reports off, ordinary users get dev behaviour at dev cost. Staff-dashboard states move to #643. No new wording.
+
+**Change:**
+- **Refusal gate:**
+  - The shared refusal gate records the account and a point on an account-wide discovery clock. Every discovery takes a stamp when it starts.
+  - Only a discovery that started after the refusal can clear the gate. A slower discovery from the page or the sidebar that started earlier, and returns during recovery, cannot restore the report link.
+- **Routing with reports off:**
+  - The report page is removed from the route table, and no report route rule is registered, so every URL under `/app/learn/internal/` routes as it does on dev.
+  - The default "Budds" page title is also added only when reports are on.
+  - With reports on, only the exact report URL is client-only. Every other internal URL keeps dev routing.
+- **Convex with reports off:**
+  - Every disabled branch of the report endpoints matches dev: the same discovery envelope (no `serverTime`), unwrapped errors (no structured report codes), and the same failed receipt for a cell-page digest exception.
+  - `serverTime`, structured codes and operational-failure handling apply only while reports are on.
+- **Auth plugin:** with reports off, ordinary sign-in and renewal schedule nothing after a token fetch and never read token claims, as on dev.
+- **Tests:**
+  - the route test compares the reports-off rule table and page list against dev's;
+  - the Convex tests check dev's envelope and uncoded errors on every disabled branch;
+  - the auth plugin test covers reports off;
+  - the discovery suite reproduces the stale sidebar discovery arriving during recovery.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

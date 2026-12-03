@@ -41,7 +41,8 @@ export type ReportSessionDeps = {
   onEnd: (session: ReportSession, reason: SessionEnd) => void
   onNoGrant?: () => void
   onGrantRefused?: () => void
-  onGrantConfirmed?: () => void
+  onGrantConfirmed?: (listedFrom: number) => void
+  stamp?: () => number
   runRefusals?: Map<string, 'refused' | 'closed'>
 }
 
@@ -732,6 +733,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!commit(() => {})) return
     await verification({}, async (attempt) => {
       const order = ++issued
+      const startedAt = deps.stamp?.() ?? 0
       let found: ReportDiscovery
       try {
         found = await discoverBounded(order, (late) => { if (state.phase === 'failed') enter(late, order) })
@@ -740,6 +742,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         selected(attempt)
         return
       }
+      listedFrom = startedAt
       const entered = enter(found, order)
       selected(attempt)
       if (entered) await load()
@@ -777,6 +780,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const ordinal = ++discoverySequence
     const order = ++issued
     const requestId = state.facts.request?.id ?? null
+    const startedAt = deps.stamp?.() ?? 0
     activeDiscovery = ordinal
     let found: ReportDiscovery
     try {
@@ -797,6 +801,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     if (!alive) return 'ended'
     if (ordinal !== discoverySequence) return 'superseded'
+    listedFrom = startedAt
     const result = list(found, requestId, order)
     if (owner !== undefined) selected(owner)
     return result
@@ -1013,6 +1018,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     return (failedAt.get(current) ?? 0) <= selection && (state.facts.runs[current]?.settled ?? 0) > selection
   }
   let gates = 0
+  let listedFrom = 0
   let deferredOutcome: 'retry' | 'recheck' | null = null
   async function verification(options: { action?: 'retry' | 'recheck', prepare?: () => void }, body: (attempt: number) => Promise<unknown>) {
     if (!alive) return false
@@ -1040,7 +1046,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         if (ok) {
           blockedRun.value = null
           state.grantRefused = false
-          deps.onGrantConfirmed?.()
+          deps.onGrantConfirmed?.(listedFrom)
           clearTimeout(recheckTimer)
           recheckTimer = undefined
           rechecks = 0

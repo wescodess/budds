@@ -697,20 +697,24 @@ describe('viewer grants and current revocation', () => {
     expect(JSON.stringify(await exportPages())).toBe(JSON.stringify(rolledBack))
   })
 
-  test('off-state report handlers keep their disabled receipts and throw coded refusals', async () => {
+  test('off-state report handlers keep dev\'s disabled receipts and uncoded errors', async () => {
     const f = await fixture()
     const reportRunId = await f.begin()
     await f.complete(reportRunId)
     capabilities.reports = false
     const log = vi.spyOn(console, 'info').mockImplementation(() => {})
-    const codeOf = (call: Promise<unknown>) => call.then(() => null, (error: { data?: { code?: string } }) => error.data?.code ?? null)
-    const foreign = f.t.withIdentity(FOREIGN)
-    for (const caller of [foreign, f.t]) {
-      const expected = caller === f.t ? 'report_unauthenticated' : 'report_access_denied'
-      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))).toBe(expected)
-      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }))).toBe(expected)
-      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId, cursor: null }))).toBe(expected)
-      expect(await codeOf(caller.mutation(api.learnV2MeasurementReports.requestReport, f.request))).toBe(expected)
+    const shapeOf = (call: Promise<unknown>) => call.then(() => null, (error: Error & { data?: unknown }) => ({ data: error.data, message: error.message }))
+    for (const [caller, message] of [[f.t.withIdentity(FOREIGN), 'Learn access denied'], [f.t, 'Unauthenticated']] as const) {
+      const shapes = await Promise.all([
+        caller.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }),
+        caller.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }),
+        caller.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId, cursor: null }),
+        caller.mutation(api.learnV2MeasurementReports.requestReport, f.request),
+      ].map(shapeOf))
+      for (const shape of shapes) {
+        expect(shape).toMatchObject({ data: undefined })
+        expect(shape!.message).toContain(message)
+      }
     }
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))
       .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
@@ -748,7 +752,10 @@ describe('viewer grants and current revocation', () => {
       .toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     capabilities.reports = false
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))
-      .toEqual({ version, status: 'disabled', grants: [], isComplete: true, serverTime: expect.any(Number) })
+      .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
+    const unauthenticated = await f.t.mutation(api.learnV2MeasurementReports.discoverReports, { version }).then(() => null, (error: Error & { data?: { code?: string } }) => error)
+    expect(unauthenticated!.data?.code).toBeUndefined()
+    expect(unauthenticated!.message).toContain('Unauthenticated')
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId }))
       .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
   })
