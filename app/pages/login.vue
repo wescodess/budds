@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { SIGN_IN_REDIRECT_QUERY, validateLearnSignInDestination } from '#shared/learn-sign-in-destination'
+import { SIGN_IN_REDIRECT_QUERY } from '#shared/learn-sign-in-destination'
+import { resolveVoidSignInDestination } from '~/utils/learn-void-routes'
 
 definePageMeta({ layout: false })
 
 const route = useRoute()
+const router = useRouter()
 const socialSignIn = useSignIn('social')
 const { springGentle } = useMotionPresets()
 const loginPending = computed(() => socialSignIn.status.value === 'pending')
@@ -12,13 +14,19 @@ const loginError = computed(() => socialSignIn.error.value?.message ?? '')
 type GoogleSocialSignIn = (options: {
   provider: 'google'
   callbackURL: string
+  errorCallbackURL?: string
 }) => Promise<void>
 
 async function loginWithGoogle() {
   const hashStart = route.fullPath.indexOf('#')
   const inheritedHash = hashStart === -1 ? '' : route.fullPath.slice(hashStart)
-  const callbackURL = validateLearnSignInDestination(route.query[SIGN_IN_REDIRECT_QUERY], inheritedHash) ?? '/app'
-  await (socialSignIn.execute as GoogleSocialSignIn)({ provider: 'google', callbackURL })
+  const destination = resolveVoidSignInDestination(router, route.query[SIGN_IN_REDIRECT_QUERY], inheritedHash)
+  const loginQuery = destination ? new URLSearchParams({ [SIGN_IN_REDIRECT_QUERY]: destination }) : undefined
+  await (socialSignIn.execute as GoogleSocialSignIn)({
+    provider: 'google',
+    callbackURL: destination ?? '/app',
+    ...(loginQuery && { errorCallbackURL: `/login?${loginQuery}` }),
+  })
 }
 </script>
 

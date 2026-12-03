@@ -1,18 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { useNuxtApp } from '#app'
 import LoginPage from '~/pages/login.vue'
+import { installSignedOutRedirect } from '~/plugins/auth-redirect.client'
+import { resolveVoidSignInDestination } from '~/utils/learn-void-routes'
 
+vi.mock('@convex-vue/core', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@convex-vue/core')>(),
+  createConvexVue: () => ({ install() {} }),
+}))
 vi.mock('~/pages/app/learn/void/[threadId].vue', () => ({ default: { render: () => null } }))
 
 const { execute } = vi.hoisted(() => ({ execute: vi.fn() }))
 const loggedIn = ref(false)
 const ready = ref(false)
-mockNuxtImport('useUserSession', () => () => ({ loggedIn, ready }))
 mockNuxtImport('useSignIn', () => () => ({ execute, status: ref('idle'), error: ref(null) }))
 
 const suffix = '?activity=older_activity&repeat=a&repeat=b&q=a%2Fb#learn-thread-history-title'
 const destination = `/app/learn/void/thread_1${suffix}`
+const v1Link = '/app/folders/folder_1/learn/course_1/section_1?source=mail#lesson'
 const destinationRoute = {
   name: 'app-learn-void-threadId',
   params: { threadId: 'thread_1' },
@@ -21,18 +28,38 @@ const destinationRoute = {
 }
 
 describe('signed-out Void links', () => {
-  const mounted: Array<{ unmount: () => void }> = []
+  const cleanups: Array<() => void> = []
 
   beforeEach(async () => {
     ready.value = false
     loggedIn.value = false
     execute.mockReset()
-    await useNuxtApp().$router.replace('/login')
+    const router = useNuxtApp().$router
+    await router.replace('/login')
+    cleanups.push(installSignedOutRedirect(router, loggedIn, ready))
   })
 
   afterEach(() => {
-    for (const wrapper of mounted.splice(0)) wrapper.unmount()
+    for (const cleanup of cleanups.splice(0).reverse()) cleanup()
   })
+
+  function useClientGuardFor(path: string) {
+    const router = useNuxtApp().$router
+    const record = router.resolve(path).matched.at(-1)!
+    const auth = record.meta.auth
+    record.meta.auth = false
+    cleanups.push(() => { record.meta.auth = auth })
+  }
+
+  async function openSignedOut(entry: string, canonical = entry) {
+    const router = useNuxtApp().$router
+    useClientGuardFor(canonical)
+    ready.value = true
+    await router.push(entry)
+    const login = router.currentRoute.value
+    expect(login.path).toBe('/login')
+    return login
+  }
 
   async function signIn(route: string) {
     const wrapper = await mountSuspended(LoginPage, {
@@ -41,47 +68,100 @@ describe('signed-out Void links', () => {
         stubs: { Motion: { props: ['as'], template: '<component :is="as || \'div\'"><slot /></component>' } },
       },
     })
-    mounted.push(wrapper)
+    cleanups.push(() => wrapper.unmount())
     await wrapper.get('button').trigger('click')
+    await execute.mock.results.at(-1)?.value
   }
 
   it.each([destination, `/app/learn/thread/thread_1${suffix}`])('returns from Google sign-in to the canonical destination from %s', async (entry) => {
     const router = useNuxtApp().$router
-    const voidRoute = router.getRoutes().find(record => record.name === 'app-learn-void-threadId')!
-    const auth = voidRoute.meta.auth
-    voidRoute.meta.auth = false
-    try {
-      ready.value = true
-      await router.push(entry)
-      await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/login'))
-      const login = router.currentRoute.value
-      const callbackURL = login.query.redirect
-      if (typeof callbackURL !== 'string') throw new Error('Missing sign-in destination')
-      expect(router.resolve(callbackURL)).toMatchObject(destinationRoute)
+    const login = await openSignedOut(entry, destination)
+    const callbackURL = login.query.redirect
+    if (typeof callbackURL !== 'string') throw new Error('Missing sign-in destination')
+    expect(router.resolve(callbackURL)).toMatchObject(destinationRoute)
 
-      // Complete the callback at the provider boundary using an authenticated session.
-      execute.mockImplementation(async ({ callbackURL }: { callbackURL: string }) => {
-        loggedIn.value = true
-        await router.replace(callbackURL)
-      })
-      await signIn(login.fullPath)
-      expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL })
-      await vi.waitFor(() => expect(router.currentRoute.value).toMatchObject(destinationRoute))
-    } finally {
-      voidRoute.meta.auth = auth
-    }
+    execute.mockImplementation(async ({ callbackURL }: { callbackURL: string }) => {
+      loggedIn.value = true
+      await router.replace(callbackURL)
+    })
+    await signIn(login.fullPath)
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ provider: 'google', callbackURL }))
+    expect(router.currentRoute.value).toMatchObject(destinationRoute)
+  })
+
+  it('retains the Void destination when Google sign-in is cancelled and retried', async () => {
+    const router = useNuxtApp().$router
+    const login = await openSignedOut(destination)
+    const callbackURL = login.query.redirect
+
+    execute.mockImplementationOnce(async ({ errorCallbackURL }: { errorCallbackURL: string }) => {
+      const response = router.resolve(errorCallbackURL)
+      expect(response.path).toBe('/login')
+      expect(response.query.redirect).toBe(callbackURL)
+      await router.replace({ path: response.path, query: { ...response.query, error: 'access_denied' } })
+    })
+
+    await signIn(login.fullPath)
+    expect(router.currentRoute.value.query).toEqual({ error: 'access_denied', redirect: callbackURL })
+    await signIn(router.currentRoute.value.fullPath)
+    expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'google', callbackURL }))
+  })
+
+  it('signs in to app home from a V1 Learn link', async () => {
+    const login = await openSignedOut(v1Link)
+    expect(login.query.redirect).toBeUndefined()
+    await signIn(login.fullPath)
+    expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })
+  })
+
+  it('uses plain login when the session ends on an already-open Void', async () => {
+    const router = useNuxtApp().$router
+    useClientGuardFor(destination)
+    loggedIn.value = true
+    ready.value = true
+    await router.push(destination)
+    expect(router.currentRoute.value).toMatchObject(destinationRoute)
+
+    const login = new Promise<string>((resolve) => {
+      cleanups.push(router.afterEach((to, _from, failure) => {
+        if (!failure && to.path === '/login') resolve(to.fullPath)
+      }))
+    })
+    loggedIn.value = false
+    expect(await login).toBe('/login')
   })
 
   it('uses the original fragment inherited through the HTTP login redirect', async () => {
     const [path, hash] = destination.split('#')
     await signIn(`/login?redirect=${encodeURIComponent(path!)}#${hash}`)
-    expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: destination })
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ provider: 'google', callbackURL: destination }))
+  })
+
+  it.each([
+    '/app/learn/void/%74hread_1?q=%2520#history',
+    '/app/learn/thread/%74hread_1?q=%2520#history',
+    '/app/learn/void_1?q=%2520#history',
+    '/app/learn/void_1/calibration',
+    '/app/learn/void_1/sessions/session_1',
+  ])('preserves the callback for a registered Void route %s', async (callbackURL) => {
+    await signIn(`/login?redirect=${encodeURIComponent(callbackURL)}`)
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ provider: 'google', callbackURL }))
+  })
+
+  it('rejects a Void-shaped destination when only a catch-all route matches', () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', name: 'not-found', component: { render: () => null } }],
+    })
+    expect(resolveVoidSignInDestination(router, destination)).toBeUndefined()
   })
 
   it.each([
     '/login',
     '/login?redirect=%2F%2Fexample.com#history',
     '/login?redirect=/app/learn&redirect=/app/learn/void/thread_1',
+    '/login?redirect=/app/learn/void/thread_1/extra',
+    `/login?redirect=${encodeURIComponent(v1Link)}`,
   ])('uses app home for %s', async (login) => {
     await signIn(login)
     expect(execute).toHaveBeenCalledWith({ provider: 'google', callbackURL: '/app' })

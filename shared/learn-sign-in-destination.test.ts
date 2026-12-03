@@ -5,9 +5,12 @@ describe('Learn sign-in destination validation', () => {
   it.each([
     '/app/learn/void/thread_1?activity=older&repeat=a&repeat=b#history',
     '/app/learn/thread/thread_1?source=a%2Fb&label=100%25#caf%C3%A9',
+    '/app/learn/void/%74hread_1?q=75%25&source=%252F#notes%20and%20examples',
+    '/app/learn/thread/%74hread_1?q=%2520#history',
+    '/app/learn/void/void_1?q=discount%25zz',
+    '/app/learn/void_1',
+    '/app/learn/void_1/calibration',
     '/app/learn/void_1/sessions/session_1',
-    '/app/folders/folder_1/learn/course_1/section_1',
-    '/app/learn',
   ])('preserves %s', (destination) => {
     expect(validateLearnSignInDestination(destination)).toBe(destination)
   })
@@ -15,30 +18,44 @@ describe('Learn sign-in destination validation', () => {
   it.each([
     undefined,
     null,
-    ['/app/learn', '/app/learn/void/thread_1'],
+    ['/app/learn/void_1', '/app/learn/void/thread_1'],
     'https://budds.pages.dev/app/learn',
     '//example.com/app/learn',
     'javascript:alert(1)',
     'data:text/html,example',
     ' /app/learn',
     '/\\example.com/app/learn',
-    '/app/learn/\\example.com',
-    '/app/learn?value=\\example.com',
+    '/app/learn/void_1/\\example.com',
+    '/app/learn/void_1?value=\\example.com',
     '/app/learn/\nthread_1',
-    '/app/learn?value=\u0000',
+    '/app/learn/void_1?value=\u0000',
     '/app/learn%2fvoid/thread_1',
     '/app/learn/%252fthread_1',
     '/app/learn/%5c/thread_1',
+    '/app/learn/void/%2e%2e',
+    '/app/learn/%74oday',
+    '/app/learn/void/%25%32%66',
     '/app/learn/%2e%2e/login',
     '/app/learn/../../login',
     '/app/learn//void/thread_1',
-    '/app/learn?value=%0d%0a',
-    '/app/learn?value=%25%35%43',
-    '/app/learn#%C2%85',
-    '/app/learn?value=%zz',
-    '/app/learn?label=raw space',
+    '/app/learn/void_1?value=%0d%0a',
+    '/app/learn/void_1?value=%25%35%43',
+    '/app/learn/void_1#%C2%85',
+    '/app/learn/void_1?value=%25C2%2585',
+    '/app/learn/void_1?value=%25%25%30%41',
+    '/app/learn/void_1?value=%zz',
+    '/app/learn/void_1?label=raw space',
+    '/app/learn',
+    '/app/learn/create',
+    '/app/learn/review',
+    '/app/learn/today',
+    '/app/learn/thread',
+    '/app/learn/void',
+    '/app/learn/void/thread_1/extra',
+    '/app/learn/void_1/sessions',
     '/app/learning',
     '/app/folders/folder_1',
+    '/app/folders/folder_1/learn/course_1/section_1',
     '/login',
     '/api/app/learn',
   ])('rejects %j', (destination) => {
@@ -46,7 +63,7 @@ describe('Learn sign-in destination validation', () => {
   })
 
   it('validates the complete destination, including an inherited fragment', () => {
-    const path = '/app/learn?activity=older'
+    const path = '/app/learn/void_1?activity=older'
     expect(validateLearnSignInDestination(path, '#history')).toBe(`${path}#history`)
     expect(validateLearnSignInDestination(`${path}#history`, '#other')).toBe(`${path}#history`)
     expect(validateLearnSignInDestination(path, '#%0A')).toBeUndefined()
