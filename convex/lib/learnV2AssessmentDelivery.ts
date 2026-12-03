@@ -207,14 +207,15 @@ export async function grantLearnAssessmentDeliveryForOwner(
     if (row.revision === request.expectedRevision) await recordPilotDeliveryDenial(ctx, row)
     return unavailable('evidence_unavailable')
   }
-  if (prior) {
-    const saved: unknown = JSON.parse(prior.response)
-    if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
+  if (prior || row.deliveryGrantId && row.phase === 'test_open') {
+    if (prior) {
+      const saved: unknown = JSON.parse(prior.response)
+      if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
+    }
+    await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: Date.now() })
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted', assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId!,
-      revision: request.expectedRevision + 1, phase: 'test_open' }
+      revision: prior ? request.expectedRevision + 1 : row.revision, phase: 'test_open' }
   }
-  if (row.deliveryGrantId && row.phase === 'test_open') return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'granted',
-    assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
   const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision, authority.studyCase)
   if (reason) {
     if (reason === 'novel_item_unavailable' && authority.assignment?.status === 'admitted' && hasStoredPilotScope(row))
@@ -252,7 +253,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
   if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, caseId, stimulusHash)
-  await recordPilotDeliveryWitness(ctx, row)
+  await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: now })
   return result
 }
 

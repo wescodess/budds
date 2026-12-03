@@ -10,14 +10,24 @@ import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import type { PilotCheckFact } from './learnV2PilotCheckDisposition'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
+type DeliverySurface = NonNullable<Opportunity['pilotDeliveryWitness']>['surface']
 const MINIMUM_PILOT_PLAYABLE_MS = 60_000
 
-export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportunity) {
+export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportunity,
+  verifiedGrant?: { surface: DeliverySurface, effectiveAt: number }) {
   const { userId, contextPins: pins, openAt, closeAt } = row
   const now = Date.now()
   if (!hasStoredPilotScope(row) || row.pilotDeliveryWitness || now >= closeAt || row.pilotLearnerCancelledAt !== undefined || row.submissionId
-    || !LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery
     || row.operationalEligibility !== 'eligible' || !['ready', 'test_open'].includes(row.phase) || pins.kind === 'calibration') return
+  const record = (surface: DeliverySurface, effectiveAt: number) =>
+    ctx.db.patch(row._id, { pilotDeliveryWitness: { effectiveAt, openAt, closeAt, surface } })
+  if (verifiedGrant) {
+    const { surface, effectiveAt } = verifiedGrant
+    if (effectiveAt < openAt || effectiveAt >= closeAt
+      || surface === 'canvas' && await measurementCanvasReason(ctx, userId, row, true, closeAt - 1)) return
+    return await record(surface, effectiveAt)
+  }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (assignment?.status !== 'admitted' || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId
     || assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined) return
@@ -38,7 +48,7 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
     || content.objectiveId !== row.objectiveId || content.blueprintRevisionId !== row.blueprintRevisionId
     || content.status !== 'published' || pins.kind === 'session' && (session.revision !== pins.sessionRevision || content.revision !== pins.contentRevision
       || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion)) return
-  await ctx.db.patch(row._id, { pilotDeliveryWitness: { effectiveAt: Math.max(now, content.publishedAt ?? content.createdAt), openAt, closeAt, surface } })
+  await record(surface, Math.max(now, content.publishedAt ?? content.createdAt))
 }
 
 export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity, mode: 'miss' | 'cancellation' = 'miss'): Promise<PilotCheckFact | null> {

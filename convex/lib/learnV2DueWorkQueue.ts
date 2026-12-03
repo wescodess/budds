@@ -38,7 +38,7 @@ type WorkInput = Pick<Doc<'learnMeasurementDueWork'>, 'userId' | 'key' | 'kind' 
   & Partial<Pick<Doc<'learnMeasurementDueWork'>, 'assignmentId' | 'assessmentOpportunityId' | 'learningVoidId' | 'pilotScoped'>>
 
 export async function isRetiringLearnDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>) {
-  if (work.kind === 'owner') return false
+  if (work.kind === 'owner' || work.pilotScoped !== true) return false
   return work.learningVoidId
     ? await isRetiringPilot(ctx, { learningVoidId: work.learningVoidId }, work.userId)
     : await isRetiringPilotTarget(ctx, work.userId, { table: 'learnMeasurementDueWork', id: work._id })

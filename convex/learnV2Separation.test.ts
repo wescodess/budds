@@ -1052,6 +1052,41 @@ test('Today admission and the shared grant can each witness a pilot cold check',
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'test_open', pilotDeliveryWitness: { ...window, effectiveAt: Date.now() } })
 })
 
+test('a served Today prompt witnesses a pilot check while its lesson is planned', async () => {
+  const f = await pilot()
+  await f.reserve()
+  const cold = await enrollTodayCold(f)
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toMatchObject({ status: 'planned' })
+  expect(cold.pilotDeliveryWitness).toBeUndefined()
+
+  vi.setSystemTime(cold.openAt + 1)
+  const args = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: cold._id }
+  await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { ...args, expectedRevision: cold.revision + 1,
+    idempotencyKey: 'wrong_revision_prompt_witness_123456' })).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['revision_conflict'] })
+  expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryWitness).toBeUndefined()
+
+  const grant = { ...args, expectedRevision: cold.revision, idempotencyKey: 'planned_lesson_prompt_witness_123456' }
+  const result = await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, grant)
+  expect(result).toMatchObject({ status: 'granted' })
+  await expect(f.owner.query(api.learnV2Assessments.getAssessment, args)).resolves.toMatchObject({ status: 'delivered', prompt: expect.any(String) })
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toMatchObject({ status: 'planned' })
+  const pilotDeliveryWitness = { surface: 'today', effectiveAt: Date.now(), openAt: cold.openAt, closeAt: cold.closeAt }
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'test_open', pilotDeliveryWitness })
+
+  vi.setSystemTime(cold.openAt + 1_000)
+  await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, grant)).resolves.toEqual(result)
+  expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryWitness).toEqual(pilotDeliveryWitness)
+
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missing_cold' })
+  const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(day7.closeAt)
+  await materializePilotDueWork(f)
+  await expectCheckClosureReport(f, cold.assignmentId!, 'missing_cold', 'missing_cold', null)
+})
+
 test('publishing the bound lesson witnesses an enrolled Today check', async () => {
   const f = await pilot()
   await f.reserve()
@@ -2054,7 +2089,7 @@ test('retirement leaves dispatched delayed work and its opportunity facts unchan
   await f.t.mutation(cron.reference, cron.args)
   const work = (await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
     q.eq('userId', userId).eq('key', `${delayed._id}:open`)).unique()))!
-  expect(work).toMatchObject({ inFlight: true, generation: 1, scheduledFunctionId: expect.any(String) })
+  expect(work).toMatchObject({ pilotScoped: true, inFlight: true, generation: 1, scheduledFunctionId: expect.any(String) })
   const scheduled = () => f.t.run(ctx => ctx.db.system.get(work.scheduledFunctionId!))
   expect(await scheduled()).toMatchObject({ name: 'learnV2MeasurementDueWork:processDelayedCheckWork', state: { kind: 'pending' } })
 
@@ -2089,7 +2124,8 @@ test('a page of retiring delayed work does not block dispatch for another learne
   const ordinaryWorkId = await f.t.run(async ctx => {
     const fields = { storageVersion: 'learn-v2.measurement-storage.v1', createdAt: now, updatedAt: now,
       state: 'scheduled', attempts: 0, generation: 0 } as const
-    for (let i = 0; i < 17; i++) await ctx.db.insert('learnMeasurementDueWork', { ...fields, userId,
+    const writer = await withPilotMembership(ctx, userId, f.graph.learningVoidId)
+    for (let i = 0; i < 17; i++) await writer.db.insert('learnMeasurementDueWork', { ...fields, userId,
       learningVoidId: f.graph.learningVoidId, kind: 'assignment', key: `held-assignment-${i}`, dueAt: now - 1, nextAttemptAt: now - 1 })
     return await ctx.db.insert('learnMeasurementDueWork', { ...fields, userId: 'ordinary-due-learner',
       kind: 'owner', key: 'owner', dueAt: now, nextAttemptAt: now })

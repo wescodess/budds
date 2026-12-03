@@ -160,7 +160,7 @@ An accepted in-window cancellation withholds the check immediately and removes i
 
 The historical validity and separate exclusion count apply to pilot checks. Ordinary report rebuilds use their stored integrity facts and count purged scores as `evidence_unavailable`.
 
-Canvas-native preparation and Today or session deep-link binding record readiness once the delivery surface is playable. Today enrollment records readiness for an existing lesson, and pilot publication supplies it when the enrolled lesson becomes ready later. Delayed work records it when the bound check becomes eligible. A successful grant can supply a missing witness at delivery. Surface deletion is recorded for the check bound to the surface, even if a readiness witness is absent.
+Canvas-native preparation and Today or session deep-link binding record readiness once the delivery surface is playable. Today enrollment records readiness for an existing lesson, and pilot publication supplies it when the enrolled lesson becomes ready later. Delayed work records it when the bound check becomes eligible. A successful grant supplies a missing witness from the verified prompt authority, including a Today check whose lesson is still planned. Surface deletion is recorded for the check bound to the surface, even if a readiness witness is absent.
 
 Delayed pilot Canvas checks use the assignment's frozen configuration and current entitlement to bind their own session, content, thread and activity. Day 7 and a linked first check can open after deletion of the cold thread. Verify the new surface and readiness witness against the delayed check's own pins.
 
@@ -173,6 +173,7 @@ Delayed pilot Canvas checks use the assignment's frozen configuration and curren
 | Ready after opening, then cancellation and independent loss in either order | `evidence_unavailable` | `evidence_unavailable` |
 | Canvas-native or Today-bound cancellation followed by deletion of the bound surface before close, including a check without a readiness witness | `evidence_unavailable` | `evidence_unavailable` |
 | Canvas-native or Today-bound cold check remains playable through close without a grant or learner action | `missing_cold` | `missing_cold` |
+| Today serves the cold prompt while the linked lesson is planned, with at least one minute before close and no learner action | `missing_cold` | `missing_cold` |
 | An ordinary grant exposes an ungranted pilot stimulus and the learner cancels, in either order | `novel_item_unavailable` | `invalid_item_novelty` |
 | Ready after opening, at least one minute of continuous playability, and no action | `missing_cold` or `missed_window` | `missing_cold` or `abandoned`, respectively |
 | Ready after opening, less than one minute before close, and no action | `system_due_work_late` | System-side `missing_cold` or `missing_delayed` according to check kind |
@@ -184,7 +185,7 @@ Verify the same stored reason and report disposition when an expired pilot check
 
 ZIP authorization fingerprints use ordinary rows for collections that exclude pilot content. The ordinary-only content pages use scoped owner indexes before pagination. Personal metadata and response collections follow their disclosure policy. ZIP authorization and data cursors issued before rollout continue on their original owner indexes. New partitioned cursors identify their issuing index. When an authorization cursor is incompatible, the ZIP restarts authorization from the first page before streaming.
 
-Due-work and report viewer-grant pages preserve their continuation while withholding operational rows. Fresh due-work pages select the ordinary partition before pagination.
+Due-work and report viewer-grant pages preserve their continuation while withholding operational rows. Fresh due-work pages select the ordinary partition before pagination. Scoped due work carries its pilot tag from creation. Dispatch and worker callbacks use the tag to check retirement for pilot jobs.
 
 Personal exports check scope on stored rows before applying field projections. Ordinary archive pages withhold pilot teaching content and Canvas activity, including on cursors issued before rollout. Active pilot participation metadata and eligible retained responses follow the personal export disclosure rules. Retirement withholds them immediately. Owner-scoped stimulus hashes remain exportable after retirement.
 

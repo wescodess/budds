@@ -12,6 +12,7 @@ import { deleteMeasurementVoidBatch } from './lib/learnV2MeasurementRetention'
 import { enqueueLearnDueWork, hasUnresolvedLearnDueWork, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
+import { ordinaryDueWorkSweep as devSweep } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 
 const policy = vi.hoisted(() => ({ protocol: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -55,6 +56,34 @@ test('ordinary scheduling reuses owner work first created by the pilot', async (
   const reused = await work()
   expect(reused).toMatchObject({ _id: first!._id, dueAt: START })
   expect(reused?.pilotScoped).toBeUndefined()
+})
+
+test('due-work dispatch for five ordinary owners matches dev', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  for (let index = 0; index < 5; index++) {
+    const subject = `due-parity-${index}`
+    const f = await fixture({ test: t, identity: { subject, tokenIdentifier: `https://auth.example|${subject}` } })
+    expect(await f.enroll()).toMatchObject({ status: 'admitted' })
+  }
+  const workIds = await t.run(async ctx => {
+    const due = await ctx.db.query('learnMeasurementDueWork').withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', START)).take(16)
+    for (const row of due) {
+      if (row.kind !== 'assignment') await ctx.db.patch(row._id, { nextAttemptAt: START + 1 })
+    }
+    return due.filter(row => row.kind === 'assignment').map(row => row._id)
+  })
+  expect(workIds).toHaveLength(5)
+
+  const cron = learnDueCron()
+  const measured = await t.mutation(async ctx => {
+    const result = await ctx.runMutation(cron.reference, cron.args)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { result, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
+  })
+  expect(measured).toEqual(devSweep)
+  for (const workId of workIds) {
+    expect(await t.run(ctx => ctx.db.get(workId))).toMatchObject({ generation: 1, inFlight: true })
+  }
 })
 
 async function materialized(options: Parameters<typeof fixture>[0] = {}) {

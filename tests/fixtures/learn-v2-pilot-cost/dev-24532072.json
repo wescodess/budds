@@ -202,5 +202,11 @@
     "rows": 10,
     "writes": 1,
     "result": { "kind": "rejected", "reasonCode": "stale_revision", "version": "learn-v2.responses.v1" }
+  },
+  "ordinaryDueWorkSweep": {
+    "ranges": 5,
+    "rows": 13,
+    "writes": 7,
+    "result": { "status": "scheduled", "visited": 5, "scheduledLearners": 5, "continued": true }
   }
 }
