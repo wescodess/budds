@@ -116,7 +116,8 @@ export async function measurementFlowReason(ctx: ReadCtx, userId: string, flow: 
   return await measurementCanvasReason(ctx, userId, scope)
 }
 
-export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope) {
+export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope,
+  pilotPlayability?: { asOf: number, availableSince?: number }) {
   if (!await hasAdaptiveExperienceAccess(ctx, userId) || scope.contextPins.kind !== 'session' || !scope.contextPins.canvas) return 'canvas_not_admitted'
   const pins = scope.contextPins.canvas
   const [thread, activity, content] = await Promise.all([ctx.db.get(pins.threadId), ctx.db.get(pins.activityId), ctx.db.get(scope.contextPins.sessionContentId)])
@@ -128,9 +129,11 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
     || activity.sessionContentId !== content._id || activity.planRevision !== pins.activityRevision
     || activity.planVersion !== pins.planVersion || activity.replayVersion !== pins.replayVersion
     || activity.rendererVersion !== pins.rendererVersion || activity.evaluationContract.version !== pins.evaluationVersion
+    || pilotPlayability && (['ended', 'rollback'].includes(thread.lifecycle)
+      || pilotPlayability.availableSince !== undefined && Math.max(thread.createdAt, activity.createdAt) > pilotPlayability.availableSince)
     || ['ended', 'replaced', 'blocked'].includes(activity.status)) return 'canvas_not_admitted'
   const pilot = adaptiveV2PilotDecision(pins.pilotConfigurationVersion, {
-    model: content.providerModel ?? '', now: Date.now(), activityContractVersion: activity.contractVersion,
+    model: content.providerModel ?? '', now: pilotPlayability?.asOf ?? Date.now(), activityContractVersion: activity.contractVersion,
     evaluationContractVersion: activity.evaluationContract.version,
     learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
   })
@@ -463,6 +466,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     delayedCheckId: await privacyDigest([assignmentId, 'cold']), purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: protocol.version },
     assessmentPins: { kind: 'measurement', itemPins: randomized.allocation.cold }, scoringBinding: protocol.scoringBinding, assignmentId,
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
+    ...(pilotSpaceId ? { pilotDeliverySessionId: session._id } : {}),
     dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true })
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(id))!)
   await enqueueLearnOpportunityEdges(ctx, (await ctx.db.get(id))!)

@@ -5,6 +5,7 @@ import { unzipSync } from 'fflate'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
+import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
 import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
@@ -74,7 +75,8 @@ const eventContext = { convexToken: `fixture.${Buffer.from(JSON.stringify({ iss:
 const event = { context: eventContext } as never
 const modules = import.meta.glob('../../convex/**/*.ts')
 let s: Awaited<ReturnType<typeof helpConsumerFixture>>, r: Awaited<ReturnType<typeof seedTeachingReads>>
-beforeEach(async () => {
+async function resetFixture() {
+  vi.useRealTimers()
   disclosure.responses = false
   vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', 'fixture-job-secret'); vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN', 'fixture-worker-token-00000000000000000'); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', ''); vi.stubEnv('BETTER_AUTH_SECRET', ''); vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001)
   vi.mocked(useRuntimeConfig).mockReturnValue({ public: { convex: { url: 'https://test.convex.cloud' } } } as never)
@@ -95,9 +97,40 @@ beforeEach(async () => {
     while (true) { const part = await reader.read(); if (part.done) break; chunks.push(new TextDecoder().decode(part.value)) }
     return chunks.join('')
   })
+  vi.mocked(setResponseStatus).mockClear()
   fetchMedia.mockReset().mockImplementation(async () => new Response(new Uint8Array(48044), { headers: { 'content-length': '48044' } }))
-})
+}
+beforeEach(resetFixture)
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
+
+type Cost = { ranges: number, rows: number, writes: number }
+let pilotWork: { open: boolean, idleCosts: Map<string, Cost>, idleResults: Map<string, string> } | null = null
+
+function withSameOwnerPilotWork<Args extends unknown[]>(run: (...args: Args) => Promise<void>) {
+  return async (...args: Args) => {
+    await run(...args)
+    const idleCosts = new Map<string, Cost>(), idleResults = new Map<string, string>()
+    try {
+      for (const open of [false, true]) {
+        await resetFixture()
+        pilotWork = { open, idleCosts, idleResults }
+        await run(...args)
+      }
+    } finally { pilotWork = null }
+  }
+}
+
+async function addPilotWork() {
+  const state = pilotWork
+  if (state) await s.t.run(ctx => seedParityPilotWork(ctx, HELP_OWNER.tokenIdentifier, s.f.rows.learnAssessmentOpportunities, state.open))
+}
+
+function expectPilotWorkResult(name: string, value: unknown) {
+  if (!pilotWork) return
+  const actual = createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  if (pilotWork.open) expect(actual, `${name} with open pilot work`).toBe(pilotWork.idleResults.get(name))
+  else pilotWork.idleResults.set(name, actual)
+}
 
 function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> = s.owner) {
   const cost = { ranges: 0, rows: 0, writes: 0 }
@@ -120,6 +153,11 @@ function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> =
 }
 
 function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0) {
+  if (pilotWork) {
+    if (pilotWork.open) expect(cost, `${name} with open pilot work`).toEqual(pilotWork.idleCosts.get(name))
+    else pilotWork.idleCosts.set(name, cost)
+    return
+  }
   const baseline = (devRequests.requests as Record<string, typeof cost>)[name]!
   expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + extraRanges)
   expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
@@ -128,7 +166,8 @@ function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestC
 
 function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>) {
   const fixture = `${name}.responsesOn`
-  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioResponsesOnSha256 as Record<string, string>)[fixture])
+  if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioResponsesOnSha256 as Record<string, string>)[fixture])
+  expectPilotWorkResult(fixture, result)
   expectRequestCost(fixture, cost, 1)
 }
 
@@ -148,8 +187,9 @@ async function enableOrdinaryAudioResponses(responses: boolean) {
 
 test.each([
   ['owner', ownerMedia, () => r.artifactId], ['shared', sharedMedia, () => r.token], ['interjection', interjectionMedia, () => r.interjectionV2Id],
-] as const)('off-state %s media uses the registered dev query without delivery mutations', async (_path, handler, parameter) => {
+] as const)('off-state %s media uses the registered dev query without delivery mutations', withSameOwnerPilotWork(async (_path, handler, parameter) => {
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
+  await addPilotWork()
   vi.mocked(getRouterParam).mockReturnValue(parameter())
   const before = await s.exposures()
   const cost = measureRequestCost()
@@ -159,7 +199,7 @@ test.each([
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
   expect(await s.exposures()).toEqual(before)
-})
+}))
 
 test('off-state section cache uses the registered dev query and retains deleted-source teaching', async () => {
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
@@ -171,8 +211,9 @@ test('off-state section cache uses the registered dev query and retains deleted-
   expect(await s.exposures()).toEqual(before)
 })
 
-test('off-state section cache keeps the dev payload and read budget for the page request', async () => {
+test('off-state section cache keeps the dev payload and read budget for the page request', withSameOwnerPilotWork(async () => {
   await s.t.run(ctx => ctx.db.delete(s.f.documentId))
+  await addPilotWork()
   vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId, courseId: r.courseId, folderId: s.f.folderId })
   const cost = measureRequestCost()
   const payload = await sectionCache(event)
@@ -180,15 +221,16 @@ test('off-state section cache keeps the dev payload and read budget for the page
   expectDev('nitro.sectionCache', payload)
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
-})
+}))
 
-test('off-state interjection deletion accepts an ordinary ready answer with dev transaction costs', async () => {
+test('off-state interjection deletion accepts an ordinary ready answer with dev transaction costs', withSameOwnerPilotWork(async () => {
+  await addPilotWork()
   vi.mocked(getRouterParam).mockReturnValue(r.interjectionV2Id)
   const cost = measureRequestCost()
   await expect(interjectionDelete(event)).resolves.toEqual({ accepted: true, duplicate: false, status: 'deleting' })
   expect(await s.t.run(ctx => ctx.db.get(r.interjectionV2Id))).toHaveProperty('status', 'deleting')
   expectRequestCost('interjectionDelete', cost, 1)
-})
+}))
 
 test('off-state personal ZIP keeps dev data, entries and transaction costs', async () => {
   vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
@@ -322,32 +364,37 @@ const handlers = [
   ['search', search, () => ({ query: 'Question', folderId: s.f.folderId })],
 ] as const
 
-test.each(handlers)('real %s handler retains dev generation and return shape with the capability off', async (name, handler, args) => {
+test.each(handlers)('real %s handler retains dev generation and return shape with the capability off', withSameOwnerPilotWork(async (name, handler, args) => {
   if (name === 'outline') await s.t.run(ctx => ctx.db.patch(r.courseId, { status: 'generating' }))
+  await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ ...args(), legacyClientField: true })
   const cost = measureRequestCost()
   const result = await outcome(() => handler(event))
   expect(result).toHaveProperty('value')
-  expectDev(`nitro.${name}.success`, result)
+  if (!pilotWork) expectDev(`nitro.${name}.success`, result)
+  expectPilotWorkResult(`${name}.success`, result)
   expectRequestCost(`${name}.success`, cost, name === 'general' ? 0 : 1)
   expect(generateCompletion).toHaveBeenCalledTimes(name === 'search' ? 0 : name === 'section' ? 3 : 1)
   expect((await s.exposures()).filter(row => row.purpose === 'teaching')).toEqual([])
-})
+}))
 
-test('off-state quiz wizard generation checks its folder and task in one compact range', async () => {
+test('off-state quiz wizard generation checks its folder and task in one compact range', withSameOwnerPilotWork(async () => {
   const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'quiz-generation', title: 'Generating quiz' })
+  await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, taskId, questionCount: 8, questionTypes: ['multiple-choice'],
     difficulty: 'medium', language: 'en' })
   const cost = measureRequestCost()
-  expect(await quiz(event)).toMatchObject({ taskId, quizId: expect.any(String), title: 'Generated teaching', questionCount: 1 })
+  const result = await quiz(event)
+  expect(result).toMatchObject({ taskId, quizId: expect.any(String), title: 'Generated teaching', questionCount: 1 })
+  expectPilotWorkResult('quizWizard', result)
   expect(generateCompletion).toHaveBeenCalledOnce()
   expectRequestCost('quizWizard', cost, 1)
   expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
     references: [], targets: [{ table: 'folders', id: s.f.folderId }, { table: 'tasks', id: taskId }],
   })
-})
+}))
 
-test('off-state quiz assessment claims and records a pending assessment with dev read counts', async () => {
+test('off-state quiz assessment claims and records a pending assessment with dev read counts', withSameOwnerPilotWork(async () => {
   const writeSecret = 'synthetic-quiz-assessment-secret-0000000'
   vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', writeSecret)
   vi.stubEnv('QUIZ_GRADING_MODE', '')
@@ -363,6 +410,7 @@ test('off-state quiz assessment claims and records a pending assessment with dev
   }] })
   const assessment = () => s.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
   expect(await assessment()).toMatchObject({ status: 'pending' })
+  await addPilotWork()
   evaluateTypedDecision.mockReset().mockImplementation(async (_event, { items }) => ({
     status: 'completed', provider: 'laya', modelRevision: 'fixture', decisions: items.map((item: { id: string }) => ({ id: item.id,
       label: 'fully_correct', confidence: 0.9, probabilities: { fully_correct: 0.9, partially_correct: 0.05, incorrect: 0.025, uncertain: 0.025 } })),
@@ -373,7 +421,7 @@ test('off-state quiz assessment claims and records a pending assessment with dev
   expect(await assessment()).toMatchObject({ status: 'available', label: 'fully_correct', attemptCount: 1 })
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['quizAnswerAssessments:claimBatch', 'quizAnswerAssessments:recordAvailable'])
   expectRequestCost('quizAssessment', cost, 1)
-})
+}))
 
 test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', async name => {
   await s.t.run(async ctx => {
@@ -451,8 +499,9 @@ test.each(['flashcards', 'quiz'] as const)('real %s handler retains dev output a
   expectDev(`nitro.${name}.oversize`, result)
 })
 
-test.each([false, true])('real audio generate handler retains the completed legacy job result with responses=%s', async responses => {
+test.each([false, true])('real audio generate handler retains the completed legacy job result with responses=%s', withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
+  await addPilotWork()
   const { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } = await import('../utils/audio-overview-job-auth')
   const taskId = await s.t.run(async ctx => (await ctx.db.get(r.jobId))!.taskId)
   const key = `legacy_${taskId}`
@@ -469,7 +518,7 @@ test.each([false, true])('real audio generate handler retains the completed lega
     expectRequestCost('audio.generate.legacy', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
-})
+}))
 
 async function audioLaunch(mode: 'folder' | 'explicit', responses = false) {
   const { folderId, roomId, documentId } = await s.t.run(async ctx => {
@@ -495,9 +544,10 @@ async function audioLaunch(mode: 'folder' | 'explicit', responses = false) {
 
 test.each([
   ['folder', false], ['explicit', false], ['folder', true], ['explicit', true],
-] as const)('ordinary audio launches from a fresh %s reservation with responses=%s within the pinned request budget', async (mode, responses) => {
+] as const)('ordinary audio launches from a fresh %s reservation with responses=%s within the pinned request budget', withSameOwnerPilotWork(async (mode, responses) => {
   disclosure.responses = responses
   const { body, launch, launchEvent } = await audioLaunch(mode, responses)
+  await addPilotWork()
   if (responses) vi.mocked(getRequestHeader).mockReturnValue('audio_admission_fixture_123456')
   vi.mocked(readBody).mockResolvedValue(body)
   const cost = measureRequestCost()
@@ -506,13 +556,14 @@ test.each([
   expect(setResponseStatus).toHaveBeenCalledWith(launchEvent, 202)
   expect(launch).toHaveBeenCalledOnce()
   const fixture = responses ? `${mode}.responsesOn` : mode
-  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioLaunchSha256 as Record<string, string>)[fixture])
+  if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioLaunchSha256 as Record<string, string>)[fixture])
+  expectPilotWorkResult(`audio.generate.${fixture}`, result)
   expectRequestCost(`audio.generate.${fixture}`, cost, 1)
   if (!responses) {
     expect(query).not.toHaveBeenCalled()
     expect(mutation).toHaveBeenCalledOnce()
   }
-})
+}))
 
 test.each(['destination', 'explicit source', 'secondary task', 'adopted task', 'reserved job'] as const)(
   'audio reservation refuses a pilot %s before starting the workflow', async target => {
@@ -543,8 +594,9 @@ test.each(['destination', 'explicit source', 'secondary task', 'adopted task', '
   },
 )
 
-test.each([false, true])('real audio interject handler retains a ready answer with responses=%s', async responses => {
+test.each([false, true])('real audio interject handler retains a ready answer with responses=%s', withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
+  await addPilotWork()
   const key = 'fixture_interjection_key'
   const { AUDIO_OVERVIEW_PROFILE_CURRENT: profile } = await import('../../shared/audio-overview-profile')
   await s.t.run(async ctx => {
@@ -563,10 +615,11 @@ test.each([false, true])('real audio interject handler retains a ready answer wi
     expectRequestCost('audio.interject.ready', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
-})
+}))
 
-test.each([false, true])('audio interjection reserves, scripts and renders with responses=%s and dev read counts', async responses => {
+test.each([false, true])('audio interjection reserves, scripts and renders with responses=%s and dev read counts', withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
+  await addPilotWork()
   const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
   await s.t.run(async ctx => {
     const row = (await ctx.db.get(r.interjectionV2Id))!
@@ -603,8 +656,11 @@ test.each([false, true])('audio interjection reserves, scripts and renders with 
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference)).filter(name => !name.startsWith('learnV2Assistance:') && !name.endsWith(':getForOwnerDelivery')))
     .toEqual(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish'].map(name => `audioOverviewInterjectionsV2:${name}`))
   if (responses) expectEnabledAudioParity('audioInterjection', response, cost)
-  else expectRequestCost('audioInterjection', cost, 1)
-})
+  else {
+    expectPilotWorkResult('audioInterjection', response)
+    expectRequestCost('audioInterjection', cost, 1)
+  }
+}))
 
 async function audioWorkerCapability() {
   const { hashAudioOverviewJobCapability } = await import('../utils/audio-overview-job-auth')
@@ -614,8 +670,9 @@ async function audioWorkerCapability() {
   vi.mocked(getRequestHeader).mockReturnValue(capability)
 }
 
-test.each([false, true])('real audio step handler retains the existing workflow plan with responses=%s', async responses => {
+test.each([false, true])('real audio step handler retains the existing workflow plan with responses=%s', withSameOwnerPilotWork(async (responses: boolean) => {
   await enableOrdinaryAudioResponses(responses)
+  await addPilotWork()
   await audioWorkerCapability()
   vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare', ...(!responses ? { legacyWorkerField: true } : {}) })
   const cost = measureRequestCost(s.t)
@@ -627,7 +684,7 @@ test.each([false, true])('real audio step handler retains the existing workflow 
     expectRequestCost('audio.step.existing', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
-})
+}))
 
 type AudioReplayStage = 'scene-context' | 'claim-render' | 'commit-scene' | 'publish' | 'align' | 'fail'
 const audioReplayStages: AudioReplayStage[] = ['scene-context', 'claim-render', 'commit-scene', 'publish', 'align', 'fail']
@@ -675,9 +732,10 @@ async function audioReplay(stage: AudioReplayStage) {
 }
 
 test.each(audioReplayStages.flatMap(stage => [false, true].map(responses => [stage, responses] as const)))(
-  'ordinary audio %s replay with responses=%s stays within the pinned request budget', async (stage, responses) => {
+  'ordinary audio %s replay with responses=%s stays within the pinned request budget', withSameOwnerPilotWork(async (stage, responses) => {
     await enableOrdinaryAudioResponses(responses)
     const { body, expected } = await audioReplay(stage)
+    await addPilotWork()
     vi.mocked(readBody).mockResolvedValue(body)
     const cost = measureRequestCost(s.t)
     const result = await audioStep(event)
@@ -691,7 +749,7 @@ test.each(audioReplayStages.flatMap(stage => [false, true].map(responses => [sta
     }
     expect(generateCompletion).not.toHaveBeenCalled()
     expect(fetchMedia).not.toHaveBeenCalled()
-  },
+  }),
 )
 
 test('duplicate scene commit refuses an indexed pilot scene using the job owner', async () => {

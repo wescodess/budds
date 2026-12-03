@@ -1,4 +1,5 @@
 import { closePilotCheckForSeparation } from './lib/learnV2MeasurementDueWork'
+import { recordPilotDeliveryDenial } from './lib/learnV2PilotCheckDisposition'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
@@ -37,7 +38,7 @@ import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner, read
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, type LearnResponsePayload } from '../shared/learn-v2-responses'
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses'
 import { acceptMasterySubmissionForOwner } from './learnV2Mastery'
-import { enrollLearnMeasurementForOwner, measurementFlowReason, measurementItemReason, measurementScopeReason, recordLearnMeasurementInstructionForOwner, requireMeasurementSession } from './lib/learnV2Measurement'
+import { enrollLearnMeasurementForOwner, measurementCanvasReason, measurementFlowReason, measurementItemReason, measurementScopeReason, recordLearnMeasurementInstructionForOwner, requireMeasurementSession } from './lib/learnV2Measurement'
 import { LEARN_CHECK_SURFACE_VERSION, learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../shared/learn-v2-measurement'
 import { bindLearnDelayedCheck } from './lib/learnV2DelayedDelivery'
 import { getFrozenLearnMeasurementProtocol, learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
@@ -445,6 +446,15 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       await closePilotCheckForSeparation(ctx, assignment, opportunity)
     }
     return unavailable('evidence_unavailable')
+  }
+  const attemptedAt = Date.now()
+  if (hasStoredPilotScope(opportunity) && opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas
+    && !opportunity.submissionId && ['ready', 'test_open'].includes(opportunity.phase) && attemptedAt >= opportunity.openAt && attemptedAt < opportunity.closeAt) {
+    const reason = await measurementCanvasReason(ctx, userId, opportunity, { asOf: attemptedAt })
+    if (reason) {
+      await recordPilotDeliveryDenial(ctx, opportunity)
+      return unavailable(reason)
+    }
   }
   ctx = await withPilotMembership(ctx, userId, learningVoid._id)
   const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)

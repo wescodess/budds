@@ -3,6 +3,7 @@ import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { readPilotCheckDisposition, retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import { closePilotCheckForSeparation, recordPilotCheckDenial } from './learnV2MeasurementDueWork'
+import { recordPilotDeliveryDenial } from './learnV2PilotCheckDisposition'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -190,6 +191,8 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow)
   if ('separationLost' in authority && authority.separationLost?.status === 'admitted') {
     await closePilotCheckForSeparation(ctx, authority.separationLost, authority.row)
+  } else if (authority.row.revision === request.expectedRevision && (authority.reasonCode === 'evidence_unavailable' || authority.reasonCode === 'pins_mismatch')) {
+    await recordPilotDeliveryDenial(ctx, authority.row)
   }
   if (authority.reasonCode !== null) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const { row } = authority
@@ -198,7 +201,10 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const prior = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', key)).unique()
   if (prior && (prior.command !== command || prior.requestFingerprint !== fingerprint)) return unavailable('idempotency_conflict')
   const projection = await assessmentProjection(ctx, userId, row)
-  if (!projection) return unavailable('evidence_unavailable')
+  if (!projection) {
+    if (row.revision === request.expectedRevision) await recordPilotDeliveryDenial(ctx, row)
+    return unavailable('evidence_unavailable')
+  }
   if (prior) {
     const saved: unknown = JSON.parse(prior.response)
     if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
@@ -211,6 +217,8 @@ export async function grantLearnAssessmentDeliveryForOwner(
   if (reason) {
     if (reason === 'novel_item_unavailable' && authority.assignment?.status === 'admitted' && hasStoredPilotScope(row))
       await recordPilotCheckDenial(ctx, authority.assignment, row, 'stimulus_exposed')
+    else if (reason === 'evidence_unavailable' || reason === 'pins_mismatch' || reason === 'family_quarantined')
+      await recordPilotDeliveryDenial(ctx, row)
     return unavailable(reason)
   }
   const pins = row.assessmentPins

@@ -48,10 +48,11 @@ inventoryTables.push('learnPilotRetirementRows')
 const inventoryPageRows = 8
 const inventoryPageBytes = 512 * 1024
 const inventoryLinkReads = 512
-const inventoryLinksPerRow = 4096
+const inventoryStepsPerPage = 2048
 const inventoryReadBytes = 10 * 1024 * 1024
 const inventoryLink = v.object({ table: v.string(), id: v.string(), ingestionTask: v.optional(v.literal(true)) })
-const inventoryTraversal = v.object({ native: v.boolean(), offset: v.number(), frontier: v.array(inventoryLink), linked: v.boolean(), unresolved: v.boolean() })
+const inventoryFrame = v.object({ ...inventoryLink.fields, offset: v.number(), fingerprint: v.optional(v.string()) })
+const inventoryTraversal = v.object({ native: v.boolean(), offset: v.number(), path: v.array(inventoryFrame), linked: v.boolean(), unresolved: v.boolean() })
 const inventoryCursor = v.object({ markerId: v.id('learnPilotFolderTombstones'), tableIndex: v.number(), pageCursor: v.union(v.string(), v.null()),
   rowId: v.string(), fingerprint: v.string(), traversal: v.union(v.null(), inventoryTraversal) })
 class InventoryReadLimit extends Error {}
@@ -98,7 +99,9 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
   const stored = new Map<string, Doc<TableNames> | null>(rows.map(row => [row._id, row]))
   const scope = new Map<string, 'pilot' | 'missing_pilot' | InventoryTarget[]>()
   const registered = new Map<string, boolean>()
+  const fingerprints = new Map<string, string>()
   let remaining = inventoryLinkReads
+  let steps = inventoryStepsPerPage
   const charge = async () => {
     if (remaining-- <= 0 || (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) throw new InventoryReadLimit()
   }
@@ -136,42 +139,56 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     scope.set(key, result)
     return result
   }
-  const enqueue = (state: InventoryTraversal, visited: Set<string>, targets: InventoryTarget[]) => {
-    for (const target of targets) {
-      if (!(state.native ? Object.hasOwn(schema.tables, target.table) : isPilotScopedTable(target.table))) continue
+  const follow = async (state: InventoryTraversal, targets: InventoryTarget[]) => {
+    const active = new Set(state.path.map(inventoryLinkKey))
+    const completed = new Set<string>()
+    const descend = (target: InventoryTarget) => {
+      if (!(state.native ? Object.hasOwn(schema.tables, target.table) : isPilotScopedTable(target.table))) return
       const table = target.table as TableNames
       const id = ctx.db.normalizeId(table, target.id)
-      if (!id) { if (target.requiredId) state.unresolved = true; continue }
-      if (roots.has(id)) { state.linked = true; continue }
+      if (!id) { if (target.requiredId) state.unresolved = true; return }
+      if (roots.has(id)) { state.linked = true; return }
       const link = { table, id, ...(!state.native && target.ingestionTask ? { ingestionTask: true as const } : {}) }
       const key = inventoryLinkKey(link)
-      if (visited.has(key)) continue
-      if (state.frontier.length >= inventoryLinksPerRow) { state.unresolved = true; continue }
-      visited.add(key)
-      state.frontier.push(link)
+      if (active.has(key) || completed.has(key)) return
+      active.add(key)
+      state.path.push({ ...link, offset: 0 })
     }
-  }
-  const start = (targets: InventoryTarget[], native: boolean): InventoryTraversal => {
-    const state: InventoryTraversal = { native, offset: 0, frontier: [], linked: false, unresolved: false }
-    enqueue(state, new Set(), targets)
-    return state
-  }
-  const follow = async (state: InventoryTraversal) => {
-    const visited = new Set(state.frontier.map(inventoryLinkKey))
-    while (state.offset < state.frontier.length) {
-      const link = state.frontier[state.offset]!
-      const table = link.table as TableNames
-      const id = Object.hasOwn(schema.tables, table) ? ctx.db.normalizeId(table, link.id) : null
-      if (!id || link.ingestionTask && table !== 'tasks') throw new Error('Pilot inventory continuation target unavailable')
+    while (state.path.length || state.offset < targets.length) {
+      if (steps-- <= 0) throw new InventoryReadLimit()
+      const frame = state.path.at(-1)
+      if (!frame) { descend(targets[state.offset++]!); continue }
+      const table = frame.table as TableNames
+      const id = Object.hasOwn(schema.tables, table) ? ctx.db.normalizeId(table, frame.id) : null
+      if (!id || frame.ingestionTask && table !== 'tasks') throw new Error('Pilot inventory continuation target unavailable')
       if (state.native) {
         if (!await readStoredTarget(id, table)) state.unresolved = true
       } else {
-        const references = await readScopeTarget(id, table, link)
+        const references = await readScopeTarget(id, table, frame)
         if (references === 'pilot') state.linked = true
         else if (references === 'missing_pilot') state.unresolved = true
-        else enqueue(state, visited, references)
+        else {
+          if (frame.fingerprint) {
+            const key = inventoryLinkKey(frame)
+            let current = fingerprints.get(key)
+            if (current === undefined) { current = await privacyDigest(references); fingerprints.set(key, current) }
+            if (frame.fingerprint !== current) throw new Error('Pilot inventory continuation references changed')
+          }
+          if (frame.offset > references.length) throw new Error('Pilot inventory continuation references changed')
+          if (frame.offset < references.length) { descend(references[frame.offset++]!); continue }
+        }
       }
-      state.offset++
+      state.path.pop()
+      const key = inventoryLinkKey(frame)
+      active.delete(key)
+      completed.add(key)
+    }
+  }
+  const checkpoint = async (state: InventoryTraversal) => {
+    for (const frame of state.path) {
+      if (!frame.offset || frame.fingerprint) continue
+      const references = scope.get(inventoryLinkKey(frame))
+      if (Array.isArray(references)) frame.fingerprint = await privacyDigest(references)
     }
   }
   const readAssignment = async (id: Id<'learnMeasurementAssignments'>) =>
@@ -225,7 +242,7 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     }
     return true
   }
-  return { start, follow, enrollmentAnchorsMatch }
+  return { follow, checkpoint, enrollmentAnchorsMatch }
 }
 
 export const readActivationInventoryPage = internalQuery({
@@ -269,14 +286,15 @@ export const readActivationInventoryPage = internalQuery({
     if (resume && (resume.markerId !== markerId || resume.tableIndex !== tableIndex || table === 'learnPilotRetirementRows'))
       throw new Error('Pilot inventory continuation unavailable')
     const traversal = resume?.traversal
-    if (traversal && (!Number.isSafeInteger(traversal.offset) || traversal.offset < 0 || traversal.offset > traversal.frontier.length
-      || traversal.frontier.length > inventoryLinksPerRow)) throw new Error('Pilot inventory continuation unavailable')
+    const validOffset = (offset: number) => Number.isSafeInteger(offset) && offset >= 0
+    if (traversal && (!validOffset(traversal.offset) || traversal.path.some(frame => !validOffset(frame.offset))))
+      throw new Error('Pilot inventory continuation unavailable')
     const pageCursor = resume ? resume.pageCursor : typeof cursor === 'string' ? cursor : null
     const bounds = { cursor: pageCursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes }
     const membershipPage = table === 'learnPilotRetirementRows'
       ? await ctx.db.query(table).withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).paginate(bounds) : null
     const page = membershipPage ?? await ctx.db.query(table).paginate(bounds)
-    const { start, follow, enrollmentAnchorsMatch } = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page)
+    const { follow, checkpoint, enrollmentAnchorsMatch } = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
@@ -309,16 +327,17 @@ export const readActivationInventoryPage = internalQuery({
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
       const native = root || table !== 'learnObjectives' && owned && allowedPilotTable && verified
-      const state = saved?.traversal ?? start(references, native)
-      if (state.native !== native) throw new Error('Pilot inventory continuation scope changed')
-      const startOffset = state.offset
+      const state: InventoryTraversal = saved?.traversal ?? { native, offset: 0, path: [], linked: false, unresolved: false }
+      if (state.native !== native || state.offset > references.length) throw new Error('Pilot inventory continuation scope changed')
+      const startPosition = saved?.traversal ? JSON.stringify(state) : null
       if (native && !root && (await pilotContentId(ctx, row._id))?.userId !== marker.userId) state.unresolved = true
       try {
-        await follow(state)
+        await follow(state, references)
         if (native && !await enrollmentAnchorsMatch(table, row)) state.unresolved = true
       } catch (error) {
         if (!(error instanceof InventoryReadLimit)) throw error
-        if (saved?.traversal && state.offset === startOffset) throw new Error('Pilot inventory page exceeds read budget', { cause: error })
+        if (startPosition === JSON.stringify(state)) throw new Error('Pilot inventory page exceeds read budget', { cause: error })
+        await checkpoint(state)
         return await pause(state)
       }
       if (state.unresolved) unresolvedRows++

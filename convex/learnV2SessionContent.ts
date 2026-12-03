@@ -282,9 +282,9 @@ async function todayAssessmentEnvelope(ctx: QueryCtx | MutationCtx, userId: stri
 }
 
 type TodayContentGate =
-  | { kind: 'ordinary', lesson: TodayLesson | null }
+  | { kind: 'ordinary', lesson: TodayLesson | null, pilotScoped?: true }
   | { kind: 'withheld', value: Awaited<ReturnType<typeof todayAssessmentEnvelope>> }
-  | { kind: 'teach', userId: string, content: Doc<'sessionContent'>, assessment: TeachAssessment, lesson: TodayLesson };
+  | { kind: 'teach', userId: string, content: Doc<'sessionContent'>, assessment: TeachAssessment, lesson: TodayLesson, pilotScoped?: true };
 
 async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<'studySessions'>, delivery: boolean): Promise<TodayContentGate> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { kind: 'ordinary', lesson: null };
@@ -297,7 +297,7 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
   }
   const lesson = await resolveTodayLesson(ctx, userId, session);
   const assessment = lesson.assessment;
-  if (assessment.kind === 'ordinary') return { kind: 'ordinary', lesson };
+  if (assessment.kind === 'ordinary') return { kind: 'ordinary', lesson, pilotScoped: session.pilotScoped };
   if (assessment.kind !== 'teach') return { kind: 'withheld', value: await todayAssessmentEnvelope(ctx, userId, session, assessment) };
   const content = await todaySessionContentRow(ctx, userId, session);
   const evidence = content && await separateTeachingReady(ctx, userId, content, assessment);
@@ -306,7 +306,7 @@ async function todayContentGate(ctx: QueryCtx | MutationCtx, studySessionId: Id<
       evidence === 'incomplete' ? SEPARATION_VERIFICATION_INCOMPLETE : 'instructional_holdout_unknown') };
   if (!delivery && !await hasTodayInstruction(ctx, userId, content, assessment))
     return { kind: 'withheld', value: await todayAssessmentEnvelope(ctx, userId, session, assessment, 'instruction_not_delivered') };
-  return { kind: 'teach', userId, content, assessment, lesson };
+  return { kind: 'teach', userId, content, assessment, lesson, pilotScoped: session.pilotScoped };
 }
 
 async function block(ctx: MutationCtx, job: Doc<"learnJobs">, reason: string) {
@@ -1921,7 +1921,7 @@ export const getSessionContent = pilotQuery({
   handler: async (ctx, args) => {
     const gate = await todayContentGate(ctx, args.studySessionId, false);
     if (gate.kind === 'withheld') return gate.value;
-    const content = await getSessionContentRead.query.handler(ctx, args);
+    const content = await getSessionContentRead.query.handler(ctx, args, gate.pilotScoped);
     return gate.kind === 'teach' ? todayTeachingProjection(content) : content;
   },
 });
@@ -1933,7 +1933,7 @@ export const getSessionContentDelivery = pilotMutation({
     if (gate.kind === 'withheld') return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: gate.value };
     if (gate.lesson) await closeUnplayableTodayChecks(ctx, gate.lesson);
     if (gate.kind === 'teach') await settleMissedCold(ctx, gate.assessment);
-    const result = await getSessionContentRead.delivery.handler(ctx, args);
+    const result = await getSessionContentRead.delivery.handler(ctx, args, gate.pilotScoped);
     if (gate.kind !== 'teach') return result;
     if (result.admission.status !== 'denied' && result.value) await recordTodayInstruction(ctx, gate.userId, gate.content, gate.assessment);
     return { admission: result.admission, value: todayTeachingProjection(result.value) };

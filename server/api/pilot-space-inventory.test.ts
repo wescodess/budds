@@ -333,6 +333,7 @@ const secondaryRetirementFixtures = {
   ],
   learnAssessmentOpportunities: [
     { path: 'purpose.clock.anchorEventId', target: 'learnResponses', values: { 'purpose.clock.anchorKind': 'sealed_cold' } },
+    { path: 'pilotDeliverySessionId', target: 'studySessions' },
   ],
   learnMeasurementAssignments: [
     { path: 'anchorEventId', target: 'learnResponses', values: { anchorKind: 'sealed_cold' } },
@@ -678,6 +679,39 @@ test('activation resumes through an ordinary saved scope that exceeds one read p
   expect(checked).toBe(folderIds.length + 2)
   expect(next?.tableIndex).toBe(tableIndex + 1)
 })
+
+test.each([[4094, 8], [4094, 5906]])('activation covers %i selected ordinary folders and %i ancestors', async (selected, ancestors) => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|large-ordinary-scope-pilot', Date.now()))
+  const userId = 'https://inventory.example|large-ordinary-scope'
+  const owner = t.withIdentity({ tokenIdentifier: userId })
+  const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary scope' })
+  const folderIds: Id<'folders'>[] = []
+  for (let start = 0; start < selected; start += 512) {
+    const ids = await t.run(async ctx => {
+      const rows: Id<'folders'>[] = []
+      const insert = (name: string, parentId?: Id<'folders'>) => ctx.db.insert('folders', { userId, documentCount: 0, name, parentId })
+      for (let index = start; index < Math.min(start + 512, selected); index++) {
+        const ancestor = index < ancestors - selected ? await insert('Ancestor') : undefined
+        const parent = index < ancestors ? await insert('Parent', ancestor) : undefined
+        rows.push(await insert('Reference', parent))
+      }
+      return rows
+    })
+    folderIds.push(...ids)
+  }
+  expect(await owner.mutation(api.folders.setReferenceScope, { folderId, scope: { folderIds } })).toEqual({ cleared: false })
+  const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'folders')
+  let next: InventoryNext = { tableIndex, cursor: null }
+  for (let page = 0; page < 128 && next?.tableIndex === tableIndex; page++) {
+    const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    expect(result).toMatchObject({ table: 'folders', unresolvedRows: 0, matches: { savedScopes: 0 } })
+    expect(result.next).not.toEqual(next)
+    next = result.next
+    if (result.rowsChecked >= 7) break
+  }
+  expect(typeof next?.cursor).toBe('string')
+}, 60000)
 
 test('activation holds a missing or foreign content registration for any membership', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })

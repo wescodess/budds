@@ -232,11 +232,11 @@ export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequ
   }
 }
 
-export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string) {
+export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string, pilotScoped?: true) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
   for (const phase of LEARN_HELP_OPEN_PHASES) {
-    if ((await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase_and_closeAt', q =>
-      q.eq('userId', userId).eq('phase', phase).gt('closeAt', Date.now())).take(1)).length) return true
+    if ((await ctx.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_phase_closeAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', pilotScoped).eq('phase', phase).gt('closeAt', Date.now())).take(1)).length) return true
   }
   return false
 }

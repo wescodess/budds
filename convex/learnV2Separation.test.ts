@@ -672,7 +672,7 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
     const pilotDelay = await delayed(pilotCold.assessmentOpportunityId)
     expect(pilotDelay.assessmentPins).toMatchObject({ kind: 'measurement', itemPins: { formLabel: 'B' } })
     if (scenario.check === 'first_check') expect(pilotDelay.firstCheckClaim).toBeDefined()
-    vi.setSystemTime(pilotDelay.openAt + 1)
+    vi.setSystemTime(pilotDelay.openAt)
     await materialize()
     const whenOpened = await delayed(pilotCold.assessmentOpportunityId)
     if (beforeReadiness) {
@@ -976,6 +976,69 @@ async function attachPilotCanvas() {
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))
   return { f, attached }
 }
+
+test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended'] as const)('Canvas expiry uses the delivery evidence when %s', async surface => {
+  const { f, attached } = await attachPilotCanvas()
+  const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first())
+  if (cold?.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected a Canvas-bound check')
+  const { studySessionId, sessionRevision } = cold.contextPins
+  vi.setSystemTime(cold.openAt + 1)
+  if (surface === 'thread ended') {
+    await f.t.run(ctx => ctx.db.patch(attached.threadId, { lifecycle: 'ended', lifecycleChangedAt: Date.now() }))
+  } else if (surface !== 'playable') {
+    const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })
+    if (surface === 'reattach denied') {
+      expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+        studySessionId, expectedSessionRevision: sessionRevision, idempotencyKey: 'cannot_reattach_assigned_check',
+      })).toMatchObject({ kind: 'not_admitted' })
+      expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ pilotDeliveryDeniedAt: Date.now() })
+      await f.t.run(ctx => ctx.db.patch(attached.threadId, { deletionStartedAt: undefined }))
+    } else {
+      for (let batch = 0; batch < 12 && await f.t.run(ctx => ctx.db.get(attached.threadId)); batch++)
+        await f.t.mutation(internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
+      expect(await f.t.run(ctx => ctx.db.get(attached.threadId))).toBeNull()
+    }
+  }
+  vi.setSystemTime(cold.closeAt)
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  await materialize()
+  const playable = surface === 'playable'
+  const disposition = playable ? 'missing_cold' : 'evidence_unavailable'
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: playable ? 'abandoned' : 'cancelled', reasonCode: disposition })
+  const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(delayed.closeAt)
+  await materialize()
+  await expectSystemLossReport(f, cold.assignmentId!, disposition, disposition, null)
+})
+
+test.each(['delayed', 'first check'] as const)('a %s with missing delivery content closes as evidence unavailable', async kind => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  const { assessmentOpportunityId } = await openTodayCold(f)
+  if (kind === 'first check') await seedIndependentBasis(f, assessmentOpportunityId)
+  const cold = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  await materialize()
+  const day7 = async () => (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime((await day7()).openAt)
+  await materialize()
+  const ready = await day7()
+  expect(ready).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible' })
+  if (ready.contextPins.kind !== 'session') throw new Error('Expected a bound delayed check')
+  const { sessionContentId } = ready.contextPins
+  vi.setSystemTime(ready.openAt + 1)
+  await f.t.run(ctx => ctx.db.delete(sessionContentId))
+  vi.setSystemTime(ready.closeAt)
+  await materialize()
+  expect(await day7()).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+  await expectSystemLossReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', kind === 'first check' ? 'evidence_unavailable' : null)
+})
 
 async function withdrawPilotPair(f: Pilot) {
   const proofs = await f.proofs()

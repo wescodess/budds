@@ -13,6 +13,7 @@ import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measuremen
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canvas'
+import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
 import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
 import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
@@ -95,11 +96,11 @@ async function fixture(ctx: MutationCtx, audioFileId: Id<'_storage'>) {
 }
 
 async function setUpPilot(t: Test, setup: Setup) {
-  await t.run(async ctx => {
+  return await t.run(async ctx => {
     const separateOwner = 'https://parity.example|other-registration'
     if (setup === 'no pilot') {
       for (let index = 0; index < 5; index++) await ctx.db.insert('folders', { userId: separateOwner, name: 'Separate folder', documentCount: 0 })
-      return
+      return null
     }
     const owner = setup === 'same owner' ? userId : separateOwner
     const folderId = await ctx.db.insert('folders', { userId: owner, name: 'Pilot fixture', documentCount: 0 })
@@ -114,6 +115,7 @@ async function setUpPilot(t: Test, setup: Setup) {
       const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', owner)).unique())!
       await ctx.db.patch(user._id, { hasPilotAuthority: true })
     }
+    return markerId
   })
 }
 
@@ -354,6 +356,39 @@ test('the pinned results cover the ordinary registration inventory', () => {
   expect([...successfulWorkflows].every(endpoint => completedPaths.has(endpoint))).toBe(true)
 })
 
+test.each(Object.entries(golden.nextSectionResponses))('ordinary %s stays within the pinned responses-on cost with open pilot work', async (key, expected) => {
+  vi.useFakeTimers()
+  vi.setSystemTime(now)
+  capabilities.responses = true
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'ordinary-registration-fixture')
+  const [name, order] = key.split(':')
+  const endpoint = `courseSections:${name}`
+  const registration = (await modules['../../convex/courseSections.ts']!() as Record<string, Registration>)[name!]!
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity({ tokenIdentifier: userId })
+  await owner.mutation(api.users.upsertUser, {})
+  const { ids } = await t.run(async ctx => fixture(ctx, await ctx.storage.store(new Blob(['fixture']))))
+  await t.run(async ctx => {
+    await ctx.db.patch('courseSections', ids.courseSections as Id<'courseSections'>, { contentBlocks: [] })
+    await ctx.db.patch('learnAssessmentOpportunities', ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, { phase: 'cancelled' })
+  })
+  const args = { courseId: ids.courses!, currentOrder: Number(order), ...(registration.isMutation ? { idempotencyKey: 'ordinary_registration_fixture' } : {}) }
+  let idleCost: Cost | undefined, markerId: Id<'learnPilotFolderTombstones'> | null = null
+  for (const setup of ['no pilot', 'same owner', 'open pilot work'] as const) {
+    if (setup === 'same owner') markerId = await setUpPilot(t, setup)
+    if (setup === 'open pilot work') await t.run(ctx => seedParityPilotWork(ctx, userId,
+      ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, true, markerId ?? undefined))
+    const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
+    const result = await invoke(owner, endpoint, registration, args, cost)
+    expect(result.status).toBe(expected.status)
+    expect(createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')).toBe(expected.sha256)
+    expect(cost.ranges).toBeLessThanOrEqual(expected.ranges + 1)
+    expect(cost).toMatchObject({ rows: expected.rows, writes: expected.writes })
+    if (setup !== 'no pilot') expect(cost, setup).toEqual(idleCost)
+    else idleCost = cost
+  }
+})
+
 test.each(endpoints.map(registration => [registration.endpoint, registration] as const))('%s matches the pinned ordinary result', async (_, { module, name, endpoint }) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
@@ -371,15 +406,20 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
   const expected = pinned[endpoint]!
   const fallbackRanges = needsScope.has(endpoint) || earlyRefusals.has(endpoint) ? 1 : 0
   let ordinaryCost: Cost | undefined
-  for (const setup of setups) {
+  let idlePilot: { cost: Cost, digest: string } | undefined
+  const scenarios = setups.map(setup => ({ setup, pilotWork: null as boolean | null }))
+  if (completedPaths.has(endpoint)) for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
+  for (const { setup, pilotWork } of scenarios) {
     const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
     const t = convexTest({ schema, modules: registered.isAction ? actionModules(cost) : modules, transactionLimits: true })
     const owner = t.withIdentity({ tokenIdentifier: userId })
     await owner.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
     const { ids, common } = await t.run(async ctx => fixture(ctx, await ctx.storage.store(new Blob(['fixture']))))
-    await setUpPilot(t, setup)
+    const markerId = await setUpPilot(t, setup)
     const overrides: Record<string, Value> = { 'paginationOpts.cursor': null }
+    if (pilotWork !== null) await t.run(ctx => seedParityPilotWork(ctx, userId,
+      ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, pilotWork, markerId ?? undefined))
     if (module === 'learnV2Assistance' && (name === 'admitHelp' || name === 'deliverHelp'))
       overrides.scope = { references: [{ kind: 'folder', id: ids.folders! }] }
     if (module === 'dataExport' && name !== 'authorizePersonalExport') overrides.authorizationId = await authorizeExport(owner)
@@ -400,6 +440,11 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
       else expect(result.value !== null || cost.writes > 0, setup).toBe(true)
     }
     const digest = createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')
+    if (pilotWork !== null) {
+      if (pilotWork) expect({ cost, digest }, 'same owner with open pilot work').toEqual(idlePilot)
+      else idlePilot = { cost, digest }
+      continue
+    }
     expect(result.status, setup).toBe(expected.status)
     expect(digest, setup).toBe(expected.sha256)
     if (setup === 'no pilot') ordinaryCost = cost

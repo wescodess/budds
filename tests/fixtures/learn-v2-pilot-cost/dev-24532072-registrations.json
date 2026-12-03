@@ -70,6 +70,12 @@
     "quizAnswerAssessments:recordUnavailable",
     "reviewItems:getReviewBacklogCount"
   ],
+  "nextSectionResponses": {
+    "getNextSection:-1": {"ranges": 12, "rows": 2, "writes": 0, "sha256": "5c4b28d668bf5aaa56442a2e27b82a7753b89bdd0b1aa84cdfeaabb9bce52dc6", "status": "ok"},
+    "getNextSection:0": {"ranges": 12, "rows": 1, "writes": 0, "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe", "status": "ok"},
+    "getNextSectionDelivery:-1": {"ranges": 12, "rows": 2, "writes": 0, "sha256": "e5c925069b2311f678953057f6f9ff9f1c204112066448c7e6688ace98c3565b", "status": "ok"},
+    "getNextSectionDelivery:0": {"ranges": 12, "rows": 1, "writes": 0, "sha256": "6f1a801d1aa5e8a4134ba0c91b8a5681879781b86714bb76186e3787d89e1509", "status": "ok"}
+  },
   "endpoints": {
     "audioOverviewInterjections:create": {"status": "error", "sha256": "82824c04c0615cce412d2c1b846cd86a0c6a6f5dfd13e9f1a794a942ffe91deb", "ranges": 3, "rows": 2, "writes": 0},
     "audioOverviewInterjections:deleteInterjection": {"status": "ok", "sha256": "bed9b9fc16ef6464983eb07d5a4f1be52f41ebbfd13f8035868f66d4059dabd5", "ranges": 2, "rows": 1, "writes": 0},

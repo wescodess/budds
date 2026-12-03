@@ -1,7 +1,7 @@
 import { LEARN_SYSTEM_CHECK_CAPACITY, LEARN_SYSTEM_DUE_WORK_LATE } from '../../shared/learn-v2-delayed-check'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { hasStoredPilotScope, pilotMarkerForOwner } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner } from './learnV2PilotBoundary'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
@@ -38,6 +38,14 @@ const reasonForFact = {
   learner_ended: 'abandoned',
 } as const
 export type PilotCheckFact = keyof typeof reasonForFact
+
+export async function recordPilotDeliveryDenial(ctx: MutationCtx, row: Opportunity) {
+  const now = Date.now()
+  if (!hasStoredPilotScope(row) || row.submissionId || row.pilotDeliveryDeniedAt !== undefined
+    || !['preparing', 'ready', 'test_open'].includes(row.phase) || now < row.openAt || now >= row.closeAt
+    || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
+  await ctx.db.patch(row._id, { pilotDeliveryDeniedAt: now })
+}
 
 const protectedCheckWrite = Symbol('protectedCheckWrite')
 type CheckState = Pick<Opportunity, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'revision'>
