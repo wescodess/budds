@@ -182,11 +182,12 @@ function createModel(entries: Entry[]) {
         if (newer || overtaken) continue
         const listing = entry.value as LearnV2ReportDiscovery
         latest = listing.grants[0]?.latestRun?.reportRunId ?? null
-        if (request && listing.isComplete !== false && settledBefore(request, entry.deliveredTick)) {
+        const resolved = !!request && (settledBefore(request, entry.deliveredTick) || (!!replacedBy && settledBefore(replacedBy, entry.deliveredTick)))
+        if (request && listing.isComplete !== false && resolved) {
           request = null
           replacedBy = null
         }
-        if (request && latest && latest !== request && !settledBefore(request, entry.deliveredTick)) replacedBy = latest
+        if (request && latest && latest !== request && !resolved) replacedBy = latest
         if (!request && listing.isComplete !== false) {
           current = latest
           continue
@@ -275,15 +276,34 @@ describe('Baseline report: model-based ledger', () => {
     const picture = () => [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
     let exported: string | null = null
     let retryMark: number | null = null
+    const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
+    let previousLive = ''
     const exportedAll = new Set<string>()
     let before: { shown: string | null, building: boolean } = { shown: null, building: false }
 
     async function check() {
       const session = wrapper.session()
+      const request = session?.state.request
+      const live = find('baseline-live').text()
+      if (request) {
+        const record = refreshes.get(request.id) ?? { displaced: 0 }
+        if (request.exact !== 'building' && request.exact !== 'unknown') {
+          if (record.settledReplacement === undefined) record.settledReplacement = request.replacedBy
+          else expect(request.replacedBy).toBe(record.settledReplacement)
+        }
+        if (live === 'A newer report replaced this refresh.' && previousLive !== live) record.displaced++
+        expect(record.displaced).toBeLessThanOrEqual(1)
+        refreshes.set(request.id, record)
+      }
+      previousLive = live
       const retryPending = retryMark !== null && ledger.entries.slice(retryMark).some(entry => !entry.done && entry.kind === 'ordinary')
       if (session?.state.suspended || session?.state.rechecking || retryPending) {
         expect(enabled('baseline-export')).toBe(false)
         expect(enabled('baseline-refresh')).toBe(false)
+        if (session?.state.rechecking) {
+          expect(find('baseline-live').text()).toBe('')
+          for (const id of RETRIES) if (find(id).exists()) expect(enabled(id)).toBe(false)
+        }
         expect(await session.copyReference(async () => {})).toBe(false)
         before = { shown: onScreen(), building: find('baseline-banner-building').exists() }
         return

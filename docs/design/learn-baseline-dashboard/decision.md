@@ -397,10 +397,24 @@ Resolve these against the real report API before building:
 **Change:**
 - A run refusal becomes an account denial only after a successful discovery that still targets the refused run. If that discovery fails, the run's data is hidden and the page shows the retryable error with "Try again". A repeated refusal of the same run shows the same error, and "Try again" confirms again from the start.
 - A Refresh request decides the display target only while it is unresolved or not yet listed, or until a complete listing arrives after it has settled. After that, the listing decides: a complete listing with no run gives the first-report state, whether or not a Refresh came earlier. The model-based harness oracle follows the same rule.
-- A replacement is recorded only while the Refresh is unresolved. A newer report that appears after the Refresh settled is ordinary discovery and gets no "replaced" announcement.
+- A replacement is recorded only while the Refresh is unresolved. A Refresh is resolved when its own run, or the replacement it recorded, seals or ends. A newer report that appears after the Refresh settled is ordinary discovery and gets no "replaced" announcement.
 - "Try again" from a suspended session goes through the same recheck gate as the automatic recheck, so no action unlocks until its discovery and reads have settled.
 - A `disabled` manifest is an authority fact only. It no longer replaces a run's stored status, so a run's real status survives a capability flicker.
 - The model-based harness enforces its read budget when each call is issued. Once a step exceeds the budget, it records the seed and step, holds every further response and fails the test, so a read loop fails within the timeout instead of hanging. It also covers "Try again" from a suspended session.
 - The C1.4 contract now says, in its auditing section, error table and error paragraph alike: while reports are off, the three legacy queries throw `dev`'s original uncoded errors; while reports are on, their refusals may carry the report refusal codes; and they aren't part of the audited endpoints' contract. The code is unchanged.
+
+### 2026-12-02: settled replacements and unconfirmable seals (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No copy change.
+
+**Change:**
+- A replaced Refresh settles when its replacement resolves, whether it sealed or ended. After that the request never claims another run, and later complete listings decide the target. A complete empty listing then gives the first-report state with Export off.
+- Each page announcement from a Refresh is spoken once per Refresh. If an action announcement replaces it, it isn't spoken again when the view settles back.
+- When the listing decides the target and comes back incomplete, it can't confirm the shown seal. The page then shows that seal in the existing unconfirmed state with "Try again", and Refresh stays off until a complete listing confirms. A Refresh that still decides the target confirms its own seal. This extends the earlier incomplete-listing rule, which only covered the case where no report was shown.
+- The model-based harness checks that a settled Refresh never claims another run and that its "replaced" announcement is spoken at most once.
+- A refused run becomes an account denial only when the confirming discovery lists that run. If discovery lists a different run or none, the refused Refresh is dropped and the page shows what discovery lists, or the first-report state. If discovery fails, the page shows the retryable error at once, even over a build that was in progress.
+- An incomplete listing that can't confirm the shown seal also shows the existing Refresh note: "Refresh waits until the report list is read in full."
+- While a capability recheck runs, "Try again" is disabled and the recheck alone controls the live region. Other actions' outcomes and late Refresh acceptances don't announce until it settles. The harness checks both.
+- When a session has never confirmed a grant, the first successful discovery, including one triggered by a renewed credential, counts as initial discovery rather than a grant change. The report then shows without another discovery.
 
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

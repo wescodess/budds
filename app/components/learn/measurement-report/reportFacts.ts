@@ -56,7 +56,7 @@ export type FactEvent =
   | { type: 'disabled', at: number }
   | { type: 'cycle', run: string, at: number, ok: boolean, confirmed: boolean }
   | { type: 'target', at: number, carry: Carry | null }
-  | { type: 'request', request: RequestRecord, at: number }
+  | { type: 'request', request: RequestRecord | null, at: number }
   | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number }
   | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
   | { type: 'retry', at: number }
@@ -247,7 +247,11 @@ export function refusedSinceRead(facts: ReportFacts, run: string) {
 export function requestedStatus(facts: ReportFacts): DecisionRequested | 'none' {
   const request = facts.request
   if (!request) return 'none'
-  if (request.replacedBy && exactOf(facts.runs[request.replacedBy])?.status === 'unavailable') return 'unavailable'
+  const replacement = request.replacedBy ? facts.runs[request.replacedBy] : undefined
+  if (request.replacedBy && sealResolved(facts, request.replacedBy)) return 'sealed'
+  const replacementExact = exactOf(replacement)
+  if (replacementExact?.status === 'unavailable') return 'unavailable'
+  if (replacement?.ordinary?.kind === 'unavailable' && (!replacementExact || replacement.ordinary.at > replacementExact.at)) return 'unavailable'
   const run = facts.runs[request.id]
   const exact = exactOf(run)
   const ordinary = run?.ordinary

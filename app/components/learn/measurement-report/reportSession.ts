@@ -1,4 +1,4 @@
-import { computed, effectScope, nextTick, shallowReactive, watch, type ComputedRef } from 'vue'
+import { computed, effectScope, nextTick, shallowReactive, shallowRef, watch, type ComputedRef } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
   BANNER_TITLES, formatDateTime, reasonText, shortDigest,
@@ -127,6 +127,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get build() { return alive ? view.building.value : null },
   })
   let alive = true
+  const blockedRun = shallowRef<string | null>(null)
   let credential = deps.authority
   let grantExpiresAt: number | null = null
   let expiryTimer: ReturnType<typeof setTimeout> | undefined
@@ -212,7 +213,11 @@ export function createReportSession(deps: ReportSessionDeps) {
       const latest = latestRun.value
       return latest && latest.reportRunId === target.value ? { start: latest.enrollmentStartAt, end: latest.enrollmentEndAt } : null
     })
-    const read = computed(() => deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy }))
+    const read = computed(() => {
+      const value = deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy })
+      const unconfirmable = !deciding.value && discoveryState.value === 'incomplete' && !!value.seal && value.state === 'seal'
+      return unconfirmable ? { ...value, state: 'fallback_unknown' as const } : value
+    })
     view.read = read
     const relevant = computed(() => {
       const current = request.value
@@ -220,16 +225,19 @@ export function createReportSession(deps: ReportSessionDeps) {
     })
     const watching = computed(() => (!relevant.value || relevant.value.replacedBy !== null) && !(sealResolved(state.facts, target.value) && read.value.state !== 'seal') && buildKnown(state.facts, target.value, read.value))
     view.watching = watching
-    const inputs = computed<DecisionInput>(() => ({
-      authority: 'live',
-      gate: state.requesting ? 'refresh' : 'none',
-      discovery: discoveryState.value,
-      requested: suspended(state.facts) ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
-      manifest: read.value.state,
-      readFailed: readFailed(state.facts, target.value) || recheckFailed(state.facts),
-      watching: watching.value,
-      stalled: state.facts.failures >= STALL_AFTER,
-    }))
+    const inputs = computed<DecisionInput>(() => {
+      const blocked = blockedRun.value !== null && blockedRun.value === target.value
+      return {
+        authority: 'live',
+        gate: state.requesting ? 'refresh' : 'none',
+        discovery: discoveryState.value,
+        requested: suspended(state.facts) || blocked ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
+        manifest: blocked ? 'none' : read.value.state,
+        readFailed: blocked || readFailed(state.facts, target.value) || recheckFailed(state.facts),
+        watching: !blocked && watching.value,
+        stalled: state.facts.failures >= STALL_AFTER,
+      }
+    })
     const decision = computed<Decision>(() => resolveReportView(inputs.value))
     const reportView = computed<ReportView>(() => {
       const current = read.value
@@ -285,7 +293,13 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (value?.action && !value.text) return value
       return value && value.after === decision.value.announcement && inScope(value) ? value : null
     })
-    const announcement = computed(() => visibleEvent.value?.text ?? decision.value.announcement ?? '')
+    const spoken = shallowRef(new Set<string>())
+    const decisionKey = computed(() => decision.value.announcement ? `${state.facts.request?.id ?? ''}|${decision.value.announcement}` : null)
+    const decisionText = computed(() => decisionKey.value && !spoken.value.has(decisionKey.value) ? decision.value.announcement : null)
+    watch(() => visibleEvent.value?.text, (text) => {
+      if (text && decisionText.value && decisionKey.value) spoken.value = new Set([...spoken.value, decisionKey.value])
+    }, { flush: 'sync' })
+    const announcement = computed(() => visibleEvent.value?.text ?? decisionText.value ?? '')
     const gated = computed(() => building.value !== null || state.requesting || buildUnresolved(state.facts, target.value))
     const displayedRange = computed(() => {
       const current = reportView.value
@@ -305,6 +319,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       const current = reportView.value
       if (current.kind === 'placeholder' && current.placeholder === 'protocol_not_frozen') return 'Nothing to refresh until the protocol is frozen.'
       if (current.kind === 'placeholder' && current.placeholder === 'list_incomplete') return 'Refresh waits until the report list is read in full.'
+      if (!deciding.value && discoveryState.value === 'incomplete') return 'Refresh waits until the report list is read in full.'
       if (gated.value) return null
       const range = refreshRange.value!
       if (!displayedRange.value && range.end <= range.start) return `Refresh opens after ${formatDateTime(range.start)}.`
@@ -312,7 +327,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
-    const canRefresh = computed(() => !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking)
+    const canRefresh = computed(() => !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking
+      && !(!deciding.value && discoveryState.value === 'incomplete'))
     const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking)
     const canExport = computed(() => settledSeal.value && !state.exporting)
     const opensAt = computed(() => {
@@ -384,8 +400,17 @@ export function createReportSession(deps: ReportSessionDeps) {
       invalidate()
       void rediscover().then((result) => {
         if (result !== 'current' || !authorized()) return
-        if (!state.discoveryErrored && target.value === run.id) destroy('denied')
-        else if (state.discoveryErrored) commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+        if (state.discoveryErrored) {
+          blockedRun.value = run.id
+          commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+          return
+        }
+        if (latestRun.value?.reportRunId === run.id) {
+          destroy('denied')
+          return
+        }
+        const request = state.facts.request
+        if (request && (request.id === run.id || request.replacedBy === run.id)) commit(() => dispatch({ type: 'request', request: null, at: ++issued }))
       })
       return true
     }
@@ -403,9 +428,10 @@ export function createReportSession(deps: ReportSessionDeps) {
     dispatch({ type: 'event', event: { text, after: decision.value.announcement, ...scopeNow(seal, refusal, action) } })
   }
   type Outcome = { text?: string, notice?: RefreshNotice, seal?: string | null, refusal?: number | null }
+  const yields = (action: ReportAction) => state.rechecking && action !== 'recheck' && action !== 'retry'
   function begin(action: ReportAction, seal: string | null = shownSeal.value) {
     if (state.facts.notice?.action === action) dispatch({ type: 'notice', notice: null })
-    event('', seal, null, action)
+    if (!yields(action)) event('', seal, null, action)
   }
   async function finish(action: ReportAction, outcome: Outcome, live: () => boolean = () => true) {
     await nextTick()
@@ -413,6 +439,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const seal = outcome.seal === undefined ? shownSeal.value : outcome.seal
     const refusal = outcome.refusal ?? null
     if (outcome.notice) dispatch({ type: 'notice', notice: { ...outcome.notice, ...scopeNow(seal, refusal, action) } })
+    if (yields(action) || (action === 'recheck' && state.rechecking)) return
     const text = outcome.text ?? outcome.notice?.title
     if (text) event(text, seal, refusal, action)
     else if (state.facts.event?.action === action && !state.facts.event.text) dispatch({ type: 'event', event: null })
@@ -586,6 +613,11 @@ export function createReportSession(deps: ReportSessionDeps) {
       stopPoll()
       deps.onNoGrant?.()
       return 'ended'
+    }
+    if (state.facts.phase !== 'ready') {
+      if (!enter(found, order)) return 'ended'
+      void load()
+      return 'current'
     }
     if (received.viewerGrantId !== grant.value?.viewerGrantId) {
       if (authorized()) destroy('grant_changed')
@@ -767,7 +799,9 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   async function retryList() {
+    if (state.rechecking) return
     deniedRuns.clear()
+    blockedRun.value = null
     const gated = suspended(state.facts)
     if (!commit(() => dispatch({ type: 'retry', at: ++issued }))) return
     if (gated) state.rechecking = true
@@ -816,7 +850,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         discoverySequence++
         dispatch({ type: 'request', request: { id: reportRunId, cutoff, range, discovered: false, listed: false, replacedBy: null }, at: attempt })
         dispatch({ type: 'requesting', token: 0 })
-        dispatch({ type: 'event', event: null })
+        if (!yields('refresh')) dispatch({ type: 'event', event: null })
         dispatch({ type: 'notice', notice: null })
       })
       const send = async () => {

@@ -16,6 +16,7 @@ const announcing = computed(() => !!session?.visibleEvent.value)
 const building = computed(() => session?.building.value ?? null)
 const requesting = computed(() => session?.state.requesting ?? false)
 const exporting = computed(() => session?.state.exporting ?? false)
+const rechecking = computed(() => session?.state.rechecking ?? false)
 const canRefresh = computed(() => session?.canRefresh.value ?? false)
 const canExport = computed(() => session?.canExport.value ?? false)
 const refreshBlock = computed(() => session ? session.refreshBlock.value : 'Refresh needs a viewer grant.')
@@ -218,13 +219,13 @@ async function copyReference() {
     <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" :live="!announcement && !announcing" />
     <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" :live="!announcement && !announcing" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
-      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-error-retry" @click="retryFrom">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-error-retry" @click="retryFrom">Try again</UiButton>
     </div>
     <div v-if="listIncomplete">
-      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-list-retry" @click="retryFrom">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-list-retry" @click="retryFrom">Try again</UiButton>
     </div>
     <div v-if="sealed?.latestUnconfirmed">
-      <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-unconfirmed-retry" @click="retryFrom">Try again</UiButton>
+      <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-unconfirmed-retry" @click="retryFrom">Try again</UiButton>
     </div>
 
     <section v-if="showsGrid" class="space-y-3" aria-labelledby="baseline-matrix-heading">
