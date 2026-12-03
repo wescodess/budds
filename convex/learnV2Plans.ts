@@ -529,8 +529,8 @@ const reflow = {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)
     assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
-    let canvasEntitled = false
-    const userId = await requireLearnV2MutationAccess(ctx, owner => { canvasEntitled = owner?.learnAdaptiveExperienceEntitlement?.enabled === true })
+    let hasStoredCanvasEntitlement = false
+    const userId = await requireLearnV2MutationAccess(ctx, owner => { hasStoredCanvasEntitlement = owner?.learnAdaptiveExperienceEntitlement !== undefined })
     const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
     ctx = measurementReadContext(ctx, userId)
     const plan = await ctx.db.get(args.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
@@ -551,7 +551,7 @@ const reflow = {
     if (planRoot.hasCarriedApplications && await hasLiveLegacyCarry(ctx, userId, plan)) return reflowDeferred
     const preUpgradeReflow = planRoot.hasCarriedApplications === undefined && !planRoot.reflowAuthority
       && plan.changeReason === 'future_incomplete_reflow' && plan.parentRevisionId !== undefined
-    if (preUpgradeReflow && canvasEntitled && (plan.revision > 2 || readPreservedReflowSessionIds(plan.resultSnapshot)?.length)
+    if (preUpgradeReflow && hasStoredCanvasEntitlement && (plan.revision > 2 || readPreservedReflowSessionIds(plan.resultSnapshot)?.length)
       && await hasLivePreUpgradeCanvasCarry(ctx, planRoot, plan, now)) return reflowDeferred
     const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
     if (!storedInput) return schedulingUnavailable
@@ -611,7 +611,7 @@ const reflow = {
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,
-      hasCarriedApplications: planRoot.hasCarriedApplications ?? (!preUpgradeReflow || canvasEntitled ? false : undefined),
+      hasCarriedApplications: planRoot.hasCarriedApplications ?? (!preUpgradeReflow || hasStoredCanvasEntitlement ? false : undefined),
       reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
       updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,

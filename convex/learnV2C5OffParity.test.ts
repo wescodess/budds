@@ -634,21 +634,21 @@ test('off-state content and delivery match dev for an ordinary started session o
   expect(delivery).toEqual(baseline.delivery)
 })
 
-test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'] as const)(
+test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement', 'preserved with Canvas entitlement revoked'] as const)(
   'three off-state ordinary reflows match dev reads and scheduling for %s sessions', async scenario => {
-  const canvasEntitled = scenario === 'preserved with Canvas entitlement'
-  const mode = canvasEntitled ? 'preserved' : scenario
+  const hasCanvasEntitlement = scenario === 'preserved with Canvas entitlement' || scenario === 'preserved with Canvas entitlement revoked'
+  const mode = hasCanvasEntitlement ? 'preserved' : scenario
   const later = mode === 'elapsed' ? [6_477, 10, 10, 2] : [6_969, 11, 10, 2]
-  const dev = canvasEntitled ? [[9_547, 10, 9, 1], [5_610, 9, 9, 1], [5_542, 9, 9, 1]]
+  const dev = hasCanvasEntitlement ? [[9_547, 10, 9, 1], [5_610, 9, 9, 1], [5_542, 9, 9, 1]]
     : mode === 'preserved' ? [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]] : [[9_497, 10, 10, 2], later, later]
   for (const index of [0, 1, 2] as const) {
     vi.setSystemTime(1_800_000_000_001)
     const f = await fixture('learning', false, true)
     if (mode !== 'elapsed') vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
     await f.t.run(async ctx => {
-      if (canvasEntitled) {
+      if (hasCanvasEntitlement) {
         const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
-        await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: 1_800_000_000_001 } })
+        await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: { enabled: scenario === 'preserved with Canvas entitlement', updatedAt: 1_800_000_000_001 } })
       }
       await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
       if (mode === 'preserved') await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
@@ -674,7 +674,7 @@ test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'
     expect(value).toEqual(devReflows[`reflow.${mode}.${index}`])
     expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
     const [bytes, documents, ranges, scheduled] = dev[index]!
-    const legacyCarryLookup = canvasEntitled && index > 0 ? 1 : 0
+    const legacyCarryLookup = hasCanvasEntitlement && index > 0 ? 1 : 0
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
       .toEqual([bytes, documents, ranges + legacyCarryLookup, scheduled])
   }

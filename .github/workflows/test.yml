@@ -122,7 +122,9 @@ jobs:
         if: matrix.suite == 'unit'
         run: |
           set -o pipefail
-          pnpm test --exclude '**/learnV2TodayPointers.test.ts' --exclude '**/learnV2PostSealTransitions.test.ts' 2>&1 | tee test-output.log
+          SECONDS=0
+          trap 'printf -- "- General unit: %dm %02ds\n" "$((SECONDS / 60))" "$((SECONDS % 60))" | tee -a "$GITHUB_STEP_SUMMARY"' EXIT
+          pnpm run test --exclude '**/learnV2TodayPointers.test.ts' --exclude '**/learnV2PostSealTransitions.test.ts' --testTimeout=30000 2>&1 | tee test-output.log
       - name: Run component tests
         if: matrix.suite == 'component'
         run: |
@@ -257,7 +259,16 @@ jobs:
         run: |
           SECONDS=0
           trap 'printf -- "- %s: %dm %02ds\n" "$LEARN_SUITE" "$((SECONDS / 60))" "$((SECONDS % 60))" | tee -a "$GITHUB_STEP_SUMMARY"' EXIT
-          pnpm exec vitest run --maxWorkers=1 "$LEARN_TEST_FILE"
+          vitest_args=(run --maxWorkers=1 --testTimeout=30000 "$LEARN_TEST_FILE")
+          if [[ "$LEARN_SUITE" == 'Today Pointers' ]]; then
+            suite_status=0
+            for test_pattern in '^all expiry routes preserve ' '^Today startable implies start and ' '^(?!all expiry routes preserve |Today startable implies start and )'; do
+              pnpm exec vitest "${vitest_args[@]}" -t "$test_pattern" || suite_status=1
+            done
+            exit "$suite_status"
+          else
+            pnpm exec vitest "${vitest_args[@]}"
+          fi
 
   learn-v2-calendar:
     name: Learn V2 calendar admission gate

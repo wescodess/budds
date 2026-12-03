@@ -2072,6 +2072,7 @@ export default defineSchema({
     .index('by_kind_and_dueAt', ['kind', 'dueAt'])
     .index('by_kind_and_nextAttemptAt', ['kind', 'nextAttemptAt'])
     .index('by_kind_and_inFlight', ['kind', 'inFlight'])
+    .index('by_kind_and_inFlight_and_dueAt', ['kind', 'inFlight', 'dueAt'])
     .index('by_duringRollback_and_nextAttemptAt', ['duringRollback', 'nextAttemptAt'])
     .index('by_duringRollback_and_inFlight', ['duringRollback', 'inFlight'])
     .index('by_userId_and_state_and_dueAt', ['userId', 'state', 'dueAt'])

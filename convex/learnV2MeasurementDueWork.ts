@@ -47,43 +47,64 @@ function dispatchArgs(work: Doc<'learnMeasurementDueWork'>): WorkArgs {
     recovering: work.state === 'parked' || work.state === 'terminal' || work.attempts >= LEARN_DUE_WORK_MAX_ATTEMPTS }
 }
 
-async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult> {
+async function dispatchDueWork(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, now: number) {
+  const input = dispatchArgs(work)
+  const { generation, recovering } = input
+  const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, input)
+  const state = work.state === 'maintenance' || work.state === 'terminal' ? work.state : recovering ? 'parked' : 'pending'
+  await ctx.db.patch(work._id, { state, generation, scheduledFunctionId, inFlight: true,
+    previousScheduledFunctionId: work.inFlight ? work.scheduledFunctionId : undefined,
+    ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
+      undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
+    nextAttemptAt: now + LEARN_DUE_WORK_LEASE_MS, updatedAt: now })
+}
+
+async function reclaimExpiredPlanPinWork(ctx: MutationCtx, now: number) {
+  const expired = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_inFlight_and_dueAt', q =>
+    q.eq('kind', 'plan_pin_release').eq('inFlight', true).lte('dueAt', now)).take(LEARN_DUE_WORK_PAGE_SIZE)
+  let reclaimed = 0
+  for (const work of expired) {
+    if (work.updatedAt >= now) continue
+    const receipt = work.scheduledFunctionId ? await ctx.db.system.get(work.scheduledFunctionId) : null
+    if (receipt?.state.kind === 'pending' || receipt?.state.kind === 'inProgress') continue
+    await dispatchDueWork(ctx, work, now)
+    reclaimed++
+  }
+  return reclaimed
+}
+
+async function runSweepStep(ctx: MutationCtx, chain: Chain, reclaimed = 0): Promise<SweepResult> {
   const cursor = await readCursor(ctx)
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
   const rollbackOnly = !learnDueWorkEnabled()
-  const rows = await readDueWork(ctx, chain.target, LEARN_DUE_WORK_PAGE_SIZE, rollbackOnly)
-  for (const work of rows) {
-    const now = Date.now()
-    const input = dispatchArgs(work)
-    const { generation, recovering } = input
-    const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, input)
-    const state = work.state === 'maintenance' || work.state === 'terminal' ? work.state : recovering ? 'parked' : 'pending'
-    await ctx.db.patch(work._id, { state, generation, scheduledFunctionId, inFlight: true,
-      previousScheduledFunctionId: work.inFlight ? work.scheduledFunctionId : undefined,
-      ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
-        undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
-      nextAttemptAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
-  }
+  const limit = LEARN_DUE_WORK_PAGE_SIZE - reclaimed
+  const rows = limit ? await readDueWork(ctx, chain.target, limit, rollbackOnly) : []
+  for (const work of rows) await dispatchDueWork(ctx, work, Date.now())
+  const visited = reclaimed + rows.length
   const moreDue = (await readDueWork(ctx, chain.target, 1, rollbackOnly)).length > 0
   const work = () => ctx.db.query('learnMeasurementDueWork')
   const inFlight = rollbackOnly
     ? await work().withIndex('by_duringRollback_and_inFlight', q => q.eq('duringRollback', true).eq('inFlight', true)).first() !== null
     : await work().withIndex('by_inFlight', q => q.eq('inFlight', true)).first() !== null
-  const idlePasses = rows.length ? 0 : (chain.idlePasses ?? 0) + 1
+  const idlePasses = visited ? 0 : (chain.idlePasses ?? 0) + 1
   const continued = moreDue || inFlight && idlePasses < LEARN_DUE_WORK_IDLE_PASSES
   if (continued) {
     const leaseId = crypto.randomUUID()
     await ctx.db.patch(cursor._id, { leaseId, leaseExpiresAt: Date.now() + LEARN_DUE_WORK_LEASE_MS, updatedAt: Date.now() })
     await ctx.scheduler.runAfter(0, step, { leaseId, target: Date.now(), idlePasses, authorityOnly: rollbackOnly })
   } else await ctx.db.patch(cursor._id, { through: chain.target, leaseId: null, leaseExpiresAt: 0, updatedAt: Date.now() })
-  return { status: rows.length ? 'scheduled' : continued ? 'busy' : 'complete', visited: rows.length, scheduledLearners: rows.length, continued }
+  return { status: visited ? 'scheduled' : continued ? 'busy' : 'complete', visited, scheduledLearners: visited, continued }
 }
 
 export const sweepDelayedCheckEligibility = internalMutation({
   args: {}, returns: sweepResult,
   handler: async (ctx): Promise<SweepResult> => {
     const now = Date.now()
-    if (!learnDueWorkEnabled() && !(await readDueWork(ctx, now, 1, true)).length) {
+    const rollbackOnly = !learnDueWorkEnabled()
+    // Include still-leased work when checking for overdue pin releases.
+    const [rollbackWork] = rollbackOnly ? await readDueWork(ctx, now + LEARN_DUE_WORK_LEASE_MS, 1, true) : []
+    const reclaimed = !rollbackOnly || rollbackWork ? await reclaimExpiredPlanPinWork(ctx, now) : 0
+    if (rollbackOnly && !reclaimed && (!rollbackWork || rollbackWork.nextAttemptAt > now)) {
       if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return idle('disabled')
       const retry = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_nextAttemptAt', q =>
         q.eq('kind', 'today_retry').lte('nextAttemptAt', now)).first()
@@ -91,12 +112,14 @@ export const sweepDelayedCheckEligibility = internalMutation({
       await ctx.db.patch(retry._id, { duringRollback: true })
     }
     const cursor = await readCursor(ctx)
-    if (cursor?.leaseId && cursor.leaseExpiresAt > now) return idle('busy')
+    if (cursor?.leaseId && cursor.leaseExpiresAt > now) {
+      return reclaimed ? { ...idle('scheduled'), visited: reclaimed, scheduledLearners: reclaimed } : idle('busy')
+    }
     const leaseId = crypto.randomUUID()
     const lease = { leaseId, leaseExpiresAt: now + LEARN_DUE_WORK_LEASE_MS, updatedAt: now }
     if (cursor) await ctx.db.patch(cursor._id, lease)
     else await ctx.db.insert('learnMeasurementDueWorkCursors', { key: 'delayed_checks', through: null, ...lease })
-    return runSweepStep(ctx, { leaseId, target: now })
+    return runSweepStep(ctx, { leaseId, target: now }, reclaimed)
   },
 })
 

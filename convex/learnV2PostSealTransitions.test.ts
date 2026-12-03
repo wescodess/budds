@@ -1597,6 +1597,42 @@ async function expectReflowAfterPinRelease(f: PinnedAssessment['f']) {
     expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_pin_release_12345' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
 }
 
+test.each([[true, -1, true], [false, 0, true], [false, -1, false]] as const)(
+  'one due sweep reclaims a cancelled pin worker with responses=%s, dispatch offset=%s, and a leased sweep=%s', async (responses, offset, sweepLeased) => {
+    const { f, row } = await startPinnedAssessment.independent_application()
+    const pinId = row.workPlanPinId!
+    const readPin = () => f.t.run(ctx => ctx.db.get(pinId))
+    const readWork = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+      q.eq('userId', row.userId).eq('key', `plan-pin-release:${pinId}`)).unique())
+    const deadline = (await readPin())!.releaseDeadline!
+    const cron = learnDueCron()
+    policy.responses = responses
+    vi.setSystemTime(deadline + offset)
+    await f.t.mutation(cron.reference, cron.args)
+    const cancelled = (await readWork())!
+    expect(cancelled).toMatchObject({ inFlight: true, generation: 1 })
+    await f.t.run(ctx => ctx.scheduler.cancel(cancelled.scheduledFunctionId!))
+    if (!sweepLeased) await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    vi.setSystemTime(deadline + 60_000)
+    expect(cancelled.nextAttemptAt).toBeGreaterThan(Date.now())
+    const sweepLease = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWorkCursors').withIndex('by_key', q => q.eq('key', 'delayed_checks')).unique())
+    expect((sweepLease?.leaseExpiresAt ?? 0) > Date.now()).toBe(sweepLeased)
+    expect(await f.t.mutation(cron.reference, cron.args)).toMatchObject({ status: 'scheduled', visited: 1 })
+    const reclaimed = (await readWork())!
+    expect(reclaimed).toMatchObject({ inFlight: true, generation: cancelled.generation + 1 })
+    expect(reclaimed.scheduledFunctionId).not.toBe(cancelled.scheduledFunctionId)
+    await f.t.mutation(processDue, { userId: row.userId, workId: cancelled._id, generation: cancelled.generation })
+    expect(await readWork()).toEqual(reclaimed)
+    expect((await readPin())?.releasedAt).toBeUndefined()
+
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect(await readWork()).toBeNull()
+    expect((await readPin())?.releasedAt).toBeDefined()
+    expect(await f.t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'system_due_work_late' })
+    await expectReflowAfterPinRelease(f)
+  }, 30_000)
+
 test.each(pinnedKinds.flatMap(kind => {
   const paths = kind === 'measurement_cold' || kind === 'measurement_delayed' ? [...pinReleasePaths, 'Canvas entitlement revocation' as const] : pinReleasePaths
   return paths.flatMap(path => [true, false].map(responses => [kind, path, responses] as const))
@@ -2256,7 +2292,7 @@ test.each([true, false])('reflow defers a live Canvas carry captured on dev with
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
 })
 
-test('35 rollback reflow attempts preserve the playable Canvas carry on a captured dev ancestor', async () => {
+test.each([true, false])('35 rollback reflow attempts preserve the playable Canvas carry on a captured dev ancestor with Canvas entitlement=%s', async canvasEntitled => {
   const f = await restoreCapturedDevCanvasCarry()
   const prompt = await f.read()
   expect(prompt?.status).toBe('started')
@@ -2270,6 +2306,7 @@ test('35 rollback reflow attempts preserve the playable Canvas carry on a captur
   expect(JSON.parse(before.plan!.resultSnapshot!).preservedSessionIds).toEqual([])
   expect(before.session?.carriedPlanRevisionId).toBe(f.studyPlanRevisionId)
   policy.responses = false
+  if (!canvasEntitled) await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
   for (let attempt = 0; attempt < 35; attempt++) {
     const { result, metrics } = await f.owner.mutation(async ctx => ({
       result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
@@ -2281,6 +2318,7 @@ test('35 rollback reflow attempts preserve the playable Canvas carry on a captur
   }
   expect(await snapshot()).toEqual(before)
   policy.responses = true
+  if (!canvasEntitled) await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
   const restored = await f.read()
   expect(restored?.status).toBe('started')
   expect(restored?.responsePrompt).toEqual(prompt?.responsePrompt)
