@@ -342,4 +342,19 @@ Resolve these against the real report API before building:
 - Refresh submits exactly the enrollment bounds the banner shows. The cutoff is taken separately at submit time. If the bounds would have to move, for example after the clock went back, the banner updates and nothing is submitted.
 - Copy and Export clear the live region when they start and publish their completion once the cleared state has rendered, so repeating either one is announced each time. "Try again" replaces the error with Loading while it runs, so a repeated failure is announced again.
 
+### 2026-12-02: authority before expiry, and one rule for user actions (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. One new string, recorded below.
+
+**Change:**
+- Authority responses apply before any expiry check: a `disabled` or no-grant discovery, a grant change, a `disabled` receipt and every refusal. An unsampled browser clock is never proof that the token has expired. Before any server sample, an expired-looking token only hides report data and actions. It never discards a server response, blocks discovery or ends the session. Discovery now also returns `serverTime` when reports are off.
+- Copy, Export, Refresh, "Try again" and the capability recheck all run through one action rule:
+  - on start, the action's previous notice and announcement are cleared and its pending state shows;
+  - on completion, the outcome is published after the cleared state has rendered, so a repeated outcome is announced again;
+  - a success clears that action's earlier failure notice.
+- Report actions stay suspended while a capability recheck is pending.
+- "Try again" and the recheck announce their outcome: the error or incomplete-list title on failure. On success they announce the page's own announcement when there is one, otherwise "Checked for the latest report." That last string is new provisional copy.
+- A confirmed build of a replacement run stays watched after a replaced Refresh, even when the Refresh record is retained and a later status check fails. It stays watched until that run returns a terminal result or reaches the five-failure stall. Export and Copy stay off while it is watched.
+- Every place that names a population uses the matrix's population resolver and labels, including the unlinked false-mastery footer, so a Today-flow stratum checked on Canvas reads "Today with Canvas check".
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

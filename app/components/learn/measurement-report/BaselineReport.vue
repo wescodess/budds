@@ -2,7 +2,7 @@
 import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
-  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns,
+  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, populationLabel, populationOf,
   type PopulationKey, type Tone,
 } from './model'
 import type { ReportSession, ReportView } from './reportSession'
@@ -233,7 +233,7 @@ async function copyReference() {
         Legacy Independent history with unverifiable provenance: {{ audit }}. Kept out of every cell.
       </p>
       <p v-for="cell in grouped.unlinked" :key="JSON.stringify(cell.stratum)" class="font-inter text-xs font-medium text-muted-foreground" data-testid="baseline-unlinked">
-        False mastery, no linked check slot ({{ cell.stratum.flow === 'v2_canvas' ? 'Canvas' : 'Today' }}): {{ cell.counts ? `${cell.counts.maturedClaims} matured claims, outcome unknown` : 'withheld, under 5 learners' }}.
+        False mastery, no linked check slot ({{ populationLabel(populationOf(cell.stratum)) }}): {{ cell.counts ? `${cell.counts.maturedClaims} matured claims, outcome unknown` : 'withheld, under 5 learners' }}.
       </p>
     </section>
 

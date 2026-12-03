@@ -7,6 +7,7 @@ import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
 import { formatDateTime, type ReportTransport } from '~/components/learn/measurement-report/model'
 import { POLL_MS, READ_DEADLINE_MS } from '~/components/learn/measurement-report/reportSession'
+import type { ReportSession } from '~/components/learn/measurement-report/reportSession'
 import { useReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import type { LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
 import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery, failedReceipt, sealedManifest, unavailableManifest } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
@@ -195,12 +196,14 @@ async function mountReport(server: ReturnType<typeof createServer>, ledger: Retu
   const Host = defineComponent({
     setup() {
       const reports = useReportSessions({ full: true, enabled: true, viewer, discover: () => ledger.call('discover', server.discover()), transport, now: () => FIXTURE_NOW, reload: () => {} })
+      session = () => reports.session.value
       return () => h(ReportScreen, { reports })
     },
   })
+  let session: () => ReportSession | null = () => null
   const wrapper = await mountSuspended(Host, { attachTo: document.body })
   await flushPromises()
-  return wrapper
+  return Object.assign(wrapper, { session: () => session() })
 }
 
 beforeAll(async () => {
@@ -264,6 +267,8 @@ describe('Baseline report: model-based ledger', () => {
       }
       if (status && (status.value as { status?: string }).status === 'sealed') expect(building).toBe(false)
       if (model.isBuilding(status) && !model.usable(target!)) {
+        if (ledger.quiet()) expect(building || !!retryButton()).toBe(true)
+        expect(enabled('baseline-export')).toBe(false)
         expect(enabled('baseline-refresh')).toBe(false)
         reached.add('build_gated_refresh')
       }
@@ -356,9 +361,10 @@ describe('Baseline report: model-based ledger', () => {
         case 'export_during_read': {
           const retry = retryButton()
           const shown = onScreen()
-          if (!retry || !shown || !enabled('baseline-export')) break
+          if (!shown || !enabled('baseline-export')) break
           ledger.arm('last_page', 'hold')
-          await retry.trigger('click')
+          if (retry) await retry.trigger('click')
+          else void wrapper.session()?.load()
           await flushPromises()
           if (ledger.quiet() || !enabled('baseline-export')) break
           exported = shown

@@ -95,6 +95,8 @@ export function populationOf(stratum: Pick<ReportCell['stratum'], 'flow' | 'chec
   return surface === 'canvas' ? 'canvas' : null
 }
 
+export const populationLabel = (key: PopulationKey | null) => POPULATIONS.find(item => item.key === key)?.label ?? null
+
 export type StratumView = { key: string, label: string, short: string, cell: ReportCell, learnerCell: ReportCell | null }
 export type MeasureView = { population: PopulationKey, metric: MetricKey, horizon: Horizon, strata: StratumView[] }
 export type PopulationColumn =

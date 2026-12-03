@@ -12,7 +12,8 @@ export type TargetRead = {
 }
 export type RequestRecord = { id: string, cutoff: number, range: EnrollmentRange, discovered: boolean, listed: boolean, replacedBy: string | null }
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
-export type NoticeScope = { target: string | null, seal: string | null, building: boolean, view: string | null, refusal: number | null }
+export type ReportAction = 'copy' | 'export' | 'refresh' | 'retry' | 'recheck'
+export type NoticeScope = { target: string | null, seal: string | null, building: boolean, view: string | null, refusal: number | null, action: ReportAction | null }
 export type ReportNotice = { tone: 'warning' | 'destructive', title: string, body: string } & NoticeScope
 export type ReportEvent = { text: string, after: string | null } & NoticeScope
 
@@ -36,6 +37,7 @@ export type ReportFacts = {
   carry: Carry | null
   since: number
   expired: boolean
+  tokenUnconfirmed: boolean
   phase: SessionPhase
   discovery: ReportDiscovery | null
   discoveryErrored: boolean
@@ -58,6 +60,7 @@ export type FactEvent =
   | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
   | { type: 'retry', at: number }
   | { type: 'expired' }
+  | { type: 'unconfirmed', value: boolean }
   | { type: 'requesting', token: number }
   | { type: 'exporting', token: number }
   | { type: 'notice', notice: ReportNotice | null }
@@ -65,7 +68,7 @@ export type FactEvent =
 
 export const NO_READ: TargetRead = { target: null, state: 'none', seal: null, receipt: null, cells: null }
 export const EMPTY_FACTS: ReportFacts = {
-  runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, failures: 0, carry: null, since: 0, expired: false,
+  runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
   phase: 'discovering', discovery: null, discoveryErrored: false, requesting: 0, exporting: 0, notice: null, event: null,
 }
 const NO_RUN: RunFacts = { exact: null, exactFailed: 0, ordinary: null, buildSeen: 0, failed: 0, settled: 0 }
@@ -166,9 +169,11 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       return { ...enabled, phase: event.phase, discovery: event.discovery, discoveryAt: event.at, discoveredAt: event.at }
     }
     case 'retry':
-      return { ...facts, failures: 0, notice: null, event: null, since: Math.max(facts.since, event.at) }
+      return { ...facts, failures: 0, notice: null, event: null, discoveryErrored: false, since: Math.max(facts.since, event.at) }
     case 'expired':
       return { ...facts, expired: true }
+    case 'unconfirmed':
+      return { ...facts, tokenUnconfirmed: event.value }
     case 'requesting':
       return { ...facts, requesting: event.token }
     case 'exporting':
@@ -241,7 +246,7 @@ const placeholder = (target: string, state: DecisionManifest, receipt: Unavailab
 export type DeriveContext = { range: EnrollmentRange | null, pending: boolean }
 
 export function deriveRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
-  if (!target || facts.expired || suspended(facts)) return NO_READ
+  if (!target || facts.expired || facts.tokenUnconfirmed || suspended(facts)) return NO_READ
   const run = facts.runs[target]
   const exact = exactOf(run)
   const ordinary = run?.ordinary ?? null

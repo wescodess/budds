@@ -425,8 +425,19 @@ describe('Baseline report authority follows the installed Convex credential', ()
     expect(server.calls.slice(before)).toHaveLength(0)
   })
 
-  it('ends the session when the installed token for the same subject has already expired', async () => {
+  it('hides the report when the installed token for the same subject has already expired by the unsampled browser clock', async () => {
     server.discover = async () => grantFor()
+    const user = nextUser()
+    signIn(user)
+    const { page } = await mountPage()
+    install(user, FIXTURE_NOW - 1_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+  })
+
+  it('ends the session when the installed token has expired by the server-time sample', async () => {
+    server.discover = async () => ({ ...grantFor(), serverTime: FIXTURE_NOW })
     const user = nextUser()
     signIn(user)
     const { page } = await mountPage()
@@ -463,6 +474,33 @@ describe('Baseline report authority follows the installed Convex credential', ()
     await vi.advanceTimersByTimeAsync(1_500)
     await settle()
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+  })
+
+  it.each([
+    ['with', { serverTime: FIXTURE_NOW }],
+    ['without', {}],
+  ] as const)('regression: reaches the no-grant 404 with a browser clock 20 minutes fast while reports are off, %s serverTime', async (_name, sample) => {
+    vi.setSystemTime(FIXTURE_NOW + 20 * 60_000)
+    server.discover = async () => ({ ...discovery(), status: 'disabled', grants: [], isComplete: true, ...sample })
+    const user = nextUser()
+    token(user, FIXTURE_NOW + 15 * 60_000)
+    session(user)
+    await mountPage()
+    expect(calls(user, 'discoverReports').length).toBeGreaterThan(0)
+    expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
+  })
+
+  it('regression: applies an available discovery without serverTime under a browser clock 20 minutes fast, hiding only the data', async () => {
+    vi.setSystemTime(FIXTURE_NOW + 20 * 60_000)
+    server.discover = async () => grantFor()
+    const user = nextUser()
+    token(user, FIXTURE_NOW + 15 * 60_000)
+    session(user)
+    const { page, sidebar } = await mountPage()
+    expect(status(page)).toBe('active')
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(showError).not.toHaveBeenCalled()
   })
 
   it('keeps the session when the installed token for the same subject has a later expiry', async () => {

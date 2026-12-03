@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { POPULATIONS, STATUS, type PopulationColumn } from './model'
+import { STATUS, populationLabel, type PopulationColumn } from './model'
 
 const { column } = defineProps<{ column: PopulationColumn }>()
 const status = computed(() => column.kind === 'not_admitted' ? 'not_admitted' as const : column.kind === 'withheld' ? 'withheld_population' as const : 'unreported' as const)
-const label = computed(() => POPULATIONS.find(item => item.key === column.population)!.label)
+const label = computed(() => populationLabel(column.population)!)
 const body = computed(() => column.kind === 'not_admitted' ? 'All four measures withheld for this population.' : STATUS[status.value].plain)
 const admitted = computed(() => column.kind === 'not_admitted' && column.admission?.admitted === 0 ? '0 admitted. ' : '')
 </script>

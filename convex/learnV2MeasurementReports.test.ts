@@ -739,7 +739,7 @@ describe('viewer grants and current revocation', () => {
       .toEqual({ version, status: 'available', grants: [], isComplete: true, serverTime: expect.any(Number) })
     capabilities.reports = false
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.discoverReports, { version }))
-      .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
+      .toEqual({ version, status: 'disabled', grants: [], isComplete: true, serverTime: expect.any(Number) })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId }))
       .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
   })
