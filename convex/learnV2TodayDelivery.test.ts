@@ -234,8 +234,13 @@ test('scoring replays preserve the closure established by sealing', async () => 
     submissionId: check.accepted.submissionId })).toEqual({ kind: 'completed' })
   expect(await f.owner.mutation(mastery.commitSealedMasteryAttempt, { tokenIdentifier: userId,
     submissionId: check.accepted.submissionId, executionId: attempt.scoringExecutionId! })).toEqual(attempt._id)
-  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
-    submissionId: check.accepted.submissionId, idempotencyKey: 'closed_public_replay_1234567890' })).toMatchObject({ status: 'scored' })
+  const baseline = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, command)
+  expect(baseline).toMatchObject({ status: 'scored' })
+  for (const { responses, scoring } of [{ responses: true, scoring: false }, { responses: false, scoring: false }, { responses: true, scoring: true }]) {
+    Object.assign(policy, { responses, scoring })
+    expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { ...command,
+      idempotencyKey: `closed_public_replay_${responses}_${scoring}` })).toEqual(baseline)
+  }
   expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toEqual(session)
   expect((await f.opportunities()).find(row => row._id === opportunity._id)).toEqual(opportunity)
 })
@@ -1768,7 +1773,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(checked.value).toMatchObject({ status: 'disabled', scheduledLearners: 0 })
-  expect(checked.metrics.databaseQueries.used).toBe(1)
+  expect(checked.metrics.databaseQueries.used).toBe(2)
   expect(checked.metrics.documentsWritten.used).toBe(0)
   expect(checked.metrics.functionsScheduled.used).toBe(0)
   expect(await f.opportunities()).toEqual(before)

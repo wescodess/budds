@@ -184,7 +184,7 @@ test.each([7, 30] as const)('Canvas discovers and plays its original day-%s item
     expect(await ctx.db.get(sealed.submissionId)).toMatchObject({ contextPins: acceptedPins })
     expect(await ctx.db.get(opportunity.deliveryGrantId!)).toMatchObject({ caseId: item.caseId, provenanceVersion: 'learn-v2.assessment-delivery.canvas.v1' })
     expect(await ctx.db.get(opportunity.authoritativeAttemptId!)).toMatchObject({ kind: 'measurement_delayed', horizonDays: horizon, masteryStateAfter: 'unseen' })
-    if (horizon === 30) expect((await ctx.db.query('learnAssessmentOpportunities').take(8)).find(row => row.horizonDays === 7)).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+    if (horizon === 30) expect((await ctx.db.query('learnAssessmentOpportunities').take(8)).find(row => row.horizonDays === 7)).toMatchObject({ phase: 'abandoned', reasonCode: 'system_due_work_late' })
   })
 })
 
@@ -602,12 +602,13 @@ test.each([true, false])('Canvas-native saved receipts survive Today capability 
       status: 'available', availability: { practice: { status: 'available' } }, practice: opened.practice,
     })
   }
+  const beforeRollback = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
   policy.responses = false
-  const disabled = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
-  expect(disabled?.checkReceipt).toBeUndefined()
+  const savedDuringRollback = await s.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+  expect(savedDuringRollback?.checkReceipt).toEqual(beforeRollback?.checkReceipt)
   const delivery = await s.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args,
     idempotencyKey: 'native_receipt_responses_off_1234567890' })
-  expect(delivery.value).toEqual(disabled)
+  expect(delivery.value).toEqual(savedDuringRollback)
   expect(await s.owner.query(api.learnV2Assessments.getPostSealTeaching, postSealReference))
     .toMatchObject({ status: 'unavailable', reasonCode: 'disabled' })
 })

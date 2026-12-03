@@ -19,7 +19,7 @@ import { parseLearnContract } from '../../shared/learn-v2-responses'
 import { learnMeasurementAllocationSchema, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { isFrozenTodayCanvasAssignment } from '../../shared/learn-v2-today-check'
 import { learnMeasurementEventInputSchema, LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION } from '../../shared/learn-adaptive-events'
-import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
+import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnCheckUsesCanvasSurface, learnDelayedCheckBindingBlock } from './learnV2DelayedDelivery'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, LEARN_DUE_WORK_LEASE_MS, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retainTodayCloseWork, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
@@ -30,7 +30,7 @@ import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readT
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
 import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
-import { getLearnSession } from './learnV2SessionStates'
+import { resolveStoredMeasurementWork, type StoredMeasurementWork } from './learnV2StoredWork'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
 
@@ -67,17 +67,18 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
 }
 
-export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
+export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false,
+  stored?: StoredMeasurementWork | null) {
   if (row.userId !== userId || Date.now() < row.closeAt) return false
   if (row.phase === 'abandoned' && row.todayAdmission === 'closed') return isFrozenTodayMiss(row)
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
-  const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+  const assignment = stored?.assignment ?? (row.assignmentId ? await ctx.db.get(row.assignmentId) : null)
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
-  const closeKind = await readTodayCloseKind(ctx, row, assignment)
+  const closeKind = await readTodayCloseKind(ctx, row, assignment, stored)
   if (!closeKind) return false
   let reasonCode = row.todayWindowOutcome?.closedAt === row.closeAt ? row.todayWindowOutcome.reasonCode : undefined
   if (!reasonCode && verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
-  if (!reasonCode && (row.todayAdmission === 'open' || closeKind === 'pinned')) reasonCode = await readTodayWindowOutcome(ctx, row)
+  if (!reasonCode && (row.todayAdmission === 'open' || closeKind === 'pinned' || closeKind === 'legacy')) reasonCode = await readTodayWindowOutcome(ctx, row)
   if (!reasonCode) {
     const faulted = !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row, false)
     const blocker = faulted ? null : todaySystemMissingForBlocker(row.reasonCode) ?? todaySystemMissingForBlocker(await readTodayFamilyBlocker(ctx, row))
@@ -97,32 +98,28 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
 }
 
 async function closeExpiredLegacyCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
-  protocol: LearnMeasurementProtocol | null) {
-  let reasonCode: string
-  if (row.workPlanPinId && !learnDueWorkEnabled()) reasonCode = LEARN_SYSTEM_DUE_WORK_LATE
-  else if (row.purpose.kind === 'measurement_cold') reasonCode = 'missing_cold'
-  else {
-    const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
-      && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
-    const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
-    const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
-    reasonCode = !blocked ? unblocked : !protocol || !learnDueWorkEnabled() ? row.reasonCode!
-      : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
+  protocol: LearnMeasurementProtocol | null, stored?: StoredMeasurementWork | null) {
+  let reasonCode = row.purpose.kind === 'measurement_cold' ? 'missing_cold' : LEARN_SYSTEM_DUE_WORK_LATE
+  if (row.purpose.kind === 'measurement_delayed' && row.operationalEligibility === 'blocked' && row.reasonCode
+    && !stored && row.reasonCode !== 'missed_window') {
+    if (!protocol || !learnDueWorkEnabled()) reasonCode = row.reasonCode
+    else if (!await learnOpportunityFaultedInWindow(ctx, row)) reasonCode = await closingBlockReason(ctx, assignment, protocol, row) ?? reasonCode
   }
   if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
   await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
-  return reasonCode
 }
 
-export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
-  if (row.userId !== userId || !row.assignmentId || row.submissionId || Date.now() < row.closeAt
-    || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
-  const assignment = await ctx.db.get(row.assignmentId)
+export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false,
+  stored?: StoredMeasurementWork | null) {
+  if (row.userId !== userId || !row.assignmentId || row.submissionId || Date.now() < row.closeAt) return null
+  if (row.phase === 'abandoned' && row.todayAdmission === 'closed') return isFrozenTodayMiss(row) ? 'missed' : 'closed'
+  if (!LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
+  const assignment = stored?.assignment ?? await ctx.db.get(row.assignmentId)
   if (!assignment || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId || assignment.status !== 'admitted') return null
-  if (await usesTodayAdmissionClose(ctx, row, assignment)) return await finalizeExpiredTodayAdmission(ctx, userId, row, verificationExhausted) ? 'missed' : 'closed'
-  const reason = await closeExpiredLegacyCheck(ctx, assignment, row, getFrozenLearnMeasurementProtocol())
-  return reason === 'missed_window' && row.contextPins.kind === 'session'
-    && (await getLearnSession(ctx, row.contextPins.studySessionId))?.status === 'missed' ? 'missed' : 'closed'
+  const work = stored === undefined ? await resolveStoredMeasurementWork(ctx, { userId, assessment: row, assignment }) : stored
+  if (await readTodayCloseKind(ctx, row, assignment, work)) return await finalizeExpiredTodayAdmission(ctx, userId, row, verificationExhausted, work) ? 'missed' : 'closed'
+  await closeExpiredLegacyCheck(ctx, assignment, row, getFrozenLearnMeasurementProtocol(), work)
+  return 'closed'
 }
 
 export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, reasonCode: string) {
@@ -351,13 +348,12 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
-  if (await usesTodayAdmissionClose(ctx, row, assignment)) {
-    if (observedAt >= row.closeAt) await finalizeExpiredTodayAdmission(ctx, row.userId, row)
-    else if (todayAdmissionEnabled() && await usesTodayAdmission(ctx, row, assignment)) await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
+  if (observedAt >= row.closeAt) {
+    await finalizeExpiredPinnedCheck(ctx, row.userId, row)
     return
   }
-  if (observedAt >= row.closeAt) {
-    await closeExpiredLegacyCheck(ctx, assignment, row, protocol)
+  if (await usesTodayAdmissionClose(ctx, row, assignment)) {
+    if (todayAdmissionEnabled() && await usesTodayAdmission(ctx, row, assignment)) await openTodayAdmission(ctx, assignment, protocol, row, observedAt)
     return
   }
   const reason = await openingBlockReason(ctx, assignment, protocol, row)

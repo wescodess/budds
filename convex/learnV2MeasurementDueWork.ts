@@ -4,7 +4,7 @@ import { internalMutation, internalQuery, type MutationCtx } from './_generated/
 import { internal } from './_generated/api'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import type { Doc, Id } from './_generated/dataModel'
-import { closeUnplayableLearnCheck, finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
+import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck, finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, materializeLearnMeasurementDueBatch, extendLearnDueWorkCoverage, processLearnMeasurementDueOpportunity, retryTodayAdmissionForOwner } from './lib/learnV2MeasurementDueWork'
 import { enqueueLearnDueWork, learnDueWorkEnabled, learnUnprocessedOpeningDispatchAt, learnDueWorkBackoff, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_HOUR_MS, LEARN_DUE_WORK_LEASE_MS, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { retireLearnMeasurementDueWork } from './lib/learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
@@ -13,6 +13,7 @@ import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readToda
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { readLearnPlanPinReleaseTarget, retireLearnPlanPinWork } from './lib/learnV2PlanPins'
+import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
@@ -27,6 +28,8 @@ const workArgs = { userId: v.string(), workId: v.id('learnMeasurementDueWork'), 
 const step = makeFunctionReference<'mutation', Chain, SweepResult>('learnV2MeasurementDueWork:continueDelayedCheckSweep')
 const ownerWork = makeFunctionReference<'mutation', WorkArgs, null>('learnV2MeasurementDueWork:processDelayedCheckWork')
 const applyWork = makeFunctionReference<'mutation', WorkArgs, null>('learnV2MeasurementDueWork:applyDelayedCheckWork')
+const legacyClosePage = makeFunctionReference<'mutation', { through: number, cursor: string }>('learnV2MeasurementDueWork:continueLegacyDelayedCloseSweep')
+const legacyClose = makeFunctionReference<'mutation', { opportunityId: Id<'learnAssessmentOpportunities'> }>('learnV2MeasurementDueWork:closeLegacyDelayedCheck')
 const continuation = makeFunctionReference<'mutation', { userId: string, cursor?: string, through: number, expectedSequence?: number, coverageComplete?: boolean, fromCron?: boolean }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility')
 const sweepResult = v.object({ status: v.union(v.literal('disabled'), v.literal('busy'), v.literal('stale'), v.literal('scheduled'), v.literal('complete')),
   visited: v.number(), scheduledLearners: v.number(), continued: v.boolean() })
@@ -38,9 +41,33 @@ function dueRange(ctx: MutationCtx, target: number, rollbackOnly: boolean) {
     : work.withIndex('by_nextAttemptAt', q => q.lte('nextAttemptAt', target))
 }
 
-async function readDueWork(ctx: MutationCtx, target: number, limit: number, rollbackOnly: boolean) {
-  return await dueRange(ctx, target, rollbackOnly).take(limit)
+async function dispatchLegacyClosePage(ctx: MutationCtx, through: number, cursor: string | null) {
+  const page = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt', q => q
+      .eq('todayAdmission', undefined).eq('workPlanPinId', undefined).eq('phase', 'test_open').eq('contextPins.kind', 'session')
+      .eq('purpose.kind', 'measurement_delayed').lte('closeAt', through))
+    .paginate({ cursor, numItems: LEARN_DUE_WORK_PAGE_SIZE, maximumBytesRead: 1024 * 1024 })
+  for (const row of page.page) await ctx.scheduler.runAfter(0, legacyClose, { opportunityId: row._id })
+  if (!page.isDone) await ctx.scheduler.runAfter(0, legacyClosePage, { through, cursor: page.continueCursor })
+  return { visited: page.page.length, continued: !page.isDone }
 }
+
+export const continueLegacyDelayedCloseSweep = internalMutation({
+  args: { through: v.number(), cursor: v.string() },
+  handler: async (ctx, args) => { await dispatchLegacyClosePage(ctx, args.through, args.cursor) },
+})
+
+export const closeLegacyDelayedCheck = internalMutation({
+  args: { opportunityId: v.id('learnAssessmentOpportunities') },
+  handler: async (ctx, { opportunityId }) => {
+    ctx = learnReadContext(ctx)
+    const row = await ctx.db.get(opportunityId)
+    if (!row || row.phase !== 'test_open' || row.todayAdmission !== undefined || row.workPlanPinId || row.closeAt > Date.now()
+      || await hasAccountDeletionTombstone(ctx, row.userId)) return
+    const work = await resolveStoredMeasurementWork(ctx, { userId: row.userId, assessment: row })
+    if (work?.fixed) await finalizeExpiredPinnedCheck(ctx, row.userId, row, false, work)
+  },
+})
 
 function dispatchArgs(work: Doc<'learnMeasurementDueWork'>): WorkArgs {
   return { userId: work.userId, workId: work._id, generation: work.generation + 1,
@@ -78,10 +105,10 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain, reclaimed = 0): Prom
   if (!cursor || cursor.leaseId !== chain.leaseId) return idle('stale')
   const rollbackOnly = !learnDueWorkEnabled()
   const limit = LEARN_DUE_WORK_PAGE_SIZE - reclaimed
-  const rows = limit ? await readDueWork(ctx, chain.target, limit, rollbackOnly) : []
+  const rows = limit ? await dueRange(ctx, chain.target, rollbackOnly).take(limit) : []
   for (const work of rows) await dispatchDueWork(ctx, work, Date.now())
   const visited = reclaimed + rows.length
-  const moreDue = (await readDueWork(ctx, chain.target, 1, rollbackOnly)).length > 0
+  const moreDue = (await dueRange(ctx, chain.target, rollbackOnly).first()) !== null
   const work = () => ctx.db.query('learnMeasurementDueWork')
   const inFlight = rollbackOnly
     ? await work().withIndex('by_duringRollback_and_inFlight', q => q.eq('duringRollback', true).eq('inFlight', true)).first() !== null
@@ -102,13 +129,16 @@ export const sweepDelayedCheckEligibility = internalMutation({
     const now = Date.now()
     const rollbackOnly = !learnDueWorkEnabled()
     // Include still-leased work when checking for overdue pin releases.
-    const [rollbackWork] = rollbackOnly ? await readDueWork(ctx, now + LEARN_DUE_WORK_LEASE_MS, 1, true) : []
+    const rollbackWork = rollbackOnly ? await dueRange(ctx, now + LEARN_DUE_WORK_LEASE_MS, true).first() : null
+    const legacy = rollbackOnly ? await dispatchLegacyClosePage(ctx, now, null) : { visited: 0, continued: false }
+    const rollbackResult = legacy.visited || legacy.continued
+      ? { ...legacy, status: 'scheduled' as const, scheduledLearners: legacy.visited } : idle('disabled')
     const reclaimed = !rollbackOnly || rollbackWork ? await reclaimExpiredPlanPinWork(ctx, now) : 0
     if (rollbackOnly && !reclaimed && (!rollbackWork || rollbackWork.nextAttemptAt > now)) {
-      if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return idle('disabled')
+      if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return rollbackResult
       const retry = await ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_nextAttemptAt', q =>
         q.eq('kind', 'today_retry').lte('nextAttemptAt', now)).first()
-      if (!retry) return idle('disabled')
+      if (!retry) return rollbackResult
       await ctx.db.patch(retry._id, { duringRollback: true })
     }
     const cursor = await readCursor(ctx)
@@ -371,17 +401,26 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
     if (assignment?.status === 'admitted') {
       const opportunity = work.assessmentOpportunityId ? await ctx.db.get(work.assessmentOpportunityId) : null
       if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
-      const journalClose = (work.kind === 'today_close' || work.kind === 'close') && opportunity && await usesTodayAdmissionClose(ctx, opportunity, assignment)
+      const isClose = work.kind === 'today_close' || work.kind === 'close'
+      const stored = isClose && opportunity && opportunity.todayAdmission === undefined
+        ? await resolveStoredMeasurementWork(ctx, { userId: work.userId, assessment: opportunity, assignment }) : null
+      const journalClose = isClose && opportunity && (!!stored?.today || await usesTodayAdmissionClose(ctx, opportunity, assignment))
       if (work.kind === 'today_close' || journalClose) {
         if (journalClose && opportunity && opportunity.todayAdmission !== 'closed' && work.dueAt === opportunity.closeAt) {
           const now = Date.now()
           if (now < opportunity.closeAt) { await waitForDomain(ctx, work, opportunity.closeAt); return null }
           const protocol = getFrozenLearnMeasurementProtocol()
-          if (!protocol || work.todayVerificationExhausted)
-            await finalizeExpiredTodayAdmission(ctx, work.userId, opportunity, work.todayVerificationExhausted)
+          if (!protocol || work.todayVerificationExhausted || stored?.authority === 'legacy')
+            await finalizeExpiredTodayAdmission(ctx, work.userId, opportunity, work.todayVerificationExhausted, stored ?? undefined)
           else await processLearnMeasurementDueOpportunity(ctx, assignment, protocol, opportunity, now)
         }
-      } else if (!enabled) return null
+      } else if (!enabled) {
+        if (!stored?.fixed || !opportunity || Date.now() < opportunity.closeAt) {
+          await waitForDomain(ctx, work, opportunity?.closeAt ?? Infinity)
+          return null
+        }
+        await finalizeExpiredPinnedCheck(ctx, work.userId, opportunity, work.todayVerificationExhausted, stored)
+      }
       else if (opportunity?.purpose.kind === 'measurement_delayed') {
         const now = Date.now()
         const closeUnverified = work.kind === 'close' && work.todayVerificationExhausted

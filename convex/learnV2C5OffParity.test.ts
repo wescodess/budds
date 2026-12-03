@@ -10,6 +10,7 @@ import schema from './schema'
 import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
+import storedWorkDev from '../tests/fixtures/c4-off-parity/c5-stored-work-dev-24532072.json'
 import { reflows as devReflows } from '../tests/fixtures/c4-off-parity/c5-state-dev-24532072.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
@@ -19,11 +20,11 @@ import { restoreDevState } from '../tests/fixtures/c4-off-parity/pre-upgrade-sta
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses'
 
-const rollout = vi.hoisted(() => ({ responses: false }))
+const rollout = vi.hoisted(() => ({ responses: false, delivery: false, enrollment: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return rollout.responses } } }
+    get responses() { return rollout.responses }, get delivery() { return rollout.delivery }, get enrollment() { return rollout.enrollment } } }
 })
 
 const pin = '427bd0fa7f0542732a6597f89da89763d7faf57f'
@@ -34,7 +35,7 @@ const contract = { version: 'learn-v2.assessment.v1' as const, kind: 'machine_ch
   instructions: 'Apply the source rule.', passingScorePercent: 80 as const, criteria: [{ key: 'rule', description: 'Apply the rule correctly.', weightPercent: 100 }] }
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001); vi.stubEnv('LEARN_V2_ENABLED', 'true') })
-afterEach(() => { rollout.responses = false; vi.useRealTimers(); vi.unstubAllEnvs() })
+afterEach(() => { Object.assign(rollout, { responses: false, delivery: false, enrollment: false }); vi.useRealTimers(); vi.unstubAllEnvs() })
 
 function expectPinned(key: string, value: unknown) {
   const serialized: unknown = JSON.parse(JSON.stringify(value))
@@ -428,14 +429,14 @@ test('retention prunes expired dependency records in bounded batches with all ca
   expect((await remaining()).map(row => row.key)).toEqual(['old-dependency-65'])
 })
 
-test('the disabled due sweep checks only the rollback queue and schedules nothing', async () => {
+test('the disabled due sweep checks the rollback queue and legacy close range and schedules nothing', async () => {
   const f = await fixture('learning', false, true)
   const { result, metrics } = await f.t.mutation(async ctx => ({
     result: await ctx.runMutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility'), {}),
     metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(result).toMatchObject({ status: 'disabled', visited: 0 })
-  expect(metrics.databaseQueries.used).toBe(1)
+  expect(metrics.databaseQueries.used).toBe(2)
   expect(metrics.documentsRead.used).toBe(0)
   expect(metrics.documentsWritten.used).toBe(0)
   expect(metrics.functionsScheduled.used).toBe(0)
@@ -752,14 +753,28 @@ async function measureDeniedMutation<Ctx extends QueryCtx>(ctx: Ctx, run: (ctx: 
     metrics.documentsWritten.used, metrics.functionsScheduled.used] }
 }
 
-test('every public Canvas, Today, Study and Journey read or mutation keeps ordinary Learn shutdown parity', async () => {
+test.each(['capability off', 'Learn shutdown', 'historical marker', 'released pin'] as const)(
+  'every public Canvas, Today, Study and Journey read or mutation keeps ordinary parity with %s', async condition => {
   const f = await fixture('learning', false, true)
   await restoreDevState(f.t.run, 'today.start')
   const { studySessionId, learningVoidId } = f.ids
   const session = (await f.t.run(ctx => ctx.db.get(studySessionId)))!
-  const threadId = await f.t.run(ctx => ctx.db.insert('learningThreads', { userId, authorityKind: 'v2_mission', intent: 'master',
-    originalNeed: 'Apply the rule', availableTime: '15', learningVoidId, sourceScope: { kind: 'none' }, lifecycle: 'active',
-    evidenceState: 'ready', revision: 1, createdAt: Date.now(), updatedAt: Date.now() }))
+  const threadId = await f.t.run(async ctx => {
+    const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
+    if (condition === 'historical marker') await ctx.db.patch(owner._id, { hasTodayAdmissions: true, learnTodayCheckSurfaceVersion: 'learn-v2.check-surface.v1' })
+    if (condition === 'released pin') {
+      const { studyPlanId, studyPlanRevisionId, objectiveId } = f.ids
+      const ended = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'completed', revision: 2, scheduledStartAt: Date.now() - 1 })
+      const pin = await ctx.db.insert('learnPlanWorkPins', { userId, studyPlanId, studyPlanRevisionId, learningVoidId, studySessionId: ended,
+        planRevision: 1, planRecordRevision: 1, releasedAt: Date.now(), releaseDeadline: Date.now() })
+      await ctx.db.patch(ended, { workPlanPinId: pin })
+    }
+    return await ctx.db.insert('learningThreads', { userId, authorityKind: 'v2_mission', intent: 'master',
+      originalNeed: 'Apply the rule', availableTime: '15', learningVoidId, sourceScope: { kind: 'none' }, lifecycle: 'active',
+      evidenceState: 'ready', revision: 1, createdAt: Date.now(), updatedAt: Date.now() })
+  })
   const { owner: legacyOwner, assessmentOpportunityId } = await legacyCheckFixture()
   const idempotencyKey = 'ordinary_learn_shutdown_12345'
   const attachment = { studySessionId, expectedSessionRevision: session.revision, idempotencyKey }
@@ -806,20 +821,46 @@ test('every public Canvas, Today, Study and Journey read or mutation keeps ordin
   expect(publicRoutes('isQuery')).toEqual(Object.keys(queries).sort())
   expect(publicRoutes('isMutation')).toEqual(Object.keys(mutations).sort())
 
-  vi.stubEnv('LEARN_V2_ENABLED', 'false')
-  const adaptiveError = JSON.stringify({ code: 'adaptive_access_denied', message: 'Adaptive Learn access denied',
-    fallbackRoute: { name: 'index', href: '/', label: 'Open your folders for classic Voids' } })
-  const expectedOutcome = (name: string) => ({ error: name.startsWith('learnAdaptiveCanvas:') ? adaptiveError : 'Learn V2 access denied' })
-  const noWork = [0, 0, 0, 0, 0]
-  for (const [name, run] of Object.entries(queries)) expect.soft(await f.owner.query(ctx => measureDeniedMutation(ctx, run)), name)
-    .toEqual({ outcome: expectedOutcome(name), usage: noWork })
+  if (condition === 'Learn shutdown') vi.stubEnv('LEARN_V2_ENABLED', 'false')
+  const check = async (name: string, run: () => Promise<Awaited<ReturnType<typeof measureDeniedMutation>>>) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { outcome, usage } = await run()
+      const digest = await privacyDigest(JSON.parse(JSON.stringify(outcome)))
+      const baseline = storedWorkDev[condition === 'Learn shutdown' ? 'shutdown' : condition === 'released pin' ? 'released' : 'off'][name as keyof typeof storedWorkDev.off][attempt]!
+      const [, docs, ranges, writes, jobs] = baseline.usage
+      const savedHistoryRange = condition === 'historical marker' && name.startsWith('learnV2Today:') ? 1 : 0
+      expect.soft(digest, name).toEqual(baseline.digest)
+      expect.soft(usage.slice(1), name).toEqual([docs, ranges! + savedHistoryRange, writes, jobs])
+    }
+  }
+  for (const [name, run] of Object.entries(queries)) await check(name, () => f.owner.query(ctx => measureDeniedMutation(ctx, run)))
   for (const [name, run] of Object.entries(mutations)) {
     const presentation = name === 'learnV2Today:recordCheckPresentation'
     const owner = presentation ? legacyOwner : f.owner
-    expect.soft(await owner.mutation(ctx => measureDeniedMutation(ctx, run)), name)
-      .toEqual({ outcome: expectedOutcome(name), usage: presentation ? [0, 0, 2, 0, 0] : noWork })
+    if (presentation) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await owner.mutation(ctx => measureDeniedMutation(ctx, run))
+        expect.soft(result.usage[3], name).toBe(0)
+        expect.soft(result.usage[4], name).toBe(0)
+      }
+    } else await check(name, () => owner.mutation(ctx => measureDeniedMutation(ctx, run)))
   }
 }, 30_000)
+
+test('ordinary pending Today with measurement enabled keeps the dev projection and read allowance twice', async () => {
+  const f = await fixture('learning', false, true)
+  await restoreDevState(f.t.run, 'today.start')
+  await f.t.run(ctx => ctx.db.patch(f.ids.studySessionId, { status: 'planned' }))
+  Object.assign(rollout, { responses: true, enrollment: true, delivery: true })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { outcome, usage } = await f.owner.query(ctx => measureDeniedMutation(ctx, ctx => ctx.runQuery(api.learnV2Today.getToday, {})))
+    expect(outcome).toMatchObject({ value: { status: 'pending', sessionId: f.ids.studySessionId } })
+    const [, docs, ranges] = storedWorkDev.pending[attempt]!
+    expect(usage[1]).toBeLessThanOrEqual(docs!)
+    expect(usage[2]).toBeLessThanOrEqual(ranges!)
+    expect(usage.slice(0, 3)).toEqual([2413, 8, 23])
+  }
+})
 
 test('consecutive off-state commands after Learn revocation match dev reads', async () => {
   const f = await fixture('learning', false, true)

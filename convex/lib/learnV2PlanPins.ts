@@ -110,10 +110,6 @@ export async function readLearnSessionAssessment(ctx: ReadCtx, session: Session)
   return { ...row, contextPins: pins }
 }
 
-export async function hasStoredLearnAssessmentAuthority(ctx: ReadCtx, row: Assessment, plan?: Plan) {
-  return row.submissionId !== undefined || row.todayAdmission !== undefined || !!await readLearnAssessmentPlanPin(ctx, row, plan, true)
-}
-
 async function setThreadPlanPin(ctx: MutationCtx, threadId: Id<'learningThreads'>, userId: string, learningVoidId: Id<'learningVoids'>, pinId: Pin['_id']) {
   const thread = await ctx.db.get(threadId)
   if (thread?.userId !== userId || thread.learningVoidId !== learningVoidId || thread.deletionStartedAt !== undefined)

@@ -51,7 +51,8 @@ import { freezeFirstIndependentClaimForOwner, writeMeasurementOpportunityFact } 
 import { materializeLearnMeasurementAssignment } from './lib/learnV2MeasurementDueWork'
 import { resolveLearnRetainedShell } from './lib/learnV2DelayedDelivery'
 import { readLearnSessionPlanAuthority, hasLearnDedicatedCheckCapacity, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
-import { hasStoredLearnAssessmentAuthority, isLiveLearnPlanWork, readLearnSessionAssessment } from './lib/learnV2PlanPins'
+import { isLiveLearnPlanWork } from './lib/learnV2PlanPins'
+import { resolveStoredMeasurementWork, type StoredMeasurementWork } from './lib/learnV2StoredWork'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { appendLearnMeasurementFact, writeLearnResponseAcceptanceFact } from './lib/learnV2MeasurementFacts'
 import { stampPostSealTeachingAttempt } from './lib/learnV2PostSealStamp'
@@ -280,8 +281,8 @@ async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target:
 
 async function legacyScoringScope(ctx: MutationCtx | QueryCtx, userId: string, target: Id<'studySessions'> | Doc<'studySessions'> | null) {
   const scope = await sessionScope(ctx, userId, target)
-  const assessment = await readLearnSessionAssessment(ctx, scope.session)
-  if (assessment && await hasStoredLearnAssessmentAuthority(ctx, assessment, scope.plan))
+  const work = await resolveStoredMeasurementWork(ctx, { userId, session: scope.session })
+  if (work)
     throw new Error('Saved submission and verified execution receipt required')
   return scope
 }
@@ -610,9 +611,9 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
 
 const assistanceDenied = (revision: number) => ({ status: 'denied' as const, revision, reasonCode: 'unavailable' as const })
 
-async function rollbackAssistanceUnavailable(ctx: MutationCtx, userId: string, session: Doc<'studySessions'> | null, revision: number) {
-  if (session?.userId !== userId || session.assessmentPurpose !== 'measurement_delayed' || !session.assessmentOpportunityId) return false
-  try { return await recordTodayDeliveryInterruption(ctx, { sessionId: session._id, sessionRevision: revision, opportunityId: session.assessmentOpportunityId }, true) }
+async function rollbackAssistanceUnavailable(ctx: MutationCtx, work: StoredMeasurementWork | null, revision: number) {
+  if (!work?.today || !work.session) return false
+  try { return await recordTodayDeliveryInterruption(ctx, { sessionId: work.session._id, sessionRevision: revision, opportunityId: work.assessment._id }, true) }
   catch (error) {
     if (!isLearnReadIncomplete(error)) throw error
     return true
@@ -624,13 +625,14 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx)
     const session = await getLearnSession(ctx, args.studySessionId)
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && await rollbackAssistanceUnavailable(ctx, userId, session, args.expectedSessionRevision))
+    const work = session?.assessmentOpportunityId && await resolveStoredMeasurementWork(ctx, { userId, session }) || null
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && await rollbackAssistanceUnavailable(ctx, work, args.expectedSessionRevision))
       return assistanceDenied(args.expectedSessionRevision)
     const scope = await sessionScope(ctx, userId, session)
     const assessments = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_contextPins_studySessionId', q =>
         q.eq('userId', userId).eq('contextPins.studySessionId', scope.session._id)).take(3)
-      : scope.session.assessmentOpportunityId ? [await ctx.db.get(scope.session.assessmentOpportunityId)] : []
+      : work ? [work.assessment] : scope.session.assessmentOpportunityId ? [await ctx.db.get(scope.session.assessmentOpportunityId)] : []
     if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind)))
       throw new Error('Assessment assistance is unavailable before sealing')
@@ -1227,6 +1229,7 @@ export async function scoreMasterySubmissionForOwner(
   if (await requireAuth(ctx) !== tokenIdentifier) throw new Error('Learn access denied')
   const request = parsePublicLearnRequest(scoreMasterySubmissionSchema, args)
   const reservation = await ctx.runMutation(internal.learnV2Mastery.beginSealedMasteryScoring, { tokenIdentifier, submissionId: request.submissionId })
+  if (reservation.kind === 'disabled') return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'disabled', reasonCodes: ['disabled'] }
   if (reservation.kind === 'receipt') {
     await ctx.runMutation(internal.learnV2Mastery.commitSealedMasteryAttempt, { tokenIdentifier, submissionId: request.submissionId, executionId: reservation.executionId })
   } else if (reservation.kind === 'acquired') {
@@ -1397,7 +1400,7 @@ const storedTodayMasterySubmission = budgetLearnMutation('learnV2Mastery:acceptS
     if (await requireAuth(ctx) !== args.tokenIdentifier) throw new Error('Learn access denied')
     ctx = learnReadContext(ctx)
     const opportunity = await ctx.db.get(args.assessmentOpportunityId)
-    if (opportunity?.userId !== args.tokenIdentifier || !await hasStoredLearnAssessmentAuthority(ctx, opportunity)) return null
+    if (!opportunity || !await resolveStoredMeasurementWork(ctx, { userId: args.tokenIdentifier, assessment: opportunity })) return null
     validateAttemptRequest(args)
     return await acceptCompatibilityResponse(ctx, args, opportunity)
   },

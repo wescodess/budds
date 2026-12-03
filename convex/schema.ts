@@ -1961,6 +1961,9 @@ export default defineSchema({
     .index('by_phase_and_openAt', ['phase', 'openAt'])
     .index('by_phase_and_closeAt', ['phase', 'closeAt'])
     .index('by_userId_and_phase_and_openAt', ['userId', 'phase', 'openAt'])
+    .index('by_userId_and_phase_and_openAt_and_delayedCheckId', ['userId', 'phase', 'openAt', 'delayedCheckId'])
+    .index('byTodayAdmissionWorkPlanPinIdPhaseContextKindPurposeKindCloseAt',
+      ['todayAdmission', 'workPlanPinId', 'phase', 'contextPins.kind', 'purpose.kind', 'closeAt'])
     .index('by_userId_and_phase_and_closeAt', ['userId', 'phase', 'closeAt'])
     .index('by_userId_and_firstCheckClaim_claimKey_and_checkSequence', ['userId', 'firstCheckClaim.claimKey', 'checkSequence']),
   learnMeasurementTodayLedgers: defineTable(measurementStorage.todayAdmissionLedgerFields)

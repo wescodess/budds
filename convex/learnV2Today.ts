@@ -4,7 +4,8 @@ import type { Doc } from './_generated/dataModel'
 import { v } from 'convex/values'
 import { internalMutation, mutation, query } from './_generated/server'
 import type { MutationCtx, QueryCtx } from './_generated/server'
-import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { observedLearnOwner, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { hasStoredMeasurementHistory, resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { localDateAt } from '../shared/learn-v2-mastery'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord, masteryScopeKey } from './lib/learnV2MasteryScope'
@@ -19,7 +20,7 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import type { LearnV2AssessmentState } from './lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { ACTIVE_LEARN_SESSION_STATUSES, readLearnSessionPlanAuthority, isDedicatedLearnCheck, readLearnFixedStatusSessions, readLearnOrdinaryStatusSessions,
+import { ACTIVE_LEARN_SESSION_STATUSES, readLearnSessionPlanAuthority, isDedicatedLearnCheck, isStoredDedicatedLearnCheck, readLearnFixedStatusSessions, readLearnOrdinaryStatusSessions,
   readLearnTodayCarriedSessions, MAX_LEARN_DEDICATED_CHECKS } from './lib/learnV2FixedChecks'
 import { CURRENT_V2_FALLBACK_ROUTE, hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { prepareCanvasSessionForOwner, projectVerifiedTodayCanvasCheckPointer, readCanvasCheckPointerForOwner } from './learnAdaptiveCanvas'
@@ -36,6 +37,7 @@ import { budgetLearnMutation, isLearnReadIncomplete, throwLearnReadBudgetExceede
 const MAX_SESSIONS = 128
 const todayReadLimit = { status: 'blocked', reason: 'today_candidate_limit' } as const
 const pointerReadLimit = { status: 'unavailable', reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null } as const
+const pointersDisabled = () => ({ status: 'disabled' as const, reasonCode: 'disabled', checks: [], isDone: true, continueCursor: null })
 const MAX_CLAIMS = 32
 const POINTER_READ_RESERVE = 896
 const POINTER_CANDIDATE_LIMIT = 8
@@ -323,8 +325,9 @@ function pointerOrder(left: PointerPosition, right: PointerPosition) {
 }
 
 async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: string | null = null,
-  pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION, active: LearnTodayCheckPointer[] = []) {
-  const continuation = rememberAdmissions(pointerCursorReference(cursor), active)
+  pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION, active: LearnTodayCheckPointer[] = [], savedOnly = false) {
+  const start = rememberAdmissions(pointerCursorReference(cursor), active)
+  const continuation = savedOnly ? { ...start, mainDone: true, versionsDone: true, versions: [] } : start
   const emitted = new Set(continuation.emittedAdmissions)
   const checks = [...active]
   let progress = continuation
@@ -449,7 +452,7 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
         const row = await ctx.db.get(response.assessmentOpportunityId)
         if (!row || row.userId !== userId || row.submissionId !== response._id || row.contextPins.kind !== 'session' || !row.contextPins.canvas
           || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(row.purpose.kind)) continue
-        if (row.todayAdmission === undefined && POINTER_PHASES.some(phase => phase === row.phase)) continue
+        if (!savedOnly && row.todayAdmission === undefined && POINTER_PHASES.some(phase => phase === row.phase)) continue
         if (!emitted.has(row.delayedCheckId) && !pageReferences.includes(row.delayedCheckId) && !checks.some(check => check.reference === row.delayedCheckId))
           pageReferences.push(row.delayedCheckId)
       }
@@ -474,7 +477,8 @@ async function surfaceCanvasPointers(ctx: QueryCtx, userId: string) {
 
 async function todayCanvasCohort(ctx: QueryCtx | MutationCtx, userId: string) {
   if (todayCanvasChecksEnabled()) return true
-  const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  const observed = observedLearnOwner(ctx, userId)
+  const owner = observed === undefined ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique() : observed
   if (owner?.learnTodayCheckSurfaceVersion) return true
   for (const entryPoint of ['today', 'session_deep_link'] as const) {
     const assignment = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_flow_and_entryPoint_and_status', q =>
@@ -488,11 +492,17 @@ export const getCheckPointers = query({
   args: { cursor: v.optional(v.string()), pointerVersion: v.optional(v.literal(LEARN_TODAY_CHECK_POINTER_VERSION)) }, returns: todayCheckPointersValidator,
   handler: async (ctx, args) => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireLearnV2QueryAccess(ctx)
-    if (!await surfaceCanvasPointers(ctx, userId)) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [], isDone: true, continueCursor: null }
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && observedLearnOwner(ctx, userId)?.learnTodayCheckSurfaceVersion) {
+      const saved = await readTodayCheckPointers(measurementReadContext(ctx, userId), userId, args.cursor, args.pointerVersion, [], true)
+      return !args.cursor && saved.isDone && !saved.checks.length ? pointersDisabled() : saved
+    }
+    if (!await surfaceCanvasPointers(ctx, userId)) return pointersDisabled()
     ctx = measurementReadContext(ctx, userId)
     const { admissionAfter, admissionThrough, ...continuation } = pointerCursorReference(args.cursor ?? null)
     if (continuation.startedAt < Date.now() - 3_600_000) return { ...pointerReadLimit, status: 'restart_required' as const, reasonCode: 'cursor_expired', checks: [] }
     if (args.cursor && admissionAfter === undefined) return await readTodayCheckPointers(ctx, userId, args.cursor, args.pointerVersion)
+    if (!observedLearnOwner(ctx, userId)?.activeTodayAdmissions?.length)
+      return await readTodayCheckPointers(ctx, userId, pointerCursor(continuation), args.pointerVersion)
     const inventory = await readTodayAdmissionInventory(ctx, userId, { afterRevision: admissionAfter, throughRevision: admissionThrough })
     const active = await readTodayCanvasAdmissions(ctx, userId, inventory.live, args.pointerVersion)
     if (inventory.limited)
@@ -541,7 +551,7 @@ export const recordCheckPresentation = mutation({ ...checkPresentation.public, r
 
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
-async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveTodayAdmissions = []) {
+async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveTodayAdmissions = [], hasMeasurementHistory = true) {
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     let dedicatedOverflow = false
@@ -555,13 +565,13 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       if (!session) return readLimit
       sessions.push(session)
     } else {
-      const plans = await readTodayPlanSessions(ctx, userId, gated, legacy)
+      const plans = await readTodayPlanSessions(ctx, userId, gated, legacy, hasMeasurementHistory)
       if (plans.status === 'incomplete') return readLimit
       if (plans.status === 'capacity') return capacity
       sessions.push(...plans.sessions)
     }
     for (const status of native ? [] : ACTIVE_LEARN_SESSION_STATUSES) {
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && !dedicatedOverflow) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && hasMeasurementHistory && !dedicatedOverflow) {
         const limit = MAX_LEARN_DEDICATED_CHECKS - dedicated.length + 1
         const checks = await readLearnFixedStatusSessions(ctx, userId, status, limit, legacy)
         if (!checks) return readLimit
@@ -574,6 +584,9 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const candidates: Candidate[] = []
     for (const session of sessions) {
       if (gated && !await hasTodayReadRoom(ctx, 7)) return readLimit
+      if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)
+        && (session.hasCompactState || session.assessmentPurpose === 'measurement_cold' || session.status === 'in_progress')
+        && await resolveStoredMeasurementWork(ctx, { userId, session })) continue
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && session.assessmentOpportunityId) {
         const check = await ctx.db.get(session.assessmentOpportunityId)
         if (check && check.userId !== userId) continue
@@ -581,6 +594,8 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           if (!check) continue
           const assignment = check.assignmentId ? await ctx.db.get(check.assignmentId) : null
           if (check.assignmentId && assignment?.userId !== userId) continue
+          const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: check, session, assignment })
+          if (!work?.fixed) continue
           if (await usesTodayAdmission(ctx, check, assignment) && check._id !== native?.row._id) continue
           if (check.contextPins.kind === 'session' && check.contextPins.canvas
             && (todayCanvasChecksEnabled() || isFrozenTodayCanvasAssignment(assignment))) continue
@@ -665,7 +680,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     } })() }, plan: { revisionId: candidate.plan._id, recordRevision: candidate.planRecordRevision!, blueprintRevisionId: candidate.blueprint._id, blueprintRecordRevision: candidate.blueprint.recordRevision }, ...(assessment.kind === 'ordinary' ? {} : { assessment: todayAssessmentSummary(assessment) }), nextScheduledAt }
 }
 
-async function readTodayPlanSessions(ctx: QueryCtx, userId: string, gated: boolean, legacy = legacyLearnSessionReads(ctx)) {
+async function readTodayPlanSessions(ctx: QueryCtx, userId: string, gated: boolean, legacy = legacyLearnSessionReads(ctx), hasMeasurementHistory = true) {
   const sessions: Doc<'studySessions'>[] = []
   for (const status of ACTIVE_LEARN_SESSION_STATUSES) {
     const remaining = MAX_SESSIONS - sessions.length
@@ -674,7 +689,7 @@ async function readTodayPlanSessions(ctx: QueryCtx, userId: string, gated: boole
     if (rows.length > remaining) return { status: 'capacity' as const }
     sessions.push(...rows)
   }
-  if (gated) {
+  if (gated && hasMeasurementHistory) {
     const remaining = MAX_SESSIONS - sessions.length
     const carries = await readLearnTodayCarriedSessions(ctx, userId, remaining, legacy)
     if (!carries) return { status: 'incomplete' as const }
@@ -711,17 +726,27 @@ type TodayResult = TodayProjection | (TodayProjection & { checkPointers: Awaited
 export const getToday = query({
   args: { pointerVersion: v.optional(v.literal(LEARN_TODAY_CHECK_POINTER_VERSION)), admissionCursor: v.optional(v.number()) },
   handler: async (ctx, args): Promise<TodayResult> => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await projectToday(ctx, await requireLearnV2QueryAccess(ctx))
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const userId = await requireLearnV2QueryAccess(ctx)
+      const today = await projectToday(ctx, userId)
+      if (!observedLearnOwner(ctx, userId)?.learnTodayCheckSurfaceVersion) return today
+      const checkPointers = await withLearnReadBudget(measurementReadContext(ctx, userId), async ctx =>
+        await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, [], true), { ...pointerReadLimit, checks: [] })
+      return checkPointers.isDone && !checkPointers.checks.length ? today : { ...today, checkPointers }
+    }
     return await withLearnReadBudget(ctx, async ctx => {
       const userId = await requireLearnV2QueryAccess(ctx)
       ctx = measurementReadContext(ctx, userId)
       const afterRevision = args.admissionCursor ?? 0
       if (!validAdmissionCursor(afterRevision)) throw new Error('Invalid Today admission continuation')
-      const inventory = await readTodayAdmissionInventory(ctx, userId, { afterRevision })
+      const owner = observedLearnOwner(ctx, userId)
+      const inventory = owner?.activeTodayAdmissions?.length ? await readTodayAdmissionInventory(ctx, userId, { afterRevision })
+        : { live: [], limited: false, lastRevision: afterRevision, inventoryRevision: undefined }
       const { live, limited, lastRevision } = inventory
       const canvas = await readTodayCanvasAdmissions(ctx, userId, live, args.pointerVersion)
       const admittedChecks = live.filter(({ paused }) => !paused).map((admission, index) => projectAdmission(admission, afterRevision === 0 && index === 0))
-      const today = limited ? todayReadLimit : await projectToday(ctx, userId, live).catch(error => {
+      const hasMeasurementHistory = owner?.hasTodayAdmissions || await hasStoredMeasurementHistory(ctx, userId)
+      const today = limited ? todayReadLimit : await projectToday(ctx, userId, live, hasMeasurementHistory).catch(error => {
         if (!isLearnReadIncomplete(error)) throw error
         return todayReadLimit
       })

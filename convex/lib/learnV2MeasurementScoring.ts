@@ -18,7 +18,8 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measuremen
 import { learnAssessmentPinsSchema, learnScoringExecutionReceiptSchema, type LearnScoringExecutionReceipt } from '../../shared/learn-v2-measurement'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
 import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult } from '../../server/utils/learn-v2-mastery-scorer'
-import { LEARN_V2_PUBLIC_API_VERSION, disabledLearnV2Result, type LearnV2SubmissionScore } from './learnV2PublicContract'
+import { LEARN_V2_PUBLIC_API_VERSION, type LearnV2SubmissionScore } from './learnV2PublicContract'
+import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 import { learnSafeAssessmentResultSchema } from '../../shared/learn-v2-assessment-disclosure'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -31,8 +32,9 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
   if (!response || response.userId !== userId || response.scopeKind !== 'v2' || !('assessmentOpportunityId' in response)) throw new LearnScoringInputError('Learn scoring submission unavailable')
   if (!response.masteryAtAcceptance) throw new LearnScoringInputError('Learn acceptance-time mastery snapshot unavailable')
   const opportunity = await ctx.db.get(response.assessmentOpportunityId)
+  const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: opportunity, response })
   const job = opportunity?.scoringJobId ? await ctx.db.get(opportunity.scoringJobId) : null
-  if (!opportunity || opportunity.userId !== userId || opportunity.submissionId !== response._id
+  if (!work || !opportunity
     || !job || job.userId !== userId || job.submissionId !== response._id || job.assessmentOpportunityId !== opportunity._id
     || job.type !== 'sealed_response_scoring' || job.requestFingerprint !== response.payloadDigest
     || scorerCanonicalJson(job.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
@@ -42,7 +44,7 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
     || opportunity.blueprintRevisionId !== response.blueprintRevisionId || opportunity.blueprintRecordRevision !== response.blueprintRecordRevision
     || scorerCanonicalJson(opportunity.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
     || scorerCanonicalJson(opportunity.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)) throw new LearnScoringInputError('Learn scoring pins mismatch')
-  const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id })
+  const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, response._id)
   if (state.status !== 'available' || state.work?.body.bodyAvailability !== 'available'
     || response.currentEligibility === 'unknown' || response.invalidatedAt !== undefined || opportunity.invalidatedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
   const pinned = opportunity.assessmentPins.kind === 'measurement' ? opportunity : { ...opportunity, contextPins: response.contextPins }
@@ -64,7 +66,6 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
 export type SavedLearnScoringInput = Awaited<ReturnType<typeof requireSavedLearnScoringInput>>
 
 export async function readSavedLearnScoringState(ctx: ReadCtx, userId: string, submissionId: Id<'learnResponses'>): Promise<LearnV2SubmissionScore> {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return disabledLearnV2Result()
   const input = await requireSavedLearnScoringInput(ctx, userId, submissionId)
   const { opportunity, response } = input
   if (opportunity.authoritativeAttemptId) {
@@ -119,10 +120,10 @@ export async function deterministicLearnScoringReceipt(input: SavedLearnScoringI
 }
 
 export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string, submissionId: Id<'learnResponses'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return { kind: 'disabled' as const }
   const input = await requireSavedLearnScoringInput(ctx, userId, submissionId)
   const { job, opportunity, response } = input
   if (opportunity.authoritativeAttemptId) return { kind: 'completed' as const }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return { kind: 'disabled' as const }
   if (opportunity.workPlanPinId && response.validitySnapshot.masteryEligible && opportunity.purpose.kind !== 'measurement_cold'
     && response.contextPins.kind === 'session') {
     const source = await ctx.db.get(response.contextPins.studyPlanRevisionId)

@@ -1,4 +1,5 @@
-import { hasStoredLearnAssessmentAuthority, readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { matchesLearnCanvasActivity } from './lib/learnV2CanvasBinding'
 import { readLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { getLearnSession } from './lib/learnV2SessionStates'
@@ -1046,12 +1047,13 @@ async function canvasLifecycleBinding(ctx: MutationCtx, thread: Doc<'learningThr
     const pins = opportunity?.contextPins
     const bound = opportunity && pins?.canvas && matchesLearnCanvasActivity(opportunity, thread.userId, pins, thread, activity)
       ? opportunity : null
-    const stored = resume && (thread.workPlanPinId !== undefined || bound && await hasStoredLearnAssessmentAuthority(ctx, bound))
+    const work = bound && await resolveStoredMeasurementWork(ctx, { userId: thread.userId, assessment: bound, session: owned, canvas: { thread, activity } })
+    const stored = resume && (thread.workPlanPinId !== undefined || !!work)
     if (resume && (responses || stored)) {
       const plan = owned && await ctx.db.get(owned.studyPlanRevisionId)
       if (!owned || !plan || content?.studyPlanRevisionId !== plan._id || plan.learningVoidId !== thread.learningVoidId
         || stored && !bound && (!thread.workPlanPinId || owned.workPlanPinId !== thread.workPlanPinId)
-        || !await readLearnActiveWorkPlan(ctx, thread.userId, plan, bound ?? owned)) {
+        || !await readLearnActiveWorkPlan(ctx, thread.userId, plan, bound ?? owned, !!work)) {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
       }
     }

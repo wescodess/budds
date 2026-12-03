@@ -3192,7 +3192,7 @@ test.each(['folder', 'account'] as const)('%s deletion commits a prefix before t
   throw new Error('Legacy checks were not deleted')
 }, 60_000)
 
-test.each(['addressed', 'bulk'] as const)('responses-off %s expiry treats a pre-pin dedicated session as ordinary', async expiry => {
+test.each(['addressed', 'bulk'] as const)('responses-off %s expiry closes a verified ungranted delayed check as system loss', async expiry => {
   const { f, check } = await presentedTodayCheck('today', 4)
   const { ledger, row, session } = await readTodayDomainState(f, check)
   await f.t.run(async ctx => {
@@ -3205,14 +3205,16 @@ test.each(['addressed', 'bulk'] as const)('responses-off %s expiry treats a pre-
   vi.setSystemTime(row.closeAt + 1)
   if (expiry === 'addressed') expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
     studySessionId: session!._id, expectedSessionRevision: session!.revision, idempotencyKey: 'legacy_addressed_expiry_12345',
-  })).toEqual({ _id: session!._id, status: 'missed', revision: session!.revision + 1 })
+  })).toMatchObject({ status: 'unavailable' })
   else expect(await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
     learningVoidId: row.learningVoidId, idempotencyKey: 'legacy_bulk_expiry_12345',
-  })).toEqual({ missedSessionIds: [f.graph.studySessionId, session!._id] })
+  })).toEqual({ missedSessionIds: [f.graph.studySessionId] })
   expect(await f.t.run(ctx => getLearnSession(ctx, session!._id))).toMatchObject({
-    status: 'missed', revision: session!.revision + 1, missedAt: Date.now(), auditReasonCode: 'session_expired',
+    status: 'cancelled', revision: session!.revision,
   })
-  expect(await f.t.run(ctx => ctx.db.get(row._id))).toEqual({ ...row, todayAdmission: undefined, workPlanPinId: undefined })
+  const closed = await f.t.run(ctx => ctx.db.get(row._id))
+  expect(closed).toMatchObject({ phase: 'abandoned', todayAdmission: 'closed', todayWindowOutcome: { closedAt: row.closeAt } })
+  expect(closed?.todayWindowOutcome?.reasonCode).not.toBe('missed_window')
 })
 
 test.each([false, true])('deleting a document with no affected admission keeps the original scheduled work (responses=%s)', async enabled => {
@@ -4292,7 +4294,45 @@ test('Canvas due checks keep verified rows when a later activity loses its bindi
       ...fields, contextPins: { ...contextPins, canvas: undefined },
     })
   })
-  expect(await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})).toEqual({ status: 'unavailable', reasonCode: 'discovery_limit', checks: [before.checks[0]] })
+  const page = await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
+  expect(page).toEqual({ status: 'unavailable', reasonCode: 'discovery_limit', checks: [before.checks[0]], continueCursor: expect.any(String) })
+  expect((await f.owner.query(api.learnAdaptiveCanvas.listDueChecks, { cursor: page.continueCursor })).checks).toEqual([])
+}, 30_000)
+
+test('Canvas due checks resume from the last verified row after the native document limit', async () => {
+  const { f, checks } = await todayAdmissionFixture(2, undefined, 'canvas', 4)
+  const read = (cursor?: string) => f.owner.query(ctx => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks,
+    cursor === undefined ? {} : { cursor }, { transactionLimits: { documentsRead: 100 } }))
+  const first = await read()
+  expect(first).toMatchObject({ status: 'unavailable', reasonCode: 'today_preparation_budget', continueCursor: expect.any(String) })
+  expect(first.checks).toHaveLength(1)
+  const second = await read(first.continueCursor)
+  expect(second).toMatchObject({ status: 'available' })
+  expect(second.continueCursor).toBeUndefined()
+  const ids = [...first.checks, ...second.checks].map(row => row.assessmentOpportunityId).sort()
+  expect(ids).toEqual(checks.map(row => row._id).sort())
+}, 30_000)
+
+test('saved Canvas checks retain their receipt and Today pointer through rollback', async () => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const opened = await attach(f, check, true)
+  const sealed = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)
+  if (sealed.kind !== 'accepted') throw new Error('Expected the Canvas answer to be saved')
+  const canvasArgs = { threadId: opened.attached.threadId, checkReference: check.delayedCheckId }
+  const pointers = () => f.owner.query(api.learnV2Today.getCheckPointers, {})
+  const baseline = (await pointers()).checks.find(pointer => pointer.reference === check.delayedCheckId)
+  expect(baseline).toMatchObject({ state: 'saved_scoring' })
+  const read = async () => {
+    expect((await pointers()).checks).toContainEqual(baseline)
+    expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ checkPointers: { checks: expect.arrayContaining([baseline]) } })
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, canvasArgs)).toMatchObject({ checkReceipt: {
+      reference: check.delayedCheckId, state: 'saved_scoring', submissionId: sealed.submissionId,
+    } })
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, opened.stage)).toMatchObject({ kind: 'accepted', submissionId: sealed.submissionId })
+  }
+  await read()
+  await duringTodayGateOutage('responses', read)
+  await read()
 }, 30_000)
 
 test('Canvas coverage is unaffected by another learner joining or leaving the allowlist', async () => {

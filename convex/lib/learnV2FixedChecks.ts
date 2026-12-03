@@ -196,9 +196,9 @@ async function hasLearnSupersededWorkAuthority(ctx: ReadCtx, userId: string, sou
     && await hasLearnSessionReflowAuthority(ctx, userId, session, source, pins.planRecordRevision)
 }
 
-export async function readLearnActiveWorkPlan(ctx: ReadCtx, userId: string, source: Plan, work?: Doc<'studySessions'> | Assessment) {
+export async function readLearnActiveWorkPlan(ctx: ReadCtx, userId: string, source: Plan, work?: Doc<'studySessions'> | Assessment, verifiedStoredWork = false) {
   const storedAssessment = work && 'contextPins' in work && (work.submissionId !== undefined || work.todayAdmission !== undefined)
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !storedAssessment && !work?.workPlanPinId && !(work && source.status === 'superseded')) return source
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !verifiedStoredWork && !storedAssessment && !work?.workPlanPinId && !(work && source.status === 'superseded')) return source
   const [root, learningVoid, blueprint] = await Promise.all([ctx.db.get(source.studyPlanId), ctx.db.get(source.learningVoidId),
     source.blueprintRevisionId ? ctx.db.get(source.blueprintRevisionId) : null])
   const active = root?.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null

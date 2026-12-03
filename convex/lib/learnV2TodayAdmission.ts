@@ -7,7 +7,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision, isFiniteAdaptiveV2PilotManifest } from '../../shared/adaptive-v2-pilot-policy'
-import { learnAssessmentBoundSurface, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
+import { LEARN_CHECK_SURFACE_VERSION, learnAssessmentBoundSurface, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { isFrozenTodayCanvasAssignment, learnTodayCheckRoute, todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-activity-plan'
 import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
@@ -16,6 +16,7 @@ import { privacyRead } from './learnV2PrivacyReadContext'
 import { hasLearnV2Access, observedTodayAdmission } from './learnV2Access'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
+import { resolveStoredMeasurementWork, type StoredMeasurementWork } from './learnV2StoredWork'
 import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
@@ -193,20 +194,19 @@ export async function usesTodayAdmission(ctx: ReadCtx, row: Opportunity, assignm
   return await usesTodayAdmissionClose(ctx, row, assignment)
 }
 
-export async function readTodayCloseKind(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
+export async function readTodayCloseKind(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null,
+  stored?: StoredMeasurementWork | null) {
   if (row.purpose.kind !== 'measurement_delayed') return null
   if (row.todayAdmission !== undefined) return 'ledger'
-  const pin = row.phase !== 'preparing' && row.contextPins.kind === 'session' && row.workPlanPinId
-    ? await readLearnAssessmentPlanPin(ctx, row, undefined, true) : null
-  const bound = pin?.fixed && row.contextPins.kind === 'session' && pin.studySessionId === row.contextPins.studySessionId
-  if (bound && pin.legacyCarry?.todayClose) return 'pinned'
+  const work = stored !== undefined ? stored : row.phase !== 'preparing' && (row.workPlanPinId || row.deliveryGrantId || row.submissionId)
+    ? await resolveStoredMeasurementWork(ctx, { userId: row.userId, assessment: row, assignment }) : null
+  if (work?.today) return work.pin ? 'pinned' : 'legacy'
   const enabled = todayAdmissionEnabled()
-  if (!enabled && !bound) return null
-  if (enabled && !bound && row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface?.measurementFlow === 'v2_today') return 'prospective'
+  if (!enabled) return null
+  if (row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface?.measurementFlow === 'v2_today') return 'prospective'
   assignment ??= row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (assignment && (assignment.userId !== row.userId || assignment._id !== row.assignmentId)) return null
-  if (bound && assignment?.status === 'admitted' && isTodayDelayedAssignment(assignment, row) && learnAssessmentBoundSurface(assignment, row.contextPins)) return 'pinned'
-  return enabled && (!assignment || assignment.status !== 'admitted' || isTodayDelayedAssignment(assignment, row)) ? 'prospective' : null
+  return !assignment || assignment.status !== 'admitted' || isTodayDelayedAssignment(assignment, row) ? 'prospective' : null
 }
 
 export async function usesTodayAdmissionClose(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
@@ -385,8 +385,9 @@ async function todayDeliveryGateReason(ctx: ReadCtx, row: Opportunity, entry: En
 export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Opportunity, supplied?: Entry, at?: number) {
   ctx = learnReadContext(ctx)
   const incomplete = { reason: TODAY_PLAYABILITY_READ_LIMIT, entry: null }
-  if (!todayAdmissionEnabled() || row.userId !== userId) return { reason: 'assessment_unavailable', entry: null }
   try {
+    const work = row.todayAdmission === 'open' ? await resolveStoredMeasurementWork(ctx, { userId, assessment: row }) : null
+    if (!work?.today || !todayAdmissionEnabled()) return { reason: 'assessment_unavailable', entry: null }
     const decision = await privacyRead(ctx, userId, ['today-admission', row._id, row.revision, at ?? null], incomplete, async ctx => {
       if (!supplied) await requireLearnAuthorityReadRoom(ctx, 2)
       const entry = supplied ?? (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
@@ -552,6 +553,8 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
   const snapshot = { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: ledger?.createdAt ?? Date.now(), entries: next, revision }
   if (getDocumentSize(snapshot, { customIdLength: 64 }) > TODAY_ADMISSION_BYTES.ledger) throw new Error('Learn Today admission ledger exceeds capacity')
   if (owner) await ctx.db.patch(owner._id, { hasTodayAdmissions: true,
+    ...(transition.kind === 'open' && transition.surface === 'canvas' && !owner.learnTodayCheckSurfaceVersion
+      ? { learnTodayCheckSurfaceVersion: LEARN_CHECK_SURFACE_VERSION } : {}),
     activeTodayAdmissions: next.length ? next.map(({ opportunityId, studySessionId, canvasThreadId, openAt, closeAt }) =>
       ({ opportunityId, studySessionId, canvasThreadId, openAt, closeAt })) : undefined })
   if (ledger) await ctx.db.patch(ledger._id, { entries: next, revision, capacityVerification: undefined })

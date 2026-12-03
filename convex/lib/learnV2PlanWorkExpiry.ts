@@ -7,6 +7,7 @@ import { requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
 import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck } from './learnV2MeasurementDueWork'
 import { hasPublishedLearnAssessmentFeedback, isLiveLearnPlanWork, matchesEndedSealedCanvasThread, matchesLearnAssessmentPlanPin, patchLearnAssessment, releaseLearnPlanPinRecord } from './learnV2PlanPins'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
+import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 
 const activeSessions = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed'])
 
@@ -85,14 +86,15 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
   }
 
   const fixed = row?.purpose.kind === 'measurement_cold' || row?.purpose.kind === 'measurement_delayed'
-  const closedTodayWindow = row && now >= row.closeAt && await usesTodayAdmissionClose(ctx, row)
+  const work = fixed && row ? await resolveStoredMeasurementWork(ctx, { userId: pin.userId, assessment: row, pin, session: options.session }) : null
+  const closedTodayWindow = row && now >= row.closeAt && (work?.today || await usesTodayAdmissionClose(ctx, row))
   const inspectAuthority = sweep && !options.verificationExhausted && !(closedTodayWindow && expired)
   const scopeLoss = inspectAuthority ? await canvasWorkLoss(ctx, pin, row) ?? await planWorkScopeLoss(ctx, pin, { row }) : null
   const authorityLost = inspectAuthority && (!!scopeLoss || !!row && await lostAssessmentAuthority(ctx, row, pin))
   const unavailable = expired || authorityLost
   if (row && fixed) {
     if (now >= row.closeAt && (!sweep || closedTodayWindow && unavailable || expired && !authorityLost && !options.verificationExhausted)) {
-      const outcome = await finalizeExpiredPinnedCheck(ctx, pin.userId, row, options.verificationExhausted)
+      const outcome = await finalizeExpiredPinnedCheck(ctx, pin.userId, row, options.verificationExhausted, work)
       if (outcome) return outcome
     }
     if (!unavailable) return null

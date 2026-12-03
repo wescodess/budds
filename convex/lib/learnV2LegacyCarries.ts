@@ -1,6 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 import { learnAssessmentBoundSurface, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
@@ -27,7 +27,7 @@ const CONVERSION_PAGE_BYTES = CONVERSION_PAGE_SIZE * 1024 * 1024
 
 export function shouldConvertLegacyCarries(root: Root, plan: Plan, hasCanvasHistory: boolean) {
   return !root.legacyCarriesConverted && (root.legacyCarryConversion?.headRevisionId === plan._id
-    || LEARN_MEASUREMENT_CAPABILITIES.responses || hasCanvasHistory || root.hasCarriedApplications === true || root.hasCanvasContinuations === true)
+    || hasCanvasHistory || root.hasCarriedApplications === true || root.hasCanvasContinuations === true)
 }
 
 export function hasLegacyWorkReferences(plan: Plan, sessions: readonly Session[]) {
@@ -54,7 +54,7 @@ async function readLegacyWorkSession(ctx: MutationCtx, root: Root, plan: Plan, r
   if (session?.userId !== root.userId || session.studyPlanRevisionId !== pins.studyPlanRevisionId || session.assessmentOpportunityId !== row._id
     || (row.submissionId ? session.status !== 'in_progress' && session.status !== 'completed' : session.revision !== pins.sessionRevision
       || session.status !== 'in_progress' && session.status !== 'ready')) return null
-  return session
+  return await resolveStoredMeasurementWork(ctx, { userId: root.userId, assessment: row, session }) ? session : null
 }
 
 const FIRST_LIVE_PHASE = 'ready'
@@ -147,6 +147,7 @@ export async function convertLegacyCarries(ctx: MutationCtx, root: Root, plan: P
           .eq('workPlanPinId', undefined).eq('contextPins.kind', 'session').gte('phase', FIRST_LIVE_PHASE).lte('phase', LAST_LIVE_PHASE))
         .paginate({ cursor, numItems: CONVERSION_PAGE_SIZE, maximumRowsRead: CONVERSION_PAGE_SIZE, maximumBytesRead: CONVERSION_PAGE_BYTES })
       page = result.page
+      if (!progress && result.isDone && !page.length) return 'empty'
       pending.push(...page.map(row => row._id))
       cursor = result.isDone ? null : result.continueCursor
       awaitingPage = false

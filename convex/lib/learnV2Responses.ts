@@ -580,7 +580,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
   }
   const main = rows[rows.length - 1]!
   const expectedRevision = entries[entries.length - 1]!.expectedRevision
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !main.submissionId) {
     if ('response' in request && 'assessmentPins' in main) await recordTodayResponseRefusal(ctx, userId, main, expectedRevision, 'disabled')
     return disabledResponseReceipt()
   }
@@ -594,6 +594,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
       submissionId: receipt.result.submissionId, acceptedAt: receipt.result.acceptedAt,
       revision: entries[entries.length - 1]!.expectedRevision + 1, phase: 'stage' in main ? 'accepted' : 'submitted_sealed', bodyAvailability: 'available' })
   }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledResponseReceipt()
   const now = Date.now()
   let prepared: Awaited<ReturnType<typeof prepareResponse>>[]
   try {
@@ -710,10 +711,11 @@ async function retainedBody(ctx: ReadCtx, userId: string, response: Doc<'learnRe
   })
 }
 
-export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string, target: LearnResponseTarget): Promise<LearnV2ResponseState> {
+export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string, target: LearnResponseTarget,
+  storedSubmissionId?: Id<'learnResponses'>): Promise<LearnV2ResponseState> {
   ctx = hasMeasurementReadContext(ctx, userId) ? ctx : createResponsePrivacyReadContext(ctx, userId).ctx
   const row = await requireOwnedResponseTarget(ctx, userId, target)
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && (!storedSubmissionId || storedSubmissionId !== row.submissionId)) return disabledLearnV2Result()
   let work = null
   if (row.submissionId) {
     const response = await ctx.db.get(row.submissionId)

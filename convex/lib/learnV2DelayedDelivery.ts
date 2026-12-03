@@ -19,6 +19,7 @@ import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnReflowPlanAuthority, hasLearnDedicatedCheckCapacity, isDedicatedLearnCheck, LEARN_DELAYED_DELIVERY_VERSION } from './learnV2FixedChecks'
 import { canvasPilotDecision, hasTodayReadRoom, isFrozenTodayMiss, readTodayAdmission, readTodayPreparationRows, TODAY_PLAYABILITY_READ_LIMIT, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { isLearnReadIncomplete, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
+import { resolveStoredMeasurementWork } from './learnV2StoredWork'
 import { validateAdaptiveActivityPrimitive } from '../../shared/learn-adaptive-activity-registry'
 
 const VERSION = LEARN_DELAYED_DELIVERY_VERSION
@@ -67,9 +68,11 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
 export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
   current?: Doc<'studySessions'>): Promise<'completed' | 'missed' | 'cancelled' | null> {
   if (row.userId !== userId) return null
-  if (row.assignmentId && (await ctx.db.get(row.assignmentId))?.userId !== userId) return null
+  const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+  if (row.assignmentId && assignment?.userId !== userId) return null
+  const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: row, session: current, assignment })
   const now = Date.now()
-  const systemLate = isLearnSystemMissingReason(row.reasonCode)
+  const systemLate = row.reasonCode === 'missing_cold' || isLearnSystemMissingReason(row.reasonCode)
   const terminal = ['invalid', 'cancelled', 'abandoned'].includes(row.phase)
   if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
   if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
@@ -78,11 +81,11 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   }
   if (!row.submissionId && !terminal && await usesTodayAdmissionClose(ctx, row)) return null
   const storedToday = row.todayAdmission !== undefined
-  const missed = storedToday ? isFrozenTodayMiss(row, now) : row.phase === 'abandoned' || now >= row.closeAt
+  const missed = storedToday && isFrozenTodayMiss(row, now)
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
-    : missed ? 'missed' : storedToday && row.phase === 'abandoned' ? 'cancelled' : null
+    : missed ? 'missed' : row.phase === 'abandoned' ? 'cancelled' : null
   if (!status) return null
-  const binding = storedToday || !LEARN_MEASUREMENT_CAPABILITIES.responses && await readLearnAssessmentPlanPin(ctx, row, undefined, true)
+  const binding = storedToday || work?.fixed || systemLate
     ? await readPinnedDelayedSession(ctx, userId, row, current) : await readLearnDelayedCheckBinding(ctx, userId, row, current)
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
@@ -310,10 +313,9 @@ export async function resolveLearnRetainedShell(ctx: MutationCtx, userId: string
           .sort((a, b) => a.openAt - b.openAt || a.delayedCheckId.localeCompare(b.delayedCheckId))[0]
         if (first) {
           if (Date.now() >= first.closeAt) {
-            if (await usesTodayAdmission(ctx, first, assignment)) {
-              if (!first.todayWindowOutcome) return null
-              reasonCode = first.todayWindowOutcome.reasonCode
-            } else reasonCode = 'missed_window'
+            const closed = (await ctx.db.get(first._id))!
+            if (await usesTodayAdmissionClose(ctx, closed, assignment) && !closed.todayWindowOutcome) return null
+            reasonCode = closed.todayWindowOutcome?.reasonCode ?? closed.reasonCode ?? 'system_due_work_late'
           }
           else {
             const bound = await bindLearnDelayedCheck(ctx, assignment, first, session ?? undefined)

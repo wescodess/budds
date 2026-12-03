@@ -8,7 +8,7 @@ import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLear
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { ConvexError, v } from 'convex/values'
+import { ConvexError, v, type Infer } from 'convex/values'
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAdaptiveExperienceAccess, requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
@@ -30,7 +30,8 @@ import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '
 import { activityResponseAvailable, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
-import { hasStoredLearnAssessmentAuthority, matchesEndedSealedCanvasThread, readLearnSessionAssessment } from './lib/learnV2PlanPins'
+import { matchesEndedSealedCanvasThread, readLearnSessionAssessment } from './lib/learnV2PlanPins'
+import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { carriedLearnCanvasThreadRevision, isLearnCanvasAssessmentPaused, matchesLearnCanvasThreadRevision } from './lib/learnV2CanvasBinding'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../shared/adaptive-v2-pilot-policy'
 import type { LearnV2AssessmentDelivery } from './lib/learnV2PublicContract'
@@ -49,7 +50,7 @@ import { readMeasurementClaims } from './lib/learnV2MeasurementEvidenceReads'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { LEARN_CANVAS_CHECK_RECEIPT_VERSION, LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION, LEARN_TODAY_CHECK_POINTER_VERSION, isFrozenTodayCanvasAssignment, learnCanvasCheckReceiptSchema, learnTodayCheckPointerSchema, learnTodayCheckRoute, todayCanvasChecksEnabled, type LearnCanvasCheckReceipt, type LearnCanvasCheckTiming, type LearnTodayCheckPointer } from '../shared/learn-v2-today-check'
 import { canvasCheckTiming, todayCheckLabel } from './lib/learnV2TodayCheckLabel'
-import { canvasPilotDecision, isTodayDeliveryRefusal, queueTodayDeliveryInterruption, readTodayAdmission, recordTodayDeliveryInterruption, recordTodayResponseRefusal, requireTodayDeliveryMutation,
+import { canvasPilotDecision, hasTodayReadRoom, isTodayDeliveryRefusal, queueTodayDeliveryInterruption, readTodayAdmission, recordTodayDeliveryInterruption, recordTodayResponseRefusal, requireTodayDeliveryMutation,
   todayDeliveryAccessDenied, TODAY_PLAYABILITY_READ_LIMIT, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
@@ -352,52 +353,88 @@ const startCanvasResult = v.union(canvasNotAdmitted,
 export const startCanvasWithinBudget = internalMutation({ ...startCanvas.internal, returns: startCanvasResult })
 export const startCanvasSession = mutation({ ...startCanvas.public, returns: startCanvasResult })
 
+const canvasDuePhases = ['ready', 'test_open'] as const
+type CanvasDueCursor = { phase: typeof canvasDuePhases[number], openAt?: number, reference?: string }
+
+function readCanvasDueCursor(cursor: string | undefined): CanvasDueCursor {
+  if (cursor === undefined) return { phase: 'ready' }
+  if (cursor.length > 2048) throw new Error('Invalid Canvas due continuation')
+  try {
+    const value = JSON.parse(cursor) as Partial<CanvasDueCursor> | null
+    if (!value || !value.phase || !canvasDuePhases.includes(value.phase)
+      || (value.openAt === undefined) !== (value.reference === undefined)
+      || value.openAt !== undefined && !Number.isFinite(value.openAt)
+      || value.reference !== undefined && (typeof value.reference !== 'string' || !value.reference || value.reference.length > 256))
+      throw new Error('Invalid Canvas due continuation')
+    return { phase: value.phase, openAt: value.openAt, reference: value.reference }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    throw new Error('Invalid Canvas due continuation', { cause: error })
+  }
+}
+
+const canvasDueChecksResult = v.object({ status: v.union(v.literal('available'), v.literal('disabled'), v.literal('unavailable')),
+  reasonCode: v.union(v.string(), v.null()), continueCursor: v.optional(v.string()),
+  checks: v.array(v.object({ assessmentOpportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
+    sessionRevision: v.number(), contentRevision: v.number(), horizonDays: v.union(v.literal(7), v.literal(30)), dueAt: v.number(), closeAt: v.number() })) })
+
 export const listDueChecks = query({
-  args: {},
-  returns: v.object({ status: v.union(v.literal('available'), v.literal('disabled'), v.literal('unavailable')), reasonCode: v.union(v.string(), v.null()),
-    checks: v.array(v.object({ assessmentOpportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
-      sessionRevision: v.number(), contentRevision: v.number(), horizonDays: v.union(v.literal(7), v.literal(30)), dueAt: v.number(), closeAt: v.number() })) }),
-  handler: async ctx => await withLearnReadBudget(ctx, async ctx => {
+  args: { cursor: v.optional(v.string()) }, returns: canvasDueChecksResult,
+  handler: async (ctx, args): Promise<Infer<typeof canvasDueChecksResult>> => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [] }
     const checks: Array<{ assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, studySessionId: Id<'studySessions'>,
       sessionRevision: number, contentRevision: number, horizonDays: 7 | 30, dueAt: number, closeAt: number }> = []
     const order = () => checks.sort((a, b) => a.dueAt - b.dueAt || String(a.assessmentOpportunityId).localeCompare(String(b.assessmentOpportunityId)))
-    const unavailable = (reasonCode: string) => ({ status: 'unavailable' as const, reasonCode, checks: order() })
+    let progress = readCanvasDueCursor(args.cursor)
+    const unavailable = (reasonCode: string, partial = false) => ({ status: 'unavailable' as const, reasonCode, checks: order(),
+      ...(partial ? { continueCursor: JSON.stringify(progress) } : {}) })
     let blocker: string | undefined
+    const project = async (row: Doc<'learnAssessmentOpportunities'>) => {
+      if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt
+        || row.contextPins.kind !== 'session' || !row.contextPins.canvas) return
+      const scope = await canvasAssessmentScope(ctx, userId, row.contextPins.canvas.threadId)
+      if (!scope || scope.opportunity._id !== row._id || row.dueAt === undefined || !Number.isFinite(row.dueAt)) return 'pins_mismatch'
+      const work = await resolveStoredMeasurementWork(ctx, { userId, assessment: row, session: scope.session, canvas: scope })
+      if (work?.phase === 'paused' || isLearnCanvasAssessmentPaused(scope.thread, row)) return
+      if (!work || !await canvasPilotAllowed(userId, scope)) return 'canvas_not_admitted'
+      const state = await readLearnAssessmentStateForOwner(ctx, userId, row._id, 'canvas')
+      if (state.status !== 'available') return state.status === 'disabled' ? 'disabled' : state.reasonCodes[0] ?? 'assessment_unavailable'
+      checks.push({ assessmentOpportunityId: row._id, studySessionId: scope.session._id, sessionRevision: scope.session.revision,
+        contentRevision: scope.content.revision, horizonDays: row.purpose.horizonDays, dueAt: row.dueAt, closeAt: row.closeAt })
+    }
     try {
-      for (const phase of ['ready', 'test_open'] as const) {
-        const rows = ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase', q => q.eq('userId', userId).eq('phase', phase))
+      for (const phase of canvasDuePhases.slice(canvasDuePhases.indexOf(progress.phase))) {
+        if (phase !== progress.phase) progress = { phase }
+        const { openAt, reference } = progress
+        const query = (sameTime: boolean) => ctx.db.query('learnAssessmentOpportunities')
+          .withIndex('by_userId_and_phase_and_openAt_and_delayedCheckId', q => {
+            const range = q.eq('userId', userId).eq('phase', phase)
+            if (openAt === undefined) return range
+            return sameTime ? range.eq('openAt', openAt).gt('delayedCheckId', reference!) : range.gt('openAt', openAt)
+          })
         let visited = 0
-        for await (const row of rows) {
-          if (++visited > 32) return unavailable('discovery_limit')
-          if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt
-            || row.contextPins.kind !== 'session' || !row.contextPins.canvas) continue
-          const scope = await canvasAssessmentScope(ctx, userId, row.contextPins.canvas.threadId)
-          if (!scope || scope.opportunity._id !== row._id || row.dueAt === undefined || !Number.isFinite(row.dueAt)) {
-            blocker ??= 'pins_mismatch'
-            continue
-          }
-          if (isLearnCanvasAssessmentPaused(scope.thread, scope.opportunity)) continue
-          if (!await canvasPilotAllowed(userId, scope)) {
-            blocker ??= 'canvas_not_admitted'
-            continue
-          }
-          const state = await readLearnAssessmentStateForOwner(ctx, userId, row._id, 'canvas')
-          if (state.status !== 'available') {
-            const reason = state.status === 'disabled' ? 'disabled' : state.reasonCodes[0] ?? 'assessment_unavailable'
-            if (reason === TODAY_PLAYABILITY_READ_LIMIT) return unavailable(reason)
-            blocker ??= reason
-            continue
-          }
-          if (checks.length === 32) return unavailable('discovery_limit')
-          checks.push({ assessmentOpportunityId: row._id, studySessionId: scope.session._id, sessionRevision: scope.session.revision,
-            contentRevision: scope.content.revision, horizonDays: row.purpose.horizonDays, dueAt: row.dueAt, closeAt: row.closeAt })
+        for (const sameTime of openAt === undefined ? [false] : [true, false]) {
+          const rows = query(sameTime)[Symbol.asyncIterator]()
+          try {
+            for (;;) {
+              if (!await hasTodayReadRoom(ctx, 1)) return unavailable(TODAY_PLAYABILITY_READ_LIMIT, true)
+              const next = await rows.next()
+              if (next.done) break
+              if (visited === 32 || checks.length === 32) return unavailable('discovery_limit', true)
+              const row = next.value
+              const reason = await project(row)
+              if (reason === TODAY_PLAYABILITY_READ_LIMIT) return unavailable(reason, true)
+              blocker ??= reason
+              progress = { phase, openAt: row.openAt, reference: row.delayedCheckId }
+              visited++
+            }
+          } finally { await rows.return?.() }
         }
       }
     } catch (error) {
       if (!isLearnReadIncomplete(error)) throw error
-      return unavailable(TODAY_PLAYABILITY_READ_LIMIT)
+      return unavailable(TODAY_PLAYABILITY_READ_LIMIT, true)
     }
     return !checks.length && blocker ? unavailable(blocker) : { status: 'available' as const, reasonCode: null, checks: order() }
   }, { status: 'unavailable' as const, reasonCode: TODAY_PLAYABILITY_READ_LIMIT, checks: [] }),
@@ -591,8 +628,8 @@ function referencedClaimOrders(raw: string | undefined): number[] {
 }
 
 async function storedCanvasDuringRollback(ctx: MutationCtx, session: Doc<'studySessions'>) {
-  const row = await readLearnSessionAssessment(ctx, session)
-  return !!row?.contextPins.canvas && await hasStoredLearnAssessmentAuthority(ctx, row)
+  const work = await resolveStoredMeasurementWork(ctx, { userId: session.userId, session })
+  return work?.assessment.contextPins.kind === 'session' && !!work.assessment.contextPins.canvas
 }
 
 // This is the existing V2-session entry path. It creates a fresh V2-backed
@@ -1005,9 +1042,9 @@ async function canvasAssessmentStartReason(ctx: QueryCtx | MutationCtx, userId: 
   return await readLearnAssessmentGrantReason(ctx, userId, scope.opportunity._id, 'canvas', scope.opportunity.revision)
 }
 
-function canvasAssessmentPurpose(opportunity: Doc<'learnAssessmentOpportunities'>) {
+function canvasAssessmentPurpose(opportunity: Doc<'learnAssessmentOpportunities'>, stored = false) {
   const kind = opportunity.purpose.kind
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && (kind === 'measurement_cold' || kind === 'measurement_delayed' || kind === 'retained_transfer')) {
+  if ((stored || LEARN_MEASUREMENT_CAPABILITIES.responses) && (kind === 'measurement_cold' || kind === 'measurement_delayed' || kind === 'retained_transfer')) {
     return { assessmentPurpose: kind }
   }
   return {}
@@ -1015,7 +1052,7 @@ function canvasAssessmentPurpose(opportunity: Doc<'learnAssessmentOpportunities'
 
 async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>,
   surface: 'canvas' | 'today_pointer') {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.userId !== userId || !opportunity.submissionId
+  if (opportunity.userId !== userId || !opportunity.submissionId
     || opportunity.contextPins.kind !== 'session' || !opportunity.contextPins.canvas
     || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
@@ -1025,6 +1062,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
       || response.assessmentOpportunityId !== opportunity._id || response.flow !== 'canvas'
       || response.contextPins.kind !== 'session' || !response.contextPins.canvas
       || opportunity.contextPins.kind !== 'session' || response.contextPins.canvas.threadId !== opportunity.contextPins.canvas?.threadId) return null
+    if (!await resolveStoredMeasurementWork(ctx, { userId, assessment: opportunity, response })) return null
     const pins = response.contextPins
     const thread = await ctx.db.get(pins.canvas!.threadId)
     if (!thread || thread.userId !== userId || thread.authorityKind !== 'v2_mission' || thread.deletionStartedAt !== undefined) return null
@@ -1034,7 +1072,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
     let body: LearnCanvasCheckReceipt['body'] = { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' }
     let confidence: number | undefined
     try {
-      const own = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id })
+      const own = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, response._id)
       if (own.status === 'available' && own.work?.submissionId === response._id) { body = own.work.body; confidence = own.work.confidence }
     } catch (error) {
       if (!(error instanceof LearnAccessError)) throw error
@@ -1086,7 +1124,7 @@ async function savedCanvasCheckForOwner(ctx: QueryCtx | MutationCtx, userId: str
       if (state === 'result_ready' && saved?.status === 'scored') result = saved.result
     }
     const receipt = learnCanvasCheckReceiptSchema.parse({ version: LEARN_CANVAS_CHECK_RECEIPT_VERSION,
-      ...canvasAssessmentPurpose(opportunity),
+      ...canvasAssessmentPurpose(opportunity, true),
       reference: opportunity.delayedCheckId, state, submissionId: response._id, acceptedAt: response.acceptedAt,
       ...(confidence === undefined ? {} : { confidence }), ...(result === undefined ? {} : { result }), body })
     return { thread, response, opportunity, receipt, canvasNativeReceipt }
@@ -1134,7 +1172,7 @@ export async function projectVerifiedTodayCanvasCheckPointer(ctx: QueryCtx | Mut
 export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx, userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>,
   pointerVersion: typeof LEARN_TODAY_CHECK_POINTER_VERSION | typeof LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION = LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION): Promise<LearnTodayCheckPointer | null> {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.userId !== userId || opportunity.contextPins.kind !== 'session'
+  if (opportunity.userId !== userId || opportunity.contextPins.kind !== 'session'
     || !opportunity.contextPins.canvas || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   if (opportunity.submissionId) {
@@ -1144,6 +1182,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
     return learnTodayCheckPointerSchema.parse({ ...await todayCheckLabel(ctx, userId, opportunity, pointerVersion), reference: opportunity.delayedCheckId,
       state: saved.receipt.state, destination: { kind: 'canvas', threadId, route: learnTodayCheckRoute(threadId, opportunity.delayedCheckId) } })
   }
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
   if (await usesTodayAdmission(ctx, opportunity)) {
     const admission = await readTodayAdmission(ctx, userId, opportunity)
     if (admission.reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
@@ -1157,6 +1196,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
     || await measurementScopeReason(ctx, userId, opportunity)) return null
   if (opportunity.assignmentId && (!assignment || assignment.userId !== userId || assignment.status !== 'admitted'
     || learnAssessmentBoundSurface(assignment, opportunity.contextPins) !== 'canvas')) return null
+  if (!await resolveStoredMeasurementWork(ctx, { userId, assessment: opportunity, session: scope.session, assignment, canvas: scope })) return null
   if (!await canvasAssessmentReplayAllowed(scope)) return null
   let available = opportunity.evidenceStatus === 'available' && opportunity.invalidatedAt === undefined
   if (opportunity.assessmentPins.kind === 'measurement') {
@@ -1198,14 +1238,18 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
     state: phase, destination: { kind: 'canvas', threadId, route: learnTodayCheckRoute(threadId, opportunity.delayedCheckId) } })
 }
 
-async function hasCanvasAssessment(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>) {
+async function readCanvasAssessmentTarget(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>) {
   const thread = await ctx.db.get(threadId)
-  if (thread?.userId !== userId) return false
+  if (thread?.userId !== userId) return null
   const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   const content = activity?.userId === userId && activity.sessionContentId ? await ctx.db.get(activity.sessionContentId) : null
   const session = content?.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
-  return Boolean(session?.assessmentOpportunityId || content?.assessmentOpportunityId || session?.assessmentPurpose
-    || content?.assessmentPurpose || activity?.reasonCode === 'assessment_check' || LEARN_MEASUREMENT_CAPABILITIES.responses && session?.placementKind === 'retained_review')
+  return { thread, session, present: Boolean(session?.assessmentOpportunityId || content?.assessmentOpportunityId || session?.assessmentPurpose
+    || content?.assessmentPurpose || activity?.reasonCode === 'assessment_check' || LEARN_MEASUREMENT_CAPABILITIES.responses && session?.placementKind === 'retained_review') }
+}
+
+async function hasCanvasAssessment(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>) {
+  return (await readCanvasAssessmentTarget(ctx, userId, threadId))?.present === true
 }
 
 type LegacyCanvasProjection = NonNullable<Awaited<ReturnType<typeof loadLegacyReadyCanvas>>>
@@ -1231,7 +1275,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   ctx = measurementReadContext(ctx, userId)
   const saved = await savedCanvasCheckForThread(ctx, userId, threadId, options.checkReference)
   if (!saved) return null
-  const { thread, response, opportunity, canvasNativeReceipt } = saved
+  const { thread, response, opportunity } = saved
   if (response.contextPins.kind !== 'session' || !response.contextPins.canvas) return null
   const pins = response.contextPins
   const [owner, activity, session] = await Promise.all([
@@ -1240,7 +1284,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   ])
   if (!owner) return null
   const timing = await canvasCheckTiming(ctx, userId, opportunity)
-  const assessmentPurpose = canvasAssessmentPurpose(opportunity)
+  const assessmentPurpose = canvasAssessmentPurpose(opportunity, true)
   const baseReceipt = options.includeSavedResponse === false ? learnCanvasCheckReceiptSchema.parse({
     version: saved.receipt.version, reference: saved.receipt.reference, state: saved.receipt.state,
     ...assessmentPurpose,
@@ -1249,8 +1293,7 @@ async function loadSavedCheckCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     body: { bodyAvailability: 'unavailable', reasonCode: 'evidence_unavailable' },
   }) : saved.receipt
   const receipt = learnCanvasCheckReceiptSchema.parse({ ...baseReceipt, ...timing,
-    ...(canvasNativeReceipt || todayCanvasChecksEnabled()
-      ? { postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id } } : {}) })
+    postSealReference: { version: LEARN_V2_POST_SEAL_TEACHING_VERSION, assessmentOpportunityId: opportunity._id } })
   const status = receipt.state === 'closed' ? 'blocked' as const
     : receipt.state === 'result_unconfirmed' ? 'reconciling' as const
       : receipt.state === 'result_ready' ? 'feedback' as const
@@ -1346,7 +1389,10 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
 }
 
 export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, checkReference?: string } = {}): Promise<CanvasProjection | null> {
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+  const target = await readCanvasAssessmentTarget(ctx, userId, threadId)
+  const stored = target?.session?.assessmentOpportunityId && await resolveStoredMeasurementWork(ctx, { userId, session: target.session })
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses || stored && (stored.phase === 'sealed' || stored.phase === 'scored')
+    || options.checkReference !== undefined && target?.thread.hasTodayAuthorities) {
     const saved = await loadSavedCheckCanvas(ctx, userId, threadId, options)
     if (saved) return saved
   }
@@ -1354,7 +1400,7 @@ export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: strin
     const scope = await canvasAssessmentScope(ctx, userId, threadId, false)
     if (scope?.opportunity.delayedCheckId !== options.checkReference) return null
   }
-  if (await hasCanvasAssessment(ctx, userId, threadId)) return await loadAssessmentCanvas(ctx, userId, threadId, options)
+  if (target?.present) return await loadAssessmentCanvas(ctx, userId, threadId, options)
   return await loadLegacyReadyCanvas(ctx, userId, threadId, options)
 }
 
@@ -1474,7 +1520,7 @@ const canvasSubmission = budgetLearnMutation('learnAdaptiveCanvas:submitCanvasWi
 export const submitCanvasWithinBudget = internalMutation({ ...canvasSubmission.internal, returns: responseReceiptValidator })
 
 class StoredCanvasSubmission extends Error {
-  constructor(readonly receipt: ReturnType<typeof disabledResponseReceipt> | typeof retryableResponseReceipt) { super('Stored Canvas submission') }
+  constructor(readonly receipt: LearnResponseReceipt) { super('Stored Canvas submission') }
 }
 
 export const submitCanvasResponse = mutation({
@@ -1492,9 +1538,13 @@ export const submitCanvasResponse = mutation({
         const resolved = session === undefined ? await getLearnSession(scoped, args.studySessionId) : session
         if (resolved?.userId !== userId || session === undefined && resolved.assessmentOpportunityId !== reference) return null
         const opportunity = await readLearnSessionAssessment(scoped, resolved)
-        if (!opportunity || opportunity.contextPins.canvas?.threadId !== args.threadId
-          || !await hasStoredLearnAssessmentAuthority(scoped, opportunity)) return null
-        if (opportunity.todayAdmission === 'open' && !await hasAccountDeletionTombstone(scoped, userId))
+        if (!opportunity || opportunity.contextPins.canvas?.threadId !== args.threadId) return null
+        const work = await resolveStoredMeasurementWork(scoped, { userId, assessment: opportunity, session: resolved })
+        if (!work) return null
+        if (await hasAccountDeletionTombstone(scoped, userId)) return disabledResponseReceipt()
+        if ((work.phase === 'sealed' || work.phase === 'scored') && await hasAdaptiveExperienceAccess(scoped, userId))
+          return await acceptCanvasSubmission(scoped, args)
+        if (opportunity.todayAdmission === 'open')
           await recordCanvasResponseRefusal(scoped, userId, args, resolved, opportunity)
         return disabledResponseReceipt()
       } catch (error) {
@@ -1620,6 +1670,8 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
     expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey, payload: {} })
   const scope = await canvasAssessmentScope(ctx, userId, args.threadId)
   const prior = scope?.opportunity.submissionId ? await ctx.db.get(scope.opportunity.submissionId) : null
+  const work = scope && await resolveStoredMeasurementWork(ctx, { userId, assessment: scope.opportunity, session: scope.session,
+    canvas: scope, response: prior ?? undefined })
   const acceptedSessionRevision = prior?.scopeKind === 'v2' && prior.contextPins.kind === 'session'
     && prior.contextPins.canvas?.threadId === args.threadId ? prior.contextPins.sessionRevision : null
   if (scope && (scope.activity.activityId !== args.activityId || scope.session._id !== args.studySessionId
@@ -1628,20 +1680,22 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
     await recordCanvasResponseRefusal(ctx, userId, args)
     return unavailable
   }
-  if (isLearnCanvasAssessmentPaused(scope.thread, scope.opportunity)) return unavailable
+  if (work?.phase === 'paused' || isLearnCanvasAssessmentPaused(scope.thread, scope.opportunity)) return unavailable
   const { opportunity, activity } = scope
   if (activity.evaluationContract.kind !== 'server_scored' || !await canvasPilotAllowed(userId, scope)
     || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) {
     await recordTodayResponseRefusal(ctx, userId, opportunity, opportunity.revision, 'unavailable')
     return unavailable
   }
-  const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
-  if (delivery.status !== 'delivered') {
-    await recordTodayResponseRefusal(ctx, userId, opportunity, opportunity.revision, 'evidence_unavailable')
-    return { ...unavailable, reasonCode: 'evidence_unavailable' as const }
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses || !work || !prior) {
+    const delivery = await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
+    if (delivery.status !== 'delivered') {
+      await recordTodayResponseRefusal(ctx, userId, opportunity, opportunity.revision, 'evidence_unavailable')
+      return { ...unavailable, reasonCode: 'evidence_unavailable' as const }
+    }
   }
   if (prior) {
-    const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id })
+    const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, prior._id)
     if (state.status !== 'available' || state.work?.body.bodyAvailability !== 'available') return { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'evidence_unavailable' as const }
   }
   let payload: LearnResponsePayload = { kind: 'text', text: args.response }

@@ -25,15 +25,18 @@ export type LearnV2PublicStatus =
   }
 
 type AuthenticatedContext = QueryCtx | MutationCtx
-type ActiveTodayAdmissions = NonNullable<Doc<'users'>['activeTodayAdmissions']>
 type TodayAdmissionTarget = { studySessionId: Id<'studySessions'> } | { canvasThreadId: Id<'learningThreads'> }
-const observedTodayAdmissions = new WeakMap<AuthenticatedContext['meta'], Map<string, ActiveTodayAdmissions>>()
+const observedOwners = new WeakMap<AuthenticatedContext['meta'], Map<string, Doc<'users'> | null>>()
+
+export function observedLearnOwner(ctx: AuthenticatedContext, userId: string) {
+  return observedOwners.get(ctx.meta)?.get(userId)
+}
 
 export function observedTodayAdmission(ctx: AuthenticatedContext, userId: string, target: TodayAdmissionTarget) {
-  const admissions = observedTodayAdmissions.get(ctx.meta)?.get(userId)
-  if (!admissions) return undefined
+  const owner = observedLearnOwner(ctx, userId)
+  if (owner === undefined) return undefined
   const now = Date.now()
-  return admissions.find(entry => now >= entry.openAt && now < entry.closeAt
+  return owner?.activeTodayAdmissions?.find(entry => now >= entry.openAt && now < entry.closeAt
     && ('studySessionId' in target ? entry.studySessionId === target.studySessionId : entry.canvasThreadId === target.canvasThreadId)) ?? null
 }
 
@@ -69,9 +72,9 @@ async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
-  const observations = observedTodayAdmissions.get(ctx.meta) ?? new Map<string, ActiveTodayAdmissions>()
-  observations.set(tokenIdentifier, user?.activeTodayAdmissions ?? [])
-  observedTodayAdmissions.set(ctx.meta, observations)
+  const observations = observedOwners.get(ctx.meta) ?? new Map<string, Doc<'users'> | null>()
+  observations.set(tokenIdentifier, user)
+  observedOwners.set(ctx.meta, observations)
   observeOwner?.(user)
   return user?.learnV2Entitlement?.enabled === true
 }

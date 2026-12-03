@@ -1,7 +1,8 @@
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
-import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
+import { finalizeExpiredPinnedCheck, finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
+import { hasStoredMeasurementPlanPin, resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmissionClose } from './lib/learnV2TodayAdmission'
 import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
@@ -350,11 +351,17 @@ const bulkExpiryOperation = {
         await expireCarriedSession(ctx, userId, learningVoid._id, session, now)
         continue
       }
-      if ((LEARN_MEASUREMENT_CAPABILITIES.responses || session.hasCompactState && isStoredDedicatedLearnCheck(session))
-        && session.assessmentPurpose === 'measurement_delayed' && session.assessmentOpportunityId
+      if (shouldResolveFixedExpiry(session)
         && ['planned', 'ready', 'in_progress'].includes(session.status) && now >= (session.scheduledEndAt ?? session.scheduledStartAt)) {
-        const opportunity = await ctx.db.get(session.assessmentOpportunityId)
+        const opportunity = await ctx.db.get(session.assessmentOpportunityId!)
         if (opportunity && opportunity.userId !== userId) continue
+        const work = await resolveStoredMeasurementWork(ctx, { userId, session, assessment: opportunity })
+        if (work?.fixed) {
+          if (work.assessment.todayAdmission === 'open' && learningVoid.hasTodayAuthorities) continue
+          if (await finalizeExpiredPinnedCheck(ctx, userId, work.assessment, false, work) === 'missed') missedSessionIds.push(session._id)
+          continue
+        }
+        if (session.assessmentPurpose === 'measurement_cold') continue
         const measurement = opportunity && (LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.todayAdmission !== undefined) ? opportunity : null
         const assignment = measurement?.assignmentId ? await ctx.db.get(measurement.assignmentId) : null
         if (measurement?.assignmentId && assignment?.userId !== userId) continue
@@ -412,6 +419,11 @@ async function endedStudySession(ctx: MutationCtx, session: Doc<'studySessions'>
   return false
 }
 
+function shouldResolveFixedExpiry(session: Doc<'studySessions'>) {
+  return isStoredDedicatedLearnCheck(session) && (LEARN_MEASUREMENT_CAPABILITIES.responses || session.hasCompactState
+    || session.workPlanPinId !== undefined || session.status === 'in_progress' || session.assessmentPurpose === 'measurement_cold')
+}
+
 const sessionExpiryOperation = {
   args: { studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), idempotencyKey: v.string() },
   handler: async (ctx: MutationCtx, args: { studySessionId: Id<'studySessions'>, expectedSessionRevision: number, idempotencyKey: string }, bounded: boolean): Promise<Infer<typeof schedulingReceipt>> => {
@@ -419,26 +431,27 @@ const sessionExpiryOperation = {
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markStudySessionMissed', args)
     const session = await getLearnSession(ctx, args.studySessionId); if (!session || session.userId !== userId) throw new Error('Study Session not found')
     const storedFixed = (LEARN_MEASUREMENT_CAPABILITIES.responses || session.hasCompactState) && isStoredDedicatedLearnCheck(session)
-    const opportunity = storedFixed ? await ctx.db.get(session.assessmentOpportunityId!) : null
-    if (opportunity?.todayAdmission !== undefined) {
-      if (opportunity.userId !== userId || opportunity.contextPins.kind !== 'session' || opportunity.contextPins.studySessionId !== session._id)
+    const addressedCheck = shouldResolveFixedExpiry(session)
+    if (addressedCheck && !bounded) {
+      try { return await ctx.runMutation(internal.learnV2Plans.markSessionMissedWithinBudget, args) }
+      catch (error) {
+        if (!isLearnReadIncomplete(error)) throw error
         return schedulingUnavailable
-      if (!bounded) {
-        try { return await ctx.runMutation(internal.learnV2Plans.markSessionMissedWithinBudget, args) }
-        catch (error) {
-          if (!isLearnReadIncomplete(error)) throw error
-          return schedulingUnavailable
-        }
       }
+    }
+    const opportunity = addressedCheck ? await ctx.db.get(session.assessmentOpportunityId!) : null
+    const work = await resolveStoredMeasurementWork(ctx, { userId, session, assessment: opportunity })
+    if (work?.fixed) {
       const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
       if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
       const now = Date.now()
-      if (now < opportunity.closeAt) throw new Error('Future Study Session cannot be marked missed')
-      const missed = await finalizeExpiredTodayAdmission(ctx, userId, opportunity)
-      const response = missed ? { _id: session._id, status: 'missed' as const, revision: session.revision } : schedulingUnavailable
-      await receipt(ctx, { userId, learningVoidId: opportunity.learningVoidId, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
+      if (now < work.assessment.closeAt) throw new Error('Future Study Session cannot be marked missed')
+      const outcome = await finalizeExpiredPinnedCheck(ctx, userId, work.assessment, false, work)
+      const response = outcome === 'missed' ? { _id: session._id, status: 'missed' as const, revision: session.revision } : schedulingUnavailable
+      await receipt(ctx, { userId, learningVoidId: work.assessment.learningVoidId, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
       return response
     }
+    if (addressedCheck && (opportunity?.todayAdmission !== undefined || session.assessmentPurpose === 'measurement_cold')) return schedulingUnavailable
     const plan = await ctx.db.get(session.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
     const fixed = storedFixed && LEARN_MEASUREMENT_CAPABILITIES.responses
     const legacy = !LEARN_MEASUREMENT_CAPABILITIES.responses && !fixed
@@ -545,7 +558,7 @@ const reflow = {
     const resumingConversion = !planRoot.legacyCarriesConverted && planRoot.legacyCarryConversion?.headRevisionId === plan._id
     if (learningVoid.status === 'archived' && (LEARN_MEASUREMENT_CAPABILITIES.responses || hasPins || learningVoid.hasTodayAuthorities))
       throw new Error('Learning Void is archived')
-    if (!resumingConversion && hasPins && await activeLearnVoidPlanPins(learnReadContext(ctx), userId, learningVoid._id).first()) return reflowDeferred
+    if (!resumingConversion && await hasStoredMeasurementPlanPin(learnReadContext(ctx), userId, learningVoid, planRoot)) return reflowDeferred
     if (learningVoid.hasTodayAuthorities) {
       const ledger = await readTodayAdmissionLedger(learnReadContext(ctx), userId)
       if (ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id)) return reflowDeferred
@@ -560,14 +573,15 @@ const reflow = {
       return sessions
     }
     let inventory: Doc<'studySessions'>[] | undefined
-    const converted = (shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
-      || !planRoot.legacyCarriesConverted && storedInput && hasLegacyWorkReferences(plan, inventory = await readInventory()))
-      ? { legacyCarriesConverted: true as const, legacyCarryConversion: undefined } : undefined
-    if (converted) {
+    const hasLegacyReferences = shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
+      || !planRoot.legacyCarriesConverted && storedInput && hasLegacyWorkReferences(plan, inventory = await readInventory())
+    let converted: { legacyCarriesConverted: true, legacyCarryConversion: undefined } | undefined
+    if (hasLegacyReferences || LEARN_MEASUREMENT_CAPABILITIES.responses && !planRoot.legacyCarriesConverted) {
       const conversion = await convertLegacyCarries(ctx, planRoot, plan, now)
       if (conversion === 'incomplete') return schedulingUnavailable
-      if (conversion === 'pinned' || resumingConversion && hasPins && await activeLearnVoidPlanPins(learnReadContext(ctx), userId, learningVoid._id).first()) {
-        await ctx.db.patch(planRoot._id, converted)
+      if (conversion !== 'empty' || hasLegacyReferences) converted = { legacyCarriesConverted: true, legacyCarryConversion: undefined }
+      if (conversion === 'pinned' || resumingConversion && await hasStoredMeasurementPlanPin(learnReadContext(ctx), userId, learningVoid, planRoot)) {
+        if (converted) await ctx.db.patch(planRoot._id, converted)
         return reflowDeferred
       }
     }

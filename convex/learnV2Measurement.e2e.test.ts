@@ -183,14 +183,14 @@ async function snapshot(learners: MeasurementLearner[], sourceCoverage: 'complet
 
 function assertArithmetic(cells: LearnPublishedReportMetric[], route: ProofRoute) {
   for (const [horizon, expected] of [[7, expectedMeasurement.day7], [30, expectedMeasurement.day30]] as const) {
+    const uncovered = route === 'canvas' ? expected.dispositions.abandoned : 3
     for (const weighting of ['capability_episode', 'learner_sensitivity']) {
       const cell = cells.find(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === horizon && cell.weighting === weighting && cell.stratum.startingBand === 'all')!
       expect(cell).toBeDefined()
       expect(cell.stratum).toMatchObject({ flow: route === 'canvas' ? 'v2_canvas' : 'v2_today', checkSurface: route === 'today' ? 'today' : 'canvas' })
       expect(cell.counts).toMatchObject({ maturedEpisodes: expected.population, comparablePairs: expected.pairs,
         considered: 30, notAdmitted: 0, acceptedColdSubmissions: 27, acceptedSubmissions: expected.accepted,
-        dispositions: route === 'canvas' ? expected.dispositions : { ...expected.dispositions,
-          abandoned: expected.dispositions.abandoned - 3, missing_delayed: 3 } })
+        dispositions: { ...expected.dispositions, abandoned: expected.dispositions.abandoned - uncovered, missing_delayed: uncovered } })
       expect(cell.observedValue).toBeCloseTo(expected.observed, 10)
       expect(cell.allEligibleValue).toBeNull()
       expect(cell.missingOutcomeBounds).toEqual({ lower: expected.bounds[0], upper: expected.bounds[1] })

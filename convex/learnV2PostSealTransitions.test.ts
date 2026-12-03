@@ -2,6 +2,7 @@ import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/le
 /// <reference types="vite/client" />
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { convexTest } from 'convex-test'
+import type { MutationCtx } from './_generated/server'
 import { api, internal } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
 import type { Doc, Id } from './_generated/dataModel'
@@ -30,6 +31,7 @@ import { restoreDevState } from '../tests/fixtures/c4-off-parity/pre-upgrade-sta
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import * as postSealTeaching from './lib/learnV2PostSealTeaching'
+import { resolveStoredMeasurementWork, type StoredMeasurementWork } from './lib/learnV2StoredWork'
 
 const policy = vi.hoisted(() => ({ protocol: null as unknown, scorer: null as unknown, todayCanvas: false,
   responses: true, enrollment: true, delivery: true, scoring: true }))
@@ -2636,6 +2638,217 @@ test.each([true, false])('reflow protects a prepared cold Canvas captured on dev
   expect(await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: pins.studySessionId,
     expectedSessionRevision: pins.sessionRevision, idempotencyKey: 'attach_converted_prepared_cold_check' })).toMatchObject({ kind: 'attached', threadId })
   expect(await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId })).toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
+}, 30_000)
+
+test.each(['addressed', 'bulk'] as const)('prepared cold Canvas expiry is a system loss through %s expiry', async route => {
+  for (const responses of [false, true]) {
+    policy.responses = true
+    const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+    const owner = t.withIdentity(deliveryIdentity)
+    const capture = await restoreDevState(t.run, 'canvas.dev-prepared')
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    stubScoringRuntime()
+    await configureFixtureScorer(true)
+    await configureCanvasPilotFixture()
+    const row = (await t.run(ctx => ctx.db.get(capture.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>)))!
+    if (row.contextPins.kind !== 'session') throw new Error('Expected a session binding')
+    const { studySessionId, sessionRevision, studyPlanRevisionId } = row.contextPins
+    expect(row.phase).toBe('ready')
+    expect(row.workPlanPinId).toBeUndefined()
+    expect(row.deliveryGrantId).toBeUndefined()
+    if (responses) expect(await owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId,
+      expectedPlanRecordRevision: 1, idempotencyKey: 'convert_prepared_check_before_expiry' })).toMatchObject({ reasonCode: 'live_measurement_work' })
+    policy.responses = responses
+    vi.setSystemTime(row.closeAt + 1)
+    if (route === 'addressed') expect(await owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+      studySessionId, expectedSessionRevision: sessionRevision, idempotencyKey: 'expire_prepared_cold_check',
+    })).toMatchObject({ status: 'unavailable' })
+    else {
+      const result = await owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+        learningVoidId: row.learningVoidId, idempotencyKey: 'expire_prepared_cold_check_in_bulk',
+      })
+      expect(result).toHaveProperty('missedSessionIds')
+      expect(result.missedSessionIds).not.toContain(studySessionId)
+    }
+    expect(await t.run(ctx => getLearnSession(ctx, studySessionId))).toMatchObject({ status: 'cancelled', auditReasonCode: 'missing_cold' })
+    expect(await t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missing_cold' })
+  }
+}, 30_000)
+
+test.each(['due sweep', 'bulk expiry'] as const)('unconverted granted Today work closes during rollback through %s', async route => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(deliveryIdentity)
+  const state = await restoreDevState(t.run, 'today.dev-delayed')
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  const row = (await t.run(ctx => ctx.db.get(state.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>)))!
+  const studySessionId = state.studySessionId as Id<'studySessions'>
+  expect(row).toMatchObject({ phase: 'test_open', deliveryGrantId: expect.any(String) })
+  expect(row.workPlanPinId).toBeUndefined()
+  expect(row.todayAdmission).toBeUndefined()
+  Object.assign(policy, { responses: false, scoring: false, enrollment: false, delivery: false })
+  vi.setSystemTime(row.closeAt)
+  if (route === 'due sweep') await runLearnDueCron(t)
+  else expect(await owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+    learningVoidId: row.learningVoidId, idempotencyKey: 'bulk_expire_unconverted_native_today',
+  })).toMatchObject({ missedSessionIds: [] })
+  expect(await t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase: 'abandoned', todayAdmission: 'closed',
+    todayWindowOutcome: { closedAt: row.closeAt, reasonCode: 'system_today_authority_lost_v1' } })
+  expect(await t.run(ctx => getLearnSession(ctx, studySessionId))).toMatchObject({ status: 'cancelled' })
+}, 30_000)
+
+test('archiving an unconverted prepared Canvas Void denies resume during rollback', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(deliveryIdentity)
+  const state = await restoreDevState(t.run, 'canvas.dev-prepared')
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await configureFixtureScorer(true)
+  await configureCanvasPilotFixture()
+  const threadId = state.threadId as Id<'learningThreads'>
+  const thread = (await t.run(ctx => ctx.db.get(threadId)))!
+  const paused = await owner.mutation(api.learnAdaptive.leaveThread, { threadId, expectedRevision: thread.revision,
+    idempotencyKey: 'leave_unconverted_canvas_check' })
+  if (paused.kind !== 'ok') throw new Error('Expected a paused Canvas thread')
+  const snapshot = (await t.run(ctx => ctx.db.get(threadId)))!
+  const learningVoid = (await t.run(ctx => ctx.db.get(snapshot.learningVoidId!)))!
+  expect(await owner.mutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: learningVoid._id,
+    expectedRevision: learningVoid.revision, status: 'archived', idempotencyKey: 'archive_unconverted_canvas_scope' })).toMatchObject({ status: 'archived' })
+  for (const { name, responses, scoring } of scoringRolloutStates) {
+    Object.assign(policy, { responses, scoring })
+    expect(await owner.mutation(api.learnAdaptive.resumeThread, { threadId, expectedRevision: paused.revision,
+      idempotencyKey: `resume_unconverted_archived_${name.replaceAll(' ', '_')}` }), name).toMatchObject({ kind: 'blocked', code: 'lifecycle_unavailable' })
+    expect(await t.run(ctx => ctx.db.get(threadId)), name).toEqual(snapshot)
+  }
+}, 30_000)
+
+const storedWorkCases = [
+  { name: 'prepared', capture: 'canvas.dev-prepared', phase: 'prepared', authority: 'legacy' },
+  { name: 'granted', capture: 'canvas.dev-cold', phase: 'started', authority: 'legacy' },
+  { name: 'paused', capture: 'canvas.dev-cold', phase: 'paused', authority: 'legacy' },
+  { name: 'sealed', capture: 'canvas.dev-cold', phase: 'sealed', authority: 'sealed_record' },
+  { name: 'scored', capture: 'canvas.dev-cold', phase: 'scored', authority: 'sealed_record' },
+  { name: 'converted', capture: 'canvas.dev-prepared', phase: 'prepared', authority: 'pin' },
+  { name: 'released', capture: 'canvas.dev-cold', phase: 'sealed', authority: 'released_pin' },
+  { name: 'unconverted Today', capture: 'today.dev-delayed', phase: 'started', authority: 'legacy' },
+] as const satisfies ReadonlyArray<{ name: string, capture: string, phase: StoredMeasurementWork['phase'], authority: StoredMeasurementWork['authority'] }>
+
+test.each(storedWorkCases)('stored $name authority and read models survive on, off and restored states', async ({ name, capture, phase, authority }) => {
+  const restore = (responses: boolean) => Object.assign(policy, { responses, enrollment: responses, delivery: responses, scoring: responses })
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(deliveryIdentity)
+  const state = await restoreDevState(t.run, capture)
+  const userId = deliveryIdentity.tokenIdentifier
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  stubScoringRuntime()
+  await configureFixtureScorer(capture !== 'today.dev-delayed')
+  if (capture !== 'today.dev-delayed') await configureCanvasPilotFixture()
+  const assessmentOpportunityId = state.assessmentOpportunityId as Id<'learnAssessmentOpportunities'>
+  const original = (await t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  if (original.contextPins.kind !== 'session') throw new Error('Expected captured session authority')
+  const { studySessionId, studyPlanRevisionId, canvas } = original.contextPins
+  const reflow = { studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'authority_matrix_reflow' }
+  if (name === 'converted' || name === 'released') {
+    expect(await owner.mutation(api.learnV2Plans.reflowFutureIncomplete, reflow)).toMatchObject({ reasonCode: 'live_measurement_work' })
+  }
+  const readCanvas = canvas && (() => owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: canvas.threadId }))
+  const initial = readCanvas && await readCanvas()
+  const stage = initial && canvas && { threadId: canvas.threadId, activityId: initial.activity.id, studySessionId, assessmentOpportunityId,
+    expectedRevision: initial.thread.revision, expectedSessionRevision: initial.session.revision, response: 'A supported authority matrix answer.',
+    confidence: 3, idempotencyKey: 'authority_matrix_canvas_answer' }
+  if (phase === 'paused' && canvas && initial) {
+    expect(await owner.mutation(api.learnAdaptive.leaveThread, { threadId: canvas.threadId, expectedRevision: initial.thread.revision,
+      idempotencyKey: 'authority_matrix_pause' })).toMatchObject({ kind: 'ok' })
+  }
+  let submissionId: Id<'learnResponses'> | undefined
+  if (phase === 'sealed' || phase === 'scored') {
+    if (!stage) throw new Error('Expected captured Canvas response binding')
+    const sealed = await owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage)
+    if (sealed.kind !== 'accepted') throw new Error('Expected the authority matrix answer to be saved')
+    submissionId = sealed.submissionId
+  }
+  const score = submissionId && { version: LEARN_V2_PUBLIC_API_VERSION, submissionId, idempotencyKey: 'authority_matrix_score_replay' }
+  let scored: Awaited<ReturnType<typeof owner.action<typeof api.learnV2Mastery.scoreMasterySubmission>>> | undefined
+  if (phase === 'scored' && score) {
+    if (original.assessmentPins.kind !== 'measurement') throw new Error('Expected measurement scoring pins')
+    const { scoringSpecId } = original.assessmentPins.itemPins
+    const spec = await t.run(ctx => ctx.db.get(scoringSpecId))
+    if (spec?.evidenceStatus !== 'available' || spec.payload.kind !== 'bounded_rubric') throw new Error('Expected a scoring rubric')
+    const criteria = spec.payload.criteria.map(({ key }) => ({ key, awarded: true }))
+    const reply = new Response(JSON.stringify({ id: 'synthetic-execution', model: 'synthetic/model', choices: [{ index: 0, finish_reason: 'stop',
+      message: { role: 'assistant', content: JSON.stringify({ criterionResults: criteria, misconceptionTags: [] }) } }],
+    usage: { prompt_tokens: 2, completion_tokens: 2, total_tokens: 4 }, openrouter_metadata: { requested: 'synthetic/model', strategy: 'direct', attempt: 1,
+      endpoints: { available: [{ provider: 'Synthetic Provider', model: 'synthetic/model', selected: true }] }, pipeline: [] } }))
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply))
+    scored = await owner.action(api.learnV2Mastery.scoreMasterySubmission, score)
+    expect(scored).toMatchObject({ status: 'scored' })
+  }
+  if (name === 'released') {
+    const pin = await t.run(async ctx => ctx.db.get((await ctx.db.get(assessmentOpportunityId))!.workPlanPinId!))
+    if (!pin?.releaseDeadline) throw new Error('Expected a measured release deadline')
+    vi.setSystemTime(pin.releaseDeadline)
+    await runLearnDueCron(t)
+    expect(await t.run(ctx => ctx.db.get(pin._id))).toMatchObject({ releasedAt: pin.releaseDeadline })
+  }
+  const restoreSnapshot = 'Restore the authority matrix snapshot'
+  const probe = async (run: (ctx: MutationCtx) => Promise<void>) => {
+    await expect(owner.mutation(async ctx => {
+      await run(ctx)
+      throw new Error(restoreSnapshot)
+    })).rejects.toThrow(restoreSnapshot)
+  }
+  for (const responses of [true, false, true]) {
+    restore(responses)
+    const work = await t.run(async ctx => {
+      const assessment = (await ctx.db.get(assessmentOpportunityId))!
+      const session = await getLearnSession(ctx, studySessionId)
+      const thread = canvas ? await ctx.db.get(canvas.threadId) : null
+      const activity = canvas ? await ctx.db.get(canvas.activityId) : null
+      return await resolveStoredMeasurementWork(ctx, { userId, assessment, session,
+        canvas: thread && activity ? { thread, activity } : undefined })
+    })
+    expect(work).toMatchObject({ phase, authority, fixed: true, assessment: { _id: assessmentOpportunityId } })
+    const today = await owner.query(api.learnV2Today.getToday, {})
+    const pointers = await owner.query(api.learnV2Today.getCheckPointers, {})
+    const dueChecks = canvas ? await owner.query(api.learnAdaptiveCanvas.listDueChecks, {}) : { checks: [] }
+    if (!responses || phase === 'paused' || submissionId) {
+      expect(today.admittedChecks ?? []).not.toContainEqual(expect.objectContaining({ assessmentOpportunityId }))
+      expect(pointers.checks).not.toContainEqual(expect.objectContaining({ reference: original.delayedCheckId, state: 'ready' }))
+      expect(dueChecks.checks).not.toContainEqual(expect.objectContaining({ assessmentOpportunityId }))
+    }
+    const projection = readCanvas && await readCanvas()
+    if (phase === 'paused') expect(projection).toMatchObject({ status: 'paused', activity: { requiredAction: { kind: 'resume_thread' } } })
+    if (phase === 'prepared') expect(projection?.responsePrompt).toBeNull()
+    if (submissionId) expect(projection?.checkReceipt).toMatchObject({ submissionId })
+    if (stage && submissionId && name !== 'released') expect(await owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage))
+      .toMatchObject({ kind: 'accepted', submissionId })
+    if (score && scored) expect(await owner.action(api.learnV2Mastery.scoreMasterySubmission, score)).toEqual(scored)
+    if (submissionId) continue
+    await probe(async ctx => {
+      expect(await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, reflow)).toMatchObject({ reasonCode: 'live_measurement_work' })
+    })
+    if (canvas && projection) await probe(async ctx => {
+      const command = { threadId: canvas.threadId, expectedRevision: projection.thread.revision, idempotencyKey: 'authority_matrix_lifecycle' }
+      const changed = phase === 'paused' ? await ctx.runMutation(api.learnAdaptive.resumeThread, command)
+        : await ctx.runMutation(api.learnAdaptive.leaveThread, command)
+      expect(changed).toMatchObject({ kind: 'ok' })
+    })
+    const current = (await t.run(ctx => getLearnSession(ctx, studySessionId)))!
+    const beforeClose = Date.now()
+    vi.setSystemTime(original.closeAt + 1)
+    try {
+      for (const addressed of [true, false]) await probe(async ctx => {
+        const result = addressed ? await ctx.runMutation(api.learnV2Plans.markStudySessionMissed, { studySessionId,
+          expectedSessionRevision: current.revision, idempotencyKey: 'authority_matrix_addressed_close' })
+          : await ctx.runMutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: original.learningVoidId,
+            idempotencyKey: 'authority_matrix_bulk_close' })
+        if (addressed) expect(result).toMatchObject({ status: 'unavailable' })
+        expect(result.missedSessionIds ?? []).not.toContain(studySessionId)
+        expect(await getLearnSession(ctx, studySessionId)).toMatchObject({ status: 'cancelled' })
+        const closed = (await ctx.db.get(assessmentOpportunityId))!
+        expect(closed).toMatchObject({ phase: 'abandoned' })
+        expect(closed.reasonCode).not.toBe('missed_window')
+      })
+    } finally { vi.setSystemTime(beforeClose) }
+  }
 }, 30_000)
 
 test('archiving a pinned Canvas Void denies resume across rollback', async () => {
