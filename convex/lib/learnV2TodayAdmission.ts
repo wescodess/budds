@@ -115,6 +115,16 @@ export async function setTodayAvailability(ctx: MutationCtx, enabled: boolean, o
 export async function recordTodayAvailabilityCoverage(ctx: MutationCtx) {
   const now = Date.now()
   if (Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)) await sampleTodayAvailability(ctx, now)
+  else {
+    const live = await ctx.db.query('learnMeasurementTodayAvailability').withIndex('by_endedAt', q => q.eq('endedAt', undefined)).first()
+    if (live) {
+      const prior = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_rollbackGenerationId_and_endsAt', q =>
+        q.eq('rollbackGenerationId', live._id).eq('endsAt', now)).first()
+      if (!prior) await ctx.db.insert('learnMeasurementTodayCoverage', {
+        startedAt: now, endsAt: now, allGatesOn: false, rollbackGenerationId: live._id,
+      })
+    }
+  }
   const cutoff = now - TODAY_COVERAGE_RETENTION_MS
   const expired = await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_endsAt', q => q.lt('endsAt', cutoff)).take(128)
   for (const row of expired) await ctx.db.delete(row._id)

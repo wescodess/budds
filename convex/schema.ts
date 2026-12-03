@@ -1628,6 +1628,7 @@ export default defineSchema({
     .index('by_userId_hasCompactState_studyPlanRevisionId_schedulerVersion', ['userId', 'hasCompactState', 'studyPlanRevisionId', 'schedulerVersion'])
     .index('userIdHasCompactStateStatusCarriedPlanRevisionIdSchedulerVersion', ['userId', 'hasCompactState', 'status', 'carriedPlanRevisionId', 'schedulerVersion'])
     .index('by_userId_and_hasCompactState_and_status_and_schedulerVersion', ['userId', 'hasCompactState', 'status', 'schedulerVersion'])
+    .index('by_userId_status_assessmentPurpose_carriedPlanRevisionId', ['userId', 'status', 'assessmentPurpose', 'carriedPlanRevisionId'])
     .index('by_userId_and_hasCompactState_and_carriedPlanRevisionId', ['userId', 'hasCompactState', 'carriedPlanRevisionId']),
   learnSessionStates: defineTable({ ...studySessionFields, sessionId: v.id('studySessions'), sessionCreatedAt: v.number(), fixed: v.boolean() })
     .index('by_userId', ['userId'])
@@ -1957,12 +1958,14 @@ export default defineSchema({
     .index('by_userId_and_opportunityId_and_eventKey', ['userId', 'opportunityId', 'eventKey'])
     .index('by_userId_and_opportunityId_and_kind_and_effectiveAt', ['userId', 'opportunityId', 'kind', 'effectiveAt']),
   learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
-    resumedAfterShutdown: v.optional(v.literal(true)) }),
+    resumedAfterShutdown: v.optional(v.literal(true)) }).index('by_endedAt', ['endedAt']),
   learnMeasurementTodayAvailabilityEnds: defineTable({ generationId: v.id('learnMeasurementTodayAvailability'), effectiveAt: v.number() })
     .index('by_generationId', ['generationId']).index('by_effectiveAt', ['effectiveAt']),
   learnMeasurementTodayCoverage: defineTable({ startedAt: v.number(), endsAt: v.number(), allGatesOn: v.boolean(),
-    protocolDigest: v.optional(v.string()), canvasGateDigest: v.optional(v.string()), surface: v.optional(v.literal('canvas')), canvasSubject: v.optional(v.string()) })
+    protocolDigest: v.optional(v.string()), canvasGateDigest: v.optional(v.string()), surface: v.optional(v.literal('canvas')), canvasSubject: v.optional(v.string()),
+    rollbackGenerationId: v.optional(v.id('learnMeasurementTodayAvailability')) })
     .index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']).index('by_surface_and_startedAt', ['surface', 'startedAt'])
+    .index('by_rollbackGenerationId_and_endsAt', ['rollbackGenerationId', 'endsAt'])
     .index('by_surface_and_canvasSubject_and_startedAt', ['surface', 'canvasSubject', 'startedAt'])
     .index('by_surface_and_canvasSubject_and_endsAt', ['surface', 'canvasSubject', 'endsAt'])
     .index('by_surface_and_canvasSubject_and_allGatesOn_and_endsAt', ['surface', 'canvasSubject', 'allGatesOn', 'endsAt']),

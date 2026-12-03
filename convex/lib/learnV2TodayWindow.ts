@@ -101,6 +101,8 @@ export async function readTodayWindowOutcome(ctx: MutationCtx | QueryCtx, row: D
     q.eq('surface', surface).eq('canvasSubject', admission.canvasSubject).lt('endsAt', closeAt)).order('desc').first()
   if (!sample?.allGatesOn || sample.protocolDigest !== admission.protocolDigest || sample.canvasGateDigest !== admission.canvasGateDigest
     || sample.startedAt > openAt || sample.endsAt < closeAt - TODAY_COVERAGE_INTERVAL_MS) return missing.authorityLost
+  if (surface && await ctx.db.query('learnMeasurementTodayCoverage').withIndex('by_rollbackGenerationId_and_endsAt', q =>
+    q.eq('rollbackGenerationId', admission.availabilityGenerationId).gte('endsAt', openAt).lt('endsAt', closeAt)).first()) return missing.authorityLost
   if (await readTodayOffSample(ctx, openAt, closeAt, admission.canvasSubject)) return missing.authorityLost
   return 'missed_window'
 }

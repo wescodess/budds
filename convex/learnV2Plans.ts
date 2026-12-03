@@ -549,9 +549,10 @@ const reflow = {
       if (ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id)) return reflowDeferred
     }
     if (planRoot.hasCarriedApplications && await hasLiveLegacyCarry(ctx, userId, plan)) return reflowDeferred
-    const preservedLegacyIds = canvasEntitled && planRoot.hasCarriedApplications === undefined && !planRoot.reflowAuthority
-      && plan.changeReason === 'future_incomplete_reflow' && plan.parentRevisionId ? readPreservedReflowSessionIds(plan.resultSnapshot) : undefined
-    if (preservedLegacyIds?.length && await hasLivePreUpgradeCanvasCarry(ctx, planRoot, plan, new Set(preservedLegacyIds), now)) return reflowDeferred
+    const preUpgradeReflow = planRoot.hasCarriedApplications === undefined && !planRoot.reflowAuthority
+      && plan.changeReason === 'future_incomplete_reflow' && plan.parentRevisionId !== undefined
+    if (preUpgradeReflow && canvasEntitled && (plan.revision > 2 || readPreservedReflowSessionIds(plan.resultSnapshot)?.length)
+      && await hasLivePreUpgradeCanvasCarry(ctx, planRoot, plan, now)) return reflowDeferred
     const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
     if (!storedInput) return schedulingUnavailable
     const measurementPlan = hasPins || planRoot.hasCanvasContinuations === true || planRoot.hasCarriedApplications === true
@@ -610,7 +611,7 @@ const reflow = {
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,
-      ...(planRoot.hasCarriedApplications === undefined && reflow.preservedSessionIds.length ? { hasCarriedApplications: false } : {}),
+      hasCarriedApplications: planRoot.hasCarriedApplications ?? (!preUpgradeReflow || canvasEntitled ? false : undefined),
       reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
       updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,

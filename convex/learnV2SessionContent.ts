@@ -1713,9 +1713,11 @@ const getSessionContentRead = defineTeachingRead({
     if (session.status !== "ready" && session.status !== "in_progress") return null;
     const plan = await ctx.db.get(session.studyPlanRevisionId);
     if (!plan || plan.userId !== userId) return null;
+    const hasWorkReference = session.workPlanPinId !== undefined || session.assessmentOpportunityId !== undefined || session.carriedPlanRevisionId !== undefined;
+    if (plan.status !== "accepted" && !hasWorkReference) return null;
     const stable = await ctx.db.get(plan.studyPlanId);
     const current = plan.status === "accepted" && stable?.activeRevisionId === plan._id;
-    const carried = !current && await hasLearnSessionReflowAuthority(ctx, userId, session, plan);
+    const carried = !current && hasWorkReference && await hasLearnSessionReflowAuthority(ctx, userId, session, plan);
     const learningVoid = await ctx.db.get(plan.learningVoidId);
     const blueprint = plan.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId);
     if (

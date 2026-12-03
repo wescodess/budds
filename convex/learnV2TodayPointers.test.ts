@@ -4107,10 +4107,13 @@ test('a committed off sample at opening survives an on sample at the same time',
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({ closedAt: check.closeAt, reasonCode: systemLoss })
 }, 30_000)
 const deadlineOrderings = [
-  ...Object.entries(deadlineCases).flatMap(([name, scenario]) => lateChanges.map(change => ({ name, scenario, change, offset: undefined }))),
+  ...Object.entries(deadlineCases).flatMap(([name, scenario]) => lateChanges.map(change => ({ name, scenario, change, offset: undefined, fullRollbackAt: undefined }))),
   ...[-1, 0, 1].map(offset => ({ name: 'playable after grant',
     scenario: { ...deadlineCases['playable after grant']!, result: offset < 0 ? systemLoss : 'missed_window' },
-    change: `operator pause ${offset} ms from the deadline`, offset })),
+    change: `operator pause ${offset} ms from the deadline`, offset, fullRollbackAt: undefined })),
+  ...[-59_000, -30_000, -10_000, 0, 1].map(fullRollbackAt => ({ name: 'playable after grant',
+    scenario: { ...deadlineCases['playable after grant']!, result: fullRollbackAt < 0 ? systemLoss : 'missed_window' },
+    change: `full rollback observed ${fullRollbackAt} ms from the deadline`, offset: undefined, fullRollbackAt })),
 ]
 
 async function applyLateCanvasRevocation(f: TodayFixture, entry: NonNullable<Awaited<ReturnType<typeof readTodayDomainState>>['ledger']>['entries'][number]) {
@@ -4126,7 +4129,7 @@ async function applyLateCanvasRevocation(f: TodayFixture, entry: NonNullable<Awa
   expect(await f.t.run(ctx => ctx.db.get(entry.authorityId))).toMatchObject({ invalidatedAt: Date.now() })
 }
 
-test.each(deadlineOrderings)('all expiry routes preserve $name with $change', async ({ scenario, change, offset }) => {
+test.each(deadlineOrderings)('all expiry routes preserve $name with $change', async ({ scenario, change, offset, fullRollbackAt }) => {
   const inventory = change === 'document deletion' || change === 'indexing write' ? backingDocumentInventory : undefined
   const { f, check } = scenario.presented === false
     ? await todayAdmissionFixture(1, undefined, 'canvas', 4, inventory).then(({ f, checks: [check] }) => ({ f, check: check! }))
@@ -4149,7 +4152,7 @@ test.each(deadlineOrderings)('all expiry routes preserve $name with $change', as
 
   for (let sample = 0; sample <= 4; sample++) {
     vi.setSystemTime(check.openAt + sample * 60_000)
-    if (sample === 4 && (offset !== undefined || change === 'operator pause before the next sample')) break
+    if (sample === 4 && (offset !== undefined || fullRollbackAt !== undefined || change === 'operator pause before the next sample')) break
     const observe = () => f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
     if (sample === 2 && scenario.coverage === 'off') await duringTodayGateOutage('delivery', observe)
     else if (sample !== 2 || scenario.coverage !== 'gap') await observe()
@@ -4172,6 +4175,13 @@ test.each(deadlineOrderings)('all expiry routes preserve $name with $change', as
         expect((await readTodayDomainState(f, check)).row.todayDeliveryInterruptedAt).toBeDefined()
       }
     }
+  }
+  if (fullRollbackAt !== undefined) {
+    vi.setSystemTime(check.closeAt + fullRollbackAt)
+    const previous = { ...policy }
+    Object.assign(policy, { responses: false, delivery: false, enrollment: false, scoring: false, reports: false, pointers: false })
+    try { await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {}) }
+    finally { Object.assign(policy, previous) }
   }
   vi.setSystemTime(check.closeAt + (offset ?? 1))
   if (offset !== undefined) {

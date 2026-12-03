@@ -81,7 +81,7 @@ async function leaseAndBegin(t: ReturnType<typeof convexTest>, jobId: Id<'learnJ
   return { lease, begun }
 }
 
-test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content keeps its plan through %s reflow attempts for a %s', async (count, placementKind) => {
+test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content follows the active plan after %s reflows for a %s', async (count, placementKind) => {
   vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
   const f = await seedGenerationGraph()
   const { lease, begun } = await leaseAndBegin(f.t, f.graph.jobId)
@@ -109,7 +109,8 @@ test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content k
       expectedPlanRecordRevision: 1, idempotencyKey: `ordinary_started_reflow_${index}_12345` })
     expect(reflow).toMatchObject({ successorPlanRevisionId: expect.any(String) })
     head = reflow.successorPlanRevisionId!
-    expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toEqual(before)
+    expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toBeNull()
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.sessionId))).toMatchObject({ status: 'in_progress', studyPlanRevisionId: f.graph.planRevisionId })
     expect(await f.t.run(ctx => ctx.db.get(f.graph.planId))).toMatchObject({ activeRevisionId: head })
     expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
   }

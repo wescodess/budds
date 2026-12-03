@@ -353,16 +353,17 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
   }
 }, 30_000)
 
-test('the coverage observer only checks bounded retention ranges with all capabilities off', async () => {
+test.each([false, true])('the disabled coverage observer writes nothing with no live generation and ended history=%s', async ended => {
   const f = await fixture('learning', false, true)
   const observe = internal.learnV2Access.recordTodayDeliveryCoverage
   expect(crons.crons['record Learn V2 delivery coverage']).toEqual({ name: getFunctionName(observe), args: [{}], schedule: { type: 'interval', minutes: 1 } })
+  if (ended) await f.t.run(ctx => ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: Date.now() - 60_000, endedAt: Date.now() }))
   const metrics = await f.t.mutation(async ctx => {
     await ctx.runMutation(observe, {})
     return await ctx.meta.getTransactionMetrics()
   })
   expect([metrics.databaseQueries.used, metrics.documentsRead.used, metrics.bytesRead.used,
-    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([3, 0, 0, 0, 0, 0])
+    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([4, 0, 0, 0, 0, 0])
 })
 
 test('an ordinary upload and deletion leave no measurement journal during rollback', async () => {
@@ -610,6 +611,29 @@ test('off-state Today learning start and replay match pinned dev', async () => {
   }
 }, 30_000)
 
+test('off-state content and delivery match dev for an ordinary started session on a superseded plan', async () => {
+  const f = await fixture('learning', false, true)
+  await f.t.run(async ctx => {
+    await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
+    await ctx.db.patch(f.ids.studyPlanRevisionId, { acceptedAt: Date.now() - 1 })
+    await ctx.db.patch(f.ids.studySessionId, { status: 'ready', missedAt: undefined })
+  })
+  const { baseline } = await restoreDevState(f.t.run, 'today.started.reflow')
+  const args = { studySessionId: f.ids.studySessionId }
+  const read = await f.owner.query(async ctx => {
+    const value = await ctx.runQuery(api.learnV2SessionContent.getSessionContent, args)
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { value, usage: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used] }
+  })
+  const delivery = await f.owner.mutation(async ctx => {
+    const value = await ctx.runMutation(api.learnV2SessionContent.getSessionContentDelivery, { ...args, idempotencyKey: 'capture_dev_superseded_delivery' })
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { value, usage: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used] }
+  })
+  expect(read).toEqual(baseline.read)
+  expect(delivery).toEqual(baseline.delivery)
+})
+
 test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'] as const)(
   'three off-state ordinary reflows match dev reads and scheduling for %s sessions', async scenario => {
   const canvasEntitled = scenario === 'preserved with Canvas entitlement'
@@ -650,7 +674,7 @@ test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'
     expect(value).toEqual(devReflows[`reflow.${mode}.${index}`])
     expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
     const [bytes, documents, ranges, scheduled] = dev[index]!
-    const legacyCarryLookup = canvasEntitled && index === 1 ? 1 : 0
+    const legacyCarryLookup = canvasEntitled && index > 0 ? 1 : 0
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
       .toEqual([bytes, documents, ranges + legacyCarryLookup, scheduled])
   }

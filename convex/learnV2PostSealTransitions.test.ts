@@ -2208,17 +2208,36 @@ test.each([true, false])('reflow defers a live Canvas carry captured on dev with
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
 })
 
-test('Canvas can resume and answer a captured dev carry after dev already advanced its head during rollback', async () => {
+test('35 rollback reflow attempts preserve the playable Canvas carry on a captured dev ancestor', async () => {
   const f = await restoreCapturedDevCanvasCarry()
   const prompt = await f.read()
   expect(prompt?.status).toBe('started')
   const advanced = await restoreDevState(f.t.run, 'canvas.dev-carry.rollback')
-  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ activeRevisionId: advanced.studyPlanRevisionId })
+  const head = advanced.studyPlanRevisionId as Id<'studyPlanRevisions'>
+  const snapshot = () => f.t.run(async ctx => ({ root: await ctx.db.get(f.studyPlanId), plan: await ctx.db.get(head),
+    session: await ctx.db.get(f.studySessionId) }))
+  const before = await snapshot()
+  expect(before.root?.activeRevisionId).toBe(head)
+  expect(before.plan?.parentRevisionId).toBe(f.studyPlanRevisionId)
+  expect(JSON.parse(before.plan!.resultSnapshot!).preservedSessionIds).toEqual([])
+  expect(before.session?.carriedPlanRevisionId).toBe(f.studyPlanRevisionId)
+  policy.responses = false
+  for (let attempt = 0; attempt < 35; attempt++) {
+    const { result, metrics } = await f.owner.mutation(async ctx => ({
+      result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
+        expectedPlanRecordRevision: 1, idempotencyKey: `captured_ancestor_rollback_reflow_${attempt}` }),
+      metrics: await ctx.meta.getTransactionMetrics(),
+    }))
+    expect(result).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+    expect([metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0])
+  }
+  expect(await snapshot()).toEqual(before)
+  policy.responses = true
   const restored = await f.read()
   expect(restored?.status).toBe('started')
   expect(restored?.responsePrompt).toEqual(prompt?.responsePrompt)
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
-})
+}, 30_000)
 
 test('addressed and bulk expiry leave a withdrawn pre-upgrade Canvas carry unchanged', async () => {
   const f = await restoreCapturedDevCanvasCarry()

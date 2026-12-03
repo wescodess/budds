@@ -8,6 +8,7 @@ import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
 import { acceptedPlanRecordRevision, activeLearnPinnedSessions, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
+import { readPreservedReflowSessionIds } from './learnV2SchedulingProjection'
 import { hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
   requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { getLearnSession, hasCompactOrdinarySessions, hasLegacyFixedSessionInventory, legacyLearnSessionReads, LEARN_DELAYED_DELIVERY_VERSION, projectLearnSessionState,
@@ -234,7 +235,7 @@ export function resolveLearnPlanLineage(root: PlanRoot, active?: Plan) {
 const transactionLineages = new WeakMap<ReadCtx['meta'], Map<Plan['_id'], Promise<LearnPlanLineage | null>>>()
 
 export function readLearnPlanLineage(ctx: ReadCtx, root: PlanRoot, active: Plan) {
-  const lineages = transactionLineages.get(ctx.meta) ?? new Map()
+  const lineages = transactionLineages.get(ctx.meta) ?? new Map<Plan['_id'], Promise<LearnPlanLineage | null>>()
   if (!transactionLineages.has(ctx.meta)) transactionLineages.set(ctx.meta, lineages)
   let lineage = lineages.get(active._id)
   if (!lineage) {
@@ -443,19 +444,30 @@ export async function hasLiveLegacyCarry(ctx: ReadCtx, userId: string, plan: Pla
   return false
 }
 
-export async function hasLivePreUpgradeCanvasCarry(ctx: ReadCtx, root: PlanRoot, plan: Plan, preservedIds: ReadonlySet<string>, now: number) {
+export async function hasLivePreUpgradeCanvasCarry(ctx: ReadCtx, root: PlanRoot, plan: Plan, now: number) {
   ctx = learnReadContext(ctx)
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
-  const candidates = ctx.db.query('studySessions').withIndex('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', q =>
-    q.eq('userId', root.userId).eq('carriedPlanRevisionId', plan._id).gt('canvasColdCheckId', undefined))
+  const candidates = ctx.db.query('studySessions').withIndex('by_userId_status_assessmentPurpose_carriedPlanRevisionId', q =>
+    q.eq('userId', root.userId).eq('status', 'in_progress').eq('assessmentPurpose', 'independent_application').gt('carriedPlanRevisionId', undefined))
   for await (const original of readLegacyLearnSessionRange(ctx, candidates, legacy)) {
-    if (!preservedIds.has(original._id) || original.status !== 'in_progress') continue
+    if (!original.canvasColdCheckId) continue
     const session = await readLearnSessionFromOriginal(ctx, original)
     if (!session?.canvasColdCheckId || session.status !== 'in_progress' || !isStoredLearnApplication(session)
-      || session.carriedPlanRevisionId !== plan._id || session.studyPlanRevisionId === plan._id) continue
+      || !session.carriedPlanRevisionId || session.studyPlanRevisionId === session.carriedPlanRevisionId) continue
     const lineage = await readLearnPlanLineage(ctx, root, plan)
     if (!lineage) continue
+    const origin = lineage.revisions.get(session.studyPlanRevisionId)
+    const destination = lineage.revisions.get(session.carriedPlanRevisionId)
+    if (!origin || !destination) {
+      if (lineage.legacyParentRevisionId) throwLearnReadBudgetExceeded()
+      continue
+    }
+    if (destination.revision <= origin.revision) continue
+    const target = destination.id === plan._id ? plan : await readLearnAuthorityDocument(ctx, destination.id)
+    if (!target || !samePlanScope(target, plan, root.userId) || target.revision !== destination.revision
+      || acceptedPlanRecordRevision(target) !== destination.acceptedRecordRevision
+      || !readPreservedReflowSessionIds(target.resultSnapshot)?.includes(session._id)) continue
     const binding = await readLearnStartedSessionBinding(ctx, root.userId, session, lineage, undefined, legacy)
     if (binding && (binding.submitted || now < binding.closeAt)) return true
     if (!binding && lineage.legacyParentRevisionId) throwLearnReadBudgetExceeded()
