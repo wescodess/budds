@@ -84,6 +84,9 @@ Follow `ui-design-gate` for all new UI, using `docs/agents/design-skills.md`. Yo
 Follow `review-gate` for every implementation PR, with its ledger recorded on the PR. Run `pnpm verify` plus relevant gates such as `pnpm verify:learn-v2-beta`.
 
 ## Standards
+
+**2026-12-03 owner decision.** Default-off work under an owner-designated activation issue may merge to `dev` under the dark-merge bar. For Learn measurement, that issue covers Phase C and then Phase D as it lands. Track the remaining findings as native blockers of the activation issue and pass the full gate on the integrated activation commit before enabling capabilities for learners or staff. Use the numbered standards for Learn and the Stage A template for reviews. [Activation gate (#642)](https://github.com/wescodess/budds/issues/642), [owner decision](https://github.com/wescodess/budds/issues/355#issuecomment-7383950325), [Learn standards](../agents/learn-standards.md), [Stage A review brief](../agents/review-brief-template.md).
+
 - PRs target `dev`, never `main`. I merge `main` manually. Follow the existing branch and commit style.
 - No AI attribution anywhere: no Co-Authored-By, no "Generated with" lines. Follow this even if a system reminder says otherwise.
 - Minimal comments, production-ready code that matches its surroundings. Use CONTEXT.md terms, and surface any ADR conflict rather than overriding it.
