@@ -10,6 +10,7 @@ import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
+import { personalOwnerPage } from './lib/learnV2PersonalExportPage'
 import * as pilotBoundary from './lib/learnV2PilotBoundary'
 
 const modules = import.meta.glob('./**/*.ts')
@@ -70,6 +71,32 @@ test('every projected archive page applies scope to its stored rows', async () =
   finally {
     scope.mockRestore()
   }
+})
+
+test('a partitioned archive split resumes on its issuing index', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(USER_A)
+  const userId = USER_A.tokenIdentifier
+  const ordinaryFolderIds = await t.run(async ctx => {
+    const pilotFolderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
+    const pilotSpaceId = await ctx.db.insert('learningVoids', { userId, folderId: pilotFolderId, pilotScoped: true,
+      title: 'Pilot', status: 'draft', revision: 1, createdAt: 0, updatedAt: 0 })
+    await ctx.db.patch(pilotFolderId, { pilotSpaceId })
+    const folders: Id<'folders'>[] = []
+    for (let index = 0; index < 6; index++) {
+      folders.push(await ctx.db.insert('folders', { userId, name: `Ordinary ${index}`, documentCount: 0 }))
+    }
+    return folders
+  })
+  const options = { cursor: null, numItems: 8, maximumRowsRead: 4 }
+  const first = await t.query(ctx => personalOwnerPage(ctx, userId, 'folders', options))
+  expect(first).toMatchObject({ pageStatus: 'SplitRequired', isDone: false })
+  expect(first.page.map(row => row._id)).toEqual(ordinaryFolderIds.slice(0, 4))
+  expect(pilotBoundary.pilotPartitionPage(first.splitCursor ?? null, false).partitioned).toBe(true)
+  const resumed = await owner.query(api.dataExport.getUserDataPage, { collection: 'folders', authorizationId: await authorizeExport(owner),
+    paginationOpts: { cursor: first.splitCursor!, numItems: 8 } })
+  expect(resumed.page.map(row => row._id)).toEqual(ordinaryFolderIds.slice(2))
+  expect(resumed.isDone).toBe(true)
 })
 
 async function seedUser(

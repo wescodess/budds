@@ -51,7 +51,7 @@ import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady
 import { assessmentCasesForPair, createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, pilotLessonEvidenceStatus, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
-import { assertPilotGenerationAllowed, hasStoredPilotScope, isPilotTarget, isRetiringPilot, isRetiringPilotTarget, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
 import { hasRevokedPilotEvidence, readSeparationSession, readSeparationSource, requireSeparation } from './lib/learnV2SeparationEvidence';
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract';
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract';
@@ -389,7 +389,7 @@ async function inputs(
     : null;
   if (job.assessmentPurpose !== undefined && job.assessmentPurpose !== session.assessmentPurpose)
     throw new LearnSessionContentInputError("assessment_purpose_conflict");
-  return { session, plan, blueprint, retrieval, assessment };
+  return { session, plan, blueprint, retrieval, assessment, learningVoid };
 }
 
 const sessionContentWorkArgs = {
@@ -832,19 +832,23 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     const pilotTargets = [{ table: 'learnJobs', id: job._id }];
-    const inPilot = await isPilotTarget(ctx, pilotTargets, args.tokenIdentifier);
-    const pilot = inPilot ? await readPilotSpace(ctx, args.tokenIdentifier, job.learningVoidId) : null;
-    let input: Awaited<ReturnType<typeof inputs>> | undefined;
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const loadInputs = async () => {
       try {
-        input = await inputs(ctx, args.tokenIdentifier, job);
+        return await inputs(ctx, args.tokenIdentifier, job);
       } catch (error) {
         if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
+        assertStoredOrdinaryScope(job);
+        await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
         await block(ctx, job, "input_revision_conflict");
-        return { status: "blocked" as const };
+        return null;
       }
-    }
-    if (inPilot && (!pilot || !input || input.session.primaryObjectiveId !== pilot.objectiveId)) await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
+    };
+    let input = LEARN_MEASUREMENT_CAPABILITIES.responses ? await loadInputs() : undefined;
+    if (input === null) return { status: "blocked" as const };
+    const scopeRow = hasStoredPilotScope(job) ? job : input?.learningVoid;
+    const inPilot = hasStoredPilotScope(scopeRow);
+    const pilot = inPilot && input ? await readPilotSpace(ctx, args.tokenIdentifier, job.learningVoidId) : null;
+    if (inPilot && (!pilot || !input || input.session.primaryObjectiveId !== pilot.objectiveId)) assertStoredOrdinaryScope(scopeRow);
     if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId: job.userId });
     if (input?.assessment) {
       const sessionId = input.session._id;
@@ -872,6 +876,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       );
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError || error instanceof SyntaxError)) throw error
+      if (!input) await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
       const session = job.studySessionId
         ? await ctx.db.get(job.studySessionId)
         : null;
@@ -893,15 +898,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       return { status: "generation_failed" as const };
     }
     if (!input) {
-      try {
-        input = await inputs(ctx, args.tokenIdentifier, job);
-      } catch (error) {
-        if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
-        await block(ctx, job, "input_revision_conflict");
-        return { status: "blocked" as const };
-      }
+      input = await loadInputs();
+      if (!input) return { status: "blocked" as const };
+      assertStoredOrdinaryScope(input.learningVoid);
     }
-    if (inPilot && candidate.generatorVersion !== EQUAL_GROUPS_RENDERER) await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
+    if (inPilot && candidate.generatorVersion !== EQUAL_GROUPS_RENDERER) assertStoredOrdinaryScope(scopeRow);
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.generatorVersion === EQUAL_GROUPS_RENDERER && !pilot) requireSeparation(false);
     const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
     const sourceEvidence = new Map<string, { sourceExcerptId: string }>();

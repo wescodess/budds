@@ -33,7 +33,12 @@ export async function personalOwnerPage<C extends OwnerCollection>(ctx: QueryCtx
   const ordinary = position.partitioned ? ordinaryExportRange(ctx, userId, collection) : null
   if (!ordinary) return await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId as never)).paginate(options)
   const result = await ordinary.paginate({ ...options, cursor: position.cursor })
-  return { ...result, page: result.page as unknown as Doc<C>[], continueCursor: result.isDone ? result.continueCursor : position.continuation(result.continueCursor) }
+  return {
+    ...result,
+    page: result.page as unknown as Doc<C>[],
+    continueCursor: result.isDone ? result.continueCursor : position.continuation(result.continueCursor),
+    splitCursor: result.splitCursor ? position.continuation(result.splitCursor) : result.splitCursor,
+  }
 }
 
 // A native page is read once. If its projections exhaust the shared budget,

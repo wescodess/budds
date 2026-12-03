@@ -188,7 +188,7 @@ export const taggableLegacyPilotTables = [
 const pilotPartitionTables = new Set<TableNames>(['studySessions', 'learnAssessmentOpportunities', 'learningThreads', 'learningThreadActivities', 'masteryAttempts', 'masteryRecords', ...taggableLegacyPilotTables])
 
 export function storesPilotScope(table: string): table is TableNames {
-  return table === 'folders' || table === 'learningVoids' || table === 'sessionContent' || table === 'learnResponses'
+  return table === 'folders' || table === 'learningVoids' || table === 'learnJobs' || table === 'sessionContent' || table === 'learnResponses'
     || pilotPartitionTables.has(table as TableNames)
 }
 

@@ -155,6 +155,13 @@
   },
   "legacyTodayResumeAfterDeletion": { "ranges": 203, "rows": 183 },
   "initialSessionSecondLease": { "documents": 11, "ranges": 12, "writes": 1 },
+  "initialSessionGenerationWorkflow": {
+    "acceptance": { "documents": 19, "ranges": 17, "writes": 11 },
+    "firstLesson": { "documents": 58, "ranges": 58, "writes": 20, "transactions": 7 },
+    "secondLesson": { "documents": 58, "ranges": 58, "writes": 20, "transactions": 7 },
+    "deadline": null,
+    "scheduled": 2
+  },
   "personalExportAuthorizationPages": [
     { "ranges": 54, "rows": 12 },
     { "ranges": 46, "rows": 5 }
