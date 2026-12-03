@@ -824,4 +824,21 @@ Resolve these against the real report API before building:
   - the auth plugin test covers reports off;
   - the discovery suite reproduces the stale sidebar discovery arriving during recovery.
 
+### 2026-12-03: the server decides the view (#643, provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. The approved design, wording, focus order and visual states are unchanged. Reports stay off by default, and every reports-off route, payload key, auth behaviour and Convex response matches dev.
+
+**Change:**
+- **One audited read:** the dashboard reads `readReportView`. In one transaction the server lists the grant, picks the target run, resolves the exact or fallback seal, verifies its first cell pages and returns the view to show, the sealed report, the Refresh outcome and announcement, and which actions are allowed. The client renders that, continues paging with `readReportCells`, and keeps only focus, polling and the Refresh and download triggers.
+- **Removed client reconciliation:** the per-run fact reducer (`reportFacts.ts`), the decision table (`reportDecision.ts`), open-outcome tracking, withdrawal confirmation, exact-read ordering and recheck timers are gone. The client sends its open Refresh run, and the server settles it as building, sealed, replaced or not finished.
+- **Round 42b:** a Refresh whose run closed without sealing reads as not finished on the next read. The building banner clears, Refresh comes back and polling stops.
+- **#673:**
+  - every read confirms the refusal gate with its own start stamp;
+  - a refusal elsewhere always rereads a session that already shows a report, so an earlier read can never hold the gate;
+  - there is no client request status to strand;
+  - the denial watcher runs before the refusal watcher, which ignores denied accounts and the session's own refusal.
+- **Clocks:** the server time in each response anchors the session clock at the moment the response arrives, so a cutoff can't run ahead of the server. Grant expiry hides the report at once while the next read runs. A token that is already expired hides the report without a read.
+- **Grant loss:** only a session that loses a grant it was showing tells the other controller to reread. Two controllers that both have no grant no longer reread each other.
+- **#676:** with reports off, the default layout loads the sidebar item lazily, and the page limit is computed on first use, so ordinary pages don’t load the report controller or schemas.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

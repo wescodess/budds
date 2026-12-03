@@ -100,18 +100,19 @@ async function seed(options: { learners?: number, grant?: boolean } = {}) {
 const SETTLE_MS = 60_000
 async function until(check: () => boolean, fake = false) {
   const deadline = performance.now() + SETTLE_MS
-  while (performance.now() < deadline) {
+  for (let attempt = 0; attempt < SETTLE_MS / 10 && (fake || performance.now() < deadline); attempt++) {
     await flushPromises()
     if (check()) return
-    if (!fake) await new Promise(resolve => setTimeout(resolve, 10))
+    if (fake) await vi.advanceTimersByTimeAsync(0)
+    else await new Promise(resolve => setTimeout(resolve, 10))
   }
   throw new Error('Page did not settle')
 }
-async function mountPage(grant = true) {
+async function mountPage(grant = true, fake = false) {
   const Page = await import('~/pages/app/learn/internal/baseline-report.vue')
   const wrapper = await mountSuspended(Page.default, { attachTo: document.body })
   mounted.push(wrapper)
-  if (grant) await until(() => !!wrapper.find('[data-testid="baseline-report"]').exists() && wrapper.get('[data-testid="baseline-report"]').attributes('data-view') !== 'loading')
+  if (grant) await until(() => !!wrapper.find('[data-testid="baseline-report"]').exists() && wrapper.get('[data-testid="baseline-report"]').attributes('data-view') !== 'loading', fake)
   else await flushPromises()
   return wrapper
 }
@@ -250,11 +251,11 @@ describe('Baseline report against the registered report endpoints', () => {
       .toMatchObject({ status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
     expect(await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())).toHaveLength(0)
 
-    const page = await mountPage()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] })
+    vi.setSystemTime(REPORT_NOW)
+    const page = await mountPage(true, true)
     expect(page.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_report')
     expect(page.get('[data-testid="baseline-banner-no-report"]').text()).toContain('from 29 Sep 2026, 23:59 UTC to 10 Oct 2026, 00:00 UTC')
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    vi.setSystemTime(REPORT_NOW)
     await page.get('[data-testid="baseline-refresh"]').trigger('click')
     await until(() => page.find('[data-testid="baseline-banner-building"]').exists(), true)
     const [run] = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())
@@ -272,7 +273,7 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(page.get('[data-testid="baseline-live"]').text()).toBe('The new report sealed and is now shown.')
   }, 180_000)
 
-  it('sends an integer cutoff capped by the token issue time when the browser clock runs ahead', async () => {
+  it('sends an integer cutoff from the server clock when the browser clock runs ahead', async () => {
     const f = await seed({ learners: 5 })
     await f.sealed()
     token.iat = REPORT_NOW / 1000
@@ -293,11 +294,10 @@ describe('Baseline report against the registered report endpoints', () => {
   it('refreshes with the sealed range, keeps the sealed report visible while building, then shows the new report', async () => {
     const f = await seed({ learners: 5 })
     const first = await f.sealed()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] })
     vi.setSystemTime(REPORT_NOW + 60_000)
-    const page = await mountPage()
+    const page = await mountPage(true, true)
     expect(page.get('[data-testid="baseline-tile-today-vlg-7"]').text()).toContain('−20.0 pp')
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    vi.setSystemTime(REPORT_NOW + 60_000)
     await page.get('[data-testid="baseline-refresh"]').trigger('click')
     await until(() => page.find('[data-testid="baseline-banner-building"]').exists(), true)
     const runs = await f.t.run((ctx: any) => ctx.db.query('learnMeasurementReportRuns').collect())

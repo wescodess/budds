@@ -5,7 +5,8 @@ import {
   learnPublishedMeasurementReportSchema, learnPublishedReportMetricSchema, learnReportEstimateSchema, learnReportMetricSchema,
   validateLearnPublishedMeasurementReportCells, type LearnPublishedReportMetric, type LearnReportPopulationAdmission,
 } from '#shared/learn-v2-measurement-report'
-import type { LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery, LearnV2ReportOperationalReason } from '../../convex/lib/learnV2PublicContract'
+import type { LearnV2AggregateExport, LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery, LearnV2ReportOperationalReason, LearnV2ReportView } from '../../convex/lib/learnV2PublicContract'
+import { decideReportView } from '../../convex/lib/learnV2MeasurementReportView'
 
 export const FIXTURE_START = Date.UTC(2026, 9, 1)
 export const FIXTURE_END = Date.UTC(2026, 10, 1)
@@ -199,6 +200,38 @@ export function discovery(latestRun: RunRef | null = null, grants = 1, enrollabl
     grants: Array.from({ length: grants }, () => ({ viewerGrantId: 'grant_fixture' as never, cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-10',
       protocolVersion: 'protocol.baseline.v1', enrollableFrom, expiresAt: FIXTURE_NOW + 30 * 86_400_000, latestRun: summary })) }
 }
+
+export type ViewSpec = {
+  target?: { id: string, status: 'sealed' | 'building' | 'ended', cutoff?: number, start?: number, end?: number } | null
+  seal?: { manifest: LearnV2Report, cells: LearnPublishedReportMetric[] } | null
+  complete?: boolean
+  pagesFailed?: boolean
+  request?: string | null
+  now?: number
+  enrollableFrom?: number
+  expiresAt?: number
+  inline?: number
+}
+export function reportView(spec: ViewSpec = {}): LearnV2ReportView {
+  const now = spec.now ?? FIXTURE_NOW
+  const enrollableFrom = spec.enrollableFrom ?? FIXTURE_FROZEN_AT
+  const target = spec.target ? { id: spec.target.id as never, status: spec.target.status, cutoff: spec.target.cutoff ?? FIXTURE_CUTOFF,
+    start: spec.target.start ?? FIXTURE_START, end: spec.target.end ?? FIXTURE_END } : null
+  const manifest = spec.seal?.manifest.status === 'sealed' ? spec.seal.manifest : null
+  const shown = manifest ? { id: manifest.reportRunId, start: manifest.query.enrollmentStartAt, end: manifest.query.enrollmentEndAt } : null
+  const decision = decideReportView({ now, enrollableFrom, complete: spec.complete ?? true, pagesFailed: spec.pagesFailed ?? false,
+    request: (spec.request ?? null) as never, target, shown })
+  const cells = spec.seal?.cells ?? []
+  const inline = Math.min(spec.inline ?? cells.length, cells.length)
+  return {
+    version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'ready', serverTime: now, ...decision,
+    grant: { viewerGrantId: 'grant_fixture' as never, cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-10', protocolVersion: 'protocol.baseline.v1',
+      enrollableFrom, expiresAt: spec.expiresAt ?? FIXTURE_NOW + 30 * 86_400_000 },
+    report: manifest && !spec.pagesFailed ? { manifest, cells: cells.slice(0, inline), cursor: inline < cells.length ? String(inline) : null } : null,
+    run: target && { reportRunId: target.id, enrollmentStartAt: target.start, enrollmentEndAt: target.end, cutoff: target.cutoff },
+  }
+}
+export const noGrantView = (now = FIXTURE_NOW): LearnV2ReportView => ({ version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'no_grant', serverTime: now })
 
 type Admission = 'published' | 'withheld' | 'not_admitted'
 export const admission = (today: Admission, todayCanvas: Admission, canvas: Admission) =>

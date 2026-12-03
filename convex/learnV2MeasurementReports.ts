@@ -7,8 +7,8 @@ import {
   aggregateExportValidator, parsePublicLearnRequest, reportCellsValidator, reportPageArgs, reportPageSchema,
   REPORT_FAILURE_REASON, reportDiscoveryArgs, reportDiscoveryValidator, reportManifestArgs, reportManifestSchema,
   reportPopulationAdmissionValidator, reportReferenceArgs, reportReferenceSchema, reportValidator,
-  requestReportArgs, requestReportSchema, requestReportValidator,
-  type LearnV2AggregateExport, type LearnV2Report, type LearnV2ReportCells, type LearnV2ReportDiscovery, type LearnV2ReportOperationalReason, type LearnV2ReportRequest,
+  requestReportArgs, requestReportSchema, requestReportValidator, reportViewArgs, reportViewSchema, reportViewValidator,
+  type LearnV2AggregateExport, type LearnV2ReportView, type LearnV2Report, type LearnV2ReportCells, type LearnV2ReportDiscovery, type LearnV2ReportOperationalReason, type LearnV2ReportRequest,
 } from './lib/learnV2PublicContract'
 import {
   LEARN_V2_MEASUREMENT_REPORT_VERSION as version, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION as sourceVersion,
@@ -34,6 +34,7 @@ import { extendLearnDueWorkCoverage } from './lib/learnV2MeasurementDueWork'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { requireAuth } from './lib/auth'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { decideReportView } from './lib/learnV2MeasurementReportView'
 
 import { deniedReportAccess, failedReportAccess, reportAccessError, reportOperationalFailure, writeReportAccessAudit, REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, type ReportAccessAction } from './lib/learnV2MeasurementReportAudit'
 
@@ -208,9 +209,7 @@ async function latestDiscoverableRun(candidates: AsyncIterable<Doc<'learnMeasure
   if (budget.runReads < REPORT_DISCOVERY_RUN_LIMIT) {
     for await (const run of candidates) {
       budget.runReads++
-      if (reportRunMatchesApproval(run, approval, scopeDigest)) {
-        return { reportRunId: run._id, enrollmentStartAt: run.enrollmentStartAt, enrollmentEndAt: run.enrollmentEndAt, cutoff: run.cutoff }
-      }
+      if (reportRunMatchesApproval(run, approval, scopeDigest)) return run
       if (budget.runReads === REPORT_DISCOVERY_RUN_LIMIT) break
     }
   }
@@ -228,14 +227,21 @@ export const discoverReports = mutation({
     try { return await discoverGrants(ctx) } catch (error) { throw reportAccessError(error) }
   },
 })
+const runReference = (run: Doc<'learnMeasurementReportRuns'>) =>
+  ({ reportRunId: run._id, enrollmentStartAt: run.enrollmentStartAt, enrollmentEndAt: run.enrollmentEndAt, cutoff: run.cutoff })
 async function discoverGrants(ctx: MutationCtx): Promise<LearnV2ReportDiscovery> {
   const userId = await requireAuth(ctx)
   const serverTime = Date.now()
+  const { grants, isComplete } = await discoverScopes(ctx, userId)
+  return { version, status: 'available', grants: grants.map(({ entry, latestRun }) => ({ ...entry, latestRun: latestRun && runReference(latestRun) })), isComplete, serverTime }
+}
+async function discoverScopes(ctx: MutationCtx, userId: string) {
   const candidates = await ctx.db.query('learnMeasurementReportViewerGrants')
     .withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'active').gt('expiresAt', Date.now()))
     .order('desc').take(REPORT_DISCOVERY_GRANT_LIMIT + 1)
   const budget = { runReads: 0, isComplete: candidates.length <= REPORT_DISCOVERY_GRANT_LIMIT }
-  const grants: LearnV2ReportDiscovery['grants'] = []
+  const grants: { entry: Omit<LearnV2ReportDiscovery['grants'][number], 'latestRun'>, latestRun: Doc<'learnMeasurementReportRuns'> | null,
+    approval: LearnReportApproval, scopeDigest: string }[] = []
   for (const grant of candidates.slice(0, REPORT_DISCOVERY_GRANT_LIMIT)) {
     let approval: LearnReportApproval
     try { approval = approvedReportGrant(grant, userId) }
@@ -245,9 +251,10 @@ async function discoverGrants(ctx: MutationCtx): Promise<LearnV2ReportDiscovery>
     const latestRun = await latestDiscoverableRun(ctx.db.query('learnMeasurementReportRuns')
       .withIndex('by_userId_and_cohortVersion_and_epoch_and_createdAt', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion).eq('epoch', epoch))
       .order('desc'), approval, scopeDigest, budget)
-    grants.push({ viewerGrantId: grant._id, cohortVersion, epoch, protocolVersion, enrollableFrom: frozenAt, expiresAt: grant.expiresAt, latestRun })
+    grants.push({ entry: { viewerGrantId: grant._id, cohortVersion, epoch, protocolVersion, enrollableFrom: frozenAt, expiresAt: grant.expiresAt },
+      latestRun, approval, scopeDigest })
   }
-  return { version, status: 'available', grants, isComplete: budget.isComplete, serverTime }
+  return { grants, isComplete: budget.isComplete }
 }
 
 export const beginReportSnapshot = internalMutation({
@@ -645,6 +652,23 @@ async function sealedManifest(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasur
       ...(populationAdmission ? { populationAdmission } : {}) }
   } catch { return null }
 }
+async function fallbackSeal(ctx: QueryCtx | MutationCtx, { run, approval, scopeDigest }: AuthorizedReportRun, budget: { ranges: number, bytes: number }) {
+  const { userId, cohortVersion, epoch, enrollmentStartAt, enrollmentEndAt, cutoff } = run
+  const candidates = ctx.db.query('learnMeasurementReportRuns')
+    .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
+      .eq('epoch', epoch).eq('approvalDigest', scopeDigest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
+      .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
+  let inspected = 0
+  for await (const candidate of candidates) {
+    budget.bytes += getDocumentSize(candidate)
+    if (candidate._id !== run._id && reportRunMatchesApproval(candidate, approval, scopeDigest)) {
+      const manifest = await sealedManifest(ctx, candidate, approval, budget)
+      if (manifest) return { manifest, run: candidate }
+    }
+    if (++inspected === REPORT_SEALED_LOOKUP_LIMIT) break
+  }
+  return null
+}
 async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval, scopeDigest }: AuthorizedReportRun, allowFallback: boolean): Promise<LearnV2Report> {
   if (run.status !== 'sealed' && run.status !== 'building' && !allowFallback) return failedReceipt
   const budget = { ranges: 0, bytes: 0 }
@@ -653,20 +677,8 @@ async function resolveManifest(ctx: QueryCtx | MutationCtx, { run, approval, sco
     if (manifest) return manifest
   }
   if (allowFallback) {
-    const { userId, cohortVersion, epoch, enrollmentStartAt, enrollmentEndAt, cutoff } = run
-    const candidates = ctx.db.query('learnMeasurementReportRuns')
-      .withIndex('by_userId_cohort_epoch_approvalDigest_status_range_code_cutoff', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion)
-        .eq('epoch', epoch).eq('approvalDigest', scopeDigest).eq('status', 'sealed').eq('enrollmentStartAt', enrollmentStartAt).eq('enrollmentEndAt', enrollmentEndAt)
-        .eq('codeVersion', REPORT_CODE_VERSION).lte('cutoff', cutoff)).order('desc')
-    let inspected = 0
-    for await (const candidate of candidates) {
-      budget.bytes += getDocumentSize(candidate)
-      if (candidate._id !== run._id && reportRunMatchesApproval(candidate, approval, scopeDigest)) {
-        const manifest = await sealedManifest(ctx, candidate, approval, budget)
-        if (manifest) return manifest
-      }
-      if (++inspected === REPORT_SEALED_LOOKUP_LIMIT) break
-    }
+    const fallback = await fallbackSeal(ctx, { run, approval, scopeDigest }, budget)
+    if (fallback) return fallback.manifest
   }
   if (run.status === 'building' && !await reportBuildFailure(ctx, run)) {
     return unavailable('building', 'report_building')
@@ -682,6 +694,9 @@ async function cellsFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasu
   const manifest = resolved ?? await manifestFor(ctx, reportRunId)
   if (manifest.status !== 'sealed') return manifest
   const { run } = await requireReportRun(ctx, manifest.reportRunId)
+  return cellPage(ctx, run, cursor)
+}
+async function cellPage(ctx: QueryCtx | MutationCtx, run: Doc<'learnMeasurementReportRuns'>, cursor: string | null): Promise<LearnV2ReportCells> {
   const after = cursor === null ? 0 : Number(cursor)
   if (!Number.isSafeInteger(after) || after < 0 || (cursor !== null && String(after) !== cursor)) throw new Error('Invalid Learn request')
   const control = reportControl(run)
@@ -743,6 +758,66 @@ export const readReportManifest = mutation({
       const authorized = await requireReportRun(ctx, reportRunId)
       return { userId: authorized.run.userId, reportRunId, result: await resolveManifest(ctx, authorized, !exactRun) }
     })
+  },
+})
+const REPORT_VIEW_PAGE_LIMIT = 16
+type ReportViewAudit = { reportRunId: Id<'learnMeasurementReportRuns'> | null, action: ReportAccessAction, status: Doc<'learnMeasurementReportAccessAudits'>['status'] }
+async function resolveView(ctx: MutationCtx, refresh: Id<'learnMeasurementReportRuns'> | null): Promise<{ userId: string, audits: ReportViewAudit[], result: LearnV2ReportView }> {
+  const userId = await requireAuth(ctx)
+  const serverTime = Date.now()
+  const { grants, isComplete } = await discoverScopes(ctx, userId)
+  const scope = grants[0]
+  if (!scope) return { userId, audits: [], result: { version, status: 'no_grant', serverTime } }
+  const { entry, approval, scopeDigest, latestRun } = scope
+  const requested = refresh ? await ctx.db.get(refresh) : null
+  const request = requested && approvedReportRunControl(requested, approval, scopeDigest) ? requested : null
+  const target = request && (!latestRun || request._id === latestRun._id || request.createdAt > latestRun.createdAt) ? request : latestRun
+  const budget = { ranges: 0, bytes: 0 }
+  let status: 'sealed' | 'building' | 'ended' = 'ended'
+  let shown: { manifest: SealedReport, run: Doc<'learnMeasurementReportRuns'> } | null = null
+  if (target) {
+    const own = target.status === 'sealed' ? await sealedManifest(ctx, target, approval, budget) : null
+    if (own) { status = 'sealed'; shown = { manifest: own, run: target } }
+    else if (target.status === 'building' && !await reportBuildFailure(ctx, target)) status = 'building'
+    shown ??= await fallbackSeal(ctx, { run: target, approval, scopeDigest }, budget)
+  }
+  const cells: LearnPublishedReportMetric[] = []
+  let cursor: string | null = null
+  let pagesFailed = false
+  for (let page = 0; shown && page < REPORT_VIEW_PAGE_LIMIT; page++) {
+    const result = await cellPage(ctx, shown.run, cursor)
+    if ('status' in result) { pagesFailed = true; break }
+    cells.push(...result.cells)
+    cursor = result.cursor
+    if (result.isDone) break
+  }
+  const decision = decideReportView({
+    now: serverTime, enrollableFrom: entry.enrollableFrom, complete: isComplete, pagesFailed, request: request?._id ?? null,
+    target: target && { id: target._id, start: target.enrollmentStartAt, end: target.enrollmentEndAt, cutoff: target.cutoff, status },
+    shown: shown && { id: shown.run._id, start: shown.run.enrollmentStartAt, end: shown.run.enrollmentEndAt },
+  })
+  const audits: ReportViewAudit[] = [{ reportRunId: shown?.run._id ?? target?._id ?? null, action: 'manifest',
+    status: shown ? 'sealed' : status === 'building' ? 'building' : target ? 'failed' : 'unavailable' }]
+  if (shown) audits.push({ reportRunId: shown.run._id, action: 'page', status: pagesFailed ? 'failed' : 'read' })
+  return { userId, audits, result: {
+    version, status: 'ready', serverTime, ...decision,
+    grant: entry,
+    report: shown && !pagesFailed ? { manifest: shown.manifest, cells, cursor } : null,
+    run: target && runReference(target),
+  } }
+}
+export const readReportView = mutation({
+  args: reportViewArgs, returns: reportViewValidator, handler: async (ctx, args): Promise<LearnV2ReportView> => {
+    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) {
+      await requireAuth(ctx)
+      return { version, status: 'disabled' }
+    }
+    let resolved: Awaited<ReturnType<typeof resolveView>>
+    try { resolved = await resolveView(ctx, parsePublicLearnRequest(reportViewSchema, args).refresh ?? null) }
+    catch (error) { throw failedReportAccess(error) }
+    try { for (const audit of resolved.audits) await writeReportAccessAudit(ctx, resolved.userId, audit.reportRunId, audit.action, audit.status) }
+    catch { console.info({ status: 'failed' }); throw reportOperationalFailure('Report audit unavailable') }
+    return resolved.result
   },
 })
 export const readReportCells = mutation({
