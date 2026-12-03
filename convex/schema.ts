@@ -1411,7 +1411,7 @@ export default defineSchema({
 
   // Learn Anything V2 is deliberately additive. These records do not share
   // mutable V1 course/session shapes and are unreachable until the V2 gate.
-  learningThreads: defineTable(learningThreadFields)
+  learningThreads: defineTable({ ...learningThreadFields, hasTodayAuthorities: v.optional(v.literal(true)) })
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_authorityKind', ['userId', 'learningVoidId', 'authorityKind'])
     .index('by_userId_and_lifecycle_and_updatedAt', ['userId', 'lifecycle', 'updatedAt'])
@@ -1938,12 +1938,20 @@ export default defineSchema({
   learnMeasurementTodayAuthorities: defineTable(measurementStorage.todayAuthorityFields)
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
+  learnMeasurementTodayWindowEvents: defineTable(measurementStorage.todayWindowEventValidator)
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+    .index('by_userId_and_opportunityId_and_kind_and_effectiveAt', ['userId', 'opportunityId', 'kind', 'effectiveAt']),
   learnMeasurementTodayAvailability: defineTable({ startedAt: v.number(), endedAt: v.optional(v.number()), operatorPaused: v.optional(v.literal(true)),
     resumedAfterShutdown: v.optional(v.literal(true)) }),
+  learnMeasurementTodayAvailabilityEnds: defineTable({ generationId: v.id('learnMeasurementTodayAvailability'), effectiveAt: v.number() })
+    .index('by_generationId', ['generationId']).index('by_effectiveAt', ['effectiveAt']),
   learnMeasurementTodayCoverage: defineTable({ startedAt: v.number(), endsAt: v.number(), allGatesOn: v.boolean(),
     protocolDigest: v.optional(v.string()), canvasGateDigest: v.optional(v.string()), surface: v.optional(v.literal('canvas')), canvasSubject: v.optional(v.string()) })
     .index('by_startedAt', ['startedAt']).index('by_endsAt', ['endsAt']).index('by_surface_and_startedAt', ['surface', 'startedAt'])
-    .index('by_surface_and_canvasSubject_and_startedAt', ['surface', 'canvasSubject', 'startedAt']),
+    .index('by_surface_and_canvasSubject_and_startedAt', ['surface', 'canvasSubject', 'startedAt'])
+    .index('by_surface_and_canvasSubject_and_endsAt', ['surface', 'canvasSubject', 'endsAt'])
+    .index('by_surface_and_canvasSubject_and_allGatesOn_and_endsAt', ['surface', 'canvasSubject', 'allGatesOn', 'endsAt']),
   learnMeasurementTodayCoverageState: defineTable({ key: v.literal('canvas_subjects'), subjects: v.array(v.string()) }).index('by_key', ['key']),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])
@@ -2015,8 +2023,8 @@ export default defineSchema({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(), updatedAt: v.number(),
     learningVoidId: v.optional(v.id('learningVoids')), assignmentId: v.optional(v.id('learnMeasurementAssignments')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), key: v.string(),
-    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_close'), v.literal('today_retry')),
-    state: v.union(v.literal('scheduled'), v.literal('pending'), v.literal('parked'), v.literal('terminal')),
+    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_close'), v.literal('today_retry'), v.literal('today_dependency')),
+    state: v.union(v.literal('scheduled'), v.literal('pending'), v.literal('parked'), v.literal('terminal'), v.literal('observed')),
     dueAt: v.number(), nextAttemptAt: v.number(), attempts: v.number(), generation: v.number(),
     domainChecks: v.optional(v.number()), recoveryAttempts: v.optional(v.number()), inFlight: v.optional(v.boolean()),
     incompleteChecks: v.optional(v.number()),
@@ -2024,6 +2032,8 @@ export default defineSchema({
     todayAuthorityChange: v.optional(v.object({ keys: v.array(v.string()), except: v.optional(v.id('learnAssessmentOpportunities')),
       scoped: v.optional(v.literal(true)) })),
     todayAuthorityId: v.optional(v.id('learnMeasurementTodayAuthorities')),
+    indexingDocumentId: v.optional(v.id('documents')),
+    invalidatedFamilyId: v.optional(v.id('learnMeasurementFamilies')),
     todayDeliveryInterrupted: v.optional(v.literal(true)),
     duringRollback: v.optional(v.literal(true)),
     previousScheduledFunctionId: v.optional(v.id('_scheduled_functions')),
@@ -2039,6 +2049,9 @@ export default defineSchema({
     .index('by_userId_and_key', ['userId', 'key'])
     .index('by_userId_and_kind_and_dueAt', ['userId', 'kind', 'dueAt'])
     .index('by_userId_and_todayAuthorityId_and_dueAt', ['userId', 'todayAuthorityId', 'dueAt'])
+    .index('by_userId_and_indexingDocumentId_and_dueAt', ['userId', 'indexingDocumentId', 'dueAt'])
+    .index('by_userId_and_invalidatedFamilyId_and_dueAt', ['userId', 'invalidatedFamilyId', 'dueAt'])
+    .index('by_kind_and_dueAt', ['kind', 'dueAt'])
     .index('by_kind_and_nextAttemptAt', ['kind', 'nextAttemptAt'])
     .index('by_kind_and_inFlight', ['kind', 'inFlight'])
     .index('by_duringRollback_and_nextAttemptAt', ['duringRollback', 'nextAttemptAt'])

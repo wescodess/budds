@@ -11,7 +11,7 @@ import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-r
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementPromptMatches, measurementScopeReason,
   todayMeasurementCaseExposed, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
-import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
+import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
@@ -31,12 +31,12 @@ async function readDelayedCheckSession(ctx: MutationCtx | QueryCtx, id: Id<'stud
   return session
 }
 
-export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
-  current?: Doc<'studySessions'>, closingStoredAdmission = false) {
+async function readPinnedDelayedSession(ctx: MutationCtx | QueryCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
+  current?: Doc<'studySessions'>) {
   const canvasCold = row.purpose.kind === 'measurement_cold' && row.contextPins.kind === 'session'
     && row.contextPins.canvas && row.contextPins.generatorVersion === 'learn-v2.canvas-preparation.v1'
   const cold = row.purpose.kind === 'measurement_cold' && row.contextPins.kind === 'session' && (row.contextPins.checkSurface?.surface === 'canvas' || canvasCold)
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !closingStoredAdmission || row.userId !== userId || row.purpose.kind !== 'measurement_delayed' && !cold
+  if (row.userId !== userId || row.purpose.kind !== 'measurement_delayed' && !cold
     || row.contextPins.kind !== 'session' || row.contextPins.generatorVersion !== VERSION && !canvasCold) return null
   const session = current ?? await readDelayedCheckSession(ctx, row.contextPins.studySessionId)
   if (!session || session.userId !== userId || session._id !== row.contextPins.studySessionId
@@ -46,11 +46,20 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
     || session.startedSessionContentId !== undefined && (session.startedSessionContentId !== row.contextPins.sessionContentId
       || session.startedSessionContentRevision !== row.contextPins.contentRevision)
     || session.revision !== row.contextPins.sessionRevision) return null
-  const content = await ctx.db.get(row.contextPins.sessionContentId)
+  return { session, pins: row.contextPins }
+}
+
+export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
+  current?: Doc<'studySessions'>) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
+  const binding = await readPinnedDelayedSession(ctx, userId, row, current)
+  if (!binding) return null
+  const { session, pins } = binding
+  const content = await ctx.db.get(pins.sessionContentId)
   if (!content || content.userId !== userId || content.studySessionId !== session._id || content.assessmentOpportunityId !== row._id
-    || content.studyPlanRevisionId !== row.contextPins.studyPlanRevisionId || content.blueprintRevisionId !== row.blueprintRevisionId || content.objectiveId !== row.objectiveId
-    || content.assessmentPurpose !== row.purpose.kind || content.generatorVersion !== row.contextPins.generatorVersion
-    || content.revision !== row.contextPins.contentRevision || content.inputDigest !== row.contextPins.contentInputDigest) return null
+    || content.studyPlanRevisionId !== pins.studyPlanRevisionId || content.blueprintRevisionId !== row.blueprintRevisionId || content.objectiveId !== row.objectiveId
+    || content.assessmentPurpose !== row.purpose.kind || content.generatorVersion !== pins.generatorVersion
+    || content.revision !== pins.contentRevision || content.inputDigest !== pins.contentInputDigest) return null
   return { session, content }
 }
 
@@ -71,7 +80,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : missed ? 'missed' : storedToday && row.phase === 'abandoned' ? 'cancelled' : null
   if (!status) return null
-  const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current, storedToday)
+  const binding = storedToday ? await readPinnedDelayedSession(ctx, userId, row, current) : await readLearnDelayedCheckBinding(ctx, userId, row, current)
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
@@ -89,7 +98,9 @@ export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, ro
     if (admitted || LEARN_MEASUREMENT_CAPABILITIES.responses) {
       if (!await hasTodayReadRoom(ctx, 4)) break
       try {
-        await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, todayAdmission: admitted ? 'closed' : row.todayAdmission,
+        if (admitted && reasonCode === 'void_deleted' && Date.now() >= row.closeAt)
+          await finalizeExpiredTodayAdmission(ctx, userId, row)
+        else await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, todayAdmission: admitted ? 'closed' : row.todayAdmission,
           phase: 'cancelled', reasonCode })
       } catch (error) {
         if (!isLearnReadIncomplete(error)) throw error

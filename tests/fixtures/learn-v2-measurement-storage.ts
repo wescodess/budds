@@ -151,10 +151,12 @@ export async function seedCompleteMeasurementStorage(ctx: Pick<MutationCtx, 'db'
     opportunityId: f.rows.learnAssessmentOpportunities, revision: 1, dependencyKeys: [f.sourceSnapshotId],
     studyPlanId: f.studyPlanId, activePlanRevisionId: f.studyPlanRevisionId, planDistance: 0 })
   const todayLedgerId = await ctx.db.insert('learnMeasurementTodayLedgers', { ...f.base, entries: [], revision: 0 })
+  const todayWindowEventId = await ctx.db.insert('learnMeasurementTodayWindowEvents', { ...f.base, learningVoidId: f.learningVoidId,
+    opportunityId: f.rows.learnAssessmentOpportunities, kind: 'interrupted', cause: 'authority', effectiveAt: f.base.createdAt })
   await ctx.db.patch(f.rows.learnMeasurementSourceWatermarks, { todayLedgerId })
   await ctx.db.patch(f.learningVoidId, { hasTodayAuthorities: true })
   const rows = { ...f.rows, learnMeasurementDueWork: dueWorkId, learnPostSealTeachingSources: postSeal.teachingSourceId, learnPostSealPracticeBindings: postSeal.practiceBindingId,
-    learnMeasurementTodayAuthorities: todayAuthorityId, learnMeasurementTodayLedgers: todayLedgerId,
+    learnMeasurementTodayAuthorities: todayAuthorityId, learnMeasurementTodayLedgers: todayLedgerId, learnMeasurementTodayWindowEvents: todayWindowEventId,
     learnPostSealHelpReceipts: postSeal.helpReceiptId, learnPostSealSourceLinks: postSeal.sourceLinkIds[0]!,
   } satisfies { [Table in LearnMeasurementCollection]: Id<Table> }
   return { ...f, rows, postSeal }

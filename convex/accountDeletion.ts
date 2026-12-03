@@ -95,6 +95,7 @@ const RESPONSE_DELETE_ORDER = ['learnPostSealSourceLinks', 'learnPostSealHelpRec
 const RESPONSE_DELETE_TABLES = new Set<string>(RESPONSE_DELETE_ORDER)
 RESPONSE_DELETE_TABLES.add('learnMeasurementTodayAuthorities')
 RESPONSE_DELETE_TABLES.add('learnMeasurementTodayLedgers')
+RESPONSE_DELETE_TABLES.add('learnMeasurementTodayWindowEvents')
 const LEARN_V2_DELETE_ORDER = ['learnMeasurementReportAccessAudits', ...RESPONSE_DELETE_ORDER, ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => !RESPONSE_DELETE_TABLES.has(table)), ...ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, 'calendarWebhookReceipts', 'calendarWatchChannels', 'calendarReconciliationProposals', 'learnFolderSourceManifestEntries', 'learnFolderSourceManifestFolders', 'learnFolderSourceManifests', 'learnSourceFetchLeases', 'learnSourceFetchRateEvents', 'learnMasteryScoringRateEvents', 'learnSourceCommandReceipts', 'learnLifecycleReceipts', 'learnPlanAuditEvents', 'learnPlanCommandReceipts', 'learnClaimSupports', 'sessionContentClaims', 'sessionContentBlocks', 'sessionContent', 'studySessionRetrievalObjectives', 'calendarProjections', 'studySessions', 'studyPlanRevisions', 'studyPlans', 'masteryAttempts', 'masteryRecords', 'learnObjectiveSources', 'learnSourceExcerpts', 'learnSourceSnapshots', 'learnObjectivePrerequisites', 'learnObjectives', 'learnMilestones', 'learnBlueprintRevisions', 'learnBlueprints', 'searchReservations', 'searchQuotaBuckets', 'learnJobs', 'reminderPolicies', 'learnSourceIdentities', 'learningVoids'] as const
 type LearnV2Table = typeof LEARN_V2_DELETE_ORDER[number]
 
@@ -371,6 +372,9 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
     const watermarks = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     for (const watermark of watermarks) {
       if (!watermark.todayLedgerId) continue
+      const windowEvents = await ctx.db.query('learnMeasurementTodayWindowEvents').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+      await deleteRows(ctx, windowEvents)
+      if (windowEvents.length === DELETE_BATCH_SIZE) return windowEvents.length
       const authorities = await ctx.db.query('learnMeasurementTodayAuthorities').withIndex('by_userId', q =>
         q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
       await deleteRows(ctx, authorities)

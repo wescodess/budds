@@ -15,20 +15,8 @@ import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, req
 import type { MeasurementScope } from './learnV2Measurement'
 
 type ReadCtx = QueryCtx | MutationCtx
-type TodayDeadlineScope = {
-  archived: boolean,
-  evidenceWithdrawn: boolean,
-  lineage?: {
-    deadline: number,
-    headId: Id<'studyPlanRevisions'>,
-    headRecordRevision: number,
-    distance: number,
-    supersededAt: number,
-  },
-}
 
-export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>, storedTodayAdmission = false,
-  deadlineScope?: TodayDeadlineScope) {
+export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, dependencies?: Set<string>, storedTodayAdmission = false) {
   if (dependencies && !await hasTodayReadRoom(ctx, 6)) throwLearnReadBudgetExceeded()
   const [learningVoid, blueprint, objective] = await Promise.all([
     ctx.db.get(scope.learningVoidId), ctx.db.get(scope.blueprintRevisionId), ctx.db.get(scope.objectiveId),
@@ -36,41 +24,27 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const folder = learningVoid && await ctx.db.get(learningVoid.folderId)
   if (!learningVoid || !blueprint || !objective || !folder
     || [learningVoid, blueprint, objective, folder].some(row => row.userId !== userId)
-    || learningVoid.status === 'archived' && !deadlineScope?.archived || blueprint.learningVoidId !== learningVoid._id
+    || learningVoid.status === 'archived' || blueprint.learningVoidId !== learningVoid._id
     || objective.blueprintRevisionId !== blueprint._id) return 'pins_mismatch'
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || !['accepted', 'active'].includes(blueprint.status)
     || blueprint.acceptedAt === undefined || blueprint.recordRevision !== scope.blueprintRecordRevision
-    || objective.depth !== scope.depth) return 'pins_mismatch'
-  const contract = objective.assessmentContract
-  if (!(contract === undefined && deadlineScope?.evidenceWithdrawn)
-    && (!contract || typeof contract === 'string' || contract.version !== scope.assessmentContractVersion
-      || await privacyDigest(contract) !== scope.assessmentContractDigest)) return 'pins_mismatch'
+    || objective.depth !== scope.depth || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
+    || objective.assessmentContract.version !== scope.assessmentContractVersion
+    || await privacyDigest(objective.assessmentContract) !== scope.assessmentContractDigest) return 'pins_mismatch'
   const pins = scope.contextPins
   if (pins.kind === 'calibration') return 'pins_mismatch'
   const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
   const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
     ? await getLearnSession(ctx, pins.studySessionId) : null
+  const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
+    && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies, storedTodayAdmission)
+    || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
   if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
     || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id
-    || revision.studyPlanId !== plan._id || revision.acceptedAt === undefined
+    || revision.studyPlanId !== plan._id || !frozenPlan && (plan.activeRevisionId !== revision._id
+      || !['accepted', 'active'].includes(revision.status) || revision.recordRevision !== pins.planRecordRevision) || revision.acceptedAt === undefined
     || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
     || revision.revision !== pins.planRevision) return 'pins_mismatch'
-  const lineage = deadlineScope?.lineage
-  if (lineage) {
-    const head = lineage.headId === revision._id ? revision : await ctx.db.get(lineage.headId)
-    if (revision.status !== 'superseded' || revision.recordRevision !== pins.planRecordRevision + 1
-      || !Number.isSafeInteger(lineage.distance) || lineage.distance < 0 || lineage.distance > 32
-      || !head || head.userId !== userId || head.studyPlanId !== plan._id || head.learningVoidId !== learningVoid._id
-      || head.blueprintRevisionId !== blueprint._id || head.blueprintRecordRevision !== blueprint.recordRevision
-      || head.revision !== revision.revision + lineage.distance || head.status !== 'superseded'
-      || head.acceptedAt === undefined || head.acceptedAt > lineage.deadline || head.updatedAt !== lineage.supersededAt
-      || head.recordRevision !== lineage.headRecordRevision + 1) return 'pins_mismatch'
-  } else if (plan.activeRevisionId !== revision._id || !['accepted', 'active'].includes(revision.status) || revision.recordRevision !== pins.planRecordRevision) {
-    const frozen = (scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
-      && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies, storedTodayAdmission)
-      || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision)
-    if (!frozen) return 'pins_mismatch'
-  }
   if (dependencies) for (const row of [learningVoid, blueprint, objective, folder, plan, revision]) dependencies.add(row._id)
   return null
 }
@@ -86,9 +60,9 @@ export function measurementDeliveryProviderAvailable(binding: Doc<'learnAssessme
 }
 
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true, availableSince, deadline, archivedAfterDeadline }: {
+  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true, availableSince }: {
     dependencies?: Set<string>, checkContents?: boolean, canvasReference?: AdaptiveAssessmentReference, checkDeliverySettings?: boolean,
-    availableSince?: number, deadline?: number, archivedAfterDeadline?: Id<'learningVoids'>,
+    availableSince?: number,
   } = {}) {
   ctx = measurementReadContext(ctx, userId)
   if (checkContents) await requireLearnAuthorityReadRoom(ctx, 5)
@@ -156,23 +130,21 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       if (checkContents) await requireLearnAuthorityReadRoom(ctx, 8)
       if (dependencies && !await hasTodayReadRoom(ctx, 8)) throwLearnReadBudgetExceeded()
       const [source, excerpt] = await Promise.all([ctx.db.get(support.sourceSnapshotId), ctx.db.get(support.sourceExcerptId)])
-      const withdrawnAfterDeadline = deadline !== undefined && source?.effectiveStatus === 'unavailable' && source.unavailableReason !== undefined
-        && (source.updatedAt ?? -Infinity) >= deadline && source.recordRevision === support.sourceRecordRevision + 1
       if (!source || !excerpt || source.userId !== userId || excerpt.userId !== userId || source.learningVoidId !== scope.learningVoidId
-        || source.status !== 'user_accepted' || !withdrawnAfterDeadline && source.effectiveStatus !== 'user_accepted'
+        || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
         || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited'
         || source.evidencePurgedAt !== undefined || excerpt.evidencePurgedAt !== undefined || support.evidenceStatus !== 'available'
         || support.invalidatedAt !== undefined || support.itemId !== item._id || support.scoringSpecId !== spec._id
-        || source.revision !== support.sourceSnapshotRevision || !withdrawnAfterDeadline && (source.recordRevision ?? 1) !== support.sourceRecordRevision
+        || source.revision !== support.sourceSnapshotRevision || (source.recordRevision ?? 1) !== support.sourceRecordRevision
         || source.contentHash !== support.sourceContentHash || source.sourceRevision !== support.sourceRevision
         || excerpt.sourceSnapshotId !== source._id || support.entailment !== 'entailed' || !support.verifierVersion || !support.verifierModel
-        || !withdrawnAfterDeadline && !await sourceBodyAvailable(ctx, userId, source._id, { archivedAfterDeadline })) return 'evidence_unavailable'
+        || !await sourceBodyAvailable(ctx, userId, source._id)) return 'evidence_unavailable'
       if (checkContents && (await privacyDigest(excerpt.excerpt) !== support.excerptDigest
         || await privacyDigest(excerpt.locator) !== support.locatorDigest)) return 'evidence_unavailable'
       const identity = await ctx.db.get(source.sourceIdentityId)
       if (!identity || identity.userId !== userId || identity.learningVoidId !== scope.learningVoidId
         || identity.origin === 'folder_document' && !identity.folderDocumentId
-        || identity.tombstonedAt !== undefined && (!withdrawnAfterDeadline || identity.tombstonedAt < deadline!)) return 'evidence_unavailable'
+        || identity.tombstonedAt !== undefined) return 'evidence_unavailable'
       if (identity.folderDocumentId) {
         const document = await ctx.db.get(identity.folderDocumentId)
         if (!document || document.userId !== userId || document.status !== 'success' || !documentMatchesSnapshot(document, source)

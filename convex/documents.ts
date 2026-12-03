@@ -1,4 +1,5 @@
 import { invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
+import { appendTodayDependencyEvent } from "./lib/learnV2TodayWindow";
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
@@ -354,6 +355,7 @@ export const countsByFolder = query({
 export const updateDocumentStatus = internalMutation({
   args: {
     id: v.id("documents"),
+    ingestionOwnerId: v.optional(v.string()),
     status: v.union(
       v.literal("processing"),
       v.literal("indexing"),
@@ -377,7 +379,10 @@ export const updateDocumentStatus = internalMutation({
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
     if (args.status === "indexing" && !LEARN_MEASUREMENT_CAPABILITIES.responses) {
-      await ctx.db.patch(args.id, { ...patch, indexingStartedAt: Date.now() });
+      const indexedAt = Date.now();
+      const userId = args.ingestionOwnerId ?? (await ctx.db.get(args.id))?.userId;
+      if (userId) await appendTodayDependencyEvent(ctx, userId, { indexingDocumentId: args.id }, indexedAt);
+      await ctx.db.patch(args.id, { ...patch, indexingStartedAt: indexedAt });
       return;
     }
     if (args.status !== "success" || args.sourceRevision !== undefined || args.contentHash !== undefined || args.r2Key !== undefined) {
@@ -386,7 +391,7 @@ export const updateDocumentStatus = internalMutation({
         || args.sourceRevision !== undefined && args.sourceRevision !== current.sourceRevision
         || args.contentHash !== undefined && args.contentHash !== current.contentHash
         || args.r2Key !== undefined && args.r2Key !== current.r2Key)) {
-        await invalidateTodayAuthority(ctx, current.userId, [args.id]);
+        await invalidateTodayAuthority(ctx, current.userId, [args.id], Date.now(), undefined, args.status === "indexing" ? "indexing" : undefined);
       }
     }
     await ctx.db.patch(args.id, patch);

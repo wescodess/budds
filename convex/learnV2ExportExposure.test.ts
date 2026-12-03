@@ -8,7 +8,7 @@ import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PERSO
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../tests/fixtures/learn-v2-export-content'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LINEAGE_EXPORT_FIELDS, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
-import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
@@ -26,9 +26,10 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
 test('every audited content projection is in the inventory and every classified collection has a direct page', async () => {
-  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(133)
+  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(134)
   expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
-  expect(LEARN_MEASUREMENT_COLLECTIONS).toHaveLength(36)
+  expect(LEARN_MEASUREMENT_COLLECTIONS).toHaveLength(37)
+  expect(LEARN_MEASUREMENT_STORAGE_MANIFEST.find(entry => entry.table === 'learnMeasurementTodayWindowEvents')?.export).toBe('withheld')
   expect(PERSONAL_EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
   expect(new Set(PERSONAL_EXPORT_CONTENT_CASES.map(([collection]) => collection))).toEqual(new Set(PERSONAL_EXPORT_CONTENT_COLLECTIONS))
   expect(PERSONAL_EXPORT_CHILD_CONTENT_PARENTS).toEqual({ attemptAnswers: 'quizAttempts' })

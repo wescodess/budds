@@ -389,3 +389,13 @@ For a response containing a ready native check in `admittedChecks`, `getToday` c
 | `reason: today_plan_capacity` and `planRoute: /app/learn?legacy=v2` | The verified count exceeds 128 ordinary plan candidates. Keep the admitted check visible alongside the plan route. |
 | `planIncomplete: true` | The plan scan stopped before the count was known. Keep the admitted check visible. The capacity reason and route are omitted. |
 | `admittedChecksContinuation` | Admission verification itself has more work. Pass this value as `admissionCursor` to continue the admitted checks. |
+
+### Stage A round 20
+
+The deadline finalizer uses the append-only window journal for each admission. Opening records the verified binding, evidence and lineage digests. Presentation and verified lineage changes add checkpoints. Authority changes, delivery interruptions and response refusals retain their effective times. Availability generations and committed gate samples are shared by the matching surface and subject. The close reads the last sample at or before the deadline and requires coverage from opening, with the final sample within one minute of the deadline. An interruption or off sample during the window takes precedence over coverage. Later samples, purge, revocation, reflow, archival and deletion leave the recorded deadline evidence intact. Account and Void erasure delete their private admission journal records.
+
+During rollback, document indexing also appends an owner-scoped timestamp so later document changes cannot erase a disruption. The ingestion action passes its existing owner identity, preserving ordinary read and scheduling counts. The indexing journal adds one compact write. The bounded close retry still resolves persistent verification failure as system unavailable.
+
+Rollback reflow preserves the original scored content and assessment binding for started native and Canvas applications, including legacy Canvas carries that use parent-revision lineage. A session whose original binding cannot be verified is left out of the successor plan.
+
+- **Activation hold [#640](https://github.com/wescodess/budds/issues/640).** The Today page must render `planRoute` and `planIncomplete` alongside a ready native check before activation. Learners can already open the ready check.

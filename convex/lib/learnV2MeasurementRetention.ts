@@ -52,7 +52,7 @@ export async function revokeMeasurementReports(ctx: MutationCtx, userId: string,
   const revokedAt = Date.now()
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).first()
   if (watermark?.todayLedgerId && changedTodayDependencies?.length)
-    await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId, 'evidence_withdrawn')
+    await invalidateOpenTodayAdmissions(ctx, userId, changedTodayDependencies, revokedAt, watermark.todayLedgerId)
   if (!watermark || (watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt >= revokedAt)) return null
   await ctx.db.patch(watermark._id, { reportRevokedAt: revokedAt })
   return revokedAt
@@ -115,7 +115,7 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
         const family = await ctx.db.get(item.familyId)
         if (family?.userId === userId) {
           if (family.hasTodayAuthorities && family.evidenceStatus === 'available')
-            await invalidateOpenTodayAdmissions(ctx, userId, [family._id], Date.now(), undefined, 'evidence_withdrawn')
+            await invalidateOpenTodayAdmissions(ctx, userId, [family._id], Date.now(), undefined)
           await ctx.db.patch(family._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: family.invalidatedAt ?? Date.now() })
         }
       }
@@ -140,14 +140,16 @@ export async function invalidateMeasurementSourceBatch(ctx: MutationCtx, userId:
   return references.length > 0
 }
 
-type VoidChild = 'learnMeasurementTodayAuthorities' | 'learnMeasurementDueWork' | 'learnPostSealSourceLinks' | 'learnPostSealHelpReceipts' | 'learnPostSealPracticeBindings' | 'learnPostSealTeachingSources' | 'learnMeasurementReportRows' | 'learnResponseBodies' | 'learnResponseEvidenceLinks' | 'learnResponseIntegrityEvents' | 'learnResponseCommandReceipts' | 'learnScoringExecutions' | 'learnResponses' | 'learnResponseSlots' | 'learnAssessmentOpportunities' | 'learnMeasurementAssignments' | 'learnMeasurementSupports' | 'learnMeasurementClaims' | 'learnMeasurementScoringSpecs' | 'learnMeasurementItems' | 'learnMeasurementFamilies' | 'learnMeasurementValidations' | 'learnMeasurementReportFacts'
-const VOID_CHILDREN: VoidChild[] = ['learnMeasurementDueWork', 'learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnScoringExecutions', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnMeasurementTodayAuthorities', 'learnMeasurementAssignments', 'learnMeasurementSupports', 'learnMeasurementClaims', 'learnMeasurementScoringSpecs', 'learnMeasurementItems', 'learnMeasurementFamilies', 'learnMeasurementValidations', 'learnMeasurementReportFacts']
+type VoidChild = 'learnMeasurementTodayWindowEvents' | 'learnMeasurementTodayAuthorities' | 'learnMeasurementDueWork' | 'learnPostSealSourceLinks' | 'learnPostSealHelpReceipts' | 'learnPostSealPracticeBindings' | 'learnPostSealTeachingSources' | 'learnMeasurementReportRows' | 'learnResponseBodies' | 'learnResponseEvidenceLinks' | 'learnResponseIntegrityEvents' | 'learnResponseCommandReceipts' | 'learnScoringExecutions' | 'learnResponses' | 'learnResponseSlots' | 'learnAssessmentOpportunities' | 'learnMeasurementAssignments' | 'learnMeasurementSupports' | 'learnMeasurementClaims' | 'learnMeasurementScoringSpecs' | 'learnMeasurementItems' | 'learnMeasurementFamilies' | 'learnMeasurementValidations' | 'learnMeasurementReportFacts'
+const VOID_CHILDREN: VoidChild[] = ['learnMeasurementDueWork', 'learnPostSealSourceLinks', 'learnPostSealHelpReceipts', 'learnPostSealPracticeBindings', 'learnPostSealTeachingSources', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseIntegrityEvents', 'learnResponseCommandReceipts', 'learnScoringExecutions', 'learnResponses', 'learnResponseSlots', 'learnAssessmentOpportunities', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents', 'learnMeasurementAssignments', 'learnMeasurementSupports', 'learnMeasurementClaims', 'learnMeasurementScoringSpecs', 'learnMeasurementItems', 'learnMeasurementFamilies', 'learnMeasurementValidations', 'learnMeasurementReportFacts']
 const readVoidOpportunities = (ctx: QueryCtx | MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) =>
   ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
     q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
 
 export async function readMeasurementVoidDescendants(ctx: QueryCtx | MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, table: VoidChild): Promise<Reference[]> {
   switch (table) {
+    case 'learnMeasurementTodayWindowEvents': return (await ctx.db.query('learnMeasurementTodayWindowEvents').withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
     case 'learnMeasurementTodayAuthorities': return (await ctx.db.query('learnMeasurementTodayAuthorities').withIndex('by_userId_and_learningVoidId', q =>
       q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
     case 'learnMeasurementDueWork': return (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)).map(row => ({ collection: table, id: row._id }))
@@ -179,7 +181,7 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
   for (const event of events) await ctx.db.delete(event._id)
   if (events.length) return true
   for (const table of VOID_CHILDREN) {
-    if (table === 'learnMeasurementTodayAuthorities' && !hasTodayAuthorities) continue
+    if ((table === 'learnMeasurementTodayAuthorities' || table === 'learnMeasurementTodayWindowEvents') && !hasTodayAuthorities) continue
     if (table === 'learnMeasurementDueWork' && learnDueWorkEnabled()) {
       const work = await ctx.db.query(table).withIndex('by_userId_and_learningVoidId', q =>
         q.eq('userId', userId).eq('learningVoidId', learningVoidId)).first()

@@ -3,7 +3,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { carryTodayAuthority, invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isLearnCanvasColdContinuation, isStoredDedicatedLearnCheck,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, evictedLearnReflowPin, hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
@@ -84,18 +84,25 @@ function assertSchedulingPreferences(input: { availability: unknown[], blackoutD
   if (input.blackoutDates.length > MAX_BLACKOUT_DATES) throw new Error('Blackout dates exceed their bounded plan contract')
   if (input.reviewIntervalsDays.length > MAX_REVIEW_INTERVALS) throw new Error('Review intervals exceed their bounded plan contract')
 }
-async function requireLiveVoid(ctx: MutationCtx, userId: string, id: Id<'learningVoids'>) {
+async function readOwnedVoidScope(ctx: MutationCtx, userId: string, id: Id<'learningVoids'>) {
   const row = await ctx.db.get(id)
   if (!row || row.userId !== userId) throw new Error('Learning Void not found')
   const folder = await ctx.db.get(row.folderId)
-  if (!folder || folder.userId !== userId) throw new Error('Learning Void folder not found')
+  if (folder && folder.userId !== userId) throw new Error('Learning Void folder not found')
+  return { row, folder }
+}
+async function requireLiveVoid(ctx: MutationCtx, userId: string, id: Id<'learningVoids'>) {
+  const { row, folder } = await readOwnedVoidScope(ctx, userId, id)
+  if (!folder) throw new Error('Learning Void folder not found')
   return row
 }
 async function replay(ctx: MutationCtx, userId: string, key: string, requestFingerprint: string) {
   const row = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', key)).unique()
   if (!row) return null
   if (!await matchesLegacyFingerprint(row.requestFingerprint, requestFingerprint)) throw new Error('Idempotency key was already used for a different request')
-  await requireLiveVoid(ctx, userId, row.learningVoidId)
+  const scope = await readOwnedVoidScope(ctx, userId, row.learningVoidId)
+  if (!scope.folder && !(scope.row.hasTodayAuthorities && ['markExpiredSessionsMissed', 'markStudySessionMissed'].includes(row.command)))
+    throw new Error('Learning Void folder not found')
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return projectFields(schedulingReceipt.fields, JSON.parse(row.response))
   if (row.response.length > 128_000) throw new Error('Scheduling receipt is unavailable')
   try {
@@ -248,7 +255,7 @@ export const acceptPlanPreview = mutation({
 })
 
 async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, session: Doc<'studySessions'>, now: number) {
-  if (session.userId !== userId || session.status !== 'in_progress' || !isLearnCanvasColdContinuation(session)
+  if (session.userId !== userId || session.status !== 'in_progress' || !isStoredLearnApplication(session)
     || session.scheduledEndAt === undefined || session.scheduledEndAt >= now) return
   const opportunity = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
   if (opportunity?.userId === userId && opportunity.contextPins.kind === 'session' && opportunity.contextPins.studySessionId === session._id
@@ -263,6 +270,21 @@ async function expireCarriedSession(ctx: MutationCtx, userId: string, learningVo
     details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt }, nowUtcMs: now })
 }
 
+async function expireStoredTodayAdmissions(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, now: number) {
+  const ledger = await readTodayAdmissionLedger(ctx, userId)
+  if (ledger && ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
+  const missed: Id<'studySessions'>[] = []
+  for (const entry of ledger?.entries ?? []) {
+    if (entry.learningVoidId !== learningVoidId || entry.closeAt > now) continue
+    const row = await ctx.db.get(entry.opportunityId)
+    if (row?.userId !== userId || row.learningVoidId !== learningVoidId || row.assignmentId !== entry.assignmentId
+      || row.todayAdmission !== 'open' || row.closeAt !== entry.closeAt || row.contextPins.kind !== 'session'
+      || row.contextPins.studySessionId !== entry.studySessionId) continue
+    if (await finalizeExpiredTodayAdmission(ctx, userId, row)) missed.push(entry.studySessionId)
+  }
+  return missed
+}
+
 const bulkExpiryOperation = {
   args: { learningVoidId: v.id('learningVoids'), idempotencyKey: v.string() },
   handler: async (ctx: MutationCtx, args: { learningVoidId: Id<'learningVoids'>, idempotencyKey: string }, bounded: boolean): Promise<Infer<typeof schedulingReceipt>> => {
@@ -270,13 +292,19 @@ const bulkExpiryOperation = {
     const now = Date.now()
     const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('markExpiredSessionsMissed', args)
     const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
-    const learningVoid = await requireLiveVoid(ctx, userId, args.learningVoidId)
+    const { row: learningVoid, folder } = await readOwnedVoidScope(ctx, userId, args.learningVoidId)
+    if (!folder && !learningVoid.hasTodayAuthorities) throw new Error('Learning Void folder not found')
     if (!bounded && learningVoid.hasTodayAuthorities) {
       try { return await ctx.runMutation(internal.learnV2Plans.markExpiredWithinBudget, args) }
       catch (error) {
         if (!isLearnReadIncomplete(error)) throw error
         return schedulingUnavailable
       }
+    }
+    if (!folder) {
+      const response = { missedSessionIds: await expireStoredTodayAdmissions(ctx, userId, learningVoid._id, now) }
+      await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markExpiredSessionsMissed', requestFingerprint, response, nowUtcMs: now })
+      return response
     }
     const plans = await ctx.db.query('studyPlans').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoid._id)).take(2)
     const activeRevisionId = plans.length === 1 ? plans[0]!.activeRevisionId : undefined
@@ -332,18 +360,7 @@ const bulkExpiryOperation = {
         await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: revision._id, studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
       }
     }
-    if (learningVoid.hasTodayAuthorities) {
-      const ledger = await readTodayAdmissionLedger(ctx, userId)
-      if (ledger && ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
-      for (const entry of ledger?.entries ?? []) {
-        if (entry.learningVoidId !== learningVoid._id || entry.closeAt > now) continue
-        const row = await ctx.db.get(entry.opportunityId)
-        if (row?.userId !== userId || row.learningVoidId !== learningVoid._id || row.assignmentId !== entry.assignmentId
-          || row.todayAdmission !== 'open' || row.closeAt !== entry.closeAt || row.contextPins.kind !== 'session'
-          || row.contextPins.studyPlanId !== revision.studyPlanId || row.contextPins.studySessionId !== entry.studySessionId) continue
-        if (await finalizeExpiredTodayAdmission(ctx, userId, row)) missedSessionIds.push(entry.studySessionId)
-      }
-    }
+    if (learningVoid.hasTodayAuthorities) missedSessionIds.push(...await expireStoredTodayAdmissions(ctx, userId, learningVoid._id, now))
     const response = { missedSessionIds }
     await receipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'markExpiredSessionsMissed', requestFingerprint, response, nowUtcMs: now })
     return response
@@ -394,7 +411,7 @@ const sessionExpiryOperation = {
     }
     const planRoot = await ctx.db.get(plan.studyPlanId)
     if (!planRoot || planRoot.userId !== userId) throw new Error('Study-plan revision is not current')
-    const carried = isLearnCanvasColdContinuation(session) && session.carriedPlanRevisionId === planRoot.activeRevisionId
+    const carried = LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredLearnApplication(session) && session.carriedPlanRevisionId === planRoot.activeRevisionId
       && session.status === 'in_progress'
     if (carried && !await hasLearnCarriedSessionAuthority(ctx, userId, session, plan)) return schedulingUnavailable
     if (planRoot.activeRevisionId !== plan._id && !carried
@@ -461,29 +478,35 @@ const reflow = {
     if (!storedInput) return unavailable
     const ledger = learningVoid.hasTodayAuthorities ? await readTodayAdmissionLedger(learnReadContext(ctx), userId) : null
     const hasStoredAdmissions = ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id) ?? false
-    const preserveCarries = hasStoredAdmissions || !!planRoot.hasCanvasContinuations || !!planRoot.reflowAuthority
-    if (preserveCarries) ctx = learnReadContext(ctx)
+    const knownLineage = hasStoredAdmissions || !!planRoot.hasCanvasContinuations || !!planRoot.reflowAuthority || plan.changeReason === 'future_incomplete_reflow'
+    if (knownLineage) ctx = learnReadContext(ctx)
     await requireLearnActiveWorkPlan(ctx, userId, plan)
-    const lineage = LEARN_MEASUREMENT_CAPABILITIES.responses || preserveCarries ? await readLearnPlanLineage(ctx, planRoot, plan) : null
+    let lineage = LEARN_MEASUREMENT_CAPABILITIES.responses || knownLineage ? await readLearnPlanLineage(ctx, planRoot, plan) : null
     if (lineage?.legacyParentRevisionId || lineage && planRoot.reflowAuthority?.legacyParentRevisionId) {
       await checkpointLearnPlanLineage(ctx, planRoot, lineage)
       return unavailable
     }
-    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, preserveCarries)
+    const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, knownLineage)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
+    const preserveCarries = knownLineage || currentSessions.some(session => session.status === 'in_progress' && session.assessmentPurpose === 'independent_application')
+    if (preserveCarries && !lineage) {
+      ctx = learnReadContext(ctx)
+      lineage = await readLearnPlanLineage(ctx, planRoot, plan)
+    }
     const evictedPin = lineage ? evictedLearnReflowPin(lineage) : undefined
     const legacy = legacyLearnSessionReads(ctx)
     const sessions: Doc<'studySessions'>[] = []
     let skippedCurrent = false
     try {
       for (const session of currentSessions) {
-        if (session.status === 'in_progress' && isLearnCanvasColdContinuation(session, preserveCarries)) {
+        if (isStoredDedicatedLearnCheck(session) && preserveCarries) continue
+        if (session.status === 'in_progress' && session.assessmentPurpose === 'independent_application') {
           const binding = lineage ? await readLearnStartedSessionBinding(ctx, userId, session, lineage, plan, legacy) : null
           if (!binding) {
             skippedCurrent = true
             continue
           }
-          if (binding.coldPlanRevisionId === evictedPin) return unavailable
+          if (evictedPin && binding.coldPlanRevisionId === evictedPin) return unavailable
         }
         sessions.push(session)
       }
@@ -513,7 +536,7 @@ const reflow = {
     for (const sessionId of reflow.replacedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
       if (!session) throw new Error('Reflow session disappeared')
-      if (session.status !== 'missed') await patchLearnSession(ctx, session._id, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
+      if (session.status !== 'missed') await patchLearnSession(ctx, session, { status: 'needs_reschedule', revision: session.revision + 1, auditReasonCode: 'future_incomplete_reflow' })
       await audit(ctx, { userId, learningVoidId: learningVoid._id, studyPlanRevisionId: plan._id, studySessionId: session._id, reasonCode: session.status === 'missed' ? 'missed_session_replacement' : 'future_incomplete_reflow', details: { priorStatus: session.status, scheduledStartAt: session.scheduledStartAt }, nowUtcMs: now })
     }
     const successorId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId: plan.studyPlanId, learningVoidId: learningVoid._id, revision: plan.revision + 1, recordRevision: 1, status: 'accepted', parentRevisionId: plan._id, changeReason: 'future_incomplete_reflow', blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision, schedulerVersion: LEARN_V2_SCHEDULER_VERSION, timezone: storedInput.timezone, inputSnapshot: JSON.stringify({ ...storedInput, nowUtcMs: now }), resultSnapshot: JSON.stringify(reflow), feasibility: 'feasible', createdAt: now, acceptedAt: now, updatedAt: now })
@@ -529,7 +552,7 @@ const reflow = {
     const carriedStatuses = new Set(['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', 'needs_reschedule'])
     for (const sessionId of reflow.preservedSessionIds) {
       const session = sessions.find(row => String(row._id) === sessionId)
-      if (session?.status === 'in_progress' && isLearnCanvasColdContinuation(session, preserveCarries)) {
+      if (session?.status === 'in_progress' && isStoredLearnApplication(session)) {
         if (!session.hasCompactState) await promoteLearnSession(ctx, session)
         await patchLearnSession(ctx, session._id, { carriedPlanRevisionId: successorId })
         continue

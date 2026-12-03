@@ -27,11 +27,11 @@ import { expectedMeasurement, measurementScenarios } from '../tests/fixtures/lea
 import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, learnReportCheckSurface, learnReportFactPayloadSchema,
   buildLearningMeasurementReport, type LearnPublishedReportMetric } from '../shared/learn-v2-measurement-report'
 
-const policy = vi.hoisted(() => ({ pointers: false, protocol: null as unknown, registry: null as unknown, saved: null as unknown, legacy: null as unknown, alternate: null as unknown }))
+const policy = vi.hoisted(() => ({ pointers: false, responses: true, protocol: null as unknown, registry: null as unknown, saved: null as unknown, legacy: null as unknown, alternate: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    responses: true, enrollment: true, delivery: true, scoring: true, reports: true, get todayCanvasChecks() { return policy.pointers } } }
+    get responses() { return policy.responses }, enrollment: true, delivery: true, scoring: true, reports: true, get todayCanvasChecks() { return policy.pointers } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -468,10 +468,18 @@ test('all measurement tables remain enumerated for export and bounded account de
   const userId = 'https://fixture.invalid|c64-delete'
   const seeded = await t.run(ctx => seedCompleteMeasurementStorage(ctx, userId))
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
+  const responses = policy.responses
+  policy.responses = false
+  try {
+    await t.mutation(internal.documents.updateDocumentStatus, { id: seeded.documentId, status: 'indexing', ingestionOwnerId: userId })
+  } finally { policy.responses = responses }
+  expect(await t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_indexingDocumentId_and_dueAt', q =>
+    q.eq('userId', userId).eq('indexingDocumentId', seeded.documentId)).first())).toMatchObject({ kind: 'today_dependency', state: 'observed' })
+  await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
   const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact)/u.test(table))
   const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability',
-    'learnMeasurementTodayCoverage', 'learnMeasurementTodayCoverageState']
+    'learnMeasurementTodayAvailabilityEnds', 'learnMeasurementTodayCoverage', 'learnMeasurementTodayCoverageState']
   expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, ...globalMeasurementTables].sort())
   for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)

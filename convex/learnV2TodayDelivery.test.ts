@@ -1009,10 +1009,10 @@ test.each(['cron', 'bulk', 'single'] as const)('%s expiry closes a stored admiss
     target: { assessmentOpportunityId: check.before._id }, expectedRevision: check.before.revision,
     idempotencyKey: 'off_check_terminal_1234567890', reason: 'cancelled' })).toMatchObject({ status: 'disabled' })
   expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toMatchObject({
-    status: 'cancelled', auditReasonCode: 'system_today_authority_lost_v1',
+    status: 'cancelled', auditReasonCode: 'system_today_never_presented_v1',
   })
   expect(await f.t.run(ctx => ctx.db.get(check.before._id))).toMatchObject({
-    phase: 'abandoned', todayAdmission: 'closed', reasonCode: 'system_today_authority_lost_v1',
+    phase: 'abandoned', todayAdmission: 'closed', reasonCode: 'system_today_never_presented_v1',
   })
   const ledger = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())
   expect(ledger?.entries.some(entry => entry.opportunityId === check.before._id)).toBe(false)

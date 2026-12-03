@@ -11,6 +11,7 @@ const metadataFields = {
   learnMeasurementDueWork: [],
   learnMeasurementTodayLedgers: [],
   learnMeasurementTodayAuthorities: [],
+  learnMeasurementTodayWindowEvents: [],
   learnPostSealTeachingSources: ['assessmentOpportunityId', 'submissionId', 'attemptId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealPracticeBindings: ['assessmentOpportunityId', 'submissionId', 'responseSlotId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealHelpReceipts: ['submissionId', 'responseSlotId', 'expectedRevision', 'kind', 'authorizationId', 'deliveredAt', 'assistanceSequence', 'evidenceStatus', 'invalidatedAt'],
@@ -116,7 +117,7 @@ export async function exportMeasurementPage(
   paginationOpts: { cursor: string | null, numItems: number },
 ) {
   if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
-    || collection === 'learnMeasurementReportRuns') {
+    || collection === 'learnMeasurementReportRuns' || collection === 'learnMeasurementTodayWindowEvents') {
     return { page: [], isDone: true, continueCursor: '' }
   }
   const result = await ctx.db.query(collection)

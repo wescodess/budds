@@ -1075,7 +1075,8 @@ async function canvasContinuationWrites(f: Awaited<ReturnType<typeof canvasColdT
     receipts: await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId', q => q.eq('userId', deliveryIdentity.tokenIdentifier)).take(16) }))
 }
 
-test.each([[1, false], [2, false], [1, true], [2, true]] as const)('Canvas continuation survives %s reflows and reaches Independent with rollback=%s', async (count, rollback) => {
+test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2, 'unmarked legacy rollback']] as const)(
+  'Canvas continuation survives %s reflows and reaches Independent during %s', async (count, mode) => {
   const f = await canvasColdTeaching('canvas')
   await f.t.run(async ctx => {
     const { futureId } = await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
@@ -1097,6 +1098,15 @@ test.each([[1, false], [2, false], [1, true], [2, true]] as const)('Canvas conti
   expect(ledger?.entries ?? []).toEqual([])
   let planId = f.graph.studyPlanRevisionId
   for (let index = 0; index < count; index++) {
+    const rollback = mode === 'rollback' || mode === 'unmarked legacy rollback' && index > 0
+    if (mode === 'unmarked legacy rollback' && index > 0) await f.t.run(async ctx => {
+      await ctx.db.patch(f.graph.studyPlanId, { hasCanvasContinuations: undefined, reflowAuthority: undefined })
+      const carry = (await getLearnSession(ctx, started._id))!
+      const state = (await ctx.db.query('learnSessionStates').withIndex('by_sessionId', q => q.eq('sessionId', started._id)).unique())!
+      const { _id, _creationTime, hasCompactState: _compact, ...legacy } = carry
+      await ctx.db.delete(state._id)
+      await ctx.db.replace(_id, legacy)
+    })
     if (rollback) await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
     policy.responses = !rollback
     const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
@@ -1145,6 +1155,39 @@ test.each([[1, false], [2, false], [1, true], [2, true]] as const)('Canvas conti
   expect(await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assignmentId_and_purpose_and_status_and_serverTime', q =>
     q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assignmentId', f.assignment._id).eq('purpose', 'teaching').eq('status', 'granted')).take(2)))
     .toEqual([expect.objectContaining({ provenanceVersion: 'learn-v2.instructional-flow.v2_canvas.v1' })])
+}, 30_000)
+
+test('a started native application stays on its original content and accepts an answer after rollback reflow', async () => {
+  const f = await fixture()
+  const first = await cold(f)
+  const coldSubmissionId = (await f.t.run(ctx => ctx.db.get(first._id)))!.submissionId!
+  expect(await f.score(coldSubmissionId)).toMatchObject({ status: 'scored' })
+  await f.t.run(async ctx => {
+    await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
+    await patchLearnSession(ctx, f.graph.studySessionId, { status: 'ready', missedAt: undefined })
+  })
+  const request = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
+    idempotencyKey: 'native_application_before_rollback_12345', entryPoint: 'today' as const }
+  expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, request)).toMatchObject({ status: 'in_progress' })
+  const started = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
+  const application = (await f.t.run(ctx => ctx.db.get(started.assessmentOpportunityId!)))!
+  expect(application.purpose.kind).toBe('independent_application')
+  await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
+  policy.responses = false
+  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'native_application_rollback_reflow_12345' })
+  policy.responses = true
+  expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
+  expect(reflow.preservedSessionIds).toContain(started._id)
+  expect(await f.t.run(ctx => getLearnSession(ctx, started._id))).toMatchObject({ carriedPlanRevisionId: reflow.successorPlanRevisionId,
+    studyPlanRevisionId: started.studyPlanRevisionId, startedSessionContentId: started.startedSessionContentId, assessmentOpportunityId: application._id })
+  expect(await f.t.run(ctx => ctx.db.get(application._id))).toEqual(application)
+  expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: started._id }))
+    .toMatchObject({ studySessionId: started._id, status: 'in_progress' })
+  expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+    version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'native_application_after_rollback_12345', response: {
+      target: { assessmentOpportunityId: application._id }, expectedRevision: application.revision,
+      payload: { kind: 'text', text: 'A supported application after restoration.' }, confidence: 3 } } })).toMatchObject({ kind: 'accepted' })
 }, 30_000)
 
 test.each(['placement', 'plan_root', 'objective', 'parent', 'blueprint', 'origin_digest', 'ambiguous_origin'] as const)(

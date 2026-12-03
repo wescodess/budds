@@ -282,6 +282,22 @@ export const todayAuthorityFields = {
   deadlineEvidenceDigest: v.optional(v.string()), evidenceWithdrawnAt: v.optional(v.number()), voidArchivedAt: v.optional(v.number()),
   teachingScope: v.optional(v.object({ folders: v.array(v.string()), ancestors: v.array(v.string()), sourceDigests: v.array(v.string()) })),
 }
+
+const todayWindowEventFields = {
+  ...base, learningVoidId: v.id('learningVoids'), opportunityId: v.id('learnAssessmentOpportunities'), effectiveAt: v.number(),
+}
+export const todayWindowEventValidator = v.union(
+  v.object({ ...todayWindowEventFields, kind: v.literal('admitted'), openAt: v.number(), closeAt: v.number(), minimumPlayableMs: v.number(),
+    bindingDigest: v.string(), lineageDigest: v.string(), evidenceDigest: v.string(),
+    indexingDocumentIds: v.array(v.id('documents')),
+    availabilityGenerationId: v.id('learnMeasurementTodayAvailability'), generationStartedAt: v.number(), resumedAfterShutdown: v.boolean(),
+    surface: v.union(v.literal('today'), v.literal('canvas')), protocolDigest: v.string(), canvasGateDigest: v.optional(v.string()),
+    canvasSubject: v.optional(v.string()), playableUntil: v.number() }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('presented'), bindingDigest: v.string() }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('lineage'), lineageDigest: v.string() }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('interrupted'), cause: v.union(v.literal('authority'), v.literal('delivery'), v.literal('indexing'), v.literal('binding')) }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('refused') }),
+)
 export const assessmentExposureFields = {
   ...base, caseId: v.optional(v.id('learnAssessmentCases')), itemId: v.optional(v.id('learnMeasurementItems')),
   itemRevision: v.optional(v.number()), familyId: v.optional(v.id('learnMeasurementFamilies')), formLabel: v.optional(v.string()),

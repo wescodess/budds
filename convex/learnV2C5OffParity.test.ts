@@ -9,6 +9,7 @@ import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 
 const rollout = vi.hoisted(() => ({ responses: false }))
@@ -223,7 +224,9 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
           studyPlanRevisionId: preview!._id as typeof f.ids.studyPlanRevisionId, expectedVoidRevision: 1, expectedPlanRecordRevision: 1,
           idempotencyKey: 'parity_ordinary_acceptance_12345',
         }) : route === 'document move' ? await ctx.runMutation(api.documents.moveDocument, document!)
-          : route === 'document indexing' ? await ctx.runMutation(internal.documents.updateDocumentStatus, { id: document!.id, status: 'indexing' })
+          : route === 'document indexing' ? await ctx.runMutation(internal.documents.updateDocumentStatus, {
+            id: document!.id, status: 'indexing', ...(import.meta.env.C5_R18_DEV_CAPTURE === '24532072' ? {} : { ingestionOwnerId: userId }),
+          })
           : await ctx.runMutation(api.learnV2Lifecycle.transitionLearningVoid, { learningVoidId: f.ids.learningVoidId, expectedRevision: 1,
             status: 'archived', idempotencyKey: 'parity_ordinary_archive_12345' })
         return { value, metrics: await ctx.meta.getTransactionMetrics() }
@@ -361,13 +364,14 @@ test('the disabled due sweep checks only the rollback queue and schedules nothin
   expect(metrics.functionsScheduled.used).toBe(0)
 })
 
-test.each(['standalone', 'v2_mission'] as const)('responses-off ordinary %s thread deletion matches dev reads', async authorityKind => {
+test.each(['standalone', 'v2_mission', 'pre-ledger Canvas check'] as const)('responses-off ordinary %s thread deletion matches dev reads', async shape => {
   const f = await fixture('learning', false, true)
   const threadId = await f.t.run(async ctx => {
     const { folderId } = (await ctx.db.get(f.ids.learningVoidId))!
-    return await ctx.db.insert('learningThreads', { userId, authorityKind, intent: 'understand', originalNeed: 'Apply a rule', availableTime: '15',
-      ...(authorityKind === 'v2_mission' ? { learningVoidId: f.ids.learningVoidId, sourceScope: { kind: 'folder', sourceId: String(folderId) } }
-        : { sourceScope: { kind: 'none' } }),
+    return await ctx.db.insert('learningThreads', { userId, authorityKind: shape === 'standalone' ? 'standalone' : 'v2_mission',
+      intent: 'understand', originalNeed: 'Apply a rule', availableTime: '15',
+      ...(shape === 'standalone' ? {} : { learningVoidId: f.ids.learningVoidId }),
+      sourceScope: shape === 'v2_mission' ? { kind: 'folder', sourceId: String(folderId) } : { kind: 'none' },
       lifecycle: 'active', evidenceState: 'ready', revision: 1, createdAt: Date.now(), updatedAt: Date.now() })
   })
   const { result, metrics } = await f.owner.mutation(async ctx => ({
@@ -375,8 +379,8 @@ test.each(['standalone', 'v2_mission'] as const)('responses-off ordinary %s thre
   }))
   expect(result).toMatchObject({ status: 'queued' })
   expect(await f.t.run(ctx => ctx.db.get(result.jobId))).toMatchObject({ userId, threadId, status: 'queued' })
-  expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
-    .toEqual([authorityKind === 'standalone' ? 632 : 820, 2, 3, 1])
+  const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+  expect(reads).toEqual([{ standalone: 632, v2_mission: 820, 'pre-ledger Canvas check': 730 }[shape], 2, 3, 1])
 })
 
 test('responses-off ordinary Void cleanup with two sessions matches the first dev batch', async () => {
@@ -509,6 +513,19 @@ test('off-state Today learning start and replay match pinned dev', async () => {
     else expect(reads).toEqual(dev[key])
   }
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').take(1))).toEqual([])
+}, 30_000)
+
+test('off-state ordinary reflow replaces sessions with the same reads and scheduling as dev', async () => {
+  const f = await fixture('learning', false, true)
+  const { futureId } = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.ids, Date.now()))
+  const { value, metrics } = await f.owner.mutation(async ctx => ({
+    value: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.ids.studyPlanRevisionId,
+      expectedPlanRecordRevision: 1, idempotencyKey: 'off_ordinary_reflow_12345' }), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(value).toMatchObject({ changedSessionIds: expect.arrayContaining([futureId]), preservedSessionIds: [], recordRevision: 1 })
+  expect(await f.t.run(ctx => ctx.db.get(futureId))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
+  const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
+  expect(reads).toEqual([9_497, 10, 10, 2])
 }, 30_000)
 
 test('off-state ingestion failure verifies document status once and matches dev reads', async () => {

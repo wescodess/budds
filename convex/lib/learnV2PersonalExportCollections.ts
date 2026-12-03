@@ -57,6 +57,7 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnMeasurementDueWork: 'metadata',
   learnMeasurementTodayLedgers: 'metadata',
   learnMeasurementTodayAuthorities: 'metadata',
+  learnMeasurementTodayWindowEvents: 'metadata',
   learnAssessmentExposures: 'metadata',
   learnAssessmentCases: 'metadata',
   learnAssessmentCatalogs: 'metadata',

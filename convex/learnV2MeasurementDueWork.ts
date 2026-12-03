@@ -169,9 +169,14 @@ async function closeInvalidatedToday(ctx: MutationCtx, work: Doc<'learnMeasureme
   const ledger = await readTodayAdmissionLedger(ctx, work.userId)
   const entry = ledger?.entries.find(entry => entry.opportunityId === work.assessmentOpportunityId)
   if (!entry || work.assignmentId !== undefined && work.assignmentId !== entry.assignmentId) return
-  const [authority, row, assignment] = await Promise.all([ctx.db.get(entry.authorityId), ctx.db.get(entry.opportunityId), ctx.db.get(entry.assignmentId)])
+  const row = await ctx.db.get(entry.opportunityId)
+  if (row?.userId !== work.userId || row.todayAdmission !== 'open' || row.assignmentId !== entry.assignmentId) return
+  if (Date.now() >= row.closeAt) {
+    await finalizeExpiredTodayAdmission(ctx, work.userId, row)
+    return
+  }
+  const [authority, assignment] = await Promise.all([ctx.db.get(entry.authorityId), ctx.db.get(entry.assignmentId)])
   if (authority?.userId !== work.userId || authority.opportunityId !== entry.opportunityId || authority.invalidatedAt === undefined
-    || row?.userId !== work.userId || row.todayAdmission !== 'open' || row.assignmentId !== entry.assignmentId
     || assignment?.userId !== work.userId || assignment.status !== 'admitted') return
   await closeUnplayableLearnCheck(ctx, assignment, row, 'assessment_unavailable')
 }
@@ -383,9 +388,9 @@ export const listDelayedCheckFaults = internalQuery({
   handler: async (ctx, input) => {
     const rows = await ctx.db.query('learnMeasurementDueWork').withIndex('by_state_and_nextAttemptAt', q => q.eq('state', input.state))
       .take(Math.max(1, Math.min(Math.floor(input.limit ?? OPERATOR_PAGE), OPERATOR_PAGE)))
-    return rows.map(row => ({ workId: row._id, kind: row.kind, state: input.state, assignmentId: row.assignmentId ?? null,
+    return rows.flatMap(row => row.kind === 'today_dependency' ? [] : [{ workId: row._id, kind: row.kind, state: input.state, assignmentId: row.assignmentId ?? null,
       assessmentOpportunityId: row.assessmentOpportunityId ?? null, attempts: row.attempts, recoveryAttempts: row.recoveryAttempts ?? 0,
-      dueAt: row.dueAt, nextAttemptAt: row.nextAttemptAt, windowFaultAt: row.windowFaultAt ?? null, updatedAt: row.updatedAt }))
+      dueAt: row.dueAt, nextAttemptAt: row.nextAttemptAt, windowFaultAt: row.windowFaultAt ?? null, updatedAt: row.updatedAt }])
   },
 })
 

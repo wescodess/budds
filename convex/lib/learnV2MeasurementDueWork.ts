@@ -25,9 +25,10 @@ import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDu
 import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2HelpAdmission'
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
-import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger, recordedTodayExpiryReason,
-  isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, todayExpiryReason, transitionTodayAdmission, usesTodayAdmission,
+import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
+  isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
+import { readTodayFamilyBlocker, readTodayWindowOutcome } from './learnV2TodayWindow'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
 
@@ -70,34 +71,20 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
-  let reasonCode = recordedTodayExpiryReason(row)
+  let reasonCode = row.todayWindowOutcome?.closedAt === row.closeAt ? row.todayWindowOutcome.reasonCode : undefined
   if (!reasonCode && verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
+  if (!reasonCode && row.todayAdmission === 'open') reasonCode = await readTodayWindowOutcome(ctx, row)
   if (!reasonCode) {
-    const entry = (await readTodayAdmissionLedger(ctx, userId))?.entries.find(entry => entry.opportunityId === row._id)
-    const faulted = !entry && !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
-    const blocker = entry || faulted ? null : await unadmittedTodayExpiryBlocker(ctx, assignment, row)
-    reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? await todayExpiryReason(ctx, row, entry)
+    const faulted = !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row)
+    const blocker = faulted ? null : todaySystemMissingForBlocker(row.reasonCode) ?? todaySystemMissingForBlocker(await readTodayFamilyBlocker(ctx, row))
+    reasonCode = faulted ? LEARN_SYSTEM_DUE_WORK_LATE : blocker ?? (row.todayCapacityWaited && row.reasonCode !== TODAY_PLAYABILITY_READ_LIMIT
+      ? LEARN_TODAY_SYSTEM_MISSING.capacity : row.eligibleAt !== undefined || row.todayAdmission !== undefined && !learnDueWorkEnabled()
+        ? LEARN_TODAY_SYSTEM_MISSING.authorityLost : LEARN_TODAY_SYSTEM_MISSING.neverPresented)
   }
   const todayWindowOutcome = row.todayWindowOutcome ?? { closedAt: row.closeAt, reasonCode }
   await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode, todayWindowOutcome,
     ...(row.todayAdmission !== 'open' ? { todayAdmission: 'closed' as const } : {}) })
   return isFrozenTodayMiss({ closeAt: row.closeAt, todayWindowOutcome })
-}
-
-async function unadmittedTodayExpiryBlocker(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
-  const recorded = todaySystemMissingForBlocker(row.reasonCode)
-  if (recorded || row.todayAdmission !== 'waiting' && row.todayAdmission !== 'queued'
-    && row.todayAdmission !== 'scheduled') return recorded
-  if (row.assessmentPins.kind === 'measurement') {
-    const family = await ctx.db.get(row.assessmentPins.itemPins.familyId)
-    if (family?.userId === row.userId && (family.status === 'retired' || family.status === 'quarantined')) {
-      return (family.invalidatedAt ?? family.createdAt) < row.closeAt
-        ? todaySystemMissingForBlocker('family_quarantined') : null
-    }
-  }
-  const blocker = await learnDelayedCheckBindingBlock(ctx, assignment, row, undefined, new Set())
-  if (blocker === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
-  return todaySystemMissingForBlocker(blocker)
 }
 
 export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, reasonCode: string) {

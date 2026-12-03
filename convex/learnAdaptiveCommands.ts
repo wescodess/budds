@@ -184,7 +184,7 @@ export const redactExpiredReceiptResults = internalMutation({
 })
 
 function ownsTodayCanvasActivity(thread: Doc<'learningThreads'>) {
-  return thread.authorityKind === 'v2_mission' && thread.sourceScope.kind === 'none'
+  return thread.hasTodayAuthorities === true
 }
 
 async function markAdaptiveThreadDeleting(ctx: MutationCtx, thread: Doc<'learningThreads'>, now: number) {
