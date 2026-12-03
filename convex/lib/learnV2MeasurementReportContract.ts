@@ -119,6 +119,7 @@ export const learnReportResultSnapshotValidator = v.object({
   assistanceState: literals(['unassisted', 'assisted', 'unknown']), assistancePolicyVersion: v.string(),
   validityStatus: literals(['valid', 'excluded', 'unknown']), exclusionReasons: v.array(v.string()),
   measurementEligible: v.boolean(), masteryEligible: v.boolean(), evidenceAvailable: v.boolean(),
+  evidenceExcludedBySource: v.optional(v.literal(true)),
   pasteObserved: v.union(v.boolean(), v.literal('unknown')), focusLossObserved: v.union(v.boolean(), v.literal('unknown')), instrumentationVersion: v.string(),
   masteryStateBefore: masteryState, masteryStateAfter: masteryState,
 }) satisfies Validator<z.infer<typeof learnReportResultSnapshotSchema>, 'required', string>

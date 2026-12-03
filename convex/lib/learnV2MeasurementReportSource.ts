@@ -93,8 +93,8 @@ export async function validateLearnReportEvidenceBatch(ctx: QueryCtx, userId: st
 
 export async function normalizeLearnReportSnapshotEvidence(snapshot: LearnReportInputSnapshot,
   evidenceAvailable: (submissionId: Id<'learnResponses'>) => Promise<boolean>): Promise<LearnReportInputSnapshot> {
-  const check = async (result: Episode['cold']) => result?.evidenceAvailable && !await evidenceAvailable(result.submissionId)
-    ? { ...result, evidenceAvailable: false } : result
+  const check = async (result: Episode['cold']) => result?.evidenceAvailable && !result.evidenceExcludedBySource && !await evidenceAvailable(result.submissionId)
+    ? { ...result, evidenceExcludedBySource: true as const } : result
   switch (snapshot.kind) {
     case 'episode': return { ...snapshot, cold: await check(snapshot.cold), delayed: await check(snapshot.delayed),
       replacement: await check(snapshot.replacement), coldReplacement: snapshot.coldReplacement
@@ -107,7 +107,7 @@ export async function normalizeLearnReportSnapshotEvidence(snapshot: LearnReport
 }
 
 async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'> | null, through: number, cutoff: number, epoch: string,
-  separationLost = false, withdrawnAt?: number) {
+  separationLost = false) {
   const empty = { acceptance: null, result: null, validitySnapshot: null, stateAtAcceptance: null, assistanceState: null, flow: null, epoch: null } as const
   if (!opportunity) return empty
   const responses = await ctx.db.query('learnResponses')
@@ -148,11 +148,17 @@ async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAss
     if (execution.observedIdentity.status !== result.identityStatus
       || (execution.observedIdentity.status !== 'deterministic' && (execution.observedIdentity.returnedScorerModel !== result.observedModel
         || execution.observedIdentity.servingProvider !== result.observedUpstream))) incomplete('invalid_scorer_identity')
-    const historical = withdrawnAt !== undefined && withdrawnAt >= opportunity.closeAt
-    const integrity = pinned.some(row => row.fact.kind === 'integrity' && (!historical || row.occurredAt < opportunity.closeAt)
-      && (row.fact.currentEligibility !== 'eligible' || !row.fact.evidenceAvailable))
-    result = { ...result, evidenceAvailable: !separationLost && result.evidenceAvailable && !integrity
-      && (historical || currentResponseEvidence(response) && execution.evidenceStatus === 'available') }
+    let evidenceAvailable = !separationLost && result.evidenceAvailable
+    for (const { fact } of pinned) {
+      if (!evidenceAvailable) break
+      if (fact.kind !== 'integrity' || fact.currentEligibility === 'eligible' && fact.evidenceAvailable) continue
+      const event = await ctx.db.get(fact.integrityEventId)
+      if (!event || event.userId !== userId || event.submissionId !== response._id) incomplete('invalid_integrity_fact')
+      if (event.effectiveAt >= opportunity.openAt && event.effectiveAt < opportunity.closeAt && event.effectiveAt <= cutoff) evidenceAvailable = false
+    }
+    result = { ...result, evidenceAvailable,
+      ...(evidenceAvailable && (!currentResponseEvidence(response) || execution.evidenceStatus !== 'available')
+        ? { evidenceExcludedBySource: true as const } : {}) }
   }
   let flow = 'flow' in response ? (['today', 'v2_today'].includes(response.flow) ? 'v2_today' as const : 'v2_canvas' as const) : null
   const binding = 'contextPins' in response && response.contextPins.kind !== 'calibration' ? response.contextPins.checkSurface : undefined
@@ -255,9 +261,9 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     const coldDisposition = pilotDispositionFromFacts(scope, run.cutoff, cold)
     const coldReplacementDisposition = pilotDispositionFromFacts(scope, run.cutoff, coldReplacement)
     const coldOutcome = await outcome(ctx, userId, cold?.opportunity ?? null, through, run.cutoff, run.epoch,
-      coldDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+      coldDisposition?.reasonCode === 'evidence_unavailable')
     const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch,
-      coldReplacementDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+      coldReplacementDisposition?.reasonCode === 'evidence_unavailable')
     const rows: LearnReportInputSnapshot[] = []
     for (const horizon of [7, 30] as const) {
       if (!(horizon === 7 ? fact.snapshot.assignedDay7 : fact.snapshot.assignedDay30)) continue
@@ -269,9 +275,9 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
       const delayedDisposition = pilotDispositionFromFacts(scope, run.cutoff, delayed)
       const replacementDisposition = pilotDispositionFromFacts(scope, run.cutoff, replacement)
       const delayedOutcome = await outcome(ctx, userId, delayed?.opportunity ?? null, through, run.cutoff, run.epoch,
-        delayedDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+        delayedDisposition?.reasonCode === 'evidence_unavailable')
       const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch,
-        replacementDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+        replacementDisposition?.reasonCode === 'evidence_unavailable')
       const delayedFact = delayed?.facts.at(-1)?.fact
       const closure = [coldDisposition, delayedDisposition].find(decision => decision?.reasonCode === 'evidence_unavailable')
         ?? [coldDisposition, delayedDisposition].find(decision => decision?.reasonCode === 'novel_item_unavailable')
@@ -362,7 +368,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
   const clock = savedClock(facts)
   if (!clock) incomplete('missing_first_slot_clock')
   const closure = pilotDispositionFromFacts(scope, run.cutoff, { opportunity, facts })
-  const accepted = await outcome(ctx, userId, opportunity, through, run.cutoff, run.epoch, closure?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+  const accepted = await outcome(ctx, userId, opportunity, through, run.cutoff, run.epoch, closure?.reasonCode === 'evidence_unavailable')
   const eligibility = facts.find(row => row.fact.kind === 'opportunity' && row.fact.stateAtEligibility !== undefined)?.fact
   const disposition = closure?.reportDisposition ?? slotDisposition(facts, accepted)
   const latest = facts.at(-1)?.fact

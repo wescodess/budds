@@ -831,7 +831,7 @@ describe('viewer grants and current revocation', () => {
     expect(await f.t.run(ctx => ctx.db.get(owner.learningVoidId))).not.toBeNull()
   })
 
-  test.each(['legacy', 'v2', 'family'] as const)('rebuild excludes revoked pilot scores from %s first checks and gain before check closure', async kind => {
+  test.each(['legacy', 'v2', 'family', 'purge'] as const)('rebuild excludes revoked pilot scores from %s first checks and gain before check closure', async kind => {
     const f = await fixture(6, 'scored', {}, true)
     const pilot = f.sources[0]!
     const { proofId, markerId } = await f.t.run(async ctx => {
@@ -878,6 +878,14 @@ describe('viewer grants and current revocation', () => {
       await expect(f.t.mutation(invalidateFamily, { tokenIdentifier: OWNER, familyId,
         expectedRecordRevision: family.recordRevision, reasonCode: 'wrong_key' })).resolves.toMatchObject({ status: 'quarantined' })
       expect(await f.t.run(ctx => ctx.db.get(markerId))).toMatchObject({ evidenceWithdrawnAt: REPORT_NOW + 1, evidenceWithdrawal: { cursor: null } })
+    } else if (kind === 'purge') {
+      for (let batch = 0; ; batch++) {
+        expect(batch).toBeLessThan(8)
+        const { pending } = await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER, sourceIdentityId: pilot.sourceIdentityId })
+        if (!pending) break
+      }
+      expect(await f.t.run(ctx => ctx.db.get(markerId))).toMatchObject({ evidenceWithdrawnAt: REPORT_NOW + 1, evidenceWithdrawal: { cursor: null } })
+      vi.setSystemTime(REPORT_NOW + 2)
     } else {
       await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId })
       expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawnAt: REPORT_NOW + 1, withdrawal: { cursor: null } })
@@ -885,19 +893,19 @@ describe('viewer grants and current revocation', () => {
     expect(await f.t.run(ctx => ctx.db.get(pilot.watermarkId))).toMatchObject({ pilotEvidenceRevision: 1 })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: original })).toEqual(failedReceipt)
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: original, cursor: null })).toEqual(failedReceipt)
-    const rebuilt = await f.begin({ idempotencyKey: 'report-after-evidence-revocation', cutoff: REPORT_NOW + 1 })
+    const rebuilt = await f.begin({ idempotencyKey: 'report-after-evidence-revocation', cutoff: Date.now() })
     expect(await f.complete(rebuilt)).toMatchObject({ status: 'sealed' })
     const rebuiltMetrics = await metrics(rebuilt)
     expect(rebuiltMetrics).toMatchObject({
       firstSlot: { evidenceExcludedByWithdrawal: true, unresolvedReason: null, result: { evidenceAvailable: true } },
       episode: { evidenceExcludedByWithdrawal: true, disposition: 'valid_scored', cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } },
-      falseMastery: { counts: { checkedClaims: 0, failedClaims: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1, evidence_unavailable: 0 } } },
-      gain: { counts: { comparablePairs: 5, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 6, evidence_unavailable: 0 } } },
+      falseMastery: { observedValue: null, counts: { checkedClaims: 0, failedClaims: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1, evidence_unavailable: 0 } } },
+      gain: { observedValue: -20, counts: { comparablePairs: 5, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 6, evidence_unavailable: 0 } } },
     })
     expect(rebuiltMetrics.firstSlot).not.toHaveProperty('closureDisposition')
     expect(rebuiltMetrics.episode).not.toHaveProperty('closureDisposition')
     expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
-    if (kind !== 'family') expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
+    if (kind === 'legacy' || kind === 'v2') expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
     await f.t.run(async ctx => {
       const rows = await ctx.db.query('learnMeasurementReportRows').withIndex('by_userId_and_reportRunId_and_sequence', q =>
         q.eq('userId', OWNER).eq('reportRunId', rebuilt)).take(8)
@@ -984,7 +992,9 @@ describe('viewer grants and current revocation', () => {
     vi.setSystemTime(REPORT_NOW + 1)
     const refreshed = await f.begin({ cutoff: Date.now() })
     await f.extract(refreshed)
-    expect(await episodeFor(refreshed)).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: false } })
+    const episode = await episodeFor(refreshed)
+    expect(episode).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true, evidenceExcludedBySource: true } })
+    expect(episode?.kind === 'episode' && episode.cold).not.toHaveProperty('evidenceExcludedBySource')
   })
 
   test('cache invalidation preserves failed and stale build diagnostics', async () => {
@@ -1056,16 +1066,17 @@ describe('viewer grants and current revocation', () => {
     }
   })
 
-  test('a later integrity fact revokes the old snapshot and a new run rebuilds permitted scalar evidence', async () => {
+  test.each([-1, 0, 1])('a later integrity fact at close plus %s ms revokes the old snapshot and preserves window accounting', async offset => {
     const f = await fixture()
     const runId = await f.begin()
     await f.complete(runId)
     const inputDigest = (await f.t.run(ctx => ctx.db.get(runId)))!.inputDigest
     const owner = f.sources[0]!
     await f.t.run(async ctx => {
+      const opportunity = (await ctx.db.get(owner.delayedId))!
       const eventId = await ctx.db.insert('learnResponseIntegrityEvents', { ...owner.base, learningVoidId: owner.learningVoidId,
         submissionId: owner.outcomes[1]!.submissionId, sequence: 1, sourceFactSequence: 8, kind: 'evidence_unavailable',
-        reasonCode: 'source_invalidated', policyVersion: 'integrity.v1', effectiveAt: REPORT_NOW })
+        reasonCode: 'source_invalidated', policyVersion: 'integrity.v1', effectiveAt: opportunity.closeAt + offset })
       await ctx.db.patch(owner.outcomes[1]!.submissionId, { currentEligibility: 'excluded', evidenceStatus: 'evidence_unavailable' })
       await appendLearnMeasurementFact(ctx, OWNER, { epoch: 'fixture-epoch', learningVoidId: owner.learningVoidId, occurredAt: REPORT_NOW,
         fact: { kind: 'integrity', submissionId: owner.outcomes[1]!.submissionId, integrityEventId: eventId,
@@ -1081,7 +1092,10 @@ describe('viewer grants and current revocation', () => {
     expect((await f.t.run(ctx => ctx.db.get(next.reportRunId)))!.inputDigest).not.toBe(inputDigest)
     const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
     // Four pairs go 60 -> 40; the excluded delayed score leaves cold 60, so bounds are (4*-20 - 60)/5 and (4*-20 + 40)/5.
-    expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, missingOutcomeBounds: { lower: -28, upper: -8 }, counts: { comparablePairs: 4 } })
+    expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, missingOutcomeBounds: { lower: -28, upper: -8 }, counts: {
+      comparablePairs: 4, validColdScores: 5, validDelayedScores: 4, dispositions: { valid_scored: offset < 0 ? 4 : 5, evidence_unavailable: offset < 0 ? 1 : 0 },
+    } })
+    expect(cell.counts.scoredEvidenceExcluded ?? 0).toBe(offset < 0 ? 0 : 1)
   })
 
   test('refresh creates a new run and exposes the dated last-completed manifest while building', async () => {
@@ -1650,7 +1664,11 @@ test('a source purge rebuilds excluded outcomes while the older report cache is 
   await f.t.finishAllScheduledFunctions(vi.runAllTimers)
   expect(await f.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'stale' })
   const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
-  expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5, validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5 } })
+  expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5,
+    validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 5, evidence_unavailable: 0 } } })
+  const input = await sealedMeasurementReportInput(f.t, next.reportRunId)
+  expect(input.rows.find(row => row.kind === 'episode' && row.learningVoidId === owner.learningVoidId))
+    .toMatchObject({ disposition: 'valid_scored', cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } })
   expect(await f.t.run(ctx => ctx.db.get(owner.outcomes[0]!.executionId!))).toMatchObject({ evidenceStatus: 'evidence_unavailable' })
 })
 

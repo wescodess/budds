@@ -1,8 +1,16 @@
+import { ConvexError } from 'convex/values'
 import { messageSigningSecret } from './learnV2MessageProvenance'
 
 const encoder = new TextEncoder()
 const nonceLength = 12
 const maxCursorLength = 65_536
+
+export function isInvalidPaginationCursor(error: unknown) {
+  return error instanceof Error && error.message.includes('InvalidCursor')
+    || error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
+      && 'isConvexSystemError' in error.data && error.data.isConvexSystemError === true
+      && 'paginationError' in error.data && error.data.paginationError === 'InvalidCursor'
+}
 
 function base64Url(bytes: Uint8Array) {
   let binary = ''

@@ -12,7 +12,7 @@ import { personalResponsePage } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, outsidePilotSpace } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
 import type { TableNames } from './_generated/dataModel'
 
@@ -82,7 +82,7 @@ export const getResponseReceiptPage = pilotMutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     const readCtx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
-    await requirePersonalExportAuthorization(readCtx, userId, args.authorizationId)
+    await requirePersonalExportAuthorization(readCtx, userId, args.authorizationId, { includeScope: true })
     return await exportResponseReceiptPage(readCtx, userId, boundedPaginationOpts(args.paginationOpts), Date.now())
   },
 })
@@ -98,7 +98,8 @@ export const getUserDataPage = pilotQuery({
     const boundary = ctx
     ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
-    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
+    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: isPilotScopedTable(args.collection)
+      && !['folders', 'learningVoids', 'messages', 'tasks'].includes(args.collection) })
 
     if (args.collection === 'masteryAttempts') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row)))
     if (args.collection === 'learningThreadActivities') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row)))
@@ -404,7 +405,7 @@ export const getAttemptAnswersPage = pilotQuery({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get('quizAttempts', args.attemptId)
     if (!attempt || attempt.userId !== userId) return null
-    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
+    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: true })
     await assertPilotGenerationAllowed(ctx, [{ table: 'quizzes', id: attempt.quizId }], userId)
 
     return await ctx.db
@@ -441,7 +442,7 @@ export const getDocumentDownloadUrl = pilotQuery({
     const doc = await ctx.db.get('documents', args.documentId)
     if (!doc || doc.userId !== userId) return null
     assertStoredOrdinaryScope(doc)
-    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, doc._id)
+    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { documentId: doc._id })
     const folder = await ctx.db.get(doc.folderId)
     if (doc.status !== 'success' || !folder || folder.userId !== userId) return null
     assertStoredOrdinaryScope(folder)

@@ -741,7 +741,7 @@ test.each([[4094, 8], [4094, 5906]])('activation covers %i selected ordinary fol
   expect(typeof next?.cursor).toBe('string')
 }, 60000)
 
-async function inventoryPlanHistory(revisions: number, sessionOwner = 'https://inventory.example|long-plan-history', precedingSessions = 0) {
+async function inventoryPlanHistory(revisions: number, sessionOwner = 'https://inventory.example|long-plan-history', precedingSessions = 0, trailingSessions = 0) {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const userId = 'https://inventory.example|long-plan-history'
   const now = Date.now()
@@ -772,6 +772,7 @@ async function inventoryPlanHistory(revisions: number, sessionOwner = 'https://i
       q.eq('userId', userId).eq('studyPlanId', studyPlanId)).first())!
     for (let i = 0; i < precedingSessions; i++) await ctx.db.insert('studySessions', { ...fields, studyPlanRevisionId: oldest._id })
     await ctx.db.insert('studySessions', { ...fields, studyPlanRevisionId: parentRevisionId! })
+    for (let i = 0; i < trailingSessions; i++) await ctx.db.insert('studySessions', { ...fields, studyPlanRevisionId: oldest._id })
   })
   const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'studySessions')
   const read = (position: InventoryNext = { tableIndex, cursor: null }) => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...position })
@@ -826,6 +827,32 @@ test.each([false, true])('a spilled inventory expires at its absolute deadline b
     vi.setSystemTime(startedAt + 86_400_000)
     expect(await frames()).toEqual(expect.arrayContaining([expect.objectContaining({ depth: 0 })]))
     expect(await read(replay)).toMatchObject({ status: 'restart_required', reasonCode: 'walk_expired', rowsChecked: 0, unresolvedRows: 1, next: null })
+  } finally { vi.useRealTimers() }
+}, 30_000)
+
+test.each([0, 8])('inventory continuations preserve the spill deadline after traversal with %s trailing rows', async trailingRows => {
+  vi.useFakeTimers()
+  try {
+    const startedAt = Date.now()
+    const { read, tableIndex } = await inventoryPlanHistory(700, undefined, 0, trailingRows)
+    let position: InventoryNext = { tableIndex, cursor: null }
+    let page = await read(position)
+    expect(page.next?.cursor).toMatchObject({ traversal: { spill: { walkId: expect.any(String) } } })
+    for (let batch = 0; batch < 10 && page.rowsChecked === 0; batch++) {
+      position = page.next!
+      page = await read(position)
+    }
+    expect(page).toMatchObject({ rowsChecked: trailingRows ? 8 : 1, unresolvedRows: 0,
+      next: { tableIndex: trailingRows ? tableIndex : tableIndex + 1 } })
+    const postSpill = page.next!
+    vi.setSystemTime(startedAt + 86_400_000 - 1)
+    expect(await read(position)).toEqual(page)
+    const resumed = await read(postSpill)
+    expect(resumed).toMatchObject({ unresolvedRows: 0 })
+    vi.setSystemTime(startedAt + 86_400_000)
+    for (const expired of [postSpill, resumed.next!]) await expect(read(expired)).resolves.toMatchObject({
+      status: 'restart_required', reasonCode: 'walk_expired', rowsChecked: 0, unresolvedRows: 1, next: null,
+    })
   } finally { vi.useRealTimers() }
 }, 30_000)
 

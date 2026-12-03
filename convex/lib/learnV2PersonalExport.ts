@@ -7,6 +7,7 @@ import { learnAssistanceSnapshotSchema, learnValiditySnapshotSchema } from '../.
 import { activityResponseAvailable, legacyResponseAvailable, privacyDigest, privateFields, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import { PERSONAL_EXPORT_COLLECTION_POLICY, PERSONAL_EXPORT_CONTENT_COLLECTIONS, type PersonalExportContentCollection } from './learnV2PersonalExportCollections'
 import { assertStoredOrdinaryScope, observePilotAuthority } from './learnV2PilotBoundary'
+import { isInvalidPaginationCursor } from './ownerCursor'
 
 export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
@@ -17,38 +18,31 @@ function restartExportAuthorization(): never {
   throw new ConvexError({ code: 'personal_export_cursor_restart', message: 'Export authorization cursor must restart' })
 }
 
-function invalidPaginationCursor(error: unknown) {
-  return error instanceof Error && error.message.includes('InvalidCursor')
-    || error instanceof ConvexError && typeof error.data === 'object' && error.data !== null
-      && 'isConvexSystemError' in error.data && error.data.isConvexSystemError === true
-      && 'paginationError' in error.data && error.data.paginationError === 'InvalidCursor'
+async function latestFolder(ctx: QueryCtx | MutationCtx, userId: string, includeScope: boolean) {
+  if (!includeScope) return await ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', undefined)).order('desc').first()
+  let pilot = false
+  for await (const folder of ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId)).order('desc')) {
+    if (folder.pilotSpaceId) { pilot = true; continue }
+    if (!pilot) observePilotAuthority(ctx, { tokenIdentifier: userId })
+    return folder
+  }
+  if (!pilot) observePilotAuthority(ctx, { tokenIdentifier: userId })
+  return null
 }
 
-async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, table: PersonalExportContentCollection | 'learnAssessmentOpportunities') {
+async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, table: PersonalExportContentCollection | 'learnAssessmentOpportunities', includeScope: boolean) {
   if (table === 'folders') {
-    // The tagged root sorts first and remains until retirement commits.
-    let root: Doc<'folders'> | null = null
-    for await (const folder of ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId)).order('desc')) {
-      if (folder.pilotSpaceId && !root) {
-        root = folder
-        continue
-      }
-      if (folder.pilotSpaceId || root?._creationTime === folder._creationTime)
-        return await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).order('desc').first()
-      if (!root) observePilotAuthority(ctx, { tokenIdentifier: userId })
-      return root && root._creationTime > folder._creationTime ? root : folder
-    }
-    if (!root) observePilotAuthority(ctx, { tokenIdentifier: userId })
-    return root
+    return await latestFolder(ctx, userId, includeScope)
   }
   if (table === 'quizAnswerAssessments') return await ctx.db.query(table).withIndex('by_userId_and_attemptId', q => q.eq('userId', userId)).order('desc').first()
   if (table === 'audioOverviewEpisodes' || table === 'audioOverviewAlignments') return await ctx.db.query(table).withIndex('by_userId_and_status', q => q.eq('userId', userId)).order('desc').first()
   return await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).order('desc').first()
 }
 
-async function inventoryDigest(ctx: QueryCtx | MutationCtx, userId: string, documentId?: Id<'documents'>) {
+async function inventoryDigest(ctx: QueryCtx | MutationCtx, userId: string, documentId?: Id<'documents'>, includeScope = false) {
   const tables = ['learnAssessmentOpportunities', ...PERSONAL_EXPORT_CONTENT_COLLECTIONS] as const
-  const latest = await Promise.all(tables.map(table => latestInventoryRow(ctx, userId, table)))
+  const latest = await Promise.all(tables.map(table => latestInventoryRow(ctx, userId, table, includeScope)))
   return { digest: await privacyDigest([tables.map((table, index) => [table,
     table === 'learnAssessmentOpportunities' ? 'authority' : PERSONAL_EXPORT_COLLECTION_POLICY[table], latest[index]?._id ?? null]), documentId ?? null]),
   mayHelp: PERSONAL_EXPORT_CONTENT_COLLECTIONS.some((table, index) => PERSONAL_EXPORT_COLLECTION_POLICY[table] === 'content' && latest[index + 1] !== null) }
@@ -87,7 +81,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   const opportunities = ctx.db.query('learnAssessmentOpportunities')
   const page = await (partitioned ? opportunities.withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', undefined))
     : opportunities.withIndex('by_userId', q => q.eq('userId', userId))).paginate({ cursor, numItems: 8 }).catch((error: unknown) => {
-    if (cursor !== null && invalidPaginationCursor(error)) restartExportAuthorization()
+    if (cursor !== null && isInvalidPaginationCursor(error)) restartExportAuthorization()
     throw error
   })
   // An export of only the current own response has no help exposure. A full
@@ -118,11 +112,13 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   return { authorizationId, cursor: next, done: page.isDone }
 }
 
-export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: string, authorizationId?: Id<'learnAssessmentExposures'>, documentId?: Id<'documents'>) {
+export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: string, authorizationId: Id<'learnAssessmentExposures'> | undefined,
+  options?: { documentId?: Id<'documents'>, includeScope?: boolean }) {
+  const { documentId, includeScope } = options ?? {}
   const authorization = authorizationId && await ctx.db.get(authorizationId)
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
     || authorization.provenanceVersion !== PERSONAL_EXPORT_POLICY || authorization.status !== 'granted') throw new Error('Export authorization unavailable')
-  const full = await inventoryDigest(ctx, userId)
+  const full = await inventoryDigest(ctx, userId, undefined, includeScope)
   if (authorization.projectionDigest !== full.digest && (!documentId || authorization.projectionDigest !== (await inventoryDigest(ctx, userId, documentId)).digest)) {
     throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
   }

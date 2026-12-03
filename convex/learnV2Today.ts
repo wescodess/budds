@@ -33,7 +33,8 @@ import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
 import { LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
-import { openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
+import { isInvalidPaginationCursor, openOwnerCursor, sealOwnerCursor } from './lib/ownerCursor'
+import { messageSigningSecret } from './lib/learnV2MessageProvenance'
 
 const MAX_SESSIONS = 128
 const MAX_CLAIMS = 32
@@ -42,6 +43,7 @@ const POINTER_CANDIDATE_LIMIT = 8
 const POINTER_PHASES = ['ready', 'test_open', 'submitted_sealed', 'scoring_pending', 'retryable_failure', 'reconciliation_required', 'scored_pass', 'scored_fail'] as const
 const POINTER_PURPOSES = ['measurement_cold', 'measurement_delayed', 'retained_transfer'] as const
 const POINTER_CURSOR_SCOPE = 'today-checks-v3'
+const LEGACY_POINTER_CURSOR_PREFIX = 'today-checks-v2:'
 const POINTER_DISCOVERY_RESERVE = 48
 const POINTER_SAVED_PAGE = 32
 const POINTER_VERSION_PAGE = 4
@@ -308,11 +310,19 @@ function pointerReferences(value: unknown, limit: number) {
     typeof reference === 'string' && reference.length > 0 && reference.length <= 256)
 }
 
-async function pointerCursorReference(userId: string, cursor: string | null): Promise<PointerContinuation | null> {
+async function pointerCursorReference(ctx: QueryCtx, userId: string, cursor: string | null): Promise<PointerContinuation | null> {
   if (cursor === null) return { position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false }
-  const payload = await openOwnerCursor(POINTER_CURSOR_SCOPE, userId, cursor)
-  if (payload === null) return null
-  const value: PointerContinuation = JSON.parse(payload)
+  const legacy = cursor.startsWith(LEGACY_POINTER_CURSOR_PREFIX)
+  let value: PointerContinuation
+  try {
+    const payload = legacy && cursor.length <= 65_536 ? decodeURIComponent(cursor.slice(LEGACY_POINTER_CURSOR_PREFIX.length))
+      : await openOwnerCursor(POINTER_CURSOR_SCOPE, userId, cursor)
+    if (payload === null) return null
+    value = JSON.parse(payload)
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof URIError) return null
+    throw error
+  }
   const scan = value?.legacyScan
   if (!value || typeof value !== 'object' || typeof value.mainDone !== 'boolean' || typeof value.savedDone !== 'boolean' || typeof value.versionsDone !== 'boolean'
     || value.versionAfter !== null && (typeof value.versionAfter !== 'string' || value.versionAfter.length > 4096)
@@ -327,7 +337,22 @@ async function pointerCursorReference(userId: string, cursor: string | null): Pr
     || !Number.isFinite(value.startedAt) || value.startedAt > Date.now()
     || value.position !== null && (!value.position || !Number.isFinite(value.position.closeAt) || value.position.closeAt < 0
       || typeof value.position.learningVoidId !== 'string' || !pointerReferences([value.position.delayedCheckId], 1))) return null
-  return value
+  if (!legacy) return value
+  if (!messageSigningSecret() || scan !== undefined || value.savedOutsidePilot !== undefined) return null
+  if (value.position) {
+    const { _id, userId: owner } = value.position as PointerPosition & Partial<Pick<Doc<'learnAssessmentOpportunities'>, '_id' | 'userId'>>
+    const id = typeof _id === 'string' && ctx.db.normalizeId('learnAssessmentOpportunities', _id)
+    if (owner !== userId || !id) return null
+    const row = await ctx.db.get(id)
+    if (!row || row.userId !== userId || hasStoredPilotScope(row) || row.closeAt !== value.position.closeAt
+      || row.delayedCheckId !== value.position.delayedCheckId || row.learningVoidId !== value.position.learningVoidId) return null
+    const { closeAt, delayedCheckId, learningVoidId } = row
+    return { ...value, position: { closeAt, delayedCheckId, learningVoidId } }
+  }
+  // Saved-only pages can resume on the original owner-scoped index.
+  if (value.mainDone && value.versionsDone && !value.savedDone && value.savedCursor !== null && !value.pending.length) return value
+  const pending = value.pending[0] ? await findTodayCheck(ctx, userId, value.pending[0]) : null
+  return pending && !hasStoredPilotScope(pending) ? value : null
 }
 
 type PointerPosition = Pick<Doc<'learnAssessmentOpportunities'>, 'closeAt' | 'delayedCheckId' | 'learningVoidId'>
@@ -396,7 +421,7 @@ async function resumeLegacyPointerDiscovery(ctx: QueryCtx, userId: string, conti
 
 async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: string | null = null,
   pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
-  const continuation = await pointerCursorReference(userId, cursor)
+  const continuation = await pointerCursorReference(ctx, userId, cursor)
   if (!continuation) return restartPointers('cursor_invalid')
   if (continuation.startedAt < Date.now() - 3_600_000) return restartPointers('cursor_expired')
   const pilot = await retiringPilotMarkerForObservedScope(ctx, userId)
@@ -538,7 +563,11 @@ async function readTodayCheckPointers(ctx: QueryCtx, userId: string, cursor: str
       q.eq('userId', userId).eq('flow', 'canvas').eq('assessmentPins.kind', 'measurement').eq('pilotScoped', undefined).gte('acceptedAt', since))
       : ctx.db.query('learnResponses').withIndex('by_userId_and_flow_and_assessmentPins_kind_and_acceptedAt', q =>
         q.eq('userId', userId).eq('flow', 'canvas').eq('assessmentPins.kind', 'measurement').gte('acceptedAt', since))
-    const page = await responses.order('desc').paginate({ cursor: savedCursor, numItems: POINTER_SAVED_PAGE })
+    const page = await responses.order('desc').paginate({ cursor: savedCursor, numItems: POINTER_SAVED_PAGE }).catch((error: unknown) => {
+      if (savedCursor !== null && isInvalidPaginationCursor(error)) return null
+      throw error
+    })
+    if (!page) return restartPointers('cursor_invalid')
     savedDone = page.isDone
     savedCursor = page.isDone ? null : page.continueCursor
     for (const response of page.page) {

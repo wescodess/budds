@@ -139,6 +139,14 @@
       "rows": 308
     }
   },
+  "legacyTodayCursorSha256": {
+    "5": "fd1b6da0cd69bcc35dd902ee5a981deee26d44f7130ff37585c2081e17e074e0",
+    "9": "2d0be853011852b79eba6a0f67df1c69313d0e2c0985cfd074d7204ab1ae82e0"
+  },
+  "personalExportAuthorizationPages": [
+    { "ranges": 54, "rows": 12 },
+    { "ranges": 46, "rows": 5 }
+  ],
   "reportPages": {
     "watermarks": {
       "documents": 12,
