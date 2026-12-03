@@ -357,4 +357,21 @@ Resolve these against the real report API before building:
 - A confirmed build of a replacement run stays watched after a replaced Refresh, even when the Refresh record is retained and a later status check fails. It stays watched until that run returns a terminal result or reaches the five-failure stall. Export and Copy stay off while it is watched.
 - Every place that names a population uses the matrix's population resolver and labels, including the unlinked false-mastery footer, so a Today-flow stratum checked on Canvas reads "Today with Canvas check".
 
+### 2026-12-02: neutral pre-grant failure and settled action outcomes (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. One new string, recorded below, and one visual change to the pre-grant failure state.
+
+**Change:**
+- Before discovery confirms a grant, every state uses the neutral shell, including a failed or timed-out discovery and its retry. The failure state shows the Loading skeleton, a neutral line, "Couldn’t connect. Try again in a moment." (new provisional copy), and "Try again". It uses no report wording and keeps the "Budds" title. The other pre-grant states, Loading and the sign-in mismatch, were checked and already contain no report wording. The denied state appears only after a grant-scoped refusal, which needs a grant.
+- "Try again" and the capability recheck announce only once the action has settled, meaning discovery plus every follow-up read, and the outcome comes from the resulting view:
+  - the target's own verified seal, with discovery and its read confirmed: the page's own announcement if any, otherwise "Checked for the latest report.";
+  - an unconfirmed latest report, a fallback, a failed discovery or a failed read with an earlier seal still shown: "The latest report’s status couldn’t be confirmed";
+  - a build, an unavailable run, a placeholder or an error: that state's existing banner title.
+- Banner titles come from one shared constant, so the banners and the announcements stay in sync.
+- When a capability recheck clears a suspension, the target is always re-read.
+- A recheck that confirms reports are off, or that the viewer has no grant, goes straight to the not-found state with no restart or extra discovery. Other open views are told to check again.
+- While "Try again" or another action is pending, the hidden live region is the only announcement source. Banners don't switch to alert or status in between, even if the view or target changes mid-action. Every action that starts also finishes, so a pending announcement never sticks.
+- When a focused Refresh or Export control becomes disabled, focus moves to the report heading. Copy leaves focus on the enabled Export control. The existing rule for closing the export menu onto a disabled trigger is unchanged.
+- Tiles count only not-yet-due episodes as "not yet due", as in the approved design. The drawer lists open windows on a separate line: "N episodes (or claims) with the check window still open." The approved design has no wording for this, so the line is new provisional copy and appears only in the drawer.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

@@ -111,8 +111,11 @@ const bandRows = (cell: ReportCell) => cell.attritionByStartingBand
                 <dd class="text-sm tabular-nums">{{ value }}</dd>
               </div>
             </dl>
-            <p v-if="stratum.cell.counts.notYetDue + stratum.cell.counts.windowOpen" class="text-sm">
-              {{ stratum.cell.counts.notYetDue + stratum.cell.counts.windowOpen }} {{ METRICS[measure.metric].unit }}s not yet due.
+            <p v-if="stratum.cell.counts.notYetDue" class="text-sm" data-testid="drawer-not-yet-due">
+              {{ stratum.cell.counts.notYetDue }} {{ METRICS[measure.metric].unit }}s not yet due.
+            </p>
+            <p v-if="stratum.cell.counts.windowOpen" class="text-sm" data-testid="drawer-window-open">
+              {{ stratum.cell.counts.windowOpen }} {{ METRICS[measure.metric].unit }}s with the check window still open.
             </p>
             <section class="space-y-2 border-t border-border pt-4">
               <h4 class="text-sm font-medium">Coverage</h4>

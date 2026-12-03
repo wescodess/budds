@@ -2,7 +2,7 @@
 import { ChevronRight, Clock, Download, Info, Lock, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { Component } from 'vue'
 import {
-  formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, populationLabel, populationOf,
+  BANNER_TITLES, formatDate, formatDateTime, groupMeasures, legacyAudit, populationColumns, populationLabel, populationOf,
   type PopulationKey, type Tone,
 } from './model'
 import type { ReportSession, ReportView } from './reportSession'
@@ -40,6 +40,16 @@ const visible = (element: HTMLElement | null | undefined): element is HTMLElemen
 const returnFocus = () => visible(opener.value) ? opener.value : heading.value
 const exportTrigger = useTemplateRef<{ $el: HTMLButtonElement }>('exportTrigger')
 const refreshButton = useTemplateRef<{ $el: HTMLButtonElement }>('refreshButton')
+function keepFocus(button: () => HTMLElement | undefined, enabled: () => boolean) {
+  watch(enabled, async (now) => {
+    const element = button()
+    if (now || !element || document.activeElement !== element) return
+    await nextTick()
+    heading.value?.focus()
+  }, { flush: 'pre' })
+}
+keepFocus(() => refreshButton.value?.$el, () => canRefresh.value)
+keepFocus(() => exportTrigger.value?.$el, () => canExport.value)
 function exportMenuClosed(event: Event) {
   if (!exportTrigger.value?.$el.disabled) return
   event.preventDefault()
@@ -60,35 +70,35 @@ const banners = computed<Banner[]>(() => {
   const list: Banner[] = []
   const current = view.value
   if (building.value) {
-    list.push({ tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: 'Building a new report',
+    list.push({ tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: BANNER_TITLES.building,
       body: `Started with cutoff ${formatDateTime(building.value.cutoff)}. ${sealed.value ? 'The sealed report below stays unchanged until the new one seals.' : 'Results appear here when it seals.'}` })
   }
   if (current.kind === 'sealed' && current.latestUnconfirmed) {
-    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: 'The latest report’s status couldn’t be confirmed',
+    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: BANNER_TITLES.latestUnconfirmed,
       body: 'An earlier sealed report for this range is shown instead. Try again in a moment.' })
   }
   if (current.kind === 'sealed' && current.latestUnavailable) {
-    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: 'The latest report run isn’t available',
+    list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: BANNER_TITLES.latestUnavailable,
       body: 'An earlier sealed report for this range is shown instead. Refresh to build a new one.' })
   }
   if (current.kind === 'denied') {
-    list.push({ tone: 'destructive', icon: Lock, testid: 'baseline-banner-denied', title: 'You don’t have access to this report',
+    list.push({ tone: 'destructive', icon: Lock, testid: 'baseline-banner-denied', title: BANNER_TITLES.denied,
       body: 'Reading baseline reports needs a viewer grant for this cohort. Ask the project owner to add one for your account; grants are set on the server, not on this page.' })
   }
   if (current.kind === 'error') {
-    list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-error', title: 'The report didn’t load', body: 'Nothing is shown in its place. Try again in a moment.' })
+    list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-error', title: BANNER_TITLES.error, body: 'Nothing is shown in its place. Try again in a moment.' })
   }
   if (current.kind === 'placeholder') {
-    if (current.placeholder === 'protocol_not_frozen') list.push({ tone: 'muted', icon: Lock, testid: 'baseline-banner-protocol', title: 'Nothing measured yet: the protocol isn’t frozen',
+    if (current.placeholder === 'protocol_not_frozen') list.push({ tone: 'muted', icon: Lock, testid: 'baseline-banner-protocol', title: BANNER_TITLES.protocol,
       body: 'Reports stay off until the owner freezes the baseline protocol in #362. No learner has been measured, so there are no results to show.' })
-    if (current.placeholder === 'failed') list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-failed', title: 'This report isn’t available',
+    if (current.placeholder === 'failed') list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-failed', title: BANNER_TITLES.failed,
       body: `Nothing from this run can be shown, and the server doesn’t give a reason.${refreshBlock.value ? '' : ' Refresh to build a new report.'}` })
     if (current.placeholder === 'no_report' && !building.value) {
       const range = session?.refreshRange.value ?? null
-      list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: 'No report yet',
+      list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: BANNER_TITLES.noReport,
         body: `Nothing has sealed for this cohort.${range && !refreshBlock.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
     }
-    if (listIncomplete.value) list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-list-incomplete', title: 'The report list couldn’t be read completely',
+    if (listIncomplete.value) list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-list-incomplete', title: BANNER_TITLES.listIncomplete,
       body: 'A report may exist that isn’t listed here. Try again in a moment.' })
   }
   return list
@@ -116,7 +126,11 @@ function openMeasure(id: string, element: HTMLElement) {
 }
 async function downloadJson() {
   const result = await session?.collectExport()
-  if (!result?.deliverable()) return
+  if (!result) return
+  if (!result.deliverable()) {
+    await result.abandon()
+    return
+  }
   const blob = new Blob([JSON.stringify(result.payload, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')

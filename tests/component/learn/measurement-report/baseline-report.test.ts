@@ -3014,7 +3014,7 @@ describe('Baseline report: round 19 fact regressions', () => {
     await reports().session.value!.retryList()
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
-    expect(text(wrapper, 'baseline-live')).toBe('Checked for the latest report.')
+    expect(text(wrapper, 'baseline-live')).toBe('Building a new report')
     expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -3722,6 +3722,188 @@ describe('Baseline report: replaced Refresh builds stay watched', () => {
     const reads = api.readManifest.mock.calls.length
     await vi.advanceTimersByTimeAsync(POLL_MS)
     expect(api.readManifest.mock.calls.length).toBeGreaterThan(reads)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: Try again and recheck announce only the settled outcome', () => {
+  const ownSeal = (id: string) => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+  const DISABLED = unavailableManifest('disabled', ['disabled', 'protocol_not_frozen'])
+  const UNCONFIRMED = 'The latest report’s status couldn’t be confirmed'
+  type Mounted = Awaited<ReturnType<typeof mount>>
+  const disable = async ({ api, reports }: Mounted, round: number) => {
+    api.readManifest.mockResolvedValueOnce(DISABLED as never)
+    void reports().session.value!.load()
+    await vi.advanceTimersByTimeAsync(round > 0 ? POLL_MS : 0)
+  }
+  const CASES: [string, string, (mounted: Mounted, round: number) => Promise<void>][] = [
+    ['Try again', 'discovery ok and the read fails', async ({ api, reports }) => {
+      const manifest = api.readManifest.getMockImplementation()!
+      api.readManifest.mockRejectedValue(new Error('network'))
+      await reports().session.value!.retryList()
+      await vi.advanceTimersByTimeAsync(0)
+      api.readManifest.mockImplementation(manifest)
+    }],
+    ['Try again', 'discovery fails and the read is ok', async ({ discover, reports }) => {
+      discover.mockRejectedValueOnce(new Error('network'))
+      await reports().session.value!.retryList()
+    }],
+    ['Capability recheck', 'discovery ok and the read fails', async (mounted, round) => {
+      const manifest = mounted.api.readManifest.getMockImplementation()!
+      mounted.api.readManifest.mockRejectedValue(new Error('network')).mockResolvedValueOnce(DISABLED as never)
+      void mounted.reports().session.value!.load()
+      await vi.advanceTimersByTimeAsync(round > 0 ? POLL_MS : 0)
+      await flushPromises()
+      mounted.api.readManifest.mockImplementation(manifest)
+    }],
+  ]
+
+  it.each(CASES)('%s with %s announces that the latest report is unconfirmed, each time', async (_action, _case, act) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const mounted = await mount(discovery(sealedRun()), sealedRuns())
+    const live = mounted.wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    for (let round = 0; round < 2; round++) {
+      await act(mounted, round)
+      await vi.advanceTimersByTimeAsync(0)
+      await flushPromises()
+    }
+    observer.disconnect()
+    expect(updates.filter(text => text === UNCONFIRMED)).toHaveLength(2)
+    expect(updates).not.toContain('Checked for the latest report.')
+    mounted.wrapper.unmount()
+  })
+
+  it.each([
+    ['Try again', async ({ reports }: Mounted) => { void reports().session.value!.retryList() }],
+    ['Capability recheck', disable],
+  ] as const)('%s waits for a newly listed report to finish loading before announcing', async (_action, act) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_new: { manifest: ownSeal('run_new'), cells: SCENARIOS.complete() } }
+    const api = transport(runs)
+    const mounted = await mount(discovery(sealedRun()), api)
+    const manifest = api.readManifest.getMockImplementation()!
+    const held = deferred()
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_new') await held.promise
+      return manifest(id, exactRun)
+    })
+    mounted.setFound(discovery({ reportRunId: 'run_new', cutoff: FIXTURE_NOW }))
+    await act(mounted, 0)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushPromises()
+    expect(mounted.reports().session.value!.target.value).toBe('run_new')
+    expect(text(mounted.wrapper, 'baseline-live')).not.toBe('Checked for the latest report.')
+    held.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    await flushPromises()
+    expect(text(mounted.wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(text(mounted.wrapper, 'baseline-live')).toBe('Checked for the latest report.')
+    mounted.wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 25a regressions', () => {
+  const DISABLED = unavailableManifest('disabled', ['disabled', 'protocol_not_frozen'])
+  const status = (wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) => wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')
+
+  it('regression: applies a confirmed shutdown from the recheck straight to not found, with no further discovery', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    discover.mockResolvedValueOnce({ ...discovery(), status: 'disabled', grants: [], isComplete: true, serverTime: FIXTURE_NOW }).mockRejectedValue(new Error('network'))
+    api.readManifest.mockResolvedValueOnce(DISABLED as never)
+    const before = discover.mock.calls.length
+    await reports().session.value!.load()
+    await flushPromises()
+    expect(status(wrapper)).toBe('not_found')
+    expect(discover.mock.calls.length).toBe(before + 1)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: uses one announcement source while Try again ends in a full read failure', async () => {
+    const { wrapper, reports } = await mount(discovery(sealedRun()), { run_sealed: new Error('network') })
+    expect(wrapper.get('[data-testid="baseline-banner-error"]').attributes('role')).toBe('alert')
+    const retry = reports().session.value!.retryList()
+    await flushPromises()
+    await retry
+    await flushPromises()
+    expect(text(wrapper, 'baseline-live')).toBe('The report didn’t load')
+    expect(wrapper.get('[data-testid="baseline-banner-error"]').attributes('role')).toBeUndefined()
+    expect(wrapper.findAll('[role="alert"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  const building = (): Record<string, Run> => ({ ...sealedRuns(), run_next: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), exact: BUILDING } })
+
+  it('regression: never raises the error alert alongside the live region when Try again moves from another view to a read failure', async () => {
+    const { wrapper, setFound, reports } = await mount({ ...discovery(), isComplete: false }, { run_sealed: new Error('network') })
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('list_incomplete')
+    setFound(discovery(sealedRun()))
+    let alerts = 0
+    const observer = new MutationObserver(() => { alerts += wrapper.element.querySelectorAll('[role="alert"]').length })
+    observer.observe(wrapper.element, { childList: true, subtree: true, attributes: true, attributeFilter: ['role'] })
+    await reports().session.value!.retryList()
+    await flushPromises()
+    observer.disconnect()
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The report didn’t load')
+    expect(alerts).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('regression: moves focus to the report heading when activating Refresh disables it', async () => {
+    const { wrapper, setFound } = await mount(discovery(sealedRun()), building())
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const refresh = wrapper.get('[data-testid="baseline-refresh"]')
+    ;(refresh.element as HTMLElement).focus()
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(refresh.attributes('disabled')).toBeDefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    wrapper.unmount()
+  })
+
+  it('regression: moves focus to the report heading when a focused Export becomes disabled', async () => {
+    const { wrapper, reports, setFound } = await mount(discovery(sealedRun()), building())
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const trigger = wrapper.get('[data-testid="baseline-export"]')
+    ;(trigger.element as HTMLElement).focus()
+    void reports().session.value!.refresh()
+    await flushPromises()
+    expect(trigger.attributes('disabled')).toBeDefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps focus on the enabled Export control while Copy runs and completes', async () => {
+    const { wrapper, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const trigger = wrapper.get('[data-testid="baseline-export"]')
+    ;(trigger.element as HTMLElement).focus()
+    const copied = reports().session.value!.copyReference(async () => {})
+    await flushPromises()
+    expect(document.activeElement).toBe(trigger.element)
+    expect(await copied).toBe(true)
+    await flushPromises()
+    expect(document.activeElement).toBe(trigger.element)
+    expect(trigger.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: counts open windows apart from not-yet-due episodes on the tile and in the drawer', async () => {
+    const cells = SCENARIOS.partial().map(cell => cell.counts && cell.stratum.flow === 'v2_today' && cell.stratum.checkSurface !== 'canvas' && cell.horizonDays === 7 && cell.metric.includes('false')
+      ? { ...cell, status: 'insufficient_data' as const, observedValue: null, counts: { ...cell.counts, notYetDue: 4, windowOpen: 3 } }
+      : cell)
+    const { wrapper } = await mount(discovery(sealedRun()), { run_sealed: { manifest: sealedManifest('run_sealed', { populationAdmission: FULL }), cells } })
+    const tile = wrapper.get('[data-testid="baseline-matrix"] [data-testid="baseline-tile-today-fm-7"]')
+    expect(tile.text()).toContain('4 not yet due')
+    expect(tile.text()).not.toContain('7 not yet due')
+    await tile.trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="drawer-not-yet-due"]')?.textContent).toContain('4 ')
+    expect(document.querySelector('[data-testid="drawer-window-open"]')?.textContent).toContain('3 ')
+    expect(document.querySelector('[data-testid="drawer-window-open"]')?.textContent).toContain('check window still open')
     wrapper.unmount()
   })
 })

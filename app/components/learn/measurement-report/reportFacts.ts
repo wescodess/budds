@@ -101,7 +101,8 @@ function enable(facts: ReportFacts, discovery: ReportDiscovery | null, at: numbe
     exact: disabledReceipt(run.exact?.receipt) ? null : run.exact,
     ordinary: run.ordinary && run.ordinary.kind !== 'seal' && disabledReceipt(run.ordinary.receipt) ? null : run.ordinary,
   }]))
-  return { ...facts, runs, enabledAt: at, since: Math.max(facts.since, at) }
+  const latest = Math.max(at, facts.since, ...Object.values(facts.runs).map(run => Math.max(run.exact?.at ?? 0, run.ordinary?.at ?? 0, run.failed, run.settled)))
+  return { ...facts, runs, enabledAt: at, since: latest }
 }
 
 export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {

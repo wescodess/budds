@@ -1,7 +1,7 @@
 import { computed, effectScope, nextTick, shallowReactive, watch, type ComputedRef } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
-  formatDateTime, reasonText, shortDigest,
+  BANNER_TITLES, formatDateTime, reasonText, shortDigest,
   type DiscoveredGrant, type PlaceholderKind, type ReportCell, type ReportDiscovery, type ReportManifest, type ReportTransport, type RunSummary,
   type SealedManifest, type UnavailableManifest,
 } from './model'
@@ -39,6 +39,7 @@ export type ReportSessionDeps = {
   owns: (principal: string) => boolean
   installed?: () => ReportAuthority | null
   onEnd: (session: ReportSession, reason: SessionEnd) => void
+  onNoGrant?: () => void
 }
 
 export const POLL_MS = 15_000
@@ -269,6 +270,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const notice = computed(() => state.notice && inScope(state.notice) ? state.notice : null)
     const visibleEvent = computed(() => {
       const value = state.event
+      if (value?.action && !value.text) return value
       return value && value.after === decision.value.announcement && inScope(value) ? value : null
     })
     const announcement = computed(() => visibleEvent.value?.text ?? decision.value.announcement ?? '')
@@ -386,11 +388,30 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (text) event(text, seal, refusal, action)
     else if (state.facts.event?.action === action && !state.facts.event.text) dispatch({ type: 'event', event: null })
   }
-  function viewOutcome(): Outcome {
+  async function settle() {
+    for (;;) {
+      await nextTick()
+      if (!alive || !running) return
+      await running
+    }
+  }
+  function settledOutcome(): Outcome {
     const current = reportView.value
-    if (current.kind === 'error') return { text: 'The report didn’t load' }
-    if (current.kind === 'placeholder' && current.placeholder === 'list_incomplete') return { text: 'The report list couldn’t be read completely' }
-    return { text: decision.value.announcement ?? 'Checked for the latest report.' }
+    const confirmed = !state.discoveryErrored && !readFailed(state.facts, target.value)
+    if (building.value) return { text: BANNER_TITLES.building }
+    if (current.kind === 'error') return { text: BANNER_TITLES.error }
+    if (current.kind === 'sealed') {
+      if (current.latestUnavailable) return { text: BANNER_TITLES.latestUnavailable }
+      if (current.latestUnconfirmed || !confirmed || current.manifest.reportRunId !== target.value) return { text: BANNER_TITLES.latestUnconfirmed }
+      return { text: decision.value.announcement ?? BANNER_TITLES.checked }
+    }
+    if (current.kind === 'placeholder') {
+      return { text: {
+        building: BANNER_TITLES.building, protocol_not_frozen: BANNER_TITLES.protocol, failed: BANNER_TITLES.failed,
+        no_report: BANNER_TITLES.noReport, list_incomplete: BANNER_TITLES.listIncomplete,
+      }[current.placeholder] }
+    }
+    return {}
   }
   function drive() {
     if (!owns()) return
@@ -530,7 +551,14 @@ export function createReportSession(deps: ReportSessionDeps) {
   function list(found: ReportDiscovery, requestId: string | null, order: number): 'current' | 'ended' {
     const next = currentDiscovery(found, serverLatest())
     const received = firstGrant(next)
-    if (!received || received.viewerGrantId !== grant.value?.viewerGrantId) {
+    if (!received) {
+      if (!authorized()) return 'ended'
+      dispatch({ type: 'discovered', phase: 'no_grant', discovery: next, at: order })
+      stopPoll()
+      deps.onNoGrant?.()
+      return 'ended'
+    }
+    if (received.viewerGrantId !== grant.value?.viewerGrantId) {
       if (authorized()) destroy('grant_changed')
       return 'ended'
     }
@@ -709,16 +737,17 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   async function retryList() {
-    if (!alive) return
-    begin('retry', null)
     if (!commit(() => dispatch({ type: 'retry', at: ++issued }))) return
+    begin('retry', null)
     if (await rediscover() === 'current') await load()
-    await finish('retry', { ...viewOutcome(), seal: null })
+    await settle()
+    await finish('retry', { ...settledOutcome(), seal: null })
   }
   async function recheck() {
     begin('recheck', null)
     await rediscover()
-    await finish('recheck', { ...viewOutcome(), seal: null })
+    await settle()
+    await finish('recheck', { ...settledOutcome(), seal: null })
   }
 
   async function refresh() {
@@ -733,6 +762,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     const token = ++refreshToken
     const owned = () => alive && token === refreshToken
+    let outcome: Outcome = {}
     invalidate()
     dispatch({ type: 'requesting', token })
     begin('refresh')
@@ -784,16 +814,17 @@ export function createReportSession(deps: ReportSessionDeps) {
         const reason = result.reasonCodes[0] ?? result.status
         const unfrozen = reason === 'protocol_not_frozen' && await protocolUnfrozen(range.start)
         if (!owned()) return
-        void finish('refresh', { notice: unfrozen
+        outcome = { notice: unfrozen
           ? { tone: 'warning', title: 'Refresh didn’t start: the protocol isn’t frozen', body: 'The owner has to freeze the baseline protocol in #362 before a new report can be built.' }
-          : { tone: 'warning', title: 'Refresh didn’t start', body: reason === 'protocol_not_frozen' ? 'The report couldn’t start. Try again in a moment.' : `${reasonText(reason)}.` } })
+          : { tone: 'warning', title: 'Refresh didn’t start', body: reason === 'protocol_not_frozen' ? 'The report couldn’t start. Try again in a moment.' : `${reasonText(reason)}.` } }
       }
     } catch (error) {
       if (error instanceof Stopped || !owned() || state.facts.requesting !== token) return
       if (refuse(error)) return
-      void finish('refresh', { notice: { tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed. Try again in a moment.' } })
+      outcome = { notice: { tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed. Try again in a moment.' } }
     } finally {
       if (owned() && state.facts.requesting === token) dispatch({ type: 'requesting', token: 0 })
+      if (owned()) void finish('refresh', outcome)
     }
   }
 
@@ -811,6 +842,11 @@ export function createReportSession(deps: ReportSessionDeps) {
     const token = ++exportToken
     dispatch({ type: 'exporting', token })
     begin('export', seal.reportRunId)
+    let pending = true
+    const done = (outcome: Outcome, check: () => boolean = () => true) => {
+      pending = false
+      return finish('export', { seal: seal.reportRunId, ...outcome }, check)
+    }
     const live = () => at === generation && owns() && settledSeal.value && reportView.value.kind === 'sealed' && reportView.value.manifest.reportRunId === seal.reportRunId
     try {
       const pages = []
@@ -826,7 +862,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         const page: Awaited<ReturnType<ReportTransport['download']>> = await bounded(call)
         if (page.status !== 'aggregate_page') {
           if (at === generation && owns()) {
-            await finish('export', { notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }, seal: seal.reportRunId, refusal: order })
+            await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}. Refresh this report before exporting.` }, refusal: order })
           }
           return null
         }
@@ -837,18 +873,21 @@ export function createReportSession(deps: ReportSessionDeps) {
         cursor = page.page.cursor
       }
       if (!complete) throw new Error('Export pages did not finish')
+      pending = false
       return {
         filename: `baseline-report-${seal.reportRunId}.json`,
         payload: { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_export' as const, manifest, pages },
         deliverable: live,
-        delivered: () => finish('export', { text: 'Aggregate report downloaded.', seal: seal.reportRunId }, live),
+        delivered: () => done({ text: 'Aggregate report downloaded.' }, live),
+        abandon: () => done({}),
       }
     } catch (error) {
       if (!alive || at !== generation || refuse(error)) return null
-      await finish('export', { notice: { tone: 'destructive', title: 'Export failed', body: 'Nothing was downloaded.' }, seal: seal.reportRunId })
+      await done({ notice: { tone: 'destructive', title: 'Export failed', body: 'Nothing was downloaded.' } })
       return null
     } finally {
       if (alive && state.facts.exporting === token) dispatch({ type: 'exporting', token: 0 })
+      if (pending) void done({})
     }
   }
 
@@ -865,7 +904,10 @@ export function createReportSession(deps: ReportSessionDeps) {
       await finish('copy', { text: 'Couldn’t copy the report reference.', seal: reportRunId }, live)
       return false
     }
-    if (!live()) return false
+    if (!live()) {
+      await finish('copy', {})
+      return false
+    }
     await finish('copy', { text: `Copied report reference ${shortDigest(provenance.inputDigest)}.`, seal: reportRunId }, live)
     return true
   }

@@ -169,6 +169,30 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(document.title).toBe('Baseline report')
   })
 
+  it('regression: keeps a learner with no grant on the neutral shell when the first discovery and its retry fail', async () => {
+    server.discover = async () => { throw new Error('network') }
+    const user = nextUser()
+    signIn(user)
+    const { page, sidebar } = await mountPage()
+    const neutral = () => {
+      expect(status(page)).toBe('failed')
+      expect(page.text()).not.toMatch(/baseline|report/i)
+      expect(document.title).toBe('Budds')
+      expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+      expect(page.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
+    }
+    await settle()
+    neutral()
+    await page.get('[data-testid="baseline-discovery-retry"]').trigger('click')
+    await settle()
+    neutral()
+    expect(calls(user, 'discoverReports').length).toBeGreaterThanOrEqual(2)
+    server.discover = async () => empty()
+    await page.get('[data-testid="baseline-discovery-retry"]').trigger('click')
+    await settle()
+    expect(showError).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 404 }))
+  })
+
   it('shows the mismatch state while Convex is authenticated for a different subject than the session user', async () => {
     server.discover = async () => grantFor()
     const user = nextUser()

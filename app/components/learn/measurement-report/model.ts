@@ -95,6 +95,19 @@ export function populationOf(stratum: Pick<ReportCell['stratum'], 'flow' | 'chec
   return surface === 'canvas' ? 'canvas' : null
 }
 
+export const BANNER_TITLES = {
+  building: 'Building a new report',
+  latestUnconfirmed: 'The latest report’s status couldn’t be confirmed',
+  latestUnavailable: 'The latest report run isn’t available',
+  denied: 'You don’t have access to this report',
+  error: 'The report didn’t load',
+  protocol: 'Nothing measured yet: the protocol isn’t frozen',
+  failed: 'This report isn’t available',
+  noReport: 'No report yet',
+  listIncomplete: 'The report list couldn’t be read completely',
+  checked: 'Checked for the latest report.',
+} as const
+
 export const populationLabel = (key: PopulationKey | null) => POPULATIONS.find(item => item.key === key)?.label ?? null
 
 export type StratumView = { key: string, label: string, short: string, cell: ReportCell, learnerCell: ReportCell | null }

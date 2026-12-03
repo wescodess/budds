@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Info, TriangleAlert } from '@lucide/vue'
+import { Info } from '@lucide/vue'
 import type { ReportSessions } from './useReportSessions'
 
 const { reports } = defineProps<{ reports: ReportSessions }>()
@@ -24,7 +24,8 @@ watch(status, async (next) => {
     <LearnMeasurementReportBaselineReport v-if="status === 'active' && session" :key="session.id" :session="session" />
     <LearnMeasurementReportBaselineReport v-else-if="status === 'denied'" key="denied" :session="null" />
     <div v-else-if="status === 'failed'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-discovery-failed">
-      <LearnMeasurementReportBanner tone="destructive" :icon="TriangleAlert" title="The report didn’t load" body="Nothing is shown in its place. Try again in a moment." testid="baseline-banner-error" />
+      <UiSkeleton class="h-24 w-full rounded-2xl" />
+      <p role="alert" class="font-inter text-sm font-medium text-muted-foreground" data-testid="baseline-discovery-error">Couldn’t connect. Try again in a moment.</p>
       <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-discovery-retry" @click="retryFrom">Try again</UiButton>
     </div>
     <div v-else-if="status === 'mismatch'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-mismatch">

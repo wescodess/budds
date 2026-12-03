@@ -13,7 +13,7 @@ const counts = computed(() => denominator(main.value.cell))
 const valued = computed(() => isValued(main.value.cell))
 const pendingCount = computed(() => {
   const value = main.value.cell.counts
-  return value ? value.notYetDue + value.windowOpen : 0
+  return value ? value.notYetDue : 0
 })
 const population = computed(() => POPULATIONS.find(item => item.key === measure.population)!)
 const label = computed(() => `${METRICS[measure.metric].name}, day ${measure.horizon}, ${population.value.label}`)
