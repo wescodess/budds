@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import {
+  computeLearnTeachingEpochDigest,
   LEARN_TEACHING_BASELINE_FALLBACK_REASONS,
   LEARN_TEACHING_CONTRACTS,
   LEARN_TEACHING_EXECUTION_REF_VERSION,
@@ -9,13 +11,16 @@ import {
   learnTeachingEpochSchema,
   learnTeachingExecutionRefSchema,
   learnTeachingProtocolRefSchema,
+  sha256Hex,
+  type LearnTeachingBaselineFallbackReason,
+  type LearnTeachingEpochSnapshotInput,
 } from './lib/learnV2TeachingEpochContract'
 import { resolveLearnTeachingDispatch } from './lib/learnV2TeachingDispatch'
 import { buildLearnTeachingEpochRegistry } from './lib/learnV2TeachingEpochRegistry'
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
 
 const config = vi.hoisted(() => ({
-  controls: undefined as { phaseDAdmission?: boolean, phaseDCanvasAdmission?: boolean } | undefined,
+  controls: undefined as { phaseDAdmission?: unknown, phaseDCanvasAdmission?: unknown } | undefined,
   lookup: vi.fn<(epochId: string, digest: string) => unknown>(),
 }))
 
@@ -29,10 +34,10 @@ vi.mock('./lib/learnV2TeachingEpochRegistry', async (original) => {
         : registry.getFrozenLearnTeachingEpoch(epochId, digest),
     LEARN_TEACHING_ADMISSION_CONTROLS: {
       get phaseDAdmission() {
-        return (config.controls ?? registry.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDAdmission
+        return (config.controls ?? registry.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDAdmission as boolean | undefined
       },
       get phaseDCanvasAdmission() {
-        return (config.controls ?? registry.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDCanvasAdmission
+        return (config.controls ?? registry.LEARN_TEACHING_ADMISSION_CONTROLS).phaseDCanvasAdmission as boolean | undefined
       },
     },
   }
@@ -46,9 +51,8 @@ const protocol = {
   baselineSha: 'b'.repeat(40),
   digest: `sha256:${'c'.repeat(64)}`,
 }
-const epochInput = {
+const epochSnapshot: LearnTeachingEpochSnapshotInput = {
   epochId: 'fixture.opaque.1',
-  digest: `sha256:${'a'.repeat(64)}`,
   arm: 'treatment',
   supportedContracts: [contract],
   convexAdapterVersion: 'adapter.fixture.v1',
@@ -72,13 +76,38 @@ const epochInput = {
   },
   measurementProtocol: protocol,
 }
+
+type EpochOverrides = Omit<Partial<LearnTeachingEpochSnapshotInput>, 'policies'> & {
+  policies?: Partial<LearnTeachingEpochSnapshotInput['policies']>
+}
+
+function makeEpoch(overrides: EpochOverrides = {}) {
+  const snapshot: LearnTeachingEpochSnapshotInput = {
+    ...epochSnapshot,
+    ...overrides,
+    policies: overrides.policies ? { ...epochSnapshot.policies, ...overrides.policies } : epochSnapshot.policies,
+  }
+  return learnTeachingEpochSchema.parse({
+    ...snapshot,
+    digest: computeLearnTeachingEpochDigest(snapshot),
+  })
+}
+
+function makeExecutionRef(targetEpoch: { epochId: string, digest: string }) {
+  return learnTeachingExecutionRefSchema.parse({
+    version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+    kind: 'treatment',
+    epochId: targetEpoch.epochId,
+    digest: targetEpoch.digest,
+  })
+}
+
+const epochInput = {
+  ...epochSnapshot,
+  digest: computeLearnTeachingEpochDigest(epochSnapshot),
+}
 const epoch = learnTeachingEpochSchema.parse(epochInput)
-const ref = learnTeachingExecutionRefSchema.parse({
-  version: LEARN_TEACHING_EXECUTION_REF_VERSION,
-  kind: 'treatment',
-  epochId: epoch.epochId,
-  digest: epoch.digest,
-})
+const ref = makeExecutionRef(epoch)
 
 type Input = Parameters<typeof resolveLearnTeachingDispatch>[0]
 const versionedRegistration = {
@@ -134,12 +163,21 @@ describe('teaching epoch contracts', () => {
     expect(learnTeachingProtocolRefSchema.safeParse({ ...protocol, digest: '' }).success).toBe(false)
   })
 
-  test('require a closed literal and a complete set of policy pins in a treatment snapshot', () => {
+  test('require a closed literal and a complete set of policy pins in a treatment snapshot', async () => {
     expect(LEARN_TEACHING_CONTRACTS).toEqual(['learn-v2.teaching.v1'])
     expect(learnTeachingContractSchema.parse('learn-v2.teaching.v1')).toBe('learn-v2.teaching.v1')
     expect(learnTeachingContractSchema.safeParse(undefined).success).toBe(false)
     expect(learnTeachingContractSchema.safeParse('learn-v2.teaching.v999').success).toBe(false)
-    expect(learnTeachingEpochSchema.safeParse({ ...epochInput, supportedContracts: [] }).success).toBe(false)
+    expect(learnTeachingContractSchema.safeParse(`prefix:${contract}:suffix`).success).toBe(false)
+    expect(learnTeachingContractSchema.safeParse(` ${contract} `).success).toBe(false)
+    const { digest: _digest, ...baseSnapshot } = epoch
+    const emptyContractsDigest = await privacyDigest({ ...baseSnapshot, supportedContracts: [] })
+    expect(learnTeachingEpochSchema.safeParse({
+      ...baseSnapshot,
+      supportedContracts: [],
+      digest: emptyContractsDigest,
+    }).success).toBe(false)
+    expect(() => computeLearnTeachingEpochDigest({ ...epochSnapshot, supportedContracts: [] })).toThrow()
     expect(learnTeachingEpochSchema.safeParse({ ...epochInput, policies: { scorer: 'scorer.v1' } }).success).toBe(false)
   })
 
@@ -157,17 +195,179 @@ describe('teaching epoch contracts', () => {
   )
 
   test('reject reused epoch IDs even when the snapshots have distinct digests', () => {
-    const other = learnTeachingEpochSchema.parse({
-      ...epochInput,
-      digest: protocol.digest,
-      policies: { ...epochInput.policies, generator: 'generator.v2' },
-    })
+    const other = makeEpoch({ policies: { generator: 'generator.v2' } })
+    const second = makeEpoch({ epochId: 'fixture.opaque.2', policies: { generator: 'generator.v2' } })
+    expect(other.digest).not.toBe(epoch.digest)
     expect(() => buildLearnTeachingEpochRegistry([epoch, other])).toThrow('Duplicate teaching epoch ID')
-    const registry = buildLearnTeachingEpochRegistry([epoch, { ...other, epochId: 'fixture.opaque.2' }])
+    const registry = buildLearnTeachingEpochRegistry([epoch, second])
     expect(registry.size).toBe(2)
     expect(registry.lookup(epoch.epochId, epoch.digest)).toEqual(epoch)
     expect(registry.lookup(epoch.epochId, other.digest)).toBeNull()
-    expect(registry.lookup('fixture.opaque.2', other.digest)).toMatchObject({ epochId: 'fixture.opaque.2', digest: other.digest })
+    expect(registry.lookup(second.epochId, second.digest)).toEqual(second)
+  })
+
+  test('match NIST FIPS 180-4 and Web Crypto SHA-256 across standard and block-boundary inputs', async () => {
+    const webCryptoSha256Hex = async (text: string) => {
+      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+      return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+    }
+
+    expect(sha256Hex('')).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
+    expect(sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+
+    for (const sample of ['', 'abc', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64), 'é'.repeat(28)]) {
+      expect(sha256Hex(sample)).toBe(await webCryptoSha256Hex(sample))
+    }
+  })
+
+  test('verify canonical SHA-256 snapshot digest independently of key order and defaults', async () => {
+    const { digest, ...normalizedSnapshot } = epoch
+    expect(digest).toBe(await privacyDigest(normalizedSnapshot))
+
+    const reorderedSnapshot: LearnTeachingEpochSnapshotInput = {
+      ownerPolicy: {
+        treatmentBaselineFallback: LEARN_TEACHING_OWNER_DEFAULTS.treatmentBaselineFallback,
+        sameEpochRepair: LEARN_TEACHING_OWNER_DEFAULTS.sameEpochRepair,
+        treatmentMeasurementEnrollment: LEARN_TEACHING_OWNER_DEFAULTS.treatmentMeasurementEnrollment,
+      },
+      measurementProtocol: {
+        digest: protocol.digest,
+        baselineSha: protocol.baselineSha,
+        cohortVersion: protocol.cohortVersion,
+        epoch: protocol.epoch,
+        version: protocol.version,
+      },
+      policies: Object.fromEntries(Object.entries(epochSnapshot.policies).reverse()) as LearnTeachingEpochSnapshotInput['policies'],
+      convexAdapterVersion: epochSnapshot.convexAdapterVersion,
+      supportedContracts: [contract],
+      arm: epochSnapshot.arm,
+      epochId: epochSnapshot.epochId,
+    }
+    expect(computeLearnTeachingEpochDigest(reorderedSnapshot)).toBe(digest)
+
+    const bareHexDigest = digest.slice('sha256:'.length)
+    expect(learnTeachingEpochSchema.safeParse({ ...epoch, digest: bareHexDigest }).success).toBe(false)
+    expect(() => buildLearnTeachingEpochRegistry([{ ...epoch, digest: bareHexDigest }])).toThrow('Teaching epoch digest mismatch')
+  })
+
+  test('reject any changed policy or snapshot field reusing a prior digest when building the registry', () => {
+    const changedPolicy = { ...epoch, policies: { ...epoch.policies, generator: 'generator.v2' } }
+    expect(learnTeachingEpochSchema.safeParse(changedPolicy).success).toBe(false)
+    expect(() => buildLearnTeachingEpochRegistry([changedPolicy])).toThrow('Teaching epoch digest mismatch')
+
+    const tamperedSnapshots = [
+      { ...epoch, epochId: 'fixture.opaque.2' },
+      { ...epoch, arm: 'baseline' as const },
+      { ...epoch, convexAdapterVersion: 'adapter.fixture.v2' },
+      { ...epoch, measurementProtocol: null },
+      { ...epoch, measurementProtocol: { ...protocol, version: 'measurement.fixture.v2' } },
+      { ...epoch, measurementProtocol: { ...protocol, epoch: 'measurement-fixture-2' } },
+      { ...epoch, measurementProtocol: { ...protocol, cohortVersion: 'cohort.fixture.v2' } },
+      { ...epoch, measurementProtocol: { ...protocol, baselineSha: 'e'.repeat(40) } },
+      { ...epoch, measurementProtocol: { ...protocol, digest: `sha256:${'e'.repeat(64)}` } },
+      { ...epoch, ownerPolicy: { ...epoch.ownerPolicy, treatmentMeasurementEnrollment: 'allow' as const } },
+      { ...epoch, ownerPolicy: { ...epoch.ownerPolicy, sameEpochRepair: 'allow' as const } },
+      { ...epoch, ownerPolicy: { ...epoch.ownerPolicy, treatmentBaselineFallback: { mode: 'allow' as const, reasons: ['controls_off' as const] } } },
+      ...Object.entries(epoch.policies).map(([slot, value]) => ({
+        ...epoch,
+        policies: { ...epoch.policies, [slot]: `${value}.next` },
+      })),
+    ]
+    for (const tampered of tamperedSnapshots) {
+      expect(learnTeachingEpochSchema.safeParse(tampered).success).toBe(false)
+      expect(() => buildLearnTeachingEpochRegistry([tampered])).toThrow('Teaching epoch digest mismatch')
+    }
+
+    const fallbackAllowed = makeEpoch({
+      epochId: 'fixture.fallback.tamper',
+      ownerPolicy: { treatmentBaselineFallback: { mode: 'allow', reasons: ['controls_off'] } },
+    })
+    const tamperedFallbackReasons = {
+      ...fallbackAllowed,
+      ownerPolicy: {
+        ...fallbackAllowed.ownerPolicy,
+        treatmentBaselineFallback: { mode: 'allow' as const, reasons: ['controls_off' as const, 'unsupported_registration' as const] },
+      },
+    }
+    expect(learnTeachingEpochSchema.safeParse(tamperedFallbackReasons).success).toBe(false)
+    expect(() => buildLearnTeachingEpochRegistry([tamperedFallbackReasons])).toThrow('Teaching epoch digest mismatch')
+
+    const baselineWithContract = makeEpoch({ epochId: 'fixture.baseline.1', arm: 'baseline', supportedContracts: [contract] })
+    const baselineWithoutContract = { ...baselineWithContract, supportedContracts: [] }
+    expect(learnTeachingEpochSchema.safeParse(baselineWithoutContract).success).toBe(false)
+    expect(() => buildLearnTeachingEpochRegistry([baselineWithoutContract])).toThrow('Teaching epoch digest mismatch')
+  })
+
+  test('reject changes to a previously approved epoch ID and preserve saved work policy', () => {
+    const initialRegistry = buildLearnTeachingEpochRegistry([epoch])
+    expect(initialRegistry.lookup(epoch.epochId, epoch.digest)?.policies.generator).toBe('generator.v1')
+
+    const priorApprovedRefs = [{ epochId: epoch.epochId, digest: epoch.digest }]
+    const bareHexPriorRef = { epochId: epoch.epochId, digest: epoch.digest.slice('sha256:'.length) }
+    expect(() => buildLearnTeachingEpochRegistry([epoch], [bareHexPriorRef]))
+      .toThrow('Teaching epoch digest must use the sha256: prefix')
+
+    const changedSameId = makeEpoch({ policies: { generator: 'generator.v2' } })
+    expect(() => buildLearnTeachingEpochRegistry([changedSameId], priorApprovedRefs))
+      .toThrow(`Previously approved teaching epoch changed or removed: ${epoch.epochId}`)
+    expect(() => buildLearnTeachingEpochRegistry([], priorApprovedRefs))
+      .toThrow(`Previously approved teaching epoch changed or removed: ${epoch.epochId}`)
+    expect(() => buildLearnTeachingEpochRegistry([epoch], [...priorApprovedRefs, ...priorApprovedRefs]))
+      .toThrow(`Duplicate prior teaching epoch ID: ${epoch.epochId}`)
+
+    // Even if rebuilt with a recomputed digest under the same epoch ID, the saved pair is refused.
+    const replacedRegistry = buildLearnTeachingEpochRegistry([changedSameId])
+    expect(replacedRegistry.lookup(epoch.epochId, epoch.digest)).toBeNull()
+
+    // A changed treatment gets a new epoch ID and digest while the approved epoch keeps its policy.
+    const nextTreatment = makeEpoch({ epochId: 'fixture.opaque.2', policies: { generator: 'generator.v2' } })
+    const appendedRegistry = buildLearnTeachingEpochRegistry([epoch, nextTreatment], priorApprovedRefs)
+    expect(appendedRegistry.size).toBe(2)
+    expect(appendedRegistry.lookup(epoch.epochId, epoch.digest)?.policies.generator).toBe('generator.v1')
+    expect(appendedRegistry.lookup(nextTreatment.epochId, nextTreatment.digest)?.policies.generator).toBe('generator.v2')
+  })
+
+  test('isolate stored frozen snapshots from post-build caller mutations', () => {
+    const mutableSnapshot = {
+      epochId: 'fixture.mutable.1',
+      arm: 'treatment' as const,
+      supportedContracts: [contract],
+      convexAdapterVersion: epochSnapshot.convexAdapterVersion,
+      policies: { ...epochSnapshot.policies },
+      measurementProtocol: { ...protocol },
+      ownerPolicy: {
+        treatmentMeasurementEnrollment: 'refuse' as const,
+        sameEpochRepair: 'refuse' as const,
+        treatmentBaselineFallback: {
+          mode: 'allow' as const,
+          reasons: ['controls_off' as const],
+        },
+      },
+    }
+    const expectedDigest = computeLearnTeachingEpochDigest(mutableSnapshot)
+    const mutableInput = { ...mutableSnapshot, digest: expectedDigest }
+    const expectedSnapshot = structuredClone(mutableInput)
+    const registry = buildLearnTeachingEpochRegistry([mutableInput])
+
+    mutableInput.epochId = 'fixture.mutated'
+    mutableInput.convexAdapterVersion = 'adapter.mutated'
+    mutableInput.supportedContracts.length = 0
+    mutableInput.policies.generator = 'generator.mutated'
+    mutableInput.measurementProtocol.version = 'measurement.mutated'
+    mutableInput.ownerPolicy.sameEpochRepair = 'allow' as unknown as 'refuse'
+    mutableInput.ownerPolicy.treatmentBaselineFallback.reasons.push('unsupported_registration' as unknown as 'controls_off')
+
+    const stored = registry.lookup(expectedSnapshot.epochId, expectedDigest)
+    expect(stored).toEqual(expectedSnapshot)
+    expect(Object.isFrozen(stored)).toBe(true)
+    expect(Object.isFrozen(stored?.supportedContracts)).toBe(true)
+    expect(Object.isFrozen(stored?.policies)).toBe(true)
+    expect(Object.isFrozen(stored?.measurementProtocol)).toBe(true)
+    expect(Object.isFrozen(stored?.ownerPolicy)).toBe(true)
+    expect(Object.isFrozen(stored?.ownerPolicy.treatmentBaselineFallback)).toBe(true)
+    if (stored && stored.ownerPolicy.treatmentBaselineFallback !== 'refuse') {
+      expect(Object.isFrozen(stored.ownerPolicy.treatmentBaselineFallback.reasons)).toBe(true)
+    }
   })
 
   test('freeze the snapshot and default each owner slot to refusal', () => {
@@ -175,11 +375,9 @@ describe('teaching epoch contracts', () => {
     for (const value of [epoch, epoch.policies, epoch.supportedContracts, epoch.measurementProtocol, epoch.ownerPolicy, ref]) {
       expect(Object.isFrozen(value)).toBe(true)
     }
-    const nextEpoch = learnTeachingEpochSchema.parse({
-      ...epochInput,
+    const nextEpoch = makeEpoch({
       epochId: 'fixture.opaque.2',
-      digest: `sha256:${'d'.repeat(64)}`,
-      policies: { ...epochInput.policies, help: 'help.v2' },
+      policies: { help: 'help.v2' },
     })
     expect(nextEpoch.policies.help).toBe('help.v2')
     expect(epoch.policies.help).toBe('help.v1')
@@ -197,8 +395,7 @@ describe('teaching epoch contracts', () => {
     }
     expect(learnTeachingBaselineFallbackReasonSchema.safeParse('other_reason').success).toBe(false)
 
-    const allowed = learnTeachingEpochSchema.parse({
-      ...epochInput,
+    const allowed = makeEpoch({
       ownerPolicy: {
         treatmentBaselineFallback: {
           mode: 'allow',
@@ -261,6 +458,20 @@ describe('teaching epoch contracts', () => {
       phaseDCanvasAdmission: false,
     })
     expect(Object.isFrozen(registry.LEARN_TEACHING_ADMISSION_CONTROLS)).toBe(true)
+    expect(registry.APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
+    expect(Object.isFrozen(registry.APPROVED_LEARN_TEACHING_EPOCHS)).toBe(true)
+    expect(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS).toEqual([])
+    expect(Object.isFrozen(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS)).toBe(true)
+    for (const priorRef of registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS) {
+      expect(Object.isFrozen(priorRef)).toBe(true)
+      expect(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.lookup(priorRef.epochId, priorRef.digest)).not.toBeNull()
+    }
+    expect(
+      registry.buildLearnTeachingEpochRegistry(
+        registry.APPROVED_LEARN_TEACHING_EPOCHS,
+        registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS,
+      ).size,
+    ).toBe(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size)
     expect(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size).toBe(0)
     expect(registry.getFrozenLearnTeachingEpoch(epoch.epochId, epoch.digest)).toBeNull()
 
@@ -354,9 +565,12 @@ describe('pure teaching dispatch', () => {
   test.each([
     {},
     { phaseDAdmission: false, phaseDCanvasAdmission: true },
-  ])('refuse new reservations with missing or false admission controls and continue saved work (%j)', (controls) => {
+    { phaseDAdmission: 'true', phaseDCanvasAdmission: true },
+    { phaseDAdmission: 1, phaseDCanvasAdmission: true },
+  ])('refuse new reservations with missing, false or non-boolean admission controls and continue saved work (%j)', (controls) => {
     config.controls = controls
     expect(dispatch(root)).toEqual({ kind: 'unavailable' })
+    expect(dispatch({ ...root, operation: 'start_canvas_thread' })).toEqual({ kind: 'unavailable' })
     expect(dispatch(childRoot)).toEqual({ kind: 'unavailable' })
     expect(dispatch({ ...childRoot, operation: 'fork_blueprint' })).toEqual({ kind: 'unavailable' })
     expect(dispatch({ ...existing, operation: 'reserve' })).toEqual({ kind: 'unavailable' })
@@ -413,7 +627,7 @@ describe('pure teaching dispatch', () => {
     expect(config.lookup).not.toHaveBeenCalled()
   })
 
-  test.each([undefined, false])('require separate Canvas admission for new work when Canvas control is %s', (phaseDCanvasAdmission) => {
+  test.each([undefined, false, 1, 'true'])('require exact boolean Canvas admission for new work when Canvas control is %j', (phaseDCanvasAdmission) => {
     config.controls = { phaseDAdmission: true, phaseDCanvasAdmission }
     expect(dispatch(root)).toMatchObject({ kind: 'treatment' })
     expect(dispatch(childRoot)).toMatchObject({ kind: 'treatment' })
@@ -490,6 +704,7 @@ describe('pure teaching dispatch', () => {
     { ...epoch, arm: 'baseline' },
     { ...epoch, epochId: 'fixture.opaque.other' },
     { ...epoch, digest: `sha256:${'e'.repeat(64)}` },
+    { ...epoch, policies: { ...epoch.policies, generator: 'generator.v2' } },
     { ...epoch, supportedContracts: [] },
     { ...epoch, policies: {} },
     { ...epoch, ownerPolicy: { ...epoch.ownerPolicy, treatmentBaselineFallback: 'allow' } },
@@ -498,6 +713,35 @@ describe('pure teaching dispatch', () => {
     expect(dispatch(root)).toEqual({ kind: 'unavailable' })
     expect(dispatch(childRoot)).toEqual({ kind: 'unavailable' })
     expect(dispatch(existing)).toEqual({ kind: 'unavailable' })
+  })
+
+  const otherEpoch = makeEpoch({ epochId: 'fixture.opaque.other' })
+  test.each([
+    [
+      'different epochId with matching digest',
+      otherEpoch,
+      makeExecutionRef({ epochId: epoch.epochId, digest: otherEpoch.digest }),
+    ],
+    [
+      'same epochId with different digest',
+      makeEpoch({ policies: { generator: 'generator.v2' } }),
+      ref,
+    ],
+  ])('refuse validly digested mismatched snapshots returned from lookup (%s)', (_label, snapshot, targetRef) => {
+    expect(learnTeachingEpochSchema.safeParse(snapshot).success).toBe(true)
+    config.lookup.mockReturnValue(snapshot)
+    expect(dispatch({ ...root, account: { kind: 'observed', membership: { arm: 'treatment', ref: targetRef } } }))
+      .toEqual({ kind: 'unavailable' })
+    expect(dispatch({ ...existing, ref: targetRef })).toEqual({ kind: 'unavailable' })
+  })
+
+  test('refuse a validly digested baseline snapshot for a treatment execution reference', () => {
+    const baselineEpoch = makeEpoch({ epochId: 'fixture.baseline.ref', arm: 'baseline' })
+    const baselineRef = makeExecutionRef(baselineEpoch)
+    config.lookup.mockReturnValue(baselineEpoch)
+    expect(dispatch({ ...root, account: { kind: 'observed', membership: { arm: 'treatment', ref: baselineRef } } }))
+      .toEqual({ kind: 'unavailable' })
+    expect(dispatch({ ...existing, ref: baselineRef })).toEqual({ kind: 'unavailable' })
   })
 
   test('require an explicitly compatible registration and preserve the internal continuation path', () => {
@@ -516,8 +760,11 @@ describe('pure teaching dispatch', () => {
     ['unknown registration kind', { kind: 'future_registration' }],
     ['omitted literal', { contract: undefined }],
     ['forged literal', { contract: 'learn-v2.teaching.v999' }],
+    ['padded literal', { contract: `prefix:${contract}:suffix` }],
+    ['whitespace-padded literal', { contract: ` ${contract} ` }],
     ['omitted adapter contract list', { supportedContracts: undefined }],
     ['contract list as a substring match', { supportedContracts: `prefix:${contract}:suffix` }],
+    ['padded adapter contract entry', { supportedContracts: [`prefix:${contract}:suffix`] }],
     ['forged adapter contract list', { supportedContracts: ['learn-v2.teaching.v999'] }],
   ])('refuse malformed registration metadata in dispatch (%s)', (_label, fields) => {
     const registration = fields === undefined ? undefined : { ...versionedRegistration, ...fields }
@@ -531,14 +778,12 @@ describe('pure teaching dispatch', () => {
       registration: { ...registration, parityApprovedRepairEpochs: [{ epochId: ref.epochId, digest: ref.digest }] },
     })).toEqual({ kind: 'unavailable' })
 
-    const repairable = learnTeachingEpochSchema.parse({
-      ...epochInput,
+    const repairable = makeEpoch({
       epochId: 'fixture.opaque.repairable',
-      digest: `sha256:${'f'.repeat(64)}`,
       ownerPolicy: { sameEpochRepair: 'allow' },
     })
     const approvedRef = { epochId: repairable.epochId, digest: repairable.digest }
-    const savedRef = { ...ref, ...approvedRef }
+    const savedRef = makeExecutionRef(repairable)
     const target = { ...existing, ref: savedRef }
     config.lookup.mockReturnValue(repairable)
 
@@ -563,26 +808,56 @@ describe('pure teaching dispatch', () => {
     }, { registration: approvedRepair })).toEqual({ kind: 'unavailable' })
   })
 
-  test('require a separate treatment enrollment slot and Phase C protocol reference', () => {
+  test('require a separate treatment enrollment slot and Phase C protocol reference', async () => {
     const enrollment = { ...existing, operation: 'enroll_measurement' } as const
     expect(dispatch(enrollment)).toEqual({ kind: 'unavailable' })
-    const allowed = { ...epoch, ownerPolicy: { treatmentMeasurementEnrollment: 'allow' } }
-    config.lookup.mockReturnValue({ ...allowed, measurementProtocol: null })
-    expect(dispatch(enrollment)).toEqual({ kind: 'unavailable' })
+    const allowed = makeEpoch({
+      epochId: 'fixture.opaque.enrollment',
+      ownerPolicy: { treatmentMeasurementEnrollment: 'allow' },
+    })
+    const allowedRef = makeExecutionRef(allowed)
+    const allowedEnrollment = { ...existing, operation: 'enroll_measurement', ref: allowedRef } as const
+    const { digest: _digest, ...allowedSnapshot } = allowed
+    const protocollessDigest = await privacyDigest({ ...allowedSnapshot, measurementProtocol: null })
+    const protocollessEpoch = { ...allowedSnapshot, measurementProtocol: null, digest: protocollessDigest }
+    const protocollessRef = makeExecutionRef({ epochId: allowed.epochId, digest: protocollessDigest })
+    config.lookup.mockReturnValue(protocollessEpoch)
+    expect(dispatch({ ...existing, operation: 'enroll_measurement', ref: protocollessRef })).toEqual({ kind: 'unavailable' })
     config.lookup.mockReturnValue(allowed)
-    expect(dispatch(enrollment)).toMatchObject({ kind: 'treatment', epoch: { measurementProtocol: protocol } })
+    expect(dispatch(allowedEnrollment)).toMatchObject({ kind: 'treatment', epoch: { measurementProtocol: protocol } })
     config.controls = {}
-    expect(dispatch(enrollment)).toEqual({ kind: 'unavailable' })
+    expect(dispatch(allowedEnrollment)).toEqual({ kind: 'unavailable' })
   })
 
   test('require every blocking reason to be explicitly named in treatmentBaselineFallback and never downgrade stamped work', () => {
-    const fallbackEpoch = (reasons: readonly ('controls_off' | 'unsupported_registration' | 'unstamped_parent')[]) =>
-      learnTeachingEpochSchema.parse({
-        ...epochInput,
+    const useFallbackEpoch = (reasons: readonly LearnTeachingBaselineFallbackReason[]) => {
+      const fallback = makeEpoch({
+        epochId: `fixture.opaque.fallback.${reasons.join('.')}`,
         ownerPolicy: {
           treatmentBaselineFallback: { mode: 'allow', reasons },
         },
       })
+      const fallbackRef = makeExecutionRef(fallback)
+      config.lookup.mockReturnValue(fallback)
+      return {
+        fallbackRef,
+        fallbackRoot: {
+          ...root,
+          account: { kind: 'observed' as const, membership: { arm: 'treatment' as const, ref: fallbackRef } },
+        },
+        fallbackChildRoot: {
+          ...childRoot,
+          parent: { ref: fallbackRef },
+          account: { kind: 'observed' as const, membership: { arm: 'treatment' as const, ref: fallbackRef } },
+        },
+        fallbackUnstampedChild: {
+          ...childRoot,
+          parent: {},
+          account: { kind: 'observed' as const, membership: { arm: 'treatment' as const, ref: fallbackRef } },
+        },
+        fallbackExisting: { ...existing, ref: fallbackRef },
+      }
+    }
     const legacy = { kind: 'legacy' } as const
     const mixedAdapter = { ...versionedRegistration, adapterVersion: 'adapter.fixture.v2' }
     const unstampedChild = { ...childRoot, parent: {} } as const
@@ -596,57 +871,71 @@ describe('pure teaching dispatch', () => {
     expect(dispatch(unstampedChild)).toEqual({ kind: 'unavailable' })
 
     // controls_off alone falls back only when controls are off and registration is supported.
-    config.lookup.mockReturnValue(fallbackEpoch(['controls_off']))
-    config.controls = {}
-    expect(dispatch(root)).toEqual({ kind: 'dev' })
-    expect(dispatch(root, { pilotAllows: false })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(root, { storedWorkAllows: false })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(root, { registration: legacy })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(root, { registration: mixedAdapter })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(unstampedChild)).toEqual({ kind: 'unavailable' })
-    expect(dispatch(childRoot)).toEqual({ kind: 'unavailable' })
-    expect(dispatch({ ...existing, operation: 'reserve' })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(existing)).toMatchObject({ kind: 'treatment', ref })
-    config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
-    expect(dispatch({ ...root, operation: 'start_canvas_thread' })).toEqual({ kind: 'dev' })
-    config.controls = { phaseDAdmission: 'true' as unknown as boolean, phaseDCanvasAdmission: false }
-    expect(dispatch(root)).toEqual({ kind: 'unavailable' })
-    config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: 1 as unknown as boolean }
-    expect(dispatch({ ...root, operation: 'start_canvas_thread' })).toEqual({ kind: 'unavailable' })
+    {
+      const { fallbackRef, fallbackRoot, fallbackChildRoot, fallbackUnstampedChild, fallbackExisting } = useFallbackEpoch(['controls_off'])
+      config.controls = {}
+      expect(dispatch(fallbackRoot)).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackRoot, { pilotAllows: false })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackRoot, { storedWorkAllows: false })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackRoot, { registration: legacy })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackRoot, { registration: mixedAdapter })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackUnstampedChild)).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackChildRoot)).toEqual({ kind: 'unavailable' })
+      expect(dispatch({ ...fallbackExisting, operation: 'reserve' })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackExisting)).toMatchObject({ kind: 'treatment', ref: fallbackRef })
+      config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      expect(dispatch({ ...fallbackRoot, operation: 'start_canvas_thread' })).toEqual({ kind: 'dev' })
+      config.controls = { phaseDAdmission: 'true', phaseDCanvasAdmission: false }
+      expect(dispatch(fallbackRoot)).toEqual({ kind: 'unavailable' })
+      config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: 1 }
+      expect(dispatch({ ...fallbackRoot, operation: 'start_canvas_thread' })).toEqual({ kind: 'unavailable' })
+    }
 
     // unsupported_registration alone falls back when controls are on and registration is incompatible.
-    config.lookup.mockReturnValue(fallbackEpoch(['unsupported_registration']))
-    config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
-    expect(dispatch(root, { registration: legacy })).toEqual({ kind: 'dev' })
-    expect(dispatch(root, { registration: mixedAdapter })).toEqual({ kind: 'dev' })
-    expect(dispatch(childRoot, { registration: legacy })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(unstampedChild, { registration: legacy })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(existing, { registration: legacy })).toEqual({ kind: 'unavailable' })
-    config.controls = {}
-    expect(dispatch(root, { registration: legacy })).toEqual({ kind: 'unavailable' })
+    {
+      const { fallbackRoot, fallbackChildRoot, fallbackUnstampedChild, fallbackExisting } = useFallbackEpoch(['unsupported_registration'])
+      config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
+      expect(dispatch(fallbackRoot, { registration: legacy })).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackRoot, { registration: mixedAdapter })).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackChildRoot, { registration: legacy })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackUnstampedChild, { registration: legacy })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackExisting, { registration: legacy })).toEqual({ kind: 'unavailable' })
+      config.controls = {}
+      expect(dispatch(fallbackRoot, { registration: legacy })).toEqual({ kind: 'unavailable' })
+    }
 
     // Both controls_off and unsupported_registration allow fresh roots when both apply.
-    config.lookup.mockReturnValue(fallbackEpoch(['controls_off', 'unsupported_registration']))
-    expect(dispatch(root, { registration: legacy })).toEqual({ kind: 'dev' })
-    expect(dispatch(root, { registration: mixedAdapter })).toEqual({ kind: 'dev' })
-    expect(dispatch(unstampedChild)).toEqual({ kind: 'unavailable' })
+    {
+      const { fallbackRoot, fallbackUnstampedChild } = useFallbackEpoch(['controls_off', 'unsupported_registration'])
+      expect(dispatch(fallbackRoot, { registration: legacy })).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackRoot, { registration: mixedAdapter })).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackUnstampedChild)).toEqual({ kind: 'unavailable' })
+    }
 
     // unstamped_parent allows a treatment member's child Blueprint inside a baseline Void only when all blocking reasons are listed.
-    config.lookup.mockReturnValue(fallbackEpoch(['unstamped_parent']))
-    config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
-    expect(dispatch(unstampedChild)).toEqual({ kind: 'dev' })
-    expect(dispatch({ ...unstampedChild, operation: 'fork_blueprint' })).toEqual({ kind: 'dev' })
-    expect(dispatch(unstampedChild, { registration: legacy })).toEqual({ kind: 'unavailable' })
-    config.controls = {}
-    expect(dispatch(unstampedChild)).toEqual({ kind: 'unavailable' })
+    {
+      const { fallbackUnstampedChild } = useFallbackEpoch(['unstamped_parent'])
+      config.controls = { phaseDAdmission: true, phaseDCanvasAdmission: true }
+      expect(dispatch(fallbackUnstampedChild)).toEqual({ kind: 'dev' })
+      expect(dispatch({ ...fallbackUnstampedChild, operation: 'fork_blueprint' })).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackUnstampedChild, { registration: legacy })).toEqual({ kind: 'unavailable' })
+      config.controls = {}
+      expect(dispatch(fallbackUnstampedChild)).toEqual({ kind: 'unavailable' })
+    }
 
     // Even with every fallback reason approved, stamped parent work, existing reservations and prior guard refusals stay closed.
-    config.lookup.mockReturnValue(fallbackEpoch(['controls_off', 'unsupported_registration', 'unstamped_parent']))
-    expect(dispatch(unstampedChild, { registration: legacy })).toEqual({ kind: 'dev' })
-    expect(dispatch(unstampedChild, { pilotAllows: false })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(childRoot)).toEqual({ kind: 'unavailable' })
-    expect(dispatch(childRoot, { registration: legacy })).toEqual({ kind: 'unavailable' })
-    expect(dispatch({ ...existing, operation: 'reserve' })).toEqual({ kind: 'unavailable' })
-    expect(dispatch(existing)).toMatchObject({ kind: 'treatment', ref })
+    {
+      const { fallbackRef, fallbackChildRoot, fallbackUnstampedChild, fallbackExisting } = useFallbackEpoch([
+        'controls_off',
+        'unsupported_registration',
+        'unstamped_parent',
+      ])
+      expect(dispatch(fallbackUnstampedChild, { registration: legacy })).toEqual({ kind: 'dev' })
+      expect(dispatch(fallbackUnstampedChild, { pilotAllows: false })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackChildRoot)).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackChildRoot, { registration: legacy })).toEqual({ kind: 'unavailable' })
+      expect(dispatch({ ...fallbackExisting, operation: 'reserve' })).toEqual({ kind: 'unavailable' })
+      expect(dispatch(fallbackExisting)).toMatchObject({ kind: 'treatment', ref: fallbackRef })
+    }
   })
 })
