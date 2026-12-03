@@ -685,4 +685,21 @@ Resolve these against the real report API before building:
   - at most one live announcement exists at a time;
   - no outcome stays open after a complete listing and successful verification (from 39a).
 
+### 2026-12-03: a grant refusal hides the report at once, and a Refresh's own seal announces that it sealed (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- Any grant refusal (`report_access_denied` on the grant) synchronously sets a refusal state and drops any held snapshot before the recovery attempt starts.
+  - The page shows the neutral shell, with no report wording or cells, until a later successful attempt confirms a live grant.
+  - If that recovery fails, the page shows the neutral "Couldn’t connect. Try again in a moment." screen. Its "Try again" starts a fresh session.
+  - If focus was inside the report when the shell appeared, it returns to the report heading, or to that "Try again", once the page renders again.
+  - The documented cache residual ends at the server's denial.
+- The Refresh outcome is chosen first by whether the displayed, verified seal is the Refresh's own. If it is, the page announces "The new report sealed and is now shown.", whatever the status of a newer target. Only otherwise do the target-status outcomes apply.
+- The model-based harness checks that:
+  - after a grant refusal, no report cells render until a later discovery confirms a grant;
+  - when the shown verified seal is the open Refresh's own, any outcome announcement is the "sealed" one.
+
+  The harness's checks now also handle the neutral shell.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

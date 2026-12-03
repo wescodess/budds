@@ -33,7 +33,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling', 'denial_hides_report', 'own_seal_announces_sealed',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -303,7 +303,8 @@ describe('Baseline report: model-based ledger', () => {
       const meta = find('baseline-meta')
       return meta.exists() ? [...server.runs.keys()].find(id => meta.text().includes(`Cutoff ${formatDateTime(cutoffOf(id))} `)) ?? 'unknown' : null
     }
-    const picture = () => [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
+    const picture = () => !find('baseline-report').exists() ? `shell|${wrapper.html().length}`
+      : [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
     let exported: string | null = null
     let retryMark: number | null = null
     let renewal: { at: number, mark: number } | null = null
@@ -352,6 +353,16 @@ describe('Baseline report: model-based ledger', () => {
 
     async function check() {
       const session = wrapper.session()
+      const denial = ledger.entries.filter(entry => entry.kind === 'request' && entry.done && entry.code === 'report_access_denied').at(-1)
+      if (denial && !ledger.entries.some(entry => entry.kind === 'discover' && entry.done && entry.ok && entry.deliveredTick > denial.deliveredTick
+        && ((entry.value as LearnV2ReportDiscovery).grants?.length ?? 0) > 0)) {
+        expect(wrapper.findAll('[data-testid^="baseline-tile-"]')).toHaveLength(0)
+        reached.add('denial_hides_report')
+      }
+      if (!find('baseline-report').exists()) {
+        lastView = null
+        return
+      }
       const viewNow: Shown = { shown: onScreen(), current: !!onScreen() && !find('baseline-banner-latest-unconfirmed').exists(), target: session?.target.value ?? null }
       const pendingAttempt = session?.state.facts.attempt
       if (pendingAttempt?.ok === null) {
@@ -363,7 +374,7 @@ describe('Baseline report: model-based ledger', () => {
           expect(find('baseline-banner-latest-unconfirmed').exists()).toBe(true)
           reached.add('changed_target_held_unconfirmed')
         }
-        else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && !session!.blocked && model.usable(base.shown)
+        else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && !session!.blocked && !session!.state.grantRefused && model.usable(base.shown)
           && !ledger.entries.some(entry => entry.run === base.shown && entry.code === 'report_access_denied')) {
           expect(viewNow.shown).toBe(base.shown)
           reached.add('pending_kept_seal')
@@ -422,6 +433,12 @@ describe('Baseline report: model-based ledger', () => {
         expect(['', 'The report didn’t load', 'Checked for the latest report.']).toContain(spoken)
         if (!spoken) expect(find('baseline-banner-error').attributes('role')).toBe('alert')
         reached.add('error_announces_itself')
+      }
+      const ownShown = session?.view.value
+      const openRequest = session?.state.request
+      if (openRequest && ownShown?.kind === 'sealed' && !ownShown.latestUnconfirmed && ownShown.manifest.reportRunId === openRequest.id && OUTCOMES.includes(find('baseline-live').text())) {
+        expect(find('baseline-live').text()).toBe('The new report sealed and is now shown.')
+        reached.add('own_seal_announces_sealed')
       }
       const shownView = session?.view.value
       const shownRun = shownView?.kind === 'sealed' ? shownView.manifest.reportRunId : null
@@ -543,7 +560,7 @@ describe('Baseline report: model-based ledger', () => {
         if (!qualified) expect(shown).toBe(target)
         reached.add(shown === target ? 'own_seal_shown' : 'fallback_shown')
       }
-      if (target && model.usable(target)) {
+      if (target && model.usable(target) && session?.target.value) {
         if (model.withdrawn(target)) expect(shown).not.toBe(target)
         else expect(shown).toBe(target)
       }
@@ -782,12 +799,13 @@ describe('Baseline report: model-based ledger', () => {
       await flushPromises()
       await advance(POLL_MS)
       await flushPromises()
-      if (!settled()) await retryButton()?.trigger('click')
+      if (!settled()) await (retryButton() ?? (find('baseline-discovery-retry').exists() ? find('baseline-discovery-retry') : undefined))?.trigger('click')
       await flushPromises()
       await check()
       withinBudget()
     }
-    expect(settled() || !!retryButton() || enabled('baseline-refresh')).toBe(true)
+    const screen = find('baseline-report-page').attributes('data-report-status')
+    expect(settled() || !!retryButton() || enabled('baseline-refresh') || find('baseline-discovery-retry').exists() || screen === 'denied' || screen === 'not_found').toBe(true)
   }, SEED_TIMEOUT_MS)
 
   it('takes effect with every action and reaches every transition across the seeds', () => {

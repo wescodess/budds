@@ -4379,7 +4379,7 @@ describe('Baseline report: round 30a regressions', () => {
 })
 
 describe('Baseline report: round 30b regressions', () => {
-  it('regression: suspends every action while a grant refusal is rediscovered, then offers Try again with Refresh off when rediscovery fails', async () => {
+  it('regression: shows the neutral shell while a grant refusal is rediscovered, then the neutral retry screen when rediscovery fails', async () => {
     const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
     const session = reports().session.value!
     const listing = deferred<LearnV2ReportDiscovery>()
@@ -4388,14 +4388,15 @@ describe('Baseline report: round 30b regressions', () => {
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
     expect(session.state.rechecking).toBe(true)
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(reports().status.value).toBe('waiting')
+    expect(wrapper.find('[data-testid="baseline-refresh"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(await session.copyReference(async () => {})).toBe(false)
     listing.reject(new Error('network'))
     await flushPromises()
     expect(session.state.rechecking).toBe(false)
-    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(reports().status.value).toBe('failed')
+    expect(wrapper.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -4449,8 +4450,8 @@ describe('Baseline report: round 31b verification attempts', () => {
     await flushPromises()
     expect(session.state.rechecking).toBe(true)
     expect(session.blocked).toBe(true)
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(reports().status.value).toBe('waiting')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     listing.resolve(discovery(sealedRun()))
     await retry
     await flushPromises()
@@ -5905,6 +5906,50 @@ describe('Baseline report: round 39b regressions', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
     expect(reports().session.value!.polling || reports().session.value!.busy).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 40a regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const own = (id = 'run_next') => sealedManifest(id, { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+
+  it('regression: a grant refusal from Refresh hides the cached report until discovery confirms a grant', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => listing.promise)
+    api.request.mockRejectedValueOnce(refused('report_access_denied'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-meta"]').exists()).toBe(false)
+    expect(reports().status.value).toBe('waiting')
+    listing.resolve({ ...discovery(sealedRun()), grants: [] })
+    await flushPromises()
+    expect(reports().status.value).toBe('not_found')
+    wrapper.unmount()
+  })
+
+  it('regression: a Refresh whose own seal is shown as a newer failed run’s fallback announces that it sealed', async () => {
+    const runs: Record<string, Run> = { ...buildingRuns(), run_other: { manifest: own(), exact: failedReceipt() } }
+    const { wrapper, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    runs.run_next = { manifest: own(), exact: own(), cells: SCENARIOS.complete() }
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW + 60_000 }))
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    await reports().session.value!.retryList()
+    await flushPromises()
+    await flushPromises()
+    observer.disconnect()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(updates).not.toContain('The refresh didn’t finish.')
+    expect(updates).toContain('The new report sealed and is now shown.')
     wrapper.unmount()
   })
 })

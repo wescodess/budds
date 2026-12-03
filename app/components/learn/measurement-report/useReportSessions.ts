@@ -150,7 +150,10 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     const current = session.value
     if (!current && signedOut.value && !mismatch.value) return 'signed_out'
     if (!current && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
-    const phase = current ? ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase] : 'waiting'
+    const phase = !current ? 'waiting'
+      : current.state.grantRefused && current.state.phase === 'ready'
+        ? !current.state.rechecking && (current.state.discoveryErrored || current.state.facts.attempt?.ok === false) ? 'failed' : 'waiting'
+        : ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase]
     return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus
   })
   return { status, session, retry, reload }

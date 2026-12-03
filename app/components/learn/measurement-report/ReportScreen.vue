@@ -19,6 +19,10 @@ watch(() => session.value, (next, previous) => {
     carried = false
   }
 }, { flush: 'pre' })
+watch(status, (next, previous) => {
+  const active = document.activeElement
+  if (previous === 'active' && next !== 'active' && !!active && active !== document.body && (!!root.value?.contains(active) || !!active.closest('[data-report-portal]'))) handoff = true
+}, { flush: 'pre' })
 watch([status, () => session.value?.id], async ([next]) => {
   if (!handoff || next === 'waiting') return
   handoff = false
