@@ -1,4 +1,5 @@
 import { matchesEndedSealedCanvasThread, patchLearnAssessment } from './learnV2PlanPins'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
@@ -51,7 +52,7 @@ export async function requireSavedLearnScoringInput(ctx: ReadCtx, userId: string
     const thread = await ctx.db.get(canvas.threadId)
     const activity = await ctx.db.get(canvas.activityId)
     if (!thread || !activity || thread.currentActivityId !== activity._id
-      || thread.revision !== canvas.threadRevision && !matchesEndedSealedCanvasThread(opportunity, thread, response)
+      || !matchesLearnCanvasThreadRevision(thread, canvas) && !matchesEndedSealedCanvasThread(opportunity, thread, response)
       || activity.planRevision !== canvas.activityRevision || ['ended', 'replaced', 'blocked'].includes(activity.status)
       || process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST !== canvas.pilotConfigurationVersion
       || !adaptiveV2PilotDecision(canvas.pilotConfigurationVersion, { model: response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '',

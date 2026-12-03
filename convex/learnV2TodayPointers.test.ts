@@ -4348,6 +4348,28 @@ async function sampleTodayWindow(f: TodayFixture, check: Doc<'learnAssessmentOpp
   }
 }
 
+test.each(['resume and submit', 'reach the deadline'] as const)('a presented Canvas check can %s after a learner pause', async finish => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const { attached, canvas, stage } = await attach(f, check, true)
+  await sampleTodayWindow(f, check, async () => {
+    const pause = await f.owner.mutation(api.learnAdaptive.leaveThread, { threadId: attached.threadId,
+      expectedRevision: canvas.thread.revision, idempotencyKey: 'pause_presented_canvas_check' })
+    if (pause.kind !== 'ok') throw new Error('Expected the Canvas check to pause')
+    if (finish === 'reach the deadline') return
+    const resumed = await f.owner.mutation(api.learnAdaptive.resumeThread, { threadId: attached.threadId,
+      expectedRevision: pause.revision, idempotencyKey: 'resume_presented_canvas_check' })
+    if (resumed.kind !== 'ok') throw new Error('Expected the Canvas check to resume')
+    expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId, checkReference: check.delayedCheckId }))
+      .toMatchObject({ status: 'started', responsePrompt: canvas.responsePrompt })
+    expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { ...stage, expectedRevision: resumed.revision }))
+      .toMatchObject({ kind: 'accepted' })
+  })
+  if (finish === 'reach the deadline') {
+    await processTodayClose(f, check)
+    expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({ closedAt: check.closeAt, reasonCode: systemLoss })
+  }
+}, 30_000)
+
 test.each([
   ['responses', 'disabled'], ['delivery', 'disabled'], ['LEARN_V2_ENABLED', 'assessment_unavailable'],
   ['OPENROUTER_API_KEY', 'provider_blocked'], ['LEARN_ADAPTIVE_V2_PILOT_MANIFEST', 'canvas_not_admitted'],

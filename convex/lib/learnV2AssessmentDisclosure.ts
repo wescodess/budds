@@ -7,6 +7,7 @@ import { v, type PropertyValidators, type ObjectType } from 'convex/values'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
 import { matchesEndedSealedCanvasThread, readLearnAssessmentPlanPin } from './learnV2PlanPins'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -265,7 +266,7 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
           && thread.learningVoidId === row.learningVoidId && thread.deletionStartedAt === undefined
           && activity?.userId === userId && activity.threadId === thread._id && await hasAdaptiveExperienceAccess(ctx, userId))
         const endedAfterSeal = postSeal && matchesEndedSealedCanvasThread(row, thread, submission ?? null)
-        pinsMatch &&= Boolean((thread?.revision === canvas.threadRevision || endedAfterSeal) && activity?.planRevision === canvas.activityRevision
+        pinsMatch &&= Boolean((thread && matchesLearnCanvasThreadRevision(thread, canvas) || endedAfterSeal) && activity?.planRevision === canvas.activityRevision
           && activity.sessionContentId === contextPins.sessionContentId && activity.objectiveId === row.objectiveId
           && activity.blueprintRevisionId === row.blueprintRevisionId && activity.planVersion === canvas.planVersion
           && activity.replayVersion === canvas.replayVersion && activity.rendererVersion === canvas.rendererVersion

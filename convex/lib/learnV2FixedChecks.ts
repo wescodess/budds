@@ -4,6 +4,7 @@ import { getDocumentSize } from 'convex/values'
 import { replayAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { CANVAS_ASSESSMENT_ACTIVITY_BYTES, storedPlan } from './learnAdaptiveActivityPlan'
+import { matchesLearnCanvasActivity } from './learnV2CanvasBinding'
 import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
@@ -301,20 +302,29 @@ function currentPlanPins(lineage: ApplicationPlanScope, pins: { studyPlanId: Id<
 }
 
 export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, lineage: ApplicationPlanScope,
-  source?: Plan, legacy = legacyLearnSessionReads(ctx), plans?: Map<Plan['_id'], Plan | null>) {
-  if (!isStoredLearnApplication(session) || session.userId !== userId || !['in_progress', 'completed'].includes(session.status)
-    || !session.startedSessionContentId || session.startedSessionContentRevision === undefined) return null
-  const opportunity = await readLearnAuthorityDocument(ctx, session.assessmentOpportunityId!)
+  source?: Plan, legacy = legacyLearnSessionReads(ctx), plans?: Map<Plan['_id'], Plan | null>, knownOpportunity?: Doc<'learnAssessmentOpportunities'>) {
+  if (!session.assessmentOpportunityId || session.userId !== userId || !['ready', 'in_progress', 'completed'].includes(session.status)) return null
+  const opportunity = knownOpportunity ?? await readLearnAuthorityDocument(ctx, session.assessmentOpportunityId)
   const pins = opportunity?.contextPins
-  if (!(opportunity?.userId === userId && opportunity.purpose.kind === 'independent_application' && opportunity.assessmentPins.kind === 'session_application'
+  if (!(opportunity?._id === session.assessmentOpportunityId && opportunity.userId === userId
+    && opportunity.purpose.kind === session.assessmentPurpose && opportunity.assessmentPins.kind === 'session_application'
     && opportunity.evidenceStatus === 'available' && opportunity.invalidatedAt === undefined
     && !['invalid', 'cancelled', 'abandoned', 'preparing'].includes(opportunity.phase)
-    && pins?.kind === 'session' && !!pins.canvas === !!session.canvasColdCheckId
+    && pins?.kind === 'session' && (!session.canvasColdCheckId || pins.canvas)
+    && (!pins.canvas || session.canvasColdCheckId || opportunity.purpose.kind !== 'independent_application')
     && pins.studySessionId === session._id && pins.studyPlanRevisionId === session.studyPlanRevisionId
-    && pins.sessionContentId === session.startedSessionContentId && pins.contentRevision === session.startedSessionContentRevision
     && opportunity.objectiveId === session.primaryObjectiveId && opportunity.blueprintRevisionId === lineage.blueprintRevisionId
     && opportunity.blueprintRecordRevision === lineage.blueprintRecordRevision && opportunity.learningVoidId === lineage.learningVoidId
     && (opportunity.workPlanPinId ? await readLearnAssessmentPlanPin(ctx, opportunity, source, true) : currentPlanPins(lineage, pins)))) return null
+  const started = session.status !== 'ready' && pins.sessionContentId === session.startedSessionContentId
+    && pins.contentRevision === session.startedSessionContentRevision
+  if (!started) {
+    const grant = opportunity.deliveryGrantId && await readLearnAuthorityDocument(ctx, opportunity.deliveryGrantId)
+    if (!grant || opportunity.phase !== 'test_open' || grant.userId !== userId || grant.assessmentOpportunityId !== opportunity._id
+      || grant.studySessionId !== session._id || grant.threadId !== pins.canvas?.threadId || grant.activityId !== pins.canvas?.activityId
+      || grant.caseId !== opportunity.assessmentPins.caseId || grant.projectionDigest !== opportunity.assessmentPins.promptDigest
+      || !['granted', 'acknowledged'].includes(grant.status)) return null
+  }
   return await privacyRead(ctx, userId, ['carried-application', opportunity._id, opportunity.revision, session.canvasColdCheckId], null, async ctx => {
     await requireLearnAuthorityReadRoom(ctx, 4)
     const [content, objective, learningVoid, blueprint] = await Promise.all([
@@ -333,20 +343,12 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
       || learningVoid.activeBlueprintRevisionId !== blueprint?._id || blueprint?.userId !== userId || blueprint.status !== 'accepted'
       || blueprint.learningVoidId !== learningVoid._id || blueprint.recordRevision !== lineage.blueprintRecordRevision) return null
     let coldPlan: NonNullable<Doc<'learnPlanWorkPins'>['legacyCarry']>['coldPlan']
-    if (session.canvasColdCheckId) {
-      if (!pins.canvas) return null
+    if (pins.canvas) {
       const { thread, activity } = await readPinnedCanvasRows(ctx, pins.canvas)
-      const canvas = pins.canvas
-      if (thread?.userId !== userId || activity?.userId !== userId || thread.authorityKind !== 'v2_mission'
-        || thread.deletionStartedAt !== undefined || thread.lifecycle === 'ended' || thread.currentActivityId !== activity._id
-        || thread.learningVoidId !== lineage.learningVoidId || thread.revision !== canvas.threadRevision
-        || activity.threadId !== thread._id || activity.activityClass !== 'factual' || ['ended', 'replaced', 'blocked'].includes(activity.status)
-        || activity.learningVoidId !== lineage.learningVoidId || activity.blueprintRevisionId !== lineage.blueprintRevisionId
-        || activity.objectiveId !== opportunity.objectiveId || activity.sessionContentId !== content._id
-        || activity.planRevision !== canvas.activityRevision || activity.planVersion !== canvas.planVersion
-        || activity.replayVersion !== canvas.replayVersion || activity.rendererVersion !== canvas.rendererVersion
-        || activity.evaluationContract.version !== canvas.evaluationVersion || getDocumentSize(activity) > CANVAS_ASSESSMENT_ACTIVITY_BYTES
-        || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) return null
+      if (!activity || !matchesLearnCanvasActivity(opportunity, userId, pins, thread, activity)
+        || getDocumentSize(activity) > CANVAS_ASSESSMENT_ACTIVITY_BYTES || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) return null
+    }
+    if (session.canvasColdCheckId) {
       const cold = await readLearnAuthorityDocument(ctx, session.canvasColdCheckId)
       if (!cold || cold.userId !== userId || cold.purpose.kind !== 'measurement_cold' || !cold.assignmentId
         || cold.learningVoidId !== lineage.learningVoidId || cold.blueprintRevisionId !== lineage.blueprintRevisionId || cold.objectiveId !== session.primaryObjectiveId
@@ -376,7 +378,7 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
     const blocks = await readLearnAuthorityRows(ctx, ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', content._id)), 16, 256 * 1024)
     if (!blocks) return null
-    const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
+    const prompts = blocks.filter(block => (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && block.content)
     if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== opportunity.assessmentPins.promptDigest) return null
     const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, lineage.learningVoidId, opportunity.assessmentPins.supportManifestDigest)
     if (!sources) return null

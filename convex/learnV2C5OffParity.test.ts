@@ -547,8 +547,8 @@ test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery fee
   expect(mutations).toEqual(['learnV2Mastery:beginMasteryScoring'])
 })
 
-test.each(['attach', 'attached', 'started', 'submitted', 'ended'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
-  const f = await fixture('learning', false)
+test.each(['attach', 'attached', 'started', 'submitted', 'ended', 'lifecycle'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
+  const f = await fixture('learning', false, phase === 'lifecycle')
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
@@ -588,6 +588,22 @@ test.each(['attach', 'attached', 'started', 'submitted', 'ended'] as const)('off
     return
   }
   await restoreDevState(f.t.run, 'canvas.start')
+  if (phase === 'lifecycle') {
+    for (const [name, command, revision, lifecycle, bytes] of [
+      ['leave', api.learnAdaptive.leaveThread, 2, 'paused', 8_996],
+      ['resume', api.learnAdaptive.resumeThread, 3, 'ready', 9_082],
+    ] as const) {
+      const { result, metrics } = await f.owner.mutation(async ctx => ({
+        result: await ctx.runMutation(command, { threadId, expectedRevision: revision, idempotencyKey: `ordinary_off_canvas_${name}` }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      }))
+      expect(result).toMatchObject({ kind: 'ok', revision: revision + 1, value: { lifecycle } })
+      expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used,
+        metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([bytes, 8, 8, 3, 0])
+    }
+    expect(await f.t.run(ctx => ctx.db.get(threadId))).not.toHaveProperty('canvasLifecycleBinding')
+    return
+  }
   if (phase === 'ended') {
     const end = Date.now() + 60_000
     await f.t.run(async ctx => {

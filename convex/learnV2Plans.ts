@@ -8,7 +8,7 @@ import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflow
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
-import { convertLegacyCarries, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
+import { convertLegacyCarries, hasLegacyApplicationReferences, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
@@ -550,7 +550,18 @@ const reflow = {
       const ledger = await readTodayAdmissionLedger(learnReadContext(ctx), userId)
       if (ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id)) return reflowDeferred
     }
-    const converted = shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
+    const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
+    const measurementPlan = hasPins || planRoot.hasCanvasContinuations === true || planRoot.hasCarriedApplications === true
+    const readInventory = async () => {
+      if (measurementPlan) ctx = learnReadContext(ctx)
+      await requireLearnActiveWorkPlan(ctx, userId, plan)
+      const sessions = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, measurementPlan)
+      if (sessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
+      return sessions
+    }
+    let inventory: Doc<'studySessions'>[] | undefined
+    const converted = (shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
+      || !planRoot.legacyCarriesConverted && storedInput && hasLegacyApplicationReferences(plan, inventory = await readInventory()))
       ? { legacyCarriesConverted: true as const, legacyCarryConversion: undefined } : undefined
     if (converted) {
       const conversion = await convertLegacyCarries(ctx, planRoot, plan, now)
@@ -560,16 +571,11 @@ const reflow = {
         return reflowDeferred
       }
     }
-    const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
     if (!storedInput) {
       if (converted) await ctx.db.patch(planRoot._id, converted)
       return schedulingUnavailable
     }
-    const measurementPlan = hasPins || planRoot.hasCanvasContinuations === true || planRoot.hasCarriedApplications === true
-    if (measurementPlan) ctx = learnReadContext(ctx)
-    await requireLearnActiveWorkPlan(ctx, userId, plan)
-    const inventory = await readLearnOrdinaryPlanSessions(ctx, userId, plan._id, MAX_SESSIONS, measurementPlan)
-    if (inventory.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
+    inventory ??= await readInventory()
     const sessions = measurementPlan ? inventory.filter(session => !(session.assessmentOpportunityId && session.status === 'cancelled')) : inventory
     const validPriorities = new Set<SchedulingPriority>(['overdue_retained_review', 'prerequisite_remediation', 'due_review', 'new_learning', 'optional_enrichment'])
     const reflow = rescheduleStudySessions({

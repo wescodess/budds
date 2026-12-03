@@ -1,4 +1,5 @@
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { preservesLearnCanvasLifecycleBinding } from './lib/learnV2CanvasBinding'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -157,7 +158,8 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
   if (!authoritativeThread || authoritativeThread.userId !== userId || committed.revision < input.expectedRevision || (!input.allowNoop && committed.revision === input.expectedRevision) || authoritativeThread.revision !== committed.revision) {
     throw new Error('Adaptive command reported a non-authoritative revision')
   }
-  if (ownsTodayCanvasActivity(thread) && thread.revision !== committed.revision) await invalidateTodayAuthority(ctx, userId, [thread._id])
+  if (ownsTodayCanvasActivity(thread) && thread.revision !== committed.revision
+    && !preservesLearnCanvasLifecycleBinding(thread, authoritativeThread)) await invalidateTodayAuthority(ctx, userId, [thread._id])
   const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
     userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,

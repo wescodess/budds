@@ -1413,6 +1413,7 @@ export default defineSchema({
   // Learn Anything V2 is deliberately additive. These records do not share
   // mutable V1 course/session shapes and are unreachable until the V2 gate.
   learningThreads: defineTable({ ...learningThreadFields, hasTodayAuthorities: v.optional(v.literal(true)),
+    canvasLifecycleBinding: v.optional(v.object({ activityId: v.id('learningThreadActivities'), revision: v.number(), boundRevision: v.number() })),
     workPlanPinId: v.optional(v.id('learnPlanWorkPins')) })
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_authorityKind', ['userId', 'learningVoidId', 'authorityKind'])
@@ -1606,6 +1607,7 @@ export default defineSchema({
     legacyCarriesConverted: v.optional(v.literal(true)),
     legacyCarryConversion: v.optional(v.object({
       headRevisionId: v.id('studyPlanRevisions'), cursor: v.union(v.string(), v.null()), pending: v.array(v.id('learnAssessmentOpportunities')),
+      applicationIndex: v.optional(v.literal(true)), awaitingPage: v.optional(v.literal(true)),
     })),
     reflowAuthority: v.optional(v.object({
       headRevisionId: v.id('studyPlanRevisions'), blueprintRevisionId: v.id('learnBlueprintRevisions'), blueprintRecordRevision: v.number(),
@@ -1935,7 +1937,7 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
-    .index('userIdLearningVoidIdStudyPlanIdKindWorkPlanPinIdPlanVersionPhase', ['userId', 'learningVoidId', 'contextPins.studyPlanId', 'purpose.kind', 'workPlanPinId', 'contextPins.canvas.planVersion', 'phase'])
+    .index('userIdLearningVoidIdStudyPlanIdWorkPlanPinIdAssessmentKindPhase', ['userId', 'learningVoidId', 'contextPins.studyPlanId', 'workPlanPinId', 'assessmentPins.kind', 'phase'])
     .index('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', ['userId', 'todayAdmission', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_openAt', ['userId', 'todayAdmission', 'openAt'])

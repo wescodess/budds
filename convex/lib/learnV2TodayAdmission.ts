@@ -1,4 +1,5 @@
 import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { ConvexError, getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -326,7 +327,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     if (!canvas || learnTodayCheckRoute(canvas.threadId, row.delayedCheckId).length > 512) return 'canvas_not_admitted'
     await requireLearnAuthorityReadRoom(ctx, 2)
     const [thread, activity] = await Promise.all([ctx.db.get(canvas.threadId), ctx.db.get(canvas.activityId)])
-    if (!thread || thread.userId !== row.userId || thread.currentActivityId !== canvas.activityId || thread.revision !== canvas.threadRevision
+    if (!thread || thread.userId !== row.userId || !matchesLearnCanvasThreadRevision(thread, canvas)
       || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== row.learningVoidId
       || thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)
       || !activity || activity.userId !== row.userId || activity.threadId !== thread._id || activity.planRevision !== canvas.activityRevision
@@ -569,7 +570,7 @@ type DeliveryAttempt =
   | { surface: Surface, opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
   | { surface: 'today', sessionId: Entry['studySessionId'] }
   | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string,
-    activity?: { id: Id<'learningThreadActivities'>, revision: number, threadRevision: number } }
+    activity?: { id: Id<'learningThreadActivities'>, revision: number, threadRevision: number, boundRevision?: number } }
   | { surface: 'today', opportunityId: Entry['opportunityId'] }
   | { opportunityId: Entry['opportunityId'], presentationRevision: number }
 
@@ -617,7 +618,8 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
     if (!matchesLiveAdmission(row, entry, userId, now) || row.contextPins.kind !== 'session'
       || 'threadId' in target && (row.contextPins.canvas?.threadId !== target.threadId || target.reference !== undefined && row.delayedCheckId !== target.reference
         || target.activity !== undefined && (row.contextPins.canvas.activityId !== target.activity.id
-          || row.contextPins.canvas.activityRevision !== target.activity.revision || row.contextPins.canvas.threadRevision !== target.activity.threadRevision))
+          || row.contextPins.canvas.activityRevision !== target.activity.revision
+          || row.contextPins.canvas.threadRevision !== target.activity.threadRevision && row.contextPins.canvas.threadRevision !== target.activity.boundRevision))
       || 'opportunityRevision' in target && row.revision !== target.opportunityRevision
       || 'sessionRevision' in target && (row.contextPins.sessionRevision !== target.sessionRevision
         && (!entry.grantId || entry.sessionRevision !== target.sessionRevision)

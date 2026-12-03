@@ -1,4 +1,5 @@
 import { insertLearnPinnedAssessment, patchLearnAssessment, retireLearnPlanPinWork } from './learnV2PlanPins'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession } from './learnV2SessionStates'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -87,7 +88,7 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
   const [thread, activity, content] = await Promise.all([ctx.db.get(pins.threadId), ctx.db.get(pins.activityId), ctx.db.get(scope.contextPins.sessionContentId)])
   if (!thread || !activity || !content || thread.userId !== userId || activity.userId !== userId || content.userId !== userId
     || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== scope.learningVoidId || thread.deletionStartedAt !== undefined
-    || thread.currentActivityId !== activity._id || activity.threadId !== thread._id || thread.revision !== pins.threadRevision
+    || !matchesLearnCanvasThreadRevision(thread, pins) || activity.threadId !== thread._id
     || activity.activityClass !== 'factual' || activity.learningVoidId !== scope.learningVoidId
     || activity.objectiveId !== scope.objectiveId || activity.blueprintRevisionId !== scope.blueprintRevisionId
     || activity.sessionContentId !== content._id || activity.planRevision !== pins.activityRevision

@@ -1,6 +1,7 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 
 type ReadCtx = MutationCtx | QueryCtx
 type Plan = Doc<'studyPlanRevisions'>
@@ -17,6 +18,12 @@ type DueWork = Doc<'learnMeasurementDueWork'>
 const MAX_WINDOW_END = 8_640_000_000_000_000
 const PLAN_PIN_RELEASE_GRACE_MS = 24 * 60 * 60_000
 const pinReleaseKey = (id: Pin['_id']) => `plan-pin-release:${id}`
+
+export function isLiveLearnPlanWork(row: Pick<Assessment, 'phase' | 'submissionId'>) {
+  return row.submissionId
+    ? ['submitted_sealed', 'scoring_pending', 'scored_pass', 'scored_fail', 'retryable_failure', 'reconciliation_required'].includes(row.phase)
+    : ['preparing', 'ready', 'test_open'].includes(row.phase)
+}
 
 export async function readLearnPlanPinCatalog(ctx: ReadCtx, userId: string, catalog?: Catalog | null) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery
@@ -72,7 +79,7 @@ export function matchesEndedSealedCanvasThread(row: Assessment, thread: Doc<'lea
   const canvas = context.canvas
   return !!row.workPlanPinId && thread?.userId === row.userId && thread._id === canvas.threadId
     && thread.workPlanPinId === row.workPlanPinId && thread.lifecycle === 'ended'
-    && thread.revision === canvas.threadRevision + 1 && thread.currentActivityId === canvas.activityId
+    && matchesLearnCanvasThreadRevision(thread, canvas, thread.revision - 1)
     && submission?.userId === row.userId && submission._id === row.submissionId
     && 'assessmentOpportunityId' in submission && submission.assessmentOpportunityId === row._id
     && submission.contextPins.kind === 'session' && submission.contextPins.studySessionId === context.studySessionId
@@ -114,11 +121,11 @@ async function insertLearnPlanPin(ctx: MutationCtx, fields: Omit<Pin, '_id' | '_
   return id
 }
 
-export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: AssessmentReference & Pick<Assessment, 'purpose' | 'phase' | 'openAt' | 'closeAt' | 'submissionId'>,
+export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: AssessmentReference & Pick<Assessment, 'purpose' | 'assessmentPins' | 'phase' | 'openAt' | 'closeAt' | 'submissionId'>,
   { plan, boundSession = true, sourceSnapshotIds, catalog, legacyCarry }: AssessmentPinOptions = {}) {
   if (row.purpose.kind === 'calibration' || row.contextPins.kind === 'calibration' || ['invalid', 'cancelled', 'abandoned'].includes(row.phase)) return undefined
   if (legacyCarry) {
-    if (row.purpose.kind !== 'independent_application' || row.contextPins.kind !== 'session' || !boundSession || !plan) return undefined
+    if (row.assessmentPins.kind !== 'session_application' || row.contextPins.kind !== 'session' || !boundSession || !plan) return undefined
   } else if (!await readLearnPlanPinCatalog(ctx, row.userId, catalog)) return undefined
   const ref = row.contextPins
   const now = Date.now()

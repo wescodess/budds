@@ -535,18 +535,22 @@ async function startRetainedTransfer(reflowSchedule: boolean) {
     await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId, order: 0, kind: 'transfer_challenge', content: prompt, claimOrdersJson: '[0]' })
     const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', original._id)).take(32)
+    const retainedSupports: Doc<'learnClaimSupports'>[] = []
     for (const claim of claims) {
       const sessionContentClaimId = await ctx.db.insert('sessionContentClaims', { ...postSealApplicationFields(claim), sessionContentId })
       const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q =>
         q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(8)
-      for (const support of supports) await ctx.db.insert('learnClaimSupports', { ...postSealApplicationFields(support), sessionContentClaimId })
+      for (const support of supports) {
+        const supportId = await ctx.db.insert('learnClaimSupports', { ...postSealApplicationFields(support), sessionContentClaimId })
+        retainedSupports.push((await ctx.db.get(supportId))!)
+      }
     }
     const { submissionId: _submission, scoringJobId: _job, authoritativeAttemptId: _attempt, deliveryGrantId: _grant, workPlanPinId: _pin,
       ...fields } = postSealApplicationFields(basis)
     const opportunityId = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, phase: 'ready', revision: 1,
       purpose: { kind: 'retained_transfer', basisAttemptId: basis.authoritativeAttemptId!, clock },
       contextPins: { ...basis.contextPins, studySessionId, sessionContentId, sessionRevision: 1 },
-      assessmentPins: { ...basis.assessmentPins, caseId, promptDigest: await privacyDigest(prompt) },
+      assessmentPins: { ...basis.assessmentPins, caseId, promptDigest: await privacyDigest(prompt), supportManifestDigest: await privacyDigest(retainedSupports) },
       openAt: clock.openAt, closeAt: clock.closeAt, dueAt: clock.dueAt, checkSequence: 1, originalSlot: true })
     await patchLearnSession(ctx, studySessionId, { assessmentOpportunityId: opportunityId })
     await ctx.db.patch(sessionContentId, { assessmentOpportunityId: opportunityId })
@@ -2358,6 +2362,111 @@ test('reflow pins a verified legacy Canvas application on an ancestor without a 
   expect((await readCapturedCarryPin(f)).pin).toMatchObject({ studyPlanRevisionId: origin, studySessionId: f.studySessionId })
   policy.responses = true
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
+}, 30_000)
+
+const legacyApplicationSurfaces = {
+  calibration: [],
+  independent_application: ['today', 'canvas'],
+  retained_transfer: ['today'],
+  measurement_cold: [],
+  measurement_delayed: [],
+} as const satisfies Record<AssessmentKind, readonly ('today' | 'canvas')[]>
+
+async function restoreNativeLegacyApplication(purpose: 'independent_application' | 'retained_transfer', ancestor: boolean) {
+  const application = purpose === 'independent_application' ? await startNativeApplication() : await startRetainedTransfer(true)
+  const { f, submit } = application
+  const studySessionId = 'retained' in application ? application.retained.studySessionId : application.studySessionId
+  const studyPlanRevisionId = await f.t.run(async ctx => {
+    const session = (await ctx.db.get(studySessionId))!
+    const row = (await ctx.db.get(session.assessmentOpportunityId!))!
+    await ctx.db.patch(row._id, { workPlanPinId: undefined })
+    if (row.workPlanPinId) await ctx.db.delete(row.workPlanPinId)
+    let head = session.studyPlanRevisionId
+    if (ancestor) {
+      head = await seedPreDeferralReflow(ctx, head, Date.now())
+      await ctx.db.patch(head, { resultSnapshot: legacyCarrySnapshot(session._id) })
+      await ctx.db.insert('studySessions', { ...postSealApplicationFields(session), studyPlanRevisionId: head,
+        assessmentOpportunityId: undefined, assessmentPurpose: undefined, workPlanPinId: undefined,
+        startedSessionContentId: undefined, startedSessionContentRevision: undefined, auditReasonCode: 'preserved_during_reflow' })
+    }
+    const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', session.userId)).unique())!
+    await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: undefined })
+    await ctx.db.patch(f.graph.studyPlanId, { hasWorkPlanPins: undefined, reflowAuthority: undefined })
+    await ctx.db.patch(f.graph.learningVoidId, { hasWorkPlanPins: undefined })
+    return head
+  })
+  return { t: f.t, owner: f.owner, studyPlanId: f.graph.studyPlanId, studyPlanRevisionId, studySessionId, answer: submit }
+}
+
+const legacyApplicationMatrix = assessmentValidators.purpose.members.flatMap(member => {
+  const purpose = member.fields.kind.value
+  return legacyApplicationSurfaces[purpose].flatMap(surface => [false, true].map(ancestor => ({ purpose, surface, ancestor })))
+})
+
+test.each(legacyApplicationMatrix)('legacy reflow pins $purpose on $surface with ancestor=$ancestor', async ({ purpose, surface, ancestor }) => {
+  const f = surface === 'canvas' ? await restoreCapturedDevCanvasCarry(!ancestor) : await restoreNativeLegacyApplication(
+    purpose === 'retained_transfer' ? purpose : 'independent_application', ancestor)
+  const readPin = () => f.t.run(async ctx => {
+    const session = (await ctx.db.get(f.studySessionId))!
+    const row = (await ctx.db.get(session.assessmentOpportunityId!))!
+    return { session, row, pin: row.workPlanPinId ? await ctx.db.get(row.workPlanPinId) : null }
+  })
+  const before = await readPin()
+  expect(before.row.purpose.kind).toBe(purpose)
+  expect(before.pin).toBeNull()
+  policy.responses = false
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'legacy_application_convert_then_answer' })).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ activeRevisionId: f.studyPlanRevisionId, legacyCarriesConverted: true })
+  const after = await readPin()
+  expect(after.session).toEqual(before.session)
+  expect(after.pin).toMatchObject({ studyPlanRevisionId: before.session.studyPlanRevisionId, assessmentOpportunityId: before.row._id,
+    studySessionId: before.session._id, releaseDeadline: expect.any(Number) })
+  policy.responses = true
+  const receipt = await f.answer()
+  if (typeof receipt !== 'string') expect(receipt).toMatchObject({ kind: 'accepted' })
+}, 30_000)
+
+test('pausing a pinned Canvas application preserves it through the sweep and resume', async () => {
+  const f = await startedCarry()
+  const { threadId, activityId } = f.applicationCanvas
+  const read = () => f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId })
+  const canvas = (await read())!
+  expect(canvas).toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
+  const leave = { threadId, expectedRevision: canvas.thread.revision, idempotencyKey: 'observe_pinned_canvas_leave' }
+  const paused = await f.owner.mutation(api.learnAdaptive.leaveThread, leave)
+  expect(paused).toMatchObject({ kind: 'ok', revision: canvas.thread.revision + 1 })
+  expect(await f.owner.mutation(api.learnAdaptive.leaveThread, leave)).toEqual(paused)
+  await runLearnDueCron(f.t)
+  expect((await f.t.run(ctx => ctx.db.get(f.application.workPlanPinId!)))?.releasedAt).toBeUndefined()
+  const resumed = await f.owner.mutation(api.learnAdaptive.resumeThread, { threadId, expectedRevision: canvas.thread.revision + 1,
+    idempotencyKey: 'observe_pinned_canvas_resume' })
+  expect(resumed).toMatchObject({ kind: 'ok', revision: canvas.thread.revision + 2 })
+  expect(await read()).toMatchObject({ status: 'started', responsePrompt: canvas.responsePrompt })
+  expect(await f.t.run(ctx => ctx.db.get(f.application._id))).toEqual(f.application)
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId, activityId, studySessionId: f.session._id,
+    expectedRevision: canvas.thread.revision + 2, expectedSessionRevision: canvas.session.revision,
+    response: 'A supported application after resume.', confidence: 3, idempotencyKey: 'observe_pinned_canvas_answer' })).toMatchObject({ kind: 'accepted' })
+}, 30_000)
+
+test.each(['thread', 'activity'] as const)('the due sweep closes a pinned Canvas application after its %s revision changes', async scope => {
+  const f = await startedCarry()
+  const { threadId } = f.applicationCanvas
+  const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId }))!
+  if (scope === 'thread') {
+    expect(await f.owner.mutation(api.learnAdaptive.setIntent, { threadId, expectedRevision: canvas.thread.revision,
+      intent: 'explore', idempotencyKey: 'invalidate_canvas_thread_revision' })).toMatchObject({ kind: 'ok' })
+  } else {
+    const pins = f.application.contextPins
+    if (pins.kind !== 'session' || !pins.canvas) throw new Error('Expected a Canvas binding')
+    await f.t.run(ctx => ctx.db.patch(pins.canvas!.activityId, { planRevision: pins.canvas!.activityRevision + 1 }))
+  }
+  policy.responses = false
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(f.application._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'canvas_not_admitted' })
+  expect((await f.t.run(ctx => ctx.db.get(f.application.workPlanPinId!)))?.releasedAt).toBeDefined()
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_canvas_binding_loss' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
 }, 30_000)
 
 test.each([true, false])('reflow defers a live Canvas carry captured on dev with responses enabled=%s', async responses => {

@@ -128,6 +128,13 @@ describe('ready V2 adaptive Canvas', () => {
       idempotencyKey: 'ordinary_canvas_after_reflow_submit_12345' })
     if (responses) await expect(submission).resolves.toEqual({ version: 'learn-v2.responses.v1', kind: 'rejected', reasonCode: 'unavailable' })
     else await expect(submission).rejects.toThrow('Started Canvas activity is unavailable')
+    const paused = await owner.mutation(api.learnAdaptive.leaveThread, { threadId: attached.threadId,
+      expectedRevision: before.thread.revision, idempotencyKey: 'leave_superseded_ordinary_canvas' })
+    if (paused.kind !== 'ok') throw new Error('Expected the ordinary thread to pause')
+    const resumed = await owner.mutation(api.learnAdaptive.resumeThread, { threadId: attached.threadId,
+      expectedRevision: before.thread.revision + 1, idempotencyKey: 'resume_superseded_ordinary_canvas' })
+    expect(resumed).toMatchObject(responses ? { kind: 'blocked', code: 'lifecycle_unavailable' }
+      : { kind: 'ok', value: { lifecycle: paused.value.previousLifecycle } })
   })
 
   test('responses-off expiry rejects an ordinary Canvas session ended after its slot without writing audit or receipt rows', async () => {

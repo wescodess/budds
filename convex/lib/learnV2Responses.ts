@@ -1,4 +1,5 @@
 import { patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
+import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
@@ -151,11 +152,12 @@ async function currentScope(ctx: ReadCtx, userId: string, row: Target) {
     || session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision) reject('pins_mismatch')
   if (context.canvas) {
     const [thread, activity] = await Promise.all([ctx.db.get(context.canvas.threadId), ctx.db.get(context.canvas.activityId)])
-    if (!thread || !activity || thread.deletionStartedAt !== undefined || thread.revision !== context.canvas.threadRevision
+    if (!thread || !activity || thread.deletionStartedAt !== undefined || !matchesLearnCanvasThreadRevision(thread, context.canvas)
       || thread.currentActivityId !== activity._id || activity.planRevision !== context.canvas.activityRevision
       || activity.planVersion !== context.canvas.planVersion || activity.replayVersion !== context.canvas.replayVersion
       || activity.rendererVersion !== context.canvas.rendererVersion || activity.evaluationContract.version !== context.canvas.evaluationVersion
       || ['ended', 'replaced', 'blocked'].includes(activity.status)) reject('pins_mismatch')
+    if (thread.lifecycle === 'paused') reject('stale_revision')
     if (!await threadSourceAvailable(ctx, userId, thread)) reject('evidence_unavailable')
   }
   return { pins, session, content }
