@@ -44,6 +44,8 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   let closed = false
   const signedOut = ref(false)
   let spent: string | null = null
+  const runRefusals = new Map<string, Map<string, 'refused' | 'closed'>>()
+  const refusalsOf = (account: string) => runRefusals.get(account) ?? runRefusals.set(account, new Map()).get(account)!
 
   function end(target: ReportSession, reason: SessionEnd) {
     if (session.value !== target) return
@@ -70,6 +72,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
       onNoGrant: () => { invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id } },
       onGrantRefused: () => { refusedAccount.value = viewer.account.value },
       onGrantConfirmed: () => { if (refusedAccount.value === viewer.account.value) refusedAccount.value = null },
+      runRefusals: refusalsOf(authority.principal),
       installed: () => viewer.current(),
     })
     session.value = next

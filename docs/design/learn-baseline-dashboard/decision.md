@@ -752,4 +752,26 @@ Resolve these against the real report API before building:
   - checks that a recheck attempt only starts inside a current suspension, and that no recheck timer outlives its suspension;
   - counts run-scoped access refusals as refusals of that seal when it predicts which seal is shown.
 
+### 2026-12-03: a refused run reopens once, then shows as unavailable; only a refused discovery is an account denial (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. Uses the existing "This report isn’t available" and "The latest report run isn’t available" copy and their recovery. No new wording.
+
+**Decision:** a refusal about one run, while discovery still lists the grant, is never shown as the account denial. Showing the account denial to an account that holds a grant would misclassify the error. The account denial now comes only from a refused discovery.
+
+**Change:**
+- Each refusal still fails closed, as recorded above: the gate is set, the snapshot is dropped, the neutral shell shows, and discovery runs again.
+- **First refusal of a run:** once discovery confirms the grant, the dashboard reopens normally.
+- **Refused again after a later discovery confirmed the grant:** the run is closed. It shows as unavailable with the existing copy, or behind the existing banner when an earlier seal can still be shown. The session never reads that run again.
+- **Refusals that belong to the same episode** are folded into it and do not count as a repeat. These are refusals of reads issued before the first refusal, and refusals that arrive before any confirming discovery has succeeded. A run that is waiting for that discovery is not read.
+- **Where the memory lives:** which runs were refused or closed is kept for the page's lifetime, keyed by account, grant and run, so a session restart neither forgets a closure nor reopens the run.
+- **Cost:** the first refusal costs one extra round-trip, and closing a run costs one confirming listing. Nothing loops.
+- **The model-based harness:**
+  - adds a `revoke_run` action, in which the server refuses every read of one run while the grant stays listed;
+  - checks that the account denial appears only after a refused discovery;
+  - checks that once a run has been refused, reopened by a later discovery and refused again, no further read of it is issued, so no refusal-and-reopen cycle repeats;
+  - counts an attempt replaced by its reopen attempt as failed;
+  - accepts an exact read of a seal that an earlier manifest named;
+  - raises the per-step manifest read budget from 8 to 10 to fit the confirming listing. A loop still overruns it at once.
+- **Test runs:** the focused report suites and the touched files run locally. The stock component run is left to CI.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

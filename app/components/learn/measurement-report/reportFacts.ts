@@ -1,3 +1,4 @@
+import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import { placeholderOf, type ReportCell, type ReportDiscovery, type ReportManifest, type SealedManifest, type UnavailableManifest } from './model'
 import type { DecisionManifest, DecisionRequested } from './reportDecision'
 
@@ -27,6 +28,7 @@ export type ReportFacts = {
   runs: Record<string, RunFacts>
   seals: Record<string, SealFacts>
   refusals: Record<string, number>
+  closed: Record<string, number>
   request: RequestRecord | null
   requestAt: number
   discoveryAt: number
@@ -55,6 +57,7 @@ export type FactEvent =
   | { type: 'manifest', run: string, at: number, manifest: ReportManifest }
   | { type: 'cells', seal: SealedManifest, at: number, cells: ReportCell[] }
   | { type: 'refused', seal: string, at: number }
+  | { type: 'closed', run: string, at: number }
   | { type: 'disabled', at: number }
   | { type: 'cycle', run: string, at: number, ok: boolean, confirmed: boolean }
   | { type: 'target', at: number, carry: Carry | null }
@@ -72,9 +75,10 @@ export type FactEvent =
   | { type: 'notice', notice: ReportNotice | null }
   | { type: 'event', event: ReportEvent | null }
 
+const CLOSED: UnavailableManifest = { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'failed', reasonCodes: ['report_unavailable'] }
 export const NO_READ: TargetRead = { target: null, state: 'none', seal: null, receipt: null, cells: null }
 export const EMPTY_FACTS: ReportFacts = {
-  runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, attempt: null, unverifiedAt: 0, held: null, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
+  runs: {}, seals: {}, refusals: {}, closed: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, attempt: null, unverifiedAt: 0, held: null, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
   phase: 'discovering', discovery: null, discoveryErrored: false, requesting: 0, exporting: 0, notice: null, event: null,
 }
 const NO_RUN: RunFacts = { exact: null, exactEndedAt: 0, exactEndedPrevAt: 0, exactFailed: 0, ordinary: null, buildSeen: 0, sealedAt: 0, endedAt: 0, resolvedAt: 0, failed: 0, settled: 0 }
@@ -153,6 +157,8 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       return { ...facts, disabledAt: Math.max(facts.disabledAt, event.at) }
     case 'refused':
       return (facts.refusals[event.seal] ?? 0) >= event.at ? facts : { ...facts, refusals: { ...facts.refusals, [event.seal]: event.at } }
+    case 'closed':
+      return facts.closed[event.run] ? facts : { ...facts, closed: { ...facts.closed, [event.run]: event.at } }
     case 'cycle': {
       const next = withRun(facts, event.run, current => event.ok
         ? { ...current, settled: Math.max(current.settled, event.at) }
@@ -322,7 +328,7 @@ export function pendingRead(facts: ReportFacts, target: string | null, value: Ta
 
 export function deriveRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
   const value = settledRead(facts, target, context)
-  if (!target || !attemptFailed(facts)) return value
+  if (!target || !attemptFailed(facts) || facts.closed[target]) return value
   const since = facts.unverifiedAt
   const run = facts.runs[target]
   const confirmedAt = Math.max(run?.ordinary && run.ordinary.kind !== 'seal' ? run.ordinary.at : 0, run?.exact?.status === 'unavailable' ? run.exact.at : 0, run?.endedAt ?? 0)
@@ -355,11 +361,12 @@ function settledRead(facts: ReportFacts, target: string | null, context: DeriveC
   const { candidate, selectedElsewhere, withdrawn, pending } = withdrawalOf(facts, target)
   const ended = (state: DecisionManifest) => pending && state === 'fallback_ended' ? 'fallback_unknown' : state
   const own = withdrawn ? null : candidate
-  if (own) return sealed(target, 'seal', own)
   const named = ordinary?.kind === 'seal' ? usableSeal(facts, ordinary.seal) : null
   const ownNamed = ordinary?.kind === 'seal' && ordinary.seal === target
   const fallback = named && !ownNamed && (!context.range || inRange(named.manifest, context.range)) ? named : null
-  const unverified = ordinary?.kind === 'seal' && !fallback && !(ownNamed && named)
+  if (facts.closed[target]) return fallback ? sealed(target, 'fallback_ended', fallback) : placeholder(target, 'unavailable', CLOSED)
+  if (own) return sealed(target, 'seal', own)
+  const unverified = ordinary?.kind === 'seal' && !fallback && !(ownNamed && named) && !facts.closed[ordinary.seal]
   const ownSealed = !selectedElsewhere && ownSealKnown(facts, target)
   const exactBuilding = exact?.status === 'building' && !ownSealed
   const ordinaryBuilding = ordinary?.kind === 'building'

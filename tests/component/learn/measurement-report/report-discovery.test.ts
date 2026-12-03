@@ -23,6 +23,7 @@ const server = vi.hoisted(() => ({
   discover: (async () => null) as (principal: string | null) => Promise<unknown>,
   download: null as null | ((principal: string | null) => Promise<void>),
   deny: false,
+  denyDiscovery: false,
   calls: [] as { name: string, principal: string | null }[],
 }))
 const jwt = (claims: { subject: string, expiresAt: number }) =>
@@ -57,6 +58,7 @@ mockNuxtImport('useConvex', () => () => ({
     const name = getFunctionName(reference)
     const principal = auth.subject
     server.calls.push({ name, principal })
+    if (name.endsWith('discoverReports') && server.denyDiscovery) throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' })
     return name.endsWith('discoverReports') ? server.discover(principal) : report(name, principal, args)
   },
 }))
@@ -139,6 +141,7 @@ beforeEach(() => {
   convex.token = authRef<ConvexTokenClaims | null>('convexToken', null)
   useState('learn-report-denied-account').value = null
   server.deny = false
+  server.denyDiscovery = false
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(FIXTURE_NOW)
   server.calls.splice(0)
@@ -708,7 +711,7 @@ describe('Baseline report denial is shared and keyed to the account', () => {
     server.discover = async () => grantFor()
     const user = nextUser()
     signIn(user)
-    server.deny = true
+    server.denyDiscovery = true
     const { page, sidebar } = await mountPage()
     expect(status(page)).toBe('denied')
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
@@ -718,7 +721,7 @@ describe('Baseline report denial is shared and keyed to the account', () => {
     server.discover = async () => grantFor()
     const user = nextUser()
     signIn(user)
-    server.deny = true
+    server.denyDiscovery = true
     const { page, sidebar } = await mountPage()
     expect(status(page)).toBe('denied')
     const before = server.calls.length
@@ -730,7 +733,7 @@ describe('Baseline report denial is shared and keyed to the account', () => {
     expect(status(page)).toBe('denied')
     expect(server.calls.slice(before)).toHaveLength(0)
 
-    server.deny = false
+    server.denyDiscovery = false
     signIn(nextUser())
     await settle()
     expect(status(page)).toBe('active')

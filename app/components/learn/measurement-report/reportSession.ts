@@ -42,6 +42,7 @@ export type ReportSessionDeps = {
   onNoGrant?: () => void
   onGrantRefused?: () => void
   onGrantConfirmed?: () => void
+  runRefusals?: Map<string, 'refused' | 'closed'>
 }
 
 export const POLL_MS = 15_000
@@ -148,7 +149,13 @@ export function createReportSession(deps: ReportSessionDeps) {
   let refreshToken = 0
   let exportToken = 0
   let replacedRead: Promise<void> | null = null
-  const deniedRuns = new Set<string>()
+  const episodes = new Map<string, number>()
+  const runRefusals = deps.runRefusals ?? new Map<string, 'refused' | 'closed'>()
+  const refusalKey = (run: string) => `${grant.value?.viewerGrantId ?? ''}:${run}`
+  const closed = (run: string | null | undefined) => !!run && !!grant.value && runRefusals.get(refusalKey(run)) === 'closed'
+  const awaitingListing = (run: string) => (episodes.get(run) ?? 0) > state.facts.discoveredAt
+  const unreadable = (run: string) => closed(run) || awaitingListing(run)
+  const close = (run: string) => dispatch({ type: 'closed', run, at: ++issued })
   let rechecks = 0
   let recheckTimer: ReturnType<typeof setTimeout> | undefined
   let recheckEpoch = 0
@@ -489,54 +496,45 @@ export function createReportSession(deps: ReportSessionDeps) {
     const reason = refusalOf(error)
     if (!reason) return false
     if (!authorized()) return true
-    refusedOrder = ++issued
-    if (reason === 'denied') {
-      heldView.value = null
-      state.grantRefused = true
-      deps.onGrantRefused?.()
-    }
-    if (reason === 'denied' && grantScoped) {
-      const grantIn = grant.value?.viewerGrantId
-      const blocked = target.value
-      invalidate()
-      void verification({}, async (attempt) => {
-        const result = await rediscover(attempt)
-        if (result !== 'current' || !authorized()) return
-        if (state.discoveryErrored) {
-          blockedRun.value = blocked
-          return
-        }
-        if (grant.value?.viewerGrantId === grantIn) destroy('denied')
-      })
-      return true
-    }
-    if (reason === 'denied' && run && !deniedRuns.has(run.id)) {
-      deniedRuns.add(run.id)
+    const grantIn = grant.value?.viewerGrantId
+    const episode = run ? episodes.get(run.id) ?? (runRefusals.get(refusalKey(run.id)) ? 1 : 0) : 0
+    const unresolved = awaitingListing(run?.id ?? '')
+    if (reason === 'denied' && run && (closed(run.id) || run.at < episode || unresolved)) {
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
-      invalidate()
-      void verification({}, async (attempt) => {
-        const result = await rediscover(attempt)
-        if (result !== 'current' || !authorized()) return
-        if (state.discoveryErrored) {
-          blockedRun.value = run.id
-          commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
-          return
-        }
-        if (latestRun.value?.reportRunId === run.id) {
-          destroy('denied')
-          return
-        }
-        const request = state.facts.request
-        if (request && (request.id === run.id || request.replacedBy === run.id)) commit(() => dispatch({ type: 'request', request: null, at: ++issued }))
-      })
+      if (unresolved && !closed(run.id)) {
+        refusedOrder = ++issued
+        commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+      }
       return true
     }
-    if (reason === 'denied' && run) {
-      commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
-      if (!state.rechecking) void verification({}, attempt => rediscover(attempt))
+    refusedOrder = ++issued
+    if (reason !== 'denied' || (!run && !grantScoped)) {
+      destroy(reason)
       return true
     }
-    destroy(reason)
+    heldView.value = null
+    state.grantRefused = true
+    deps.onGrantRefused?.()
+    const blocked = run?.id ?? target.value
+    if (run) {
+      dispatch({ type: 'refused', seal: run.id, at: ++issued })
+      runRefusals.set(refusalKey(run.id), episode > 0 ? 'closed' : 'refused')
+      if (episode > 0) close(run.id)
+      episodes.set(run.id, refusedOrder)
+    }
+    invalidate()
+    void verification({}, async (attempt) => {
+      const result = await rediscover(attempt)
+      if (result !== 'current' || !authorized()) return
+      if (state.discoveryErrored) {
+        blockedRun.value = blocked
+        if (run) commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+        return
+      }
+      if (!run || grant.value?.viewerGrantId !== grantIn) return
+      const request = state.facts.request
+      if (request && (request.id === run.id || request.replacedBy === run.id)) commit(() => dispatch({ type: 'request', request: null, at: ++issued }))
+    })
     return true
   }
   function scopeNow(seal: string | null = shownSeal.value, refusal: number | null = null, action: ReportAction | null = null): Scope {
@@ -920,8 +918,13 @@ export function createReportSession(deps: ReportSessionDeps) {
         dispatch({ type: 'cycle', run: reportRunId, at: ++issued, ok: result && (liveRead.value.state !== 'reading' || Object.values(state.facts.refusals).some(refusal => refusal > startedAt)), confirmed })
       })
     }
+    if (closed(reportRunId)) {
+      close(reportRunId)
+      return finish(true)
+    }
+    if (awaitingListing(reportRunId)) return finish(false)
     try {
-      if (pending && reportRunId !== current.id) readReplacedExact(current.id, at)
+      if (pending && reportRunId !== current.id && !unreadable(current.id)) readReplacedExact(current.id, at)
       const ownExact = pending && reportRunId === current.id
       let exact = ownExact ? await readExact(reportRunId, at) : null
       if (exact?.status === 'building') confirmed = true
@@ -949,6 +952,10 @@ export function createReportSession(deps: ReportSessionDeps) {
         }
         else if (exact.seal && !sealRefused(state.facts, reportRunId)) page = exact.seal
         else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
+        if (unreadable(page.reportRunId)) {
+          if (closed(page.reportRunId)) close(page.reportRunId)
+          break
+        }
         if (page.reportRunId !== reportRunId && !confirmedSinceRefusal(state.facts, page.reportRunId)) {
           const candidate = await readExact(page.reportRunId, at)
           if (!candidate.seal) {
@@ -1032,7 +1039,6 @@ export function createReportSession(deps: ReportSessionDeps) {
         selections.delete(at)
         if (ok) {
           blockedRun.value = null
-          deniedRuns.clear()
           state.grantRefused = false
           deps.onGrantConfirmed?.()
           clearTimeout(recheckTimer)

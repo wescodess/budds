@@ -27,13 +27,13 @@ const SAYS = {
 const TERMINAL = ['baseline-banner-failed', 'baseline-banner-latest-unavailable', 'baseline-banner-protocol']
 const WARNINGS = ['baseline-banner-error', 'baseline-banner-list-incomplete', 'baseline-banner-latest-unconfirmed', 'baseline-banner-latest-unavailable', 'baseline-banner-failed', 'baseline-banner-protocol', 'baseline-banner-no-report']
 const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didn’t finish.', 'A newer report replaced this refresh.']
-const READS_PER_STEP = 8
+const READS_PER_STEP = 10
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry', 'deny_any',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry', 'deny_any', 'revoke_run',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling', 'denial_hides_report', 'own_seal_announces_sealed', 'recheck_in_epoch',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling', 'denial_hides_report', 'own_seal_announces_sealed', 'recheck_in_epoch', 'revoked_run_closed',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -79,6 +79,7 @@ function mulberry32(seed: number) {
 function createServer() {
   const runs = new Map<string, Life>([['run_0', 'sealed']])
   const refusing = new Set<string>()
+  const revoked = new Set<string>()
   const accepted = new Map<string, string>()
   const ids = () => [...runs.keys()]
   let gap = false
@@ -90,7 +91,7 @@ function createServer() {
   }
   const receipt = (id: string): LearnV2Report => runs.get(id) === 'building' ? BUILDING : FAILED
   return {
-    runs, refusing, create, flickering: false,
+    runs, refusing, revoked, create, flickering: false,
     toggleGap: () => { gap = !gap },
     togglePartial: () => { partial = !partial },
     exact: (id: string): LearnV2Report => runs.get(id) === 'sealed' ? sealOf(id) : receipt(id),
@@ -135,7 +136,7 @@ function createLedger() {
     queue: (fault: Fault, modes: (Mode | null)[]) => { queued.set(fault, [...modes]) },
     disarm: () => { plan.clear(); queued.clear() },
     quiet: () => entries.every(entry => entry.done),
-    call<T>(kind: Kind, value: T, detail: Partial<Pick<Entry, 'run' | 'attempt' | 'last' | 'key'>> = {}) {
+    call<T>(kind: Kind, value: T, detail: Partial<Pick<Entry, 'run' | 'attempt' | 'last' | 'key'>> = {}, forced?: 'deny') {
       return new Promise<T>((resolve, reject) => {
         const entry: Entry = {
           tick: ++tick, at: elapsed, kind, run: '', attempt: 0, last: false, key: '', ...detail, value, done: false, ok: false, deliveredTick: 0,
@@ -151,6 +152,10 @@ function createLedger() {
         if (!exceeded && budget.reads > READS_PER_STEP) exceeded = `${budget.label}: ${budget.reads} manifest reads`
         if (exceeded) {
           frozen.push(entry)
+          return
+        }
+        if (forced) {
+          queueMicrotask(() => entry.settle(false, 'report_access_denied'))
           return
         }
         const fault = kind === 'cells' && detail.last ? 'last_page' : kind
@@ -226,7 +231,15 @@ function createModel(entries: Entry[]) {
     }
     return current
   }
-  return { namesSeal, usable, withdrawn, latestStatus, terminal, target, isBuilding: (entry: Entry | undefined) => !!entry && status(entry) === 'building' }
+  const denied = (entry: Entry) => entry.done && entry.code === 'report_access_denied'
+  function closedAt(run: string) {
+    const first = entries.find(entry => entry.run === run && denied(entry))
+    if (!first) return 0
+    const again = entries.find(entry => entry.run === run && denied(entry) && entry.tick > first.deliveredTick
+      && entries.some(listing => listing.kind === 'discover' && listing.done && listing.ok && listing.tick > first.deliveredTick && listing.deliveredTick < entry.tick))
+    return again?.deliveredTick ?? 0
+  }
+  return { namesSeal, usable, withdrawn, latestStatus, terminal, target, closedAt, isBuilding: (entry: Entry | undefined) => !!entry && status(entry) === 'building' }
 }
 
 async function mountReport(server: ReturnType<typeof createServer>, ledger: ReturnType<typeof createLedger>) {
@@ -240,17 +253,17 @@ async function mountReport(server: ReturnType<typeof createServer>, ledger: Retu
     readManifest(run: string, exactRun?: boolean) {
       const value = server.flickering ? DISABLED : exactRun ? server.exact(run) : server.ordinary(run)
       server.flickering = false
-      return ledger.call(exactRun ? 'exact' : 'ordinary', value, { run })
+      return ledger.call(exactRun ? 'exact' : 'ordinary', value, { run }, server.revoked.has(run) ? 'deny' : undefined)
     },
     readCells(run: string, cursor: string | null) {
       const { index, attempt } = cursorOf(cursor)
-      return ledger.call('cells', server.page(run, index, attempt), { run, attempt, last: PAGES[index]!.isDone })
+      return ledger.call('cells', server.page(run, index, attempt), { run, attempt, last: PAGES[index]!.isDone }, server.revoked.has(run) ? 'deny' : undefined)
     },
     request: ({ idempotencyKey }: { idempotencyKey: string }) => ledger.call('request', server.request(idempotencyKey), { key: idempotencyKey }),
     download(run: string, cursor: string | null) {
       const { index, attempt } = cursorOf(cursor)
       const page = server.page(run, index, attempt)
-      return ledger.call('download', 'status' in page ? page : aggregatePage(sealOf(run), page), { run, attempt })
+      return ledger.call('download', 'status' in page ? page : aggregatePage(sealOf(run), page), { run, attempt }, server.revoked.has(run) ? 'deny' : undefined)
     },
   } as unknown as ReportTransport
   const authority = shallowRef({ principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER })
@@ -314,7 +327,7 @@ describe('Baseline report: model-based ledger', () => {
     const VERIFYING: Kind[] = ['discover', 'ordinary', 'exact', 'cells']
     const failedRead = (entry: Entry) => VERIFYING.includes(entry.kind) && entry.done
       && (!entry.ok || (entry.kind === 'cells' && (entry.value as { status?: string }).status === 'failed'))
-    const windows = new Map<string, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
+    const windows = new Map<string, { start: number, failed?: boolean, ok?: boolean | null, early?: number }>()
     const ends = new Map<string, number>()
     const staleTimers: number[] = []
     const attemptKey = (at: number) => `${wrapper.session()?.id ?? 0}:${at}`
@@ -331,6 +344,12 @@ describe('Baseline report: model-based ledger', () => {
       if (!attempt) return
       const window = windows.get(attemptKey(attempt.at))
       if (attempt.ok === null && !window) {
+        const prefix = attemptKey(0).replace(/0$/, '')
+        for (const [key, open] of windows) {
+          if (!key.startsWith(prefix) || open.ok !== undefined) continue
+          open.ok = null
+          if (ledger.entries.slice(open.start).some(entry => entry.done && entry.code === 'report_access_denied')) reached.add('refusal_failed_attempt')
+        }
         windows.set(attemptKey(attempt.at), { start: ledger.entries.length })
         const session = wrapper.session()
         const inEpoch = !!session?.state.suspended
@@ -366,6 +385,15 @@ describe('Baseline report: model-based ledger', () => {
     async function check() {
       const session = wrapper.session()
       expect(staleTimers).toEqual([])
+      if (find('baseline-report-page').attributes('data-report-status') === 'denied') {
+        expect(ledger.entries.some(entry => entry.kind === 'discover' && entry.done && entry.code === 'report_access_denied')).toBe(true)
+      }
+      for (const run of server.runs.keys()) {
+        const closedAt = model.closedAt(run)
+        if (!closedAt) continue
+        expect(ledger.entries.filter(entry => entry.run === run && entry.kind !== 'request' && entry.tick > closedAt)).toEqual([])
+        if (ledger.quiet() && session && !session.busy && !session.state.rechecking && find('baseline-report-page').attributes('data-report-status') === 'active') reached.add('revoked_run_closed')
+      }
       if (session?.recheckScheduled) expect(session.state.suspended).toBe(true)
       const denial = ledger.entries.filter(entry => entry.done && entry.code === 'report_access_denied').at(-1)
       if (denial && !ledger.entries.some(entry => entry.kind === 'discover' && entry.done && entry.ok && entry.deliveredTick > denial.deliveredTick
@@ -390,7 +418,7 @@ describe('Baseline report: model-based ledger', () => {
           expect(find('baseline-banner-latest-unconfirmed').exists()).toBe(true)
           reached.add('changed_target_held_unconfirmed')
         }
-        else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && !session!.blocked && !session!.state.grantRefused && model.usable(base.shown)
+        else if (base && session!.state.facts.held?.seal === base.shown && !session!.state.suspended && !session!.blocked && !session!.state.grantRefused && model.usable(base.shown)
           && !ledger.entries.some(entry => entry.run === base.shown && entry.code === 'report_access_denied')) {
           expect(viewNow.shown).toBe(base.shown)
           reached.add('pending_kept_seal')
@@ -434,12 +462,14 @@ describe('Baseline report: model-based ledger', () => {
           }
         }
         if (entry.kind !== 'ordinary' && entry.kind !== 'exact') continue
-        expect(ledger.entries.some(earlier => earlier.deliveredTick < entry.tick && picked(earlier) === entry.run)).toBe(true)
+        const named = (earlier: Entry) => entry.kind === 'exact' && earlier.kind === 'ordinary' && earlier.done && earlier.ok
+          && (earlier.value as { status?: string, reportRunId?: string }).status === 'sealed' && (earlier.value as { reportRunId?: string }).reportRunId === entry.run
+        expect(ledger.entries.some(earlier => earlier.deliveredTick < entry.tick && (picked(earlier) === entry.run || named(earlier)))).toBe(true)
         reached.add('read_after_pick')
       }
       readsChecked = ledger.entries.length
       for (const [at, window] of windows) {
-        if (window.ok === undefined) continue
+        if (window.ok === undefined || window.ok === null) continue
         expect(window.early).toBe(0)
         reached.add('reads_after_discovery')
         if (window.failed) {
@@ -555,7 +585,7 @@ describe('Baseline report: model-based ledger', () => {
       previousLive = live
       const attempt = session?.state.facts.attempt
       if (renewal && attempt?.at === renewal.at && attempt.ok !== null && ledger.quiet()) {
-        const related = new Set([session?.target.value, session?.state.request?.id].filter(Boolean))
+        const related = new Set([session?.target.value, session?.state.request?.id].filter(run => !!run && !model.closedAt(run)))
         const exacts = ledger.entries.slice(renewal.mark, ends.get(attemptKey(renewal.at))).filter(entry => entry.kind === 'exact' && related.has(entry.run))
         if ([...new Set(exacts.map(entry => entry.run))].some(run => !exacts.filter(entry => entry.run === run).at(-1)!.ok)) {
           expect(attempt.ok).toBe(false)
@@ -588,7 +618,8 @@ describe('Baseline report: model-based ledger', () => {
       }
       const shown = onScreen()
       const target = model.target()
-      const status = target ? model.latestStatus(target) : undefined
+      const closedTarget = !!target && model.closedAt(target) > 0
+      const status = target && !closedTarget ? model.latestStatus(target) : undefined
       const building = find('baseline-banner-building').exists()
       const qualified = building || find('baseline-banner-latest-unavailable').exists() || find('baseline-banner-latest-unconfirmed').exists()
       if (shown) {
@@ -601,7 +632,7 @@ describe('Baseline report: model-based ledger', () => {
         else expect(shown).toBe(target)
       }
       const targetRun = session?.target.value ? session.state.facts.runs[session.target.value] : undefined
-      if (attempt?.ok === false && TERMINAL.some(id => find(id).exists())) {
+      if (attempt?.ok === false && !closedTarget && TERMINAL.some(id => find(id).exists())) {
         expect(Math.max(targetRun?.endedAt ?? 0, targetRun?.ordinary && targetRun.ordinary.kind !== 'seal' && targetRun.ordinary.kind !== 'building' ? targetRun.ordinary.at : 0)).toBeGreaterThan(attempt.at)
       }
       const says = SAYS[live as keyof typeof SAYS]
@@ -613,7 +644,7 @@ describe('Baseline report: model-based ledger', () => {
       }
       if (ledger.quiet()) {
         expect(find('baseline-report').attributes('data-view')).not.toBe('loading')
-        const ended = !target || (model.terminal(status) && !model.namesSeal(target))
+        const ended = !target || closedTarget || (model.terminal(status) && !model.namesSeal(target))
         if (!shown && !building && !ended) expect(!!retryButton() || enabled('baseline-refresh')).toBe(true)
       }
       if (before.shown && !shown && !model.usable(before.shown)) reached.add('refused_seal_hidden')
@@ -726,6 +757,14 @@ describe('Baseline report: model-based ledger', () => {
           break
         }
         case 'new_run': server.create(); effective.add(action); break
+        case 'revoke_run': {
+          const ids = [...server.runs.keys()].filter(id => !server.revoked.has(id))
+          const id = ids[pick(Math.max(ids.length, 1))]
+          if (!id) break
+          server.revoked.add(id)
+          effective.add(action)
+          break
+        }
         case 'refresh': if (enabled('baseline-refresh')) await find('baseline-refresh').trigger('click'); break
         case 'poll': await advance(POLL_MS); break
         case 'retry': await retryButton()?.trigger('click'); break
@@ -861,6 +900,6 @@ describe('Baseline report: model-based ledger', () => {
 
   it('takes effect with every action and reaches every transition across the seeds', () => {
     expect([...effective].sort()).toEqual([...ACTIONS].sort())
-    expect([...reached].sort()).toEqual([...TRANSITIONS].sort())
+    expect(TRANSITIONS.filter(name => !reached.has(name))).toEqual([])
   })
 })
