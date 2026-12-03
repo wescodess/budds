@@ -15,7 +15,6 @@ import { hasUnresolvedPilotDeliveryLoss } from './learnV2CheckActionability'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
 type DeliverySurface = NonNullable<Opportunity['pilotDeliveryWitness']>['surface']
-const MINIMUM_PILOT_PLAYABLE_MS = 60_000
 
 export function hasPilotDeliveryWitness(row: Opportunity, surface: DeliverySurface) {
   const witness = row.pilotDeliveryWitness
@@ -79,17 +78,10 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
 
 export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity, mode: 'miss' | 'cancellation' = 'miss'): Promise<PilotCheckFact | null> {
   const { openAt, closeAt, pilotDeliveryWitness: witness, pilotSurfaceLostAt, pilotDeliveryDeniedAt } = row
-  if (witness?.surfaceEndsAt !== undefined && witness.surfaceEndsAt >= openAt && witness.surfaceEndsAt < closeAt) return 'evidence_lost'
-  if (pilotDeliveryDeniedAt !== undefined && pilotDeliveryDeniedAt >= openAt && pilotDeliveryDeniedAt < closeAt) return 'evidence_lost'
+  if ([witness?.surfaceEndsAt, pilotSurfaceLostAt, pilotDeliveryDeniedAt]
+    .some(time => time !== undefined && time >= openAt && time < closeAt)) return 'evidence_lost'
+  if (mode === 'miss' && (!witness || witness.effectiveAt !== openAt || !hasPilotDeliveryWitness(row, witness.surface))) return 'evidence_lost'
   const surface = witness?.surface ?? (row.contextPins.kind !== 'calibration' ? row.contextPins.checkSurface?.surface : undefined)
     ?? (row.contextPins.kind === 'session' && row.contextPins.canvas ? 'canvas' : 'today')
-  if (!await pilotHadDeliveryAccess(ctx, row, surface, openAt, closeAt)) return 'evidence_lost'
-  if (mode === 'cancellation') {
-    return pilotSurfaceLostAt !== undefined && pilotSurfaceLostAt >= openAt && pilotSurfaceLostAt < closeAt ? 'evidence_lost' : null
-  }
-  if (!witness) return row.purpose.kind === 'measurement_delayed' && row.eligibleAt === undefined ? 'delivery_window_unavailable' : 'evidence_lost'
-  if (witness.openAt !== openAt || witness.closeAt !== closeAt
-    || pilotSurfaceLostAt !== undefined && pilotSurfaceLostAt >= witness.effectiveAt && pilotSurfaceLostAt < closeAt) return 'evidence_lost'
-  const readyAt = Math.max(openAt, witness.effectiveAt)
-  return closeAt - readyAt < MINIMUM_PILOT_PLAYABLE_MS ? 'delivery_window_unavailable' : null
+  return await pilotHadDeliveryAccess(ctx, row, surface, openAt, closeAt) ? null : 'evidence_lost'
 }

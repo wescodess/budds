@@ -408,6 +408,7 @@ test.each([
     if (stage === 'cold closure') {
       const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
         q.eq('userId', userId).eq('assignmentId', closed.assignmentId).eq('horizonDays', 7)).unique()))!
+      await openReportCheckAtStart(f, day7)
       vi.setSystemTime(day7.closeAt)
       await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
     }
@@ -447,7 +448,7 @@ test.each([
   if (kind !== 'cold') {
     vi.setSystemTime(delayed.openAt)
     await close(delayed._id)
-  }
+  } else if (reasonCode === 'system_check_capacity') await openReportCheckAtStart(f, delayed)
   vi.setSystemTime(delayed.closeAt)
   await materialize()
   expect(await f.t.run(ctx => ctx.db.get(kind === 'cold' ? cold._id : delayed._id))).toMatchObject({ phase: 'cancelled', reasonCode })
@@ -684,6 +685,7 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
     await materialize()
     const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
       q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+    await openReportCheckAtStart(f, day7, materialize)
     vi.setSystemTime(day7.closeAt)
     await materialize()
     await assertDisposition(cold)
@@ -1041,6 +1043,12 @@ function materializePilotDueWork(f: Pilot) {
     'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
 }
 
+async function openReportCheckAtStart(f: Pilot, row: Doc<'learnAssessmentOpportunities'>, materialize = () => materializePilotDueWork(f)) {
+  vi.setSystemTime(row.openAt)
+  await materialize()
+  expect(await f.t.run(ctx => ctx.db.get(row._id))).toMatchObject({ pilotDeliveryWitness: { effectiveAt: row.openAt } })
+}
+
 test('Today admission and the shared grant can each witness a pilot cold check', async () => {
   const f = await pilot()
   await f.reserve()
@@ -1083,27 +1091,31 @@ test('a served Today prompt witnesses a pilot check while its lesson is planned'
 
   vi.setSystemTime(cold.closeAt)
   await materializePilotDueWork(f)
-  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missing_cold' })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
   const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
   vi.setSystemTime(day7.closeAt)
   await materializePilotDueWork(f)
-  await expectCheckClosureReport(f, cold.assignmentId!, 'missing_cold', 'missing_cold', null)
+  await expectCheckClosureReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', null)
 })
 
-test('publishing the bound lesson witnesses an enrolled Today check', async () => {
+test('publishing the bound lesson late witnesses the Today check without counting a learner miss', async () => {
   const f = await pilot()
   await f.reserve()
   const cold = await enrollTodayCold(f)
   expect(cold.pilotDeliveryWitness).toBeUndefined()
+  const atOpening = await f.owner.query(api.learnV2Today.getToday, {})
+  expect(atOpening).toMatchObject({ status: 'empty' })
+  expect(atOpening).not.toHaveProperty('checkPointers.checks.0')
   const publishedAt = cold.openAt + 1
   vi.setSystemTime(publishedAt)
   await f.publish()
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ status: 'ready', assessment: { kind: 'check' } })
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'ready',
     pilotDeliveryWitness: { surface: 'today', effectiveAt: publishedAt, openAt: cold.openAt, closeAt: cold.closeAt } })
   vi.setSystemTime(cold.closeAt)
   await materializePilotDueWork(f)
-  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missing_cold' })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
 })
 
 test('Today delivers the lesson after accepting cancellation and settles the check at close', async () => {
@@ -1468,6 +1480,7 @@ test.each(canvasSettlementCases)('$deliveryPath settles the cold check when $sur
     expect(settled?.pilotSurfaceLostAt).toBe(cold.openAt + 2)
     expect(delayed.pilotSurfaceLostAt).toBeUndefined()
   }
+  if (disposition !== 'evidence_unavailable') await openReportCheckAtStart(f, delayed)
   vi.setSystemTime(delayed.closeAt)
   await materializePilotDueWork(f)
   await expectCheckClosureReport(f, cold.assignmentId!, disposition, disposition, null)
@@ -1583,6 +1596,7 @@ test.each([
   expect(closed.facts.at(-1)?.fact).toMatchObject({ status: phase, reasonCode: reason })
   const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  if (reason === 'abandoned') await openReportCheckAtStart(f, delayed)
   vi.setSystemTime(delayed.closeAt)
   await materialize()
   await expectCheckClosureReport(f, cold.assignmentId!, reason, reason, null)
@@ -1596,9 +1610,11 @@ test.each([
   ['ready just before close then cancel', -2, 'cancel', 'abandoned', 'abandoned'],
   ['ready late then cancel then lose access', 1, 'cancel then revoke', 'evidence_unavailable', 'evidence_unavailable'],
   ['ready late then lose access then cancel', 1, 'revoke then cancel', 'evidence_unavailable', 'evidence_unavailable'],
-  ['ready late then no action', 1, 'none', 'missed_window', 'abandoned'],
-  ['ready for one full minute then no action', -60_000, 'none', 'missed_window', 'abandoned'],
-  ['ready for less than a minute then no action', -59_999, 'none', 'system_due_work_late', 'missing_delayed'],
+  ['ready at opening then no action', 0, 'none', 'missed_window', 'abandoned'],
+  ['ready one millisecond late then no action', 1, 'none', 'evidence_unavailable', 'evidence_unavailable'],
+  ['ready for one full minute then no action', -60_000, 'none', 'evidence_unavailable', 'evidence_unavailable'],
+  ['ready for less than a minute then no action', -59_999, 'none', 'evidence_unavailable', 'evidence_unavailable'],
+  ['still preparing at close with no action', null, 'none', 'evidence_unavailable', 'evidence_unavailable'],
 ] as const)('delayed settlement after $0', async (_case, offset, action, reason, disposition) => {
   const f = await pilot()
   await f.reserve()
@@ -1614,10 +1630,10 @@ test.each([
     q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
   const { openAt, closeAt } = await day7()
   const cancelBeforeReadiness = action === 'cancel before readiness' || action === 'cancel before readiness then revoke'
-  vi.setSystemTime((offset >= 0 ? openAt : closeAt) + offset)
-  if (!cancelBeforeReadiness) await materialize()
+  vi.setSystemTime(offset === null ? closeAt : (offset >= 0 ? openAt : closeAt) + offset)
+  if (!cancelBeforeReadiness && offset !== null) await materialize()
   const check = await day7()
-  if (cancelBeforeReadiness) {
+  if (cancelBeforeReadiness || offset === null) {
     expect(check.phase).toBe('preparing')
     expect(check.pilotDeliveryWitness).toBeUndefined()
   } else expect(check).toMatchObject({ phase: 'ready', pilotDeliveryWitness: { effectiveAt: Date.now() } })

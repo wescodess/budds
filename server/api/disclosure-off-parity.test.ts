@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { getFunctionName, type FunctionReference } from 'convex/server'
 import { unzipSync } from 'fflate'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { api } from '../../convex/_generated/api'
+import { api, internal } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
 import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
@@ -18,7 +18,7 @@ import { signMessageProvenance } from '../../shared/learn-v2-message-provenance'
 import { CLAIM_ENTAILMENT_VERSION, type SpokenUtteranceEntailmentInput } from '../utils/audio-overview-grounding'
 
 const { mutation, query, fetchMedia, evaluateTypedDecision } = vi.hoisted(() => ({ mutation: vi.fn(), query: vi.fn(), fetchMedia: vi.fn(), evaluateTypedDecision: vi.fn() }))
-const disclosure = vi.hoisted(() => ({ responses: false }))
+const disclosure = vi.hoisted(() => ({ responses: false, enrollment: false }))
 vi.mock('convex/browser', () => ({ ConvexHttpClient: class { setAuth() {}; mutation = mutation; query = query } }))
 vi.mock('../utils/r2-folder', () => ({ fetchPrivateR2Object: fetchMedia }))
 vi.mock('../utils/rate-limit', () => ({ requireRateLimit: async () => undefined }))
@@ -31,7 +31,8 @@ vi.mock('../utils/learning-decisions', async original => ({
 }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get responses() { return disclosure.responses } } }
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return disclosure.responses }, get enrollment() { return disclosure.enrollment } } }
 })
 vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
 vi.stubGlobal('createError', (options: { message: string }) => Object.assign(new Error(options.message), options))
@@ -80,6 +81,7 @@ let s: Awaited<ReturnType<typeof helpConsumerFixture>>, r: Awaited<ReturnType<ty
 async function resetFixture() {
   vi.useRealTimers()
   disclosure.responses = false
+  disclosure.enrollment = false
   vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', 'fixture-job-secret'); vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN', 'fixture-worker-token-00000000000000000'); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', ''); vi.stubEnv('BETTER_AUTH_SECRET', ''); vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001)
   vi.mocked(useRuntimeConfig).mockReturnValue({ public: { convex: { url: 'https://test.convex.cloud' } } } as never)
   s = await helpConsumerFixture(modules, true, true)
@@ -599,6 +601,23 @@ test.each(ragWorkflows)('real RAG success matches dev (responses=$responses stre
   if (workflow.responses && !pilotWork) expect(cost).toEqual((devRequests.requests as Record<string, Cost>)[fixture])
   else expectRequestCost(fixture, cost, 1)
 }))
+
+test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (responses=$responses stream=$stream scoped=$scoped)', async workflow => {
+  disclosure.responses = true
+  disclosure.enrollment = true
+  const catalog = s.f.rows.learnAssessmentCatalogs
+  await s.t.run(ctx => ctx.db.patch(catalog, { measurementCapability: { enabled: true } }))
+  await expect(s.t.mutation(internal.learnV2PilotSpaces.create, {
+    tokenIdentifier: HELP_OWNER.tokenIdentifier, idempotencyKey: 'idle-rag-parity-pilot',
+  })).resolves.not.toBeNull()
+  await s.t.run(ctx => ctx.db.patch(catalog, { measurementCapability: undefined }))
+  disclosure.enrollment = false
+
+  const { fixture, cost, result } = await runRagWorkflow(workflow)
+  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
+  const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
+  expect(cost).toEqual({ ...baseline, ranges: baseline.ranges + Number(!workflow.responses && !workflow.scoped) })
+})
 
 test('RAG checks live source authority before returning each stream chunk', async () => {
   const sent: string[] = []

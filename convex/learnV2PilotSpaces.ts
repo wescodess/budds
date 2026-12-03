@@ -5,7 +5,7 @@ import { pilotInternalMutation as internalMutation, pilotInternalQuery as intern
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarkerForOwner, pilotTargets, readPilotSpace, registerPilotMember, revokePilotEvidence } from './lib/learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, forgetOwnerPilotMarker, isRetiringPilot, matchesPilotTargets, ownerPilotMarker, PILOT_SPACE_TITLE, pilotMarkerForOwner, pilotMarkerForTargets, pilotTargets, readPilotSpace, registerPilotMember, revokePilotEvidence } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilot-space'
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { LearnAccessError } from '../shared/learn-v2-errors'
@@ -27,11 +27,9 @@ export const assertRouteTarget = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new LearnAccessError('Unauthenticated')
-    function* targets() {
-      for (const reference of args.references) yield* pilotTargets(helpReference, reference)
-      yield* args.targets ?? []
-    }
-    await assertPilotGenerationAllowed(ctx, targets(), identity.tokenIdentifier)
+    const targets = [...args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), ...(args.targets ?? [])]
+    const marker = await pilotMarkerForTargets(ctx, identity.tokenIdentifier, targets)
+    if (marker && await matchesPilotTargets(ctx, marker, targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
     return null
   },
 })
