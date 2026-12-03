@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
-import type { NuxtConfig } from 'nuxt/schema'
+import type { NuxtConfig, NuxtPage } from 'nuxt/schema'
+import { LEARN_MEASUREMENT_CAPABILITIES } from './shared/learn-v2-measurement-storage-manifest'
 import { isQuizSemanticShadowEnabled, quizSemanticActivationDecision } from './server/utils/learning-decisions/activation'
 
 function readConfiguredValue(...names: string[]) {
@@ -36,11 +37,20 @@ const quizSemanticShadowEnabled = isQuizSemanticShadowEnabled(
   { applicationEnvironment, pagesEnvironment, pagesBranch, convexUrl },
 )
 const serverAuthEnabled = process.env.NODE_ENV !== 'development'
+const reportsEnabled: boolean = LEARN_MEASUREMENT_CAPABILITIES.reports
+const REPORT_PAGE = '/pages/app/learn/internal/baseline-report.vue'
+const withoutReportPage = (pages: NuxtPage[]) => {
+  for (let index = pages.length - 1; index >= 0; index--) {
+    if (pages[index]!.file?.endsWith(REPORT_PAGE)) pages.splice(index, 1)
+    else if (pages[index]!.children) withoutReportPage(pages[index]!.children!)
+  }
+}
 const routeRules = {
   '/': { auth: serverAuthEnabled ? 'user' as const : undefined },
   '/chat': { auth: serverAuthEnabled ? 'user' as const : undefined },
   '/app': { auth: serverAuthEnabled ? 'user' as const : undefined },
   '/app/**': { auth: serverAuthEnabled ? 'user' as const : undefined },
+  ...(reportsEnabled ? { '/app/learn/internal/baseline-report': { auth: serverAuthEnabled ? 'user' as const : undefined, ssr: false } } : {}),
   '/login': { auth: serverAuthEnabled ? 'guest' as const : undefined },
   '/audio/**': { swr: 300 },
 } as unknown as NonNullable<NuxtConfig['routeRules']>
@@ -48,6 +58,12 @@ const routeRules = {
 export default defineNuxtConfig({
   css: ['~/assets/css/tailwind.css'],
   compatibilityDate: '2025-01-01',
+  ...(reportsEnabled ? { app: { head: { title: 'Budds' } } } : {}),
+  hooks: {
+    'pages:extend'(pages) {
+      if (!reportsEnabled) withoutReportPage(pages)
+    },
+  },
   vite: {
     plugins: [tailwindcss()],
   },

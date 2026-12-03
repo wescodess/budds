@@ -48,7 +48,8 @@ export function reportControl(run: Doc<'learnMeasurementReportRuns'>) {
 export async function approvalDigest(approval: LearnReportApproval) {
   return privacyDigest({ ...approval, owners: [...approval.owners].sort() })
 }
-function deny(): never { throw new Error('Learn access denied') }
+const DENIED = 'Learn access denied'
+function deny(): never { throw new Error(DENIED) }
 async function requireConfiguredReportViewer(ctx: QueryCtx | MutationCtx) {
   const userId = await requireAuth(ctx)
   if (!LEARN_REPORT_APPROVALS.some(approval => approval.tokenIdentifier === userId)) deny()
@@ -97,7 +98,9 @@ export async function requireReportRun(ctx: QueryCtx | MutationCtx, reportRunId:
       const approval = approvedReportGrant(grant, userId)
       const scopeDigest = await approvalDigest(approval)
       if (reportRunMatchesApproval(run, approval, scopeDigest)) return { run, approval, scopeDigest }
-    } catch { /* Another active grant may still authorize this exact scope. */ }
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== DENIED) throw error
+    }
   }
   return deny()
 }

@@ -15,6 +15,7 @@ import {
   LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION as queryVersion, LEARN_REPORT_POPULATIONS, deriveLearnReportLearnerKey,
   buildPublishedLearningMeasurementReport, fingerprintLearnReportInput, reconcileLearnReportSourceRows,
   learnReportInputSnapshotSchema, learnPublishedReportMetricSchema, validateLearnPublishedMeasurementReportCells, publishLearnReportProvenance, type LearnReportInputSnapshot,
+  type LearnPublishedReportMetric,
 } from '../shared/learn-v2-measurement-report'
 import { learnSerializedBytes } from '../shared/learn-v2-responses'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS as limits, LEARN_MEASUREMENT_STORAGE_VERSION as storageVersion } from '../shared/learn-v2-measurement-storage-manifest'
@@ -34,7 +35,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { requireAuth } from './lib/auth'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
-import { deniedReportAccess, reportAccessError, writeReportAccessAudit, REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, type ReportAccessAction } from './lib/learnV2MeasurementReportAudit'
+import { deniedReportAccess, failedReportAccess, reportAccessError, reportOperationalFailure, writeReportAccessAudit, REPORT_ACCESS_AUDIT_BATCH, REPORT_ACCESS_AUDIT_RETENTION_MS, type ReportAccessAction } from './lib/learnV2MeasurementReportAudit'
 
 const unavailable = (status: 'disabled' | 'unavailable' | 'building', reason: LearnV2ReportOperationalReason) => ({ version, status, reasonCodes: status === 'disabled' ? [reason, 'protocol_not_frozen' as const] : [reason] })
 const failedReceipt: Extract<LearnV2Report, { status: 'failed' }> = { version, status: 'failed', reasonCodes: [REPORT_FAILURE_REASON] }
@@ -108,11 +109,11 @@ async function auditedAccess<T extends ReportAccessResult>(ctx: MutationCtx, act
   access: () => Promise<{ userId: string, reportRunId: Id<'learnMeasurementReportRuns'> | null, result: T }>): Promise<T> {
   let completed: { userId: string, reportRunId: Id<'learnMeasurementReportRuns'> | null, result: T }
   try { completed = await access() }
-  catch (error) { deniedReportAccess(); throw reportAccessError(error) }
+  catch (error) { throw failedReportAccess(error) }
   const { result } = completed
   const reportRunId = 'reportRunId' in result ? result.reportRunId : 'manifest' in result ? result.manifest.reportRunId : completed.reportRunId
   try { await writeReportAccessAudit(ctx, completed.userId, reportRunId, action, 'status' in result ? result.status : 'read') }
-  catch { console.info({ status: 'failed' }); throw new Error('Report audit unavailable') }
+  catch { console.info({ status: 'failed' }); throw reportOperationalFailure('Report audit unavailable') }
   return result
 }
 async function requestWithAudit(ctx: MutationCtx, args: ReturnType<typeof requestReportSchema.parse>, authenticated: boolean, action: 'request' | 'refresh'): Promise<LearnV2ReportRequest> {
@@ -220,27 +221,34 @@ async function latestDiscoverableRun(candidates: AsyncIterable<Doc<'learnMeasure
 export const discoverReports = mutation({
   args: reportDiscoveryArgs, returns: reportDiscoveryValidator,
   handler: async (ctx): Promise<LearnV2ReportDiscovery> => {
-    const userId = await requireAuth(ctx)
-    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) return { version, status: 'disabled', grants: [], isComplete: true }
-    const candidates = await ctx.db.query('learnMeasurementReportViewerGrants')
-      .withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'active').gt('expiresAt', Date.now()))
-      .order('desc').take(REPORT_DISCOVERY_GRANT_LIMIT + 1)
-    const budget = { runReads: 0, isComplete: candidates.length <= REPORT_DISCOVERY_GRANT_LIMIT }
-    const grants: LearnV2ReportDiscovery['grants'] = []
-    for (const grant of candidates.slice(0, REPORT_DISCOVERY_GRANT_LIMIT)) {
-      let approval: LearnReportApproval
-      try { approval = approvedReportGrant(grant, userId) }
-      catch { continue }
-      const { cohortVersion, epoch, protocolVersion, frozenAt } = approval
-      const scopeDigest = await approvalDigest(approval)
-      const latestRun = await latestDiscoverableRun(ctx.db.query('learnMeasurementReportRuns')
-        .withIndex('by_userId_and_cohortVersion_and_epoch_and_createdAt', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion).eq('epoch', epoch))
-        .order('desc'), approval, scopeDigest, budget)
-      grants.push({ viewerGrantId: grant._id, cohortVersion, epoch, protocolVersion, enrollableFrom: frozenAt, expiresAt: grant.expiresAt, latestRun })
+    if (!LEARN_MEASUREMENT_CAPABILITIES.reports) {
+      await requireAuth(ctx)
+      return { version, status: 'disabled', grants: [], isComplete: true }
     }
-    return { version, status: 'available', grants, isComplete: budget.isComplete }
+    try { return await discoverGrants(ctx) } catch (error) { throw reportAccessError(error) }
   },
 })
+async function discoverGrants(ctx: MutationCtx): Promise<LearnV2ReportDiscovery> {
+  const userId = await requireAuth(ctx)
+  const serverTime = Date.now()
+  const candidates = await ctx.db.query('learnMeasurementReportViewerGrants')
+    .withIndex('by_userId_and_status_and_expiresAt', q => q.eq('userId', userId).eq('status', 'active').gt('expiresAt', Date.now()))
+    .order('desc').take(REPORT_DISCOVERY_GRANT_LIMIT + 1)
+  const budget = { runReads: 0, isComplete: candidates.length <= REPORT_DISCOVERY_GRANT_LIMIT }
+  const grants: LearnV2ReportDiscovery['grants'] = []
+  for (const grant of candidates.slice(0, REPORT_DISCOVERY_GRANT_LIMIT)) {
+    let approval: LearnReportApproval
+    try { approval = approvedReportGrant(grant, userId) }
+    catch { continue }
+    const { cohortVersion, epoch, protocolVersion, frozenAt } = approval
+    const scopeDigest = await approvalDigest(approval)
+    const latestRun = await latestDiscoverableRun(ctx.db.query('learnMeasurementReportRuns')
+      .withIndex('by_userId_and_cohortVersion_and_epoch_and_createdAt', q => q.eq('userId', userId).eq('cohortVersion', cohortVersion).eq('epoch', epoch))
+      .order('desc'), approval, scopeDigest, budget)
+    grants.push({ viewerGrantId: grant._id, cohortVersion, epoch, protocolVersion, enrollableFrom: frozenAt, expiresAt: grant.expiresAt, latestRun })
+  }
+  return { version, status: 'available', grants, isComplete: budget.isComplete, serverTime }
+}
 
 export const beginReportSnapshot = internalMutation({
   args: requestReportArgs, returns: requestReportValidator,
@@ -684,18 +692,20 @@ async function cellsFor(ctx: QueryCtx | MutationCtx, reportRunId: Id<'learnMeasu
   const stored = await ctx.db.query('learnMeasurementReportCells')
     .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', after)).take(next.count)
   if (stored.length !== next.count || stored.some((row, index) => row.sequence !== after + index + 1)) return failedReceipt
+  let cells: LearnPublishedReportMetric[]
   try {
-    const cells = stored.map(row => learnPublishedReportMetricSchema.parse(Object.fromEntries(Object.keys(learnPublishedReportMetricSchema.shape).map(key => [key, row[key as keyof typeof row]]))))
-    if (await privacyDigest(cells) !== next.digest) return failedReceipt
+    cells = stored.map(row => learnPublishedReportMetricSchema.parse(Object.fromEntries(Object.keys(learnPublishedReportMetricSchema.shape).map(key => [key, row[key as keyof typeof row]]))))
+  } catch { return failedReceipt }
+  const digest = LEARN_MEASUREMENT_CAPABILITIES.reports ? await privacyDigest(cells) : await privacyDigest(cells).catch(() => null)
+  if (digest !== next.digest) return failedReceipt
+  try {
     return validateLearnPublishedMeasurementReportCells({ version, reportRunId: run._id, cells, cursor: after + cells.length < total ? String(after + cells.length) : null, isDone: after + cells.length === total })
   } catch { return failedReceipt }
 }
 async function legacyReportRead(ctx: QueryCtx, reference: () => Id<'learnMeasurementReportRuns'>) {
-  try {
-    await requireReportRun(ctx, reference())
-    return unavailable('unavailable', 'audited_access_required')
-  } catch (error) { throw reportAccessError(error) }
-  finally { deniedReportAccess() }
+  try { await requireReportRun(ctx, reference()) } catch (error) { throw failedReportAccess(error) }
+  deniedReportAccess()
+  return unavailable('unavailable', 'audited_access_required')
 }
 async function exportFor(ctx: QueryCtx | MutationCtx, request: ReturnType<typeof reportPageSchema.parse>): Promise<LearnV2AggregateExport> {
   const manifest = await manifestFor(ctx, request.reportRunId)
