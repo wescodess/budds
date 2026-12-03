@@ -56,7 +56,7 @@ export type FactEvent =
   | { type: 'request', request: RequestRecord, at: number }
   | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number }
   | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
-  | { type: 'retry' }
+  | { type: 'retry', at: number }
   | { type: 'expired' }
   | { type: 'requesting', token: number }
   | { type: 'exporting', token: number }
@@ -166,7 +166,7 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       return { ...enabled, phase: event.phase, discovery: event.discovery, discoveryAt: event.at, discoveredAt: event.at }
     }
     case 'retry':
-      return { ...facts, failures: 0, notice: null, event: null }
+      return { ...facts, failures: 0, notice: null, event: null, since: Math.max(facts.since, event.at) }
     case 'expired':
       return { ...facts, expired: true }
     case 'requesting':

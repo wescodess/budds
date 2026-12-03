@@ -12,6 +12,7 @@ const DENIED: ReportView = { kind: 'denied' }
 const view = computed(() => session?.view.value ?? DENIED)
 const notice = computed(() => session?.notice.value ?? null)
 const announcement = computed(() => session?.announcement.value ?? '')
+const announcing = computed(() => !!session?.visibleEvent.value)
 const building = computed(() => session?.building.value ?? null)
 const requesting = computed(() => session?.state.requesting ?? false)
 const exporting = computed(() => session?.state.exporting ?? false)
@@ -123,7 +124,7 @@ async function downloadJson() {
   link.download = result.filename
   link.click()
   URL.revokeObjectURL(url)
-  result.delivered()
+  await result.delivered()
 }
 async function retryFrom(event: Event) {
   const button = event.currentTarget as HTMLElement
@@ -200,8 +201,8 @@ async function copyReference() {
       <div class="grid gap-3 md:grid-cols-3"><UiSkeleton v-for="index in 6" :key="index" class="h-32 rounded-xl" /></div>
     </div>
 
-    <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" :live="!announcement" />
-    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" :live="!announcement" testid="baseline-banner-notice" />
+    <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" :live="!announcement && !announcing" />
+    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="notice.body" :live="!announcement && !announcing" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
       <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-error-retry" @click="retryFrom">Try again</UiButton>
     </div>

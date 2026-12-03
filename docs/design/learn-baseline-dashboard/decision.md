@@ -332,4 +332,14 @@ Resolve these against the real report API before building:
 - A late `disabled` export receipt that arrives after a newer `available` discovery can suspend the page until the next poll or server check.
 - A browser clock running behind the server makes the Refresh cutoff earlier than server time by that difference. The report shows the cutoff it used.
 
+### 2026-12-02: discovery under clock skew, shown Refresh bounds and repeated announcements (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No copy change.
+
+**Change:**
+- One expiry rule covers startup and resume. Any credential the auth client has installed for the signed-in account runs discovery, and expiry is enforced only after discovery answers, by the server-time sample when there is one. A browser clock running ahead therefore no longer leaves a valid viewer on Loading. The session also honours the installed token's own expiry.
+- Every completion announcement produces a fresh live-region update, including when the message repeats.
+- Refresh submits exactly the enrollment bounds the banner shows. The cutoff is taken separately at submit time. If the bounds would have to move, for example after the clock went back, the banner updates and nothing is submitted.
+- Copy and Export clear the live region when they start and publish their completion once the cleared state has rendered, so repeating either one is announced each time. "Try again" replaces the error with Loading while it runs, so a repeated failure is announced again.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

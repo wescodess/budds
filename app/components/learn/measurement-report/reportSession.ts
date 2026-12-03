@@ -1,4 +1,4 @@
-import { computed, effectScope, shallowReactive, watch, type ComputedRef } from 'vue'
+import { computed, effectScope, nextTick, shallowReactive, watch, type ComputedRef } from 'vue'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import {
   formatDateTime, reasonText, shortDigest,
@@ -37,6 +37,7 @@ export type ReportSessionDeps = {
   transport: ReportTransport | null
   now?: () => number
   owns: (principal: string) => boolean
+  installed?: () => ReportAuthority | null
   onEnd: (session: ReportSession, reason: SessionEnd) => void
 }
 
@@ -134,6 +135,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   let refreshToken = 0
   let exportToken = 0
   let exactPending = false
+  let heard = false
   let rechecks = 0
   let recheckTimer: ReturnType<typeof setTimeout> | undefined
   let running: Promise<void> | null = null
@@ -325,13 +327,14 @@ export function createReportSession(deps: ReportSessionDeps) {
   } = derived
 
   const skewed = () => Math.abs((now() - anchor.wall) - (monotonic() - anchor.mono)) > MAX_CLOCK_SKEW_MS
+  const tokenDeadline = () => shared.value || heard ? Math.min(credential.expiresAt, deps.installed?.()?.expiresAt ?? Infinity) : Infinity
   function lapsed(): 'token' | 'grant' | null {
     const at = serverLatest()
-    if (credential.expiresAt <= at) return 'token'
+    if (tokenDeadline() <= at) return 'token'
     return grantExpiresAt !== null && grantExpiresAt <= at ? 'grant' : null
   }
   function remaining() {
-    return Math.min(credential.expiresAt, grantExpiresAt ?? Infinity) - serverLatest()
+    return Math.min(tokenDeadline(), grantExpiresAt ?? Infinity) - serverLatest()
   }
   function owns() {
     return alive && deps.owns(principal) && !skewed() && remaining() > 0
@@ -458,6 +461,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   async function discoverBounded(late: (found: ReportDiscovery) => void) {
     const startedAt = monotonic()
     const call = deps.discover().then((found) => {
+      if (alive) heard = true
       if (typeof found.serverTime === 'number' && Number.isFinite(found.serverTime) && alive && (!shared.value || startedAt >= shared.value.mono)) {
         shared.value = { at: found.serverTime, mono: startedAt, received: monotonic() }
         armExpiry()
@@ -678,16 +682,20 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   async function retryList() {
-    if (!commit(() => dispatch({ type: 'retry' }))) return
+    if (!commit(() => dispatch({ type: 'retry', at: ++issued }))) return
     if (await rediscover() === 'current') await load()
   }
 
   async function refresh() {
-    const cutoff = serverNow()
-    if (!commit(() => { state.clock = cutoff })) return
     const range = refreshRange.value
+    const cutoff = serverNow()
+    if (!commit(() => {})) return
     const current = grant.value
     if (!canRefresh.value || !current || !range || !deps.transport) return
+    if (cutoff < range.end) {
+      commit(() => { state.clock = cutoff })
+      return
+    }
     const token = ++refreshToken
     const owned = () => alive && token === refreshToken
     invalidate()
@@ -797,7 +805,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         filename: `baseline-report-${seal.reportRunId}.json`,
         payload: { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'aggregate_export' as const, manifest, pages },
         deliverable: live,
-        delivered: () => commit(() => event('Aggregate report downloaded.', seal.reportRunId)),
+        delivered: () => announceFresh('Aggregate report downloaded.', seal.reportRunId, live),
       }
     } catch (error) {
       if (!alive || at !== generation || refuse(error)) return null
@@ -808,20 +816,26 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
   }
 
+  async function announceFresh(text: string, seal: string, live: () => boolean) {
+    if (!commit(() => event('', seal))) return
+    await nextTick()
+    if (live()) commit(() => event(text, seal))
+  }
   async function copyReference(write: (text: string) => Promise<void>) {
     const current = reportView.value
     if (current.kind !== 'sealed' || !settledSeal.value || !owns()) return false
     const { reportRunId, query, provenance } = current.manifest
     const at = generation
     const live = () => at === generation && owns() && settledSeal.value && reportView.value.kind === 'sealed' && reportView.value.manifest.reportRunId === reportRunId
+    commit(() => event('', reportRunId))
     try {
       await write(`Report ${reportRunId} · cutoff ${new Date(query.cutoff).toISOString()} · input ${provenance.inputDigest}`)
     } catch {
-      if (live()) commit(() => event('Couldn’t copy the report reference.', reportRunId))
+      if (live()) await announceFresh('Couldn’t copy the report reference.', reportRunId, live)
       return false
     }
     if (!live()) return false
-    commit(() => event(`Copied report reference ${shortDigest(provenance.inputDigest)}.`, reportRunId))
+    await announceFresh(`Copied report reference ${shortDigest(provenance.inputDigest)}.`, reportRunId, live)
     return true
   }
 

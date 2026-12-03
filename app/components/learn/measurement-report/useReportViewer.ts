@@ -34,7 +34,7 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
   function current() {
     const expected = authority.value
     const live = installedTokenClaims(client)
-    if (!expected || !live || live.subject !== expected.principal || live.expiresAt <= Date.now()) return null
+    if (!expected || !live || live.subject !== expected.principal) return null
     return { principal: expected.principal, expiresAt: live.expiresAt, issuedAt: live.issuedAt }
   }
 

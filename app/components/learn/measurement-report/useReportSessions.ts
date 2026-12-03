@@ -60,6 +60,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     const next = createReportSession({
       authority, discover, transport, now: options.now, onEnd: end, clock,
       owns: principal => viewer.current()?.principal === principal,
+      installed: () => viewer.current(),
     })
     session.value = next
     void next.start()

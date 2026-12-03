@@ -4,7 +4,7 @@ import { flushPromises } from '@vue/test-utils'
 import { ConvexError } from 'convex/values'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
-import type { ReportTransport } from '~/components/learn/measurement-report/model'
+import { formatDateTime, type ReportTransport } from '~/components/learn/measurement-report/model'
 import { useReportSessions, type ReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import { REPORT_PAGE_LIMIT } from '~/components/learn/measurement-report/reportPages'
 import { POLL_MS, READ_DEADLINE_MS, STALL_AFTER } from '~/components/learn/measurement-report/reportSession'
@@ -460,14 +460,15 @@ describe('Baseline report: unavailable states keep the grid', () => {
     wrapper.unmount()
   })
 
-  it('recomputes the range and cutoff from the clock at submit time', async () => {
+  it('regression: submits the enrollment bounds the banner shows, with the cutoff taken at submit time', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'performance'] })
     vi.setSystemTime(FIXTURE_NOW)
     const { wrapper, api } = await mount(discovery(), {}, () => Date.now())
-    vi.advanceTimersByTime(3_600_000)
+    expect(text(wrapper, 'baseline-banner-no-report')).toContain(`to ${formatDateTime(FIXTURE_NOW)}`)
+    vi.advanceTimersByTime(1_800_000)
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
-    expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: FIXTURE_FROZEN_AT, enrollmentEndAt: FIXTURE_NOW + 3_600_000, cutoff: FIXTURE_NOW + 3_600_000 }))
+    expect(api.request).toHaveBeenCalledWith(expect.objectContaining({ enrollmentStartAt: FIXTURE_FROZEN_AT, enrollmentEndAt: FIXTURE_NOW, cutoff: FIXTURE_NOW + 1_800_000 }))
     wrapper.unmount()
   })
 
@@ -3411,6 +3412,44 @@ describe('Baseline report: round 20 regressions', () => {
     expect(wrapper.find('[data-testid="baseline-banner-protocol"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: announces every repeated Copy and Export, clearing the live region first', async () => {
+    exportSpies()
+    const { wrapper, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const announced: string[] = []
+    const observer = new MutationObserver(() => { announced.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    for (let copy = 0; copy < 2; copy++) await reports().session.value!.copyReference(async () => {})
+    for (let download = 0; download < 2; download++) {
+      await startExport(wrapper)
+      await flushPromises()
+    }
+    await flushPromises()
+    observer.disconnect()
+    expect(announced.filter(text => text.startsWith('Copied report reference'))).toHaveLength(2)
+    expect(announced.filter(text => text === 'Aggregate report downloaded.')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('regression: Try again replaces the error with Loading, so a repeated failure is announced again', async () => {
+    const api = transport(sealedRuns())
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockRejectedValueOnce(new Error('network'))
+    const { wrapper } = await mount(discovery(sealedRun()), api)
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    const held = deferred<Awaited<ReturnType<Api['readManifest']>>>()
+    api.readManifest.mockImplementationOnce(() => held.promise)
+    await wrapper.get('[data-testid="baseline-error-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('loading')
+    held.reject(new Error('network'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    api.readManifest.mockImplementation(manifest)
     wrapper.unmount()
   })
 
