@@ -25,7 +25,7 @@ export async function recordPilotEntitlementChange(ctx: MutationCtx, user: Doc<'
     const last = await accessLosses(ctx, scope, kind, change.updatedAt + 1).first()
     if (last && last.restoredAt === undefined) await ctx.db.patch(last._id, { restoredAt: change.updatedAt })
   } else {
-    const writer = pilotWriteContext(ctx, { userId: scope.userId, markerId: marker._id })
+    const writer = pilotWriteContext(ctx, { ...scope, markerId: marker._id })
     await writer.db.insert('learnPilotAccessLosses', { ...scope, entitlement: kind, revokedAt: change.updatedAt })
   }
 }

@@ -735,7 +735,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       .take(16);
     let recovered = 0;
     for (const job of jobs) {
-      if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
+      if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
       recovered++;
       if ((job.attempts ?? 0) >= MAX_ATTEMPTS)
         await settleSessionContentJob(ctx, job, {
@@ -775,7 +775,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
     let requeued = 0;
     let blocked = 0;
     for (const job of running) {
-      if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
+      if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue;
       if (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started") {
         if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
           await settleSessionContentJob(ctx, job, { status: "failed", terminalReason: "attempt_limit_exhausted", revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: undefined, updatedAt: now });
@@ -790,7 +790,8 @@ export const recoverExpiredSessionContentJobs = internalMutation({
       blocked++;
       if (job.studySessionId) {
         const session = await ctx.db.get(job.studySessionId);
-        if (session?.status === "planned" && !await isRetiringPilotTarget(ctx, session.userId, { table: 'studySessions', id: session._id }))
+        if (session?.status === "planned" && (!hasStoredPilotScope(session)
+          || !await isRetiringPilotTarget(ctx, session.userId, { table: 'studySessions', id: session._id })))
           await ctx.db.patch(session._id, {
             status: "blocked",
             revision: session.revision + 1,
@@ -850,7 +851,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     const inPilot = hasStoredPilotScope(scopeRow);
     const pilot = inPilot && input ? await readPilotSpace(ctx, args.tokenIdentifier, job.learningVoidId) : null;
     if (inPilot && (!pilot || !input || input.session.primaryObjectiveId !== pilot.objectiveId)) assertStoredOrdinaryScope(scopeRow);
-    if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId: job.userId });
+    if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId: job.userId, learningVoidId: pilot.space._id });
     if (input?.assessment) {
       const sessionId = input.session._id;
       const existing = await ctx.db.query("sessionContent")
@@ -1010,7 +1011,6 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       inputDigest: job.inputDigest,
       candidateDigest: await digest(candidate),
       providerModel: job.providerResponseModel,
-      ...(pilot ? { pilotSpaceId: pilot.space._id } : {}),
       providerRequestId: job.providerResponseId,
       assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric),
       generatorVersion: candidate.generatorVersion,
@@ -1107,7 +1107,7 @@ export const publishPilotLesson = pilotInternalMutation({
       q.eq('userId', userId).eq('studySessionId', session._id)).take(2);
     const publishedLesson = existing.length === 1 && existing[0]!.inputDigest === inputDigest && await readSeparationSession(ctx, userId, existing[0]!) ? existing[0] : undefined;
     if (!publishedLesson && (existing.length || session.status !== 'planned' || session.revision !== args.expectedSessionRevision)) requireSeparation(false);
-    const pilotScope = { markerId: pilot.markerId, userId };
+    const pilotScope = { markerId: pilot.markerId, userId, learningVoidId: pilot.space._id };
     await registerPilotMember(ctx, pilotScope, 'studySessions', session._id);
     await registerPilotMember(ctx, pilotScope, 'studyPlans', plan.studyPlanId);
     await registerPilotMember(ctx, pilotScope, 'studyPlanRevisions', plan._id);

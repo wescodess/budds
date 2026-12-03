@@ -6,6 +6,7 @@ import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
+import { sessionContentRecovery as devRecovery } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS, learnV2SessionCandidateFailureReason, normalizeLearnV2SessionContentProviderOutput, validateLearnV2EntailmentDecisions, validateLearnV2SessionContentCandidate } from '../shared/learn-v2-session-content'
 
 const sourceId = 'source-snapshot-1'
@@ -72,6 +73,43 @@ async function seedGenerationGraph(commitFailure?: 'unexpected' | 'limit') {
   })
   return { t, owner, graph }
 }
+
+test('expired generation recovery matches dev for 32 ordinary owners', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(1_800_000_000_001)
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const now = Date.now()
+  const jobs = await t.run(async ctx => {
+    const ids = []
+    for (let index = 0; index < 32; index++) {
+      const userId = `https://auth.example.com|recovery-owner-${index}`
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Sources', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Learn', status: 'scheduled', revision: 1, createdAt: now, updatedAt: now })
+      const dispatched = index >= 24
+      let studySessionId: Id<'studySessions'> | undefined
+      if (dispatched) {
+        const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+        const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId, revision: 1, recordRevision: 1, status: 'active', createdAt: now, updatedAt: now })
+        const primaryObjectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Study' })
+        const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+        const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, learningVoidId, studyPlanId, revision: 1, recordRevision: 1, status: 'active', createdAt: now })
+        studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId, status: 'planned', revision: 1, scheduledStartAt: now })
+      }
+      ids.push(await ctx.db.insert('learnJobs', { userId, learningVoidId, studySessionId, type: 'session_content_generation',
+        status: index < 16 ? 'leased' : 'running', revision: 1, attempts: 1, leaseToken: 'expired', leaseExpiresAt: now - 1,
+        checkpoint: dispatched ? 'provider_dispatch_started' : 'reserved', idempotencyKey: 'recovery-fixture' }))
+    }
+    return ids
+  })
+  const measured = await t.mutation(async ctx => {
+    const result = await ctx.runMutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { result, ranges: metrics.databaseQueries.used, documents: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
+  })
+  expect(measured).toEqual(devRecovery)
+  const rows = await t.run(ctx => Promise.all(jobs.map(id => ctx.db.get(id))))
+  expect(rows.map(row => row?.status)).toEqual([...Array(24).fill('queued'), ...Array(8).fill('blocked')])
+})
 
 async function leaseAndBegin(t: ReturnType<typeof convexTest>, jobId: Id<'learnJobs'>) {
   const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, { tokenIdentifier: identity.tokenIdentifier, jobId, expectedRevision: 1 })

@@ -184,6 +184,17 @@
       "documents": 12,
       "ranges": 9,
       "sha256": "7f3c725c7d48c77b273afd23fe3623a45e818daf4963bd487eb17b60b13e6d88"
+    },
+    "purgeAfterClose": {
+      "documents": 25,
+      "ranges": 24,
+      "evidence": [[false, false]]
     }
+  },
+  "sessionContentRecovery": {
+    "documents": 80,
+    "ranges": 10,
+    "result": { "blocked": 8, "recovered": 24 },
+    "writes": 40
   }
 }

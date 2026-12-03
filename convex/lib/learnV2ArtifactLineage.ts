@@ -1891,8 +1891,8 @@ async function readPilotTeachingInventory(scope: Invocation, userId: string, pil
   const rows = await scope.read(() => scope.ctx.db.query('learnArtifactLineages').withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
     q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('classification', 'teaching')).take(SEPARATION_LIMITS.lineages + 1))
   if (rows.length + pendingLineages > SEPARATION_LIMITS.lineages) return 'incomplete' as const
-  const contents = await scope.read(() => scope.ctx.db.query('sessionContent').withIndex('by_userId_and_pilotSpaceId', q =>
-    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(SEPARATION_LIMITS.sessions + 1))
+  const contents = await scope.read(() => scope.ctx.db.query('sessionContent').withIndex('by_userId_and_pilotSpaceId_and_assessmentPurpose', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).eq('assessmentPurpose', undefined)).take(SEPARATION_LIMITS.sessions + 1))
   return contents.length > SEPARATION_LIMITS.sessions ? 'incomplete' as const : { rows, contents }
 }
 

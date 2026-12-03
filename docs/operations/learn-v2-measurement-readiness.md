@@ -158,6 +158,8 @@ Pilot novelty uses the learner's existing exposure rows across ordinary and pilo
 
 An accepted in-window cancellation withholds the check immediately and leaves the session and report unsettled until expiry. A missing readiness witness affects whether the check can count as a learner miss. Uninterrupted playability for a learner miss starts at the later of opening and the recorded readiness or delivery time. The pilot uses a provisional minimum of one minute of playability. An independently recorded deletion, revocation, denial, surface loss, proof withdrawal or exposure that defeats novelty takes precedence over learner abandonment when effective in `[openAt, closeAt)`. Proof withdrawal revokes live evidence access and seals immediately. The effect of a withdrawal already in force at opening starts at `openAt` for that window. Events effective at `closeAt` or later leave historical validity and disposition counts unchanged. A source purge or proof withdrawal excludes affected scores from gain and false-mastery estimates and counts the exclusions separately.
 
+The historical validity and separate exclusion count apply to pilot checks. Ordinary report rebuilds use their stored integrity facts and count purged scores as `evidence_unavailable`.
+
 Canvas-native preparation and Today or session deep-link binding record readiness once the delivery surface is playable. Today enrollment records readiness for an existing lesson, and pilot publication supplies it when the enrolled lesson becomes ready later. Delayed work records it when the bound check becomes eligible. A successful grant can supply a missing witness at delivery. Surface deletion is recorded for the check bound to the surface, even if a readiness witness is absent.
 
 | Pilot window | Stored reason | Episode and applicable first-check disposition |
@@ -183,6 +185,8 @@ ZIP authorization fingerprints use ordinary rows for collections that exclude pi
 Due-work and report viewer-grant pages preserve their continuation while withholding operational rows. Fresh due-work pages select the ordinary partition before pagination.
 
 Personal exports check scope on stored rows before applying field projections. Ordinary archive pages withhold pilot teaching content and Canvas activity, including on cursors issued before rollout. Active pilot participation metadata and eligible retained responses follow the personal export disclosure rules. Retirement withholds them immediately. Owner-scoped stimulus hashes remain exportable after retirement.
+
+Pilot lesson and check content receive their scope tag and registry entry in the creation transaction. Earlier pack publications already tagged pilot lessons. Archive pages use a compact owner-scoped registry range when they encounter older untagged check content. The teaching proof inventory selects lesson content by its assessment-purpose partition.
 
 Projected response pages carry the native split cursor and page status through projection and any budget continuation. Scoped split cursors resume on the index that issued them.
 

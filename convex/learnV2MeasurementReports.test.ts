@@ -850,6 +850,7 @@ describe('viewer grants and current revocation', () => {
       await ctx.db.patch(pilot.delayedId, { phase: 'scored_fail', firstCheckClaim: claim, checkSequence: 1 })
       const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: pilot.folderId,
         learningVoidId: pilot.learningVoidId, objectiveId: pilot.scope.objectiveId, creationKey: 'report-withdrawal' })
+      await ctx.db.patch(pilot.learningVoidId, { pilotScoped: true })
       if (kind === 'family') await ctx.db.patch(pilot.rows.learnMeasurementFamilies, {
         pilotSpaceId: pilot.learningVoidId, status: 'provisional_equivalent',
       })
@@ -992,9 +993,7 @@ describe('viewer grants and current revocation', () => {
     vi.setSystemTime(REPORT_NOW + 1)
     const refreshed = await f.begin({ cutoff: Date.now() })
     await f.extract(refreshed)
-    const episode = await episodeFor(refreshed)
-    expect(episode).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true, evidenceExcludedBySource: true } })
-    expect(episode?.kind === 'episode' && episode.cold).not.toHaveProperty('evidenceExcludedBySource')
+    expect(await episodeFor(refreshed)).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: false } })
   })
 
   test('cache invalidation preserves failed and stale build diagnostics', async () => {
@@ -1066,12 +1065,17 @@ describe('viewer grants and current revocation', () => {
     }
   })
 
-  test.each([-1, 0, 1])('a later integrity fact at close plus %s ms revokes the old snapshot and preserves window accounting', async offset => {
+  test.each([-1, 0, 1])('a pilot integrity fact at close plus %s ms revokes the old snapshot and preserves window accounting', async offset => {
     const f = await fixture()
+    const owner = f.sources[0]!
+    await f.t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: owner.folderId, learningVoidId: owner.learningVoidId })
+      await ctx.db.patch(owner.learningVoidId, { pilotScoped: true })
+    })
     const runId = await f.begin()
     await f.complete(runId)
     const inputDigest = (await f.t.run(ctx => ctx.db.get(runId)))!.inputDigest
-    const owner = f.sources[0]!
     await f.t.run(async ctx => {
       const opportunity = (await ctx.db.get(owner.delayedId))!
       const eventId = await ctx.db.insert('learnResponseIntegrityEvents', { ...owner.base, learningVoidId: owner.learningVoidId,
@@ -1368,6 +1372,7 @@ describe('snapshot failure controls', () => {
       await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
       const { folderId } = (await ctx.db.get(sample.learningVoidId))!
       await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId, learningVoidId: sample.learningVoidId })
+      await ctx.db.patch(sample.learningVoidId, { pilotScoped: true })
       const id = sample.rows.learnAssessmentOpportunities
       const cold = (await ctx.db.get(id))!
       await ctx.db.patch(id, { phase: 'cancelled', reasonCode: 'evidence_unavailable', operationalEligibility: 'blocked', revision: cold.revision + 1 })
@@ -1645,11 +1650,12 @@ test('registered multi-owner report pages stay within the pinned ordinary read b
   }
 })
 
-test('a source purge rebuilds excluded outcomes while the older report cache is still draining', async () => {
-  const f = await fixture()
+test('an ordinary source purge after close matches dev while the older report cache is still draining', async () => {
+  const f = await fixture(5, 'scored', {}, true)
   const first = await f.begin()
   await f.complete(first)
   const owner = f.sources[0]!
+  expect((await f.t.run(ctx => ctx.db.get(owner.delayedId)))!.closeAt).toBeLessThan(Date.now())
   for (let batch = 0; batch < 20; batch++) {
     const { pending } = await f.t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId: OWNER, sourceIdentityId: owner.sourceIdentityId })
     if (!pending) break
@@ -1660,15 +1666,26 @@ test('a source purge rebuilds excluded outcomes while the older report cache is 
   await f.t.run(async ctx => { for (const source of f.sources) await ctx.db.patch(source.watermarkId, { dueWorkThrough: REPORT_NOW + 1000 }) })
   const next = await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, { ...f.request, cutoff: REPORT_NOW + 1000 })
   if (next.status !== 'requested') throw new Error('Expected refresh')
+  await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: next.reportRunId })
+  const factId = (await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assignmentId', q =>
+    q.eq('userId', OWNER).eq('fact.assignmentId', owner.rows.learnMeasurementAssignments)).unique()))!._id
+  const inventoryRead = await f.t.query(async ctx => {
+    const { rows } = await ctx.runQuery(internal.learnV2MeasurementReports.readInventoryRecord, { reportRunId: next.reportRunId, ownerIndex: 0, factId })
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { ranges: metrics.databaseQueries.used, documents: metrics.documentsRead.used,
+      evidence: rows.map(({ snapshot }) => snapshot.kind === 'episode' ? [snapshot.cold?.evidenceAvailable ?? null, snapshot.delayed?.evidenceAvailable ?? null] : null) }
+  })
+  expect(inventoryRead).toEqual(devReportPages.purgeAfterClose)
   expect(await f.complete(next.reportRunId)).toMatchObject({ status: 'sealed' })
   await f.t.finishAllScheduledFunctions(vi.runAllTimers)
   expect(await f.t.run(ctx => ctx.db.get(first))).toMatchObject({ status: 'stale' })
   const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
   expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, sourceCoverage: 'complete', counts: { considered: 5,
-    validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 5, evidence_unavailable: 0 } } })
+    validColdScores: 4, validDelayedScores: 4, acceptedSubmissions: 5, dispositions: { valid_scored: 4, evidence_unavailable: 1 } } })
+  expect(cell.counts).not.toHaveProperty('scoredEvidenceExcluded')
   const input = await sealedMeasurementReportInput(f.t, next.reportRunId)
   expect(input.rows.find(row => row.kind === 'episode' && row.learningVoidId === owner.learningVoidId))
-    .toMatchObject({ disposition: 'valid_scored', cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } })
+    .toMatchObject({ cold: { evidenceAvailable: false }, delayed: { evidenceAvailable: false } })
   expect(await f.t.run(ctx => ctx.db.get(owner.outcomes[0]!.executionId!))).toMatchObject({ evidenceStatus: 'evidence_unavailable' })
 })
 

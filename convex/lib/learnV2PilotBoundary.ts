@@ -17,6 +17,7 @@ export const PILOT_SCOPE_READ_LIMIT = 512
 type ReadCtx = Pick<QueryCtx, 'db'>
 type Root = { folderId: Id<'folders'> } | { learningVoidId: Id<'learningVoids'> }
 type OwnedPilot = { markerId: Id<'learnPilotFolderTombstones'>, userId: string }
+type PilotWriteScope = OwnedPilot & { learningVoidId: Id<'learningVoids'> }
 type PilotMarker = Doc<'learnPilotFolderTombstones'>
 const ownerMarkers = Symbol('ownerPilotMarkers')
 const observedOwners = Symbol('pilotAuthorityObserved')
@@ -192,7 +193,7 @@ export function storesPilotScope(table: string): table is TableNames {
     || pilotPartitionTables.has(table as TableNames)
 }
 
-export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): MutationCtx {
+export function pilotWriteContext(ctx: MutationCtx, pilot: PilotWriteScope): MutationCtx {
   if (Reflect.get(ctx, membershipWriter) === pilot.markerId) return ctx
   const db = new Proxy(ctx.db, {
     get(target, key) {
@@ -201,7 +202,8 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): Mutation
           && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))
         const partition = pilotPartitionTables.has(table) || table === 'learnResponses' && 'assessmentOpportunityId' in row
           || scoped && hasPilotExportTag(table)
-        const insert = () => target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
+        const fields = table === 'sessionContent' ? { pilotSpaceId: pilot.learningVoidId } : partition ? { pilotScoped: true } : null
+        const insert = () => target.insert(table, fields ? Object.assign({}, row, fields) : row)
         if (scoped) return await insertPilotMember(ctx, pilot, table, insert)
         return await insert()
       }
@@ -221,7 +223,7 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): Mutation
 export async function withPilotMembership(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId })
   if (marker?.retirement) throw new Error('Pilot space is retiring')
-  return marker ? pilotWriteContext(ctx, { markerId: marker._id, userId }) : ctx
+  return marker ? pilotWriteContext(ctx, { markerId: marker._id, userId, learningVoidId }) : ctx
 }
 
 async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>,
@@ -413,6 +415,20 @@ export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table:
 export async function personalArchiveRows<T extends ScopeRow>(ctx: ReadCtx, userId: string,
   collection: PersonalExportCollection, rows: T[], ordinaryPartition = false) {
   const owned = rows.filter(row => row.userId === userId)
+  if (collection === 'sessionContent') {
+    const candidates = owned.filter(row => !hasStoredPilotScope(row))
+    const ids = candidates.filter(row => 'assessmentPurpose' in row || 'assessmentOpportunityId' in row).map(row => row._id).sort()
+    if (ids.length === 0) return candidates
+    const registry = await ctx.db.query('learnPilotContentIds').withIndex('by_userId_and_rowId', q =>
+      q.eq('userId', userId).gte('rowId', ids[0]!).lte('rowId', ids.at(-1)!)).take(ids.length)
+    const excluded = new Set(registry.map(row => row.rowId))
+    if (registry.length === ids.length) {
+      const boundary = registry.at(-1)!.rowId
+      for (const id of ids) if (id > boundary && await ctx.db.query('learnPilotContentIds')
+        .withIndex('by_userId_and_rowId', q => q.eq('userId', userId).eq('rowId', id)).first()) excluded.add(id)
+    }
+    return candidates.filter(row => !excluded.has(row._id))
+  }
   if (ordinaryPartition || collection === 'messages' || collection === 'learnPilotStimulusExposures') return owned
   return await outsidePilotSpace(ctx, collection, owned, isLearnMeasurementCollection(collection), userId)
 }

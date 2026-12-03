@@ -346,7 +346,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const pilotSpaceId = pilot?.space._id
   if (pilotSpaceId && await hasRevokedPilotEvidence(ctx, userId, pilotSpaceId))
     return { status: 'not_admitted' as const, assignmentId: null, reasonCodes: ['evidence_unavailable'] }
-  if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId })
+  if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId, learningVoidId: pilot.space._id })
   const assignmentKey = await privacyDigest(['learn-v2.measurement-episode.v1', await masteryScopeKey(userId, blueprint._id, objective._id), protocol.epoch])
   const existing = await ctx.db.query('learnMeasurementAssignments').withIndex('by_userId_and_assignmentKey', q => q.eq('userId', userId).eq('assignmentKey', assignmentKey)).unique()
   if (existing) {

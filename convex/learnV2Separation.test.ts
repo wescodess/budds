@@ -224,9 +224,9 @@ async function checkReportDispositions(f: Pilot, assignmentId: Id<'learnMeasurem
       q.eq('userId', userId).eq('fact.assignmentId', assignmentId)).order('desc').first())!
     const facts = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q => q.eq('userId', userId)).take(128)
     const claim = facts.find(row => row.fact.kind === 'independent_claim_v2' && row.learningVoidId === f.graph.learningVoidId)
-    const episodes = (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', enrollment._id))
+    const episodes = (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', enrollment._id)).snapshots
       .filter(row => row.kind === 'episode')
-    const first = claim ? (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', claim._id))[0] : null
+    const first = claim ? (await readLearnReportInventory(ctx, run, approval, userId, watermark.sequence, 'complete', claim._id)).snapshots[0] : null
     return { episodes, first, sequence: watermark.sequence, dueWorkThrough: watermark.dueWorkThrough }
   })
   const episode = episodes.find(row => row.horizonDays === 7)!
@@ -1102,6 +1102,41 @@ test.each(['canvas', 'today'] as const)('delayed readiness witnesses the Canvas 
     pilotDeliveryWitness: { surface: 'canvas', effectiveAt: delayed.openAt, openAt: delayed.openAt, closeAt: delayed.closeAt } })
 })
 
+test.each(['canvas', 'today'] as const)('tags %s cold and delayed content and withholds legacy members from the ZIP', async entryPoint => {
+  const { f, prepared } = await preparePilotCanvas(undefined, entryPoint)
+  const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  await materializePilotDueWork(f)
+  const pending = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(pending.openAt)
+  await materializePilotDueWork(f)
+  const delayed = (await f.t.run(ctx => ctx.db.get(pending._id)))!
+  if (delayed.contextPins.kind !== 'session') throw new Error('Expected a delayed session')
+  const checkContents = [prepared.sessionContentId, delayed.contextPins.sessionContentId]
+  const ordinary = await f.t.run(async ctx => {
+    const { studySessionId } = await seedMeasurementStorage(ctx, userId)
+    return (await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q =>
+      q.eq('userId', userId).eq('studySessionId', studySessionId)).unique())!._id
+  })
+  const authorizationId = await authorizeExport(f.owner)
+  const archive = (cursor: string | null) => f.owner.query(api.dataExport.getUserDataPage, {
+    collection: 'sessionContent', authorizationId, paginationOpts: { cursor, numItems: 8 },
+  })
+  expect((await archive(null)).page).toMatchObject([{ _id: ordinary }])
+  const earlier = await f.t.query(ctx => ctx.db.query('sessionContent').withIndex('by_userId', q => q.eq('userId', userId))
+    .paginate({ cursor: null, numItems: 1 }))
+  await f.t.run(async ctx => {
+    for (const id of checkContents) {
+      expect(await ctx.db.get(id)).toMatchObject({ pilotSpaceId: f.graph.learningVoidId })
+      expect(await ctx.db.query('learnPilotContentIds').withIndex('by_rowId', q => q.eq('rowId', id)).unique()).toMatchObject({ userId })
+      await ctx.db.patch(id, { pilotSpaceId: undefined })
+    }
+  })
+  for (const cursor of [null, earlier.continueCursor]) {
+    expect(await archive(cursor)).toMatchObject({ page: [{ _id: ordinary }], isDone: true })
+  }
+})
+
 const canvasSettlementCases = (['canvas', 'today'] as const).flatMap(entryPoint =>
   (['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Canvas entitlement revoked at opening',
     'cancel only', 'cancel then delete', 'cancel then delete without a readiness witness'] as const).map(surface => ({
@@ -1887,6 +1922,9 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
         const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
           q.eq('markerId', marker._id).eq('rowId', String(row._id))).unique()
         if (member?.table !== table || member.deleted || !origins.has(String(row._id))) missing.push(table)
+        const indexes = schema.tables[table as keyof typeof schema.tables][' indexes']()
+        if (indexes.some(index => index.fields.includes('pilotScoped')) || table === 'learnResponses') expect(row.pilotScoped, table).toBe(true)
+        if (table === 'folders' || table === 'sessionContent') expect(row.pilotSpaceId, table).toBe(f.graph.learningVoidId)
         counts[table] = (counts[table] ?? 0) + 1
       }
     }

@@ -100,7 +100,7 @@ export const getUserDataPage = pilotQuery({
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
     const ordinaryFolderId = await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: !partitioned
       && !withholdsMeasurementExport(args.collection) && isPilotScopedTable(args.collection)
-      && !['folders', 'documents', 'learningVoids', 'messages', 'tasks'].includes(args.collection) })
+      && !['folders', 'documents', 'learningVoids', 'messages', 'tasks', 'sessionContent'].includes(args.collection) })
 
     if (args.collection === 'documents') {
       const result = await personalOwnerPage(ctx, userId, 'documents', paginationOpts)

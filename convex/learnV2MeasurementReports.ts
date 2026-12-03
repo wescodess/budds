@@ -47,7 +47,7 @@ const REPORT_PROGRESS_LEASE_MS = 15 * 60 * 1000
 const REPORT_RECOVERY_LEASE_LIMIT = 2
 const REPORT_SEALED_LOOKUP_LIMIT = 8
 const sourceRow = v.object({ userId: v.string(), sourceWatermark: v.number(), snapshot: learnReportInputSnapshotValidator })
-const inventoryRecord = v.object({ rows: v.array(sourceRow) })
+const inventoryRecord = v.object({ rows: v.array(sourceRow), pilotScoped: v.optional(v.literal(true)) })
 const runValidator = v.object({ ...reportRunFields, _id: v.id('learnMeasurementReportRuns'), _creationTime: v.number() })
 const controlJson = (value: ReportControl) => {
   const parsed = reportControlSchema.parse(value)
@@ -286,7 +286,7 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     const scope = snapshot.kind === 'episode' ? snapshot.learningVoidId : learningVoidId
     const marker = scope ? await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: scope }) : null
     if (marker?.retirement) throw new Error('source_invalidated')
-    const writer = marker ? pilotWriteContext(ctx, { markerId: marker._id, userId: row.userId }) : ctx
+    const writer = marker && scope ? pilotWriteContext(ctx, { markerId: marker._id, userId: row.userId, learningVoidId: scope }) : ctx
     await writer.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
       reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot,
       ...(snapshot.kind === 'episode' ? { learningVoidId: snapshot.learningVoidId, assignmentId: snapshot.assignmentId, horizonDays: snapshot.horizonDays }
@@ -384,8 +384,9 @@ export const readInventoryRecord = internalQuery({
     const { run, approval, owner, pin } = await ownerPin(ctx, args)
     const watermark = pin.snapshot.kind === 'owner_watermark' ? pin.snapshot : null
     const coverage = watermark?.historyCoverage === 'complete' && watermark.dueWorkThrough !== null && watermark.dueWorkThrough >= run.cutoff ? 'complete' : 'unknown'
-    const snapshots = await readLearnReportInventory(ctx, run, approval, owner, pin.sourceWatermark, coverage, args.factId)
-    return { rows: snapshots.map(snapshot => ({ userId: owner, sourceWatermark: pin.sourceWatermark, snapshot })) }
+    const { pilot, snapshots } = await readLearnReportInventory(ctx, run, approval, owner, pin.sourceWatermark, coverage, args.factId)
+    return { rows: snapshots.map(snapshot => ({ userId: owner, sourceWatermark: pin.sourceWatermark, snapshot })),
+      ...(pilot ? { pilotScoped: true as const } : {}) }
   },
 })
 const responseEvidenceScope = v.object({ ...ownerPinArgs, submissionId: v.id('learnResponses') })
@@ -500,7 +501,7 @@ export const buildReportBatch = internalAction({
             const available = await readReportEvidenceAvailable(ctx, { ...ownerScope, submissionId })
             evidence.set(submissionId, available)
             return available
-          })
+          }, inventory.pilotScoped === true)
           rows.push({ ...row, snapshot })
         }
       }

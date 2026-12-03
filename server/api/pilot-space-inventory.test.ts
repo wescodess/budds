@@ -1508,6 +1508,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
   const convex = resolve(root, 'convex')
   const files = ts.sys.readDirectory(convex, ['.ts', '.js', '.mjs'], ['_generated', '**/*.test.ts'], ['**/*'])
   const guardedRegistrations: string[] = []
+  const sessionContentWriters: string[] = []
   for (const path of files) {
     const file = relative(convex, path)
     const module = file.replace(/\.(?:[jt]s|mjs)$/u, '')
@@ -1535,7 +1536,10 @@ test('all registered Convex generators and reads use the shared boundary or a re
     const guarded = new Set<string>()
     const registered = new Set<string>()
     visit(source, node => {
-      if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return
+      if (!ts.isCallExpression(node)) return
+      if (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'insert'
+        && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0]) && node.arguments[0].text === 'sessionContent') sessionContentWriters.push(module)
+      if (!ts.isIdentifier(node.expression)) return
       const policy = imports.get(node.expression.text)
       if (!policy) return
       if (!ts.isVariableDeclaration(node.parent) || !ts.isIdentifier(node.parent.name)) throw new Error(`Unclassified registration in ${module}`)
@@ -1581,6 +1585,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
   }
   expect(secondaryProbes).toBeGreaterThan(100)
   expect(raw.sort()).toEqual(expected.sort())
+  expect(sessionContentWriters.sort()).toEqual(['learnAdaptiveCanvas', 'learnV2SessionContent', 'learnV2SessionContent', 'lib/learnV2DelayedDelivery'])
   expect(guardedRegistrations.sort().join('\n\n')).toMatchSnapshot()
 })
 
