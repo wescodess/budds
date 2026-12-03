@@ -200,7 +200,7 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: PilotWriteScope): Mut
       if (key === 'insert') return async (table: TableNames, row: never) => {
         const scoped = table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
           && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))
-        const partition = pilotPartitionTables.has(table) || table === 'learnResponses' && 'assessmentOpportunityId' in row
+        const partition = pilotPartitionTables.has(table) || table === 'learnResponses' || table === 'learnResponseCommandReceipts'
           || scoped && hasPilotExportTag(table)
         const fields = table === 'sessionContent' ? { pilotSpaceId: pilot.learningVoidId } : partition ? { pilotScoped: true } : null
         const insert = () => target.insert(table, fields ? Object.assign({}, row, fields) : row)

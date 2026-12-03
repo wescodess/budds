@@ -196,5 +196,11 @@
     "ranges": 10,
     "result": { "blocked": 8, "recovered": 24 },
     "writes": 40
+  },
+  "ordinaryResponseRejection": {
+    "ranges": 15,
+    "rows": 10,
+    "writes": 1,
+    "result": { "kind": "rejected", "reasonCode": "stale_revision", "version": "learn-v2.responses.v1" }
   }
 }

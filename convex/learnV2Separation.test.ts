@@ -1067,6 +1067,28 @@ test('publishing the bound lesson witnesses an enrolled Today check', async () =
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missing_cold' })
 })
 
+test('Today delivers the lesson after accepting cancellation and settles the check at close', async () => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const { assessmentOpportunityId } = await openTodayCold(f, f.graph.studySessionId, false)
+  const cold = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  vi.setSystemTime(cold.openAt + 1)
+  expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
+    target: { assessmentOpportunityId }, expectedRevision: cold.revision, reason: 'cancelled', idempotencyKey: 'cancel_before_today_lesson' }))
+    .toMatchObject({ status: 'terminal', reason: 'cancelled' })
+
+  const lesson = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+    studySessionId: f.graph.studySessionId, idempotencyKey: 'deliver_lesson_after_cancellation',
+  })
+  expect(lesson).toMatchObject({ value: { blocks: expect.arrayContaining([expect.objectContaining({ kind: 'explanation' })]) } })
+  expect(lesson.admission.status).toBe('ordinary')
+  expect(await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))).toMatchObject({ phase: 'test_open', pilotLearnerCancelledAt: cold.openAt + 1 })
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))).toMatchObject({ phase: 'abandoned', reasonCode: 'abandoned' })
+})
+
 test('a session deep link records Canvas readiness before a grant', async () => {
   const { f, prepared } = await preparePilotCanvas(undefined, 'session_deep_link')
   const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
@@ -1100,6 +1122,62 @@ test.each(['canvas', 'today'] as const)('delayed readiness witnesses the Canvas 
   await materializePilotDueWork(f)
   expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible',
     pilotDeliveryWitness: { surface: 'canvas', effectiveAt: delayed.openAt, openAt: delayed.openAt, closeAt: delayed.closeAt } })
+})
+
+test.each([false, true])('day 7 opens its own Canvas after cold deletion, linked first check=%s', async linked => {
+  const { f, attached } = await attachPilotCanvas()
+  const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+  if (cold.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected a bound cold Canvas check')
+  const accepted = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { threadId: attached.threadId, activityId: attached.activityId,
+    studySessionId: cold.contextPins.studySessionId, expectedSessionRevision: cold.contextPins.sessionRevision,
+    expectedRevision: cold.contextPins.canvas.threadRevision, idempotencyKey: 'answer_cold_before_canvas_deletion', response: 'There are 26 items.', confidence: 3 })
+  if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+  const day7 = () => f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique())
+  if (linked) {
+    const claim = await f.t.run(async ctx => {
+      const writer = await withPilotMembership(ctx, userId, cold.learningVoidId)
+      const response = (await writer.db.get(accepted.submissionId))!
+      const acceptedAt = Date.now()
+      const basisAttemptId = await writer.db.insert('masteryAttempts', { userId, blueprintRevisionId: cold.blueprintRevisionId,
+        objectiveId: cold.objectiveId, attemptedAt: acceptedAt, acceptedAt, attemptTimezone: 'UTC', attemptLocalDate: localDateAt(acceptedAt, 'UTC'),
+        idempotencyKey: 'independent_before_canvas_deletion', kind: 'independent_application', serverScorePercent: 100,
+        masteryStateBefore: 'unseen', masteryStateAfter: 'independent', masteryRecordRevision: 1,
+        masteryTransitionVersion: 'learn-v2.mastery-transition.v1', masteryTransitionReason: 'unassisted_pass_independent',
+        usedHint: false, usedReveal: false, assistanceSnapshot: response.assistanceSnapshot,
+        validitySnapshot: { ...response.validitySnapshot, status: 'valid', measurementEligible: false, masteryEligible: true, exclusionReasons: [] },
+        scoringBinding: cold.scoringBinding })
+      return await freezeFirstIndependentClaimForOwner(writer, userId, { assignmentId: cold.assignmentId, basisAttemptId })
+    })
+    expect(claim).toMatchObject({ firstSlot: { kind: 'linked', firstCheckOpportunityId: (await day7())!._id } })
+  }
+  const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })
+  for (let batch = 0; batch < 12 && await f.t.run(ctx => ctx.db.get(attached.threadId)); batch++)
+    await f.t.mutation(internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
+  expect(await f.t.run(ctx => ctx.db.get(attached.threadId))).toBeNull()
+  await materializePilotDueWork(f)
+  const pending = (await day7())!
+  vi.setSystemTime(pending.openAt)
+  if (!linked) {
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    await materializePilotDueWork(f)
+    expect(await day7()).toMatchObject({ phase: 'preparing', operationalEligibility: 'blocked', reasonCode: 'canvas_not_admitted',
+      contextPins: { kind: 'planned_measurement' } })
+    vi.setSystemTime(pending.openAt + 1)
+    vi.stubEnv('BUDDS_E2E_MODE', 'true')
+    vi.stubEnv('BUDDS_E2E_AUTH_TOKEN', 'fixture-token'.repeat(3))
+    vi.stubEnv('CONVEX_CLOUD_URL', 'http://127.0.0.1:3210')
+    await f.owner.mutation(api.learnAdaptiveAccess.setLocalE2eEntitlement, { enabled: true })
+  }
+  await materializePilotDueWork(f)
+  const ready = (await day7())!
+  expect(ready).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible', checkSequence: linked ? 1 : 0,
+    pilotDeliveryWitness: { surface: 'canvas', effectiveAt: Date.now() } })
+  if (ready.contextPins.kind !== 'session' || !ready.contextPins.canvas) throw new Error('Expected a new Canvas surface')
+  expect(ready.contextPins.canvas.threadId).not.toBe(attached.threadId)
+  await expect(f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ready.contextPins.studySessionId,
+    expectedSessionRevision: ready.contextPins.sessionRevision, idempotencyKey: 'attach_day7_after_cold_deletion' }))
+    .resolves.toMatchObject({ kind: 'attached', threadId: ready.contextPins.canvas.threadId })
 })
 
 test.each(['canvas', 'today'] as const)('tags %s cold and delayed content and withholds legacy members from the ZIP', async entryPoint => {
@@ -1871,7 +1949,17 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   expect(await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
     studySessionId: f.graph.studySessionId, idempotencyKey: 'pilot_journey_teach_fixture',
   })).toMatchObject({ value: { blocks: expect.arrayContaining([expect.objectContaining({ kind: 'explanation' })]) } })
-  expect(await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, cold)).toMatchObject({ status: 'available' })
+  const practice = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, cold)
+  if (practice.status !== 'available' || !practice.practice) throw new Error('Expected a post-seal practice slot')
+  const { responseSlotId, revision: expectedRevision } = practice.practice
+  const practiceResponse = { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+    idempotencyKey: 'pilot_journey_post_seal_answer', response: { target: { responseSlotId }, expectedRevision,
+      payload: { kind: 'text' as const, text: 'Multiply the group count by the size of each group.' } } }
+  await expect(f.owner.mutation(api.learnV2Responses.acceptResponse, { ...practiceResponse, idempotencyKey: 'pilot_journey_stale_practice_answer',
+    response: { ...practiceResponse.response, expectedRevision: expectedRevision + 1 } })).resolves.toMatchObject({ kind: 'rejected', reasonCode: 'stale_revision' })
+  const response = await f.owner.mutation(api.learnV2Responses.acceptResponse, practiceResponse)
+  if (response.kind !== 'accepted') throw new Error(response.reasonCode)
+  expect(await f.t.run(ctx => ctx.db.get(response.submissionId))).toMatchObject({ responseSlotId, pilotScoped: true })
   const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
   const delayed = () => f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', assignmentId).eq('horizonDays', 7)).unique())

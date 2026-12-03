@@ -111,10 +111,13 @@ async function withMeasurementCanvasScope(ctx: ReadCtx, userId: string, scope: M
       evaluationVersion: activity.evaluationContract.version, pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' } } }
 }
 
+export async function measurementFlowAccessReason(ctx: ReadCtx, userId: string, flow: MeasurementFlow, protocol: LearnMeasurementProtocol) {
+  return protocol.flows.includes(flow) && await hasLearnV2Access(ctx, userId) ? null : 'not_admitted'
+}
+
 export async function measurementFlowReason(ctx: ReadCtx, userId: string, flow: MeasurementFlow, scope: MeasurementScope, protocol: LearnMeasurementProtocol) {
-  if (!protocol.flows.includes(flow) || !await hasLearnV2Access(ctx, userId)) return 'not_admitted'
-  if (flow === 'v2_today') return null
-  return await measurementCanvasReason(ctx, userId, scope)
+  return await measurementFlowAccessReason(ctx, userId, flow, protocol)
+    ?? (flow === 'v2_canvas' ? await measurementCanvasReason(ctx, userId, scope) : null)
 }
 
 export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, requirePlayable = false, asOf = Date.now()) {
@@ -141,7 +144,7 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
 }
 
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding']) {
+  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], requireCanvasPayload = false) {
   ctx = measurementReadContext(ctx, userId)
   const [item, family, spec, caseRow, validation] = await Promise.all([
     ctx.db.get(pins.itemId), ctx.db.get(pins.familyId), ctx.db.get(pins.scoringSpecId), ctx.db.get(pins.caseId), ctx.db.get(pins.publicationValidationId),
@@ -203,7 +206,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
       if (sources.size > 64) return 'evidence_unavailable'
     }
   }
-  if (scope.contextPins.kind === 'session' && scope.contextPins.canvas) {
+  if (requireCanvasPayload || scope.contextPins.kind === 'session' && scope.contextPins.canvas) {
     const sourceRows = await Promise.all([...sources].map(id => ctx.db.get(id as Id<'learnSourceSnapshots'>)))
     if (sourceRows.some(source => source?.rightsStatus !== 'permitted')) return 'provider_blocked'
     if (!validateAdaptiveProviderPayload({ learnerResponse: 'pending', challenge: item.prompt, evidence: claims.map(claim => claim.claim ?? ''),
@@ -455,11 +458,14 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     return { status: 'not_admitted' as const, assignmentId, reasonCodes: [...reasons] }
   }
   const randomized = allocateLearnMeasurementItems(pins, protocol.windows.length === 1 ? protocol.windows[0]!.horizonDays : undefined)
+  const pilotCanvasConfigurationVersion = pilotSpaceId && (checkSurface?.surface === 'canvas' || flow === 'v2_canvas')
+    ? process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST : undefined
   const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...common, familyId: family._id, familyRevision: family.revision,
     ...randomized, status: 'admitted', protocolStatus: 'frozen', responseKind: core[0]!.responseSpec.kind,
     protocolVersion: protocol.version, schedulingPolicyVersion: protocol.schedulingPolicyVersion, enrollmentAt: Date.now(), enrollmentTimezone: timezone.data,
     anchorKind: protocol.anchorKind, anchorEventId: protocol.anchorKind === 'enrollment' ? assignmentKey : null,
-    anchorAt: protocol.anchorKind === 'enrollment' ? Date.now() : null, windowPolicyDigest: await measurementWindowPolicyDigest(protocol), scoringBinding: protocol.scoringBinding })
+    anchorAt: protocol.anchorKind === 'enrollment' ? Date.now() : null, windowPolicyDigest: await measurementWindowPolicyDigest(protocol),
+    scoringBinding: protocol.scoringBinding, pilotCanvasConfigurationVersion })
   const assignment = (await ctx.db.get(assignmentId))! as AdmittedAssignment
   await writeLearnMeasurementEnrollmentFact(ctx, userId, assignment)
   const id = await ctx.db.insert('learnAssessmentOpportunities', { ...base, ...scope, scopeKind: 'v2', evidenceStatus: 'available',

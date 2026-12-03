@@ -14,7 +14,7 @@ import {
   measurementWindowPolicyDigest, LEARN_MEASUREMENT_ELIGIBILITY_VERSION, type LearnMeasurementProtocol,
 } from './learnV2MeasurementAssignment'
 import {
-  measurementScopeReason, measurementFlowReason, measurementItemReason, measurementCaseExposed,
+  measurementScopeReason, measurementFlowAccessReason, measurementFlowReason, measurementItemReason, measurementCaseExposed,
   writeMeasurementOpportunityFact, registerLearnFirstSlotForOwner, linkFirstIndependentClaimForOwner, type AdmittedAssignment,
 } from './learnV2Measurement'
 import { privacyDigest, liveResponseAggregate } from './learnV2ResponsePrivacy'
@@ -26,7 +26,8 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { parseLearnContract } from '../../shared/learn-v2-responses'
 import { learnMeasurementAllocationSchema, learnMeasurementItemPinsSchema } from '../../shared/learn-v2-measurement'
 import { learnMeasurementEventInputSchema, LEARN_MEASUREMENT_EVENT_TAXONOMY_VERSION } from '../../shared/learn-adaptive-events'
-import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, learnDelayedCheckBindingBlock, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
+import { bindLearnDelayedCheck, finalizeLearnDelayedCheckSession, isPilotDelayedCanvasCheck, learnDelayedCheckBindingBlock,
+  plannedLearnDelayedCheckPins, readLearnDelayedCheckBinding } from './learnV2DelayedDelivery'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { enqueueLearnDueWork, enqueueLearnOpportunityEdges, hasUnresolvedLearnDueWork, learnDueWorkEnabled, learnOpportunityFaultedInWindow, retireLearnAssignmentFault, retireLearnOwnerFault } from './learnV2DueWorkQueue'
 
@@ -185,13 +186,14 @@ async function emitEligibility(ctx: MutationCtx, assignment: AdmittedAssignment,
 async function openingBlockReason(ctx: MutationCtx, assignment: AdmittedAssignment, protocol: LearnMeasurementProtocol, row: Doc<'learnAssessmentOpportunities'>) {
   const catalogs = learnDueWorkEnabled()
     ? await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', assignment.userId)).take(2) : null
-  return catalogs && (catalogs.length !== 1 || catalogs[0]?.measurementCapability?.enabled !== true) ? 'not_admitted'
-    : assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined ? 'evidence_unavailable'
-    : await measurementScopeReason(ctx, assignment.userId, row)
-      ?? await measurementFlowReason(ctx, assignment.userId, assignment.flow, row, protocol)
-      ?? (row.assessmentPins.kind !== 'measurement' ? 'pins_mismatch'
-        : await measurementItemReason(ctx, assignment.userId, parseLearnContract(learnMeasurementItemPinsSchema, row.assessmentPins.itemPins), row, assignment.scoringBinding)
-          ?? (!hasStoredPilotScope(row) && await measurementCaseExposed(ctx, assignment.userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null))
+  if (catalogs && (catalogs.length !== 1 || catalogs[0]?.measurementCapability?.enabled !== true)) return 'not_admitted'
+  if (assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined) return 'evidence_unavailable'
+  if (isPilotDelayedCanvasCheck(assignment, row) && LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery) return null
+  return await measurementScopeReason(ctx, assignment.userId, row)
+    ?? await measurementFlowReason(ctx, assignment.userId, assignment.flow, row, protocol)
+    ?? (row.assessmentPins.kind !== 'measurement' ? 'pins_mismatch'
+      : await measurementItemReason(ctx, assignment.userId, parseLearnContract(learnMeasurementItemPinsSchema, row.assessmentPins.itemPins), row, assignment.scoringBinding)
+        ?? (!hasStoredPilotScope(row) && await measurementCaseExposed(ctx, assignment.userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null))
 }
 
 async function closingBlockReason(ctx: MutationCtx, assignment: AdmittedAssignment, protocol: LearnMeasurementProtocol, row: Doc<'learnAssessmentOpportunities'>) {
@@ -263,6 +265,10 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   await emitEligibility(ctx, assignment, eligible)
 }
 
+function delayedContextPins(assignment: AdmittedAssignment, pins: Doc<'learnAssessmentOpportunities'>['contextPins']) {
+  return assignment.pilotCanvasConfigurationVersion !== undefined && pins.kind !== 'calibration' ? plannedLearnDelayedCheckPins(pins) : pins
+}
+
 export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCtx, userId: string, input: {
   assessmentOpportunityId: Id<'learnAssessmentOpportunities'>,
   reason: 'novel_item_unavailable' | 'evidence_unavailable' | 'contaminated' | 'abandoned',
@@ -289,7 +295,9 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
   const separation = await pilotCheckSeparationStatus(ctx, userId, original)
   if (separation === 'incomplete') return { status: 'blocked' as const, reasonCode: SEPARATION_VERIFICATION_INCOMPLETE }
   if (separation === 'unavailable') return { status: 'replacement_not_allowed' as const }
-  const scopeReason = await measurementScopeReason(ctx, userId, original) ?? await measurementFlowReason(ctx, userId, assignment.flow, original, protocol)
+  const pilotCanvas = isPilotDelayedCanvasCheck(assignment, original)
+  const scopeReason = await measurementScopeReason(ctx, userId, original) ?? (pilotCanvas
+    ? await measurementFlowAccessReason(ctx, userId, assignment.flow, protocol) : await measurementFlowReason(ctx, userId, assignment.flow, original, protocol))
   if (scopeReason) return { status: 'blocked' as const, reasonCode: scopeReason }
   const pilot = hasStoredPilotScope(original)
   const originalLoss = pilot ? await settlementFact(ctx, original, { kind: 'replace', separation }) : null
@@ -306,7 +314,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
       scoringSpecId: item.scoringSpecId, scoringSpecRevision: item.scoringSpecRevision, scoringSpecDigest: item.scoringSpecDigest,
       supportManifestDigest: item.supportManifestDigest, publicationValidationId: item.publicationValidationId })
     if (!parsed.success || await measurementCaseExposed(ctx, userId, item.caseId)
-      || await measurementItemReason(ctx, userId, parsed.data, original, assignment.scoringBinding)) continue
+      || await measurementItemReason(ctx, userId, parsed.data, original, assignment.scoringBinding, pilotCanvas)) continue
     if (assignment.pilotSpaceId && caseRow) {
       const exposure = await pilotStimulusExposureStatus(ctx, userId, caseRow.scenarioFingerprint)
       if (exposure === 'incomplete') return { status: SEPARATION_VERIFICATION_INCOMPLETE } as const
@@ -319,6 +327,9 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
       authoritativeAttemptId: _attempt, firstCheckClaim: _claim, eligibleAt: _eligible, replacementBinding: _replacement, ...fields } = original
     const id = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, createdAt: Date.now(), delayedCheckId,
       assessmentPins: { kind: 'measurement', itemPins: parsed.data }, phase: 'ready', revision: 1, operationalEligibility: 'eligible', eligibleAt: Date.now(),
+      ...(pilotCanvas ? { contextPins: delayedContextPins(assignment, original.contextPins), phase: 'preparing' as const,
+        operationalEligibility: 'pending' as const, eligibleAt: undefined, pilotDeliveryWitness: undefined, pilotDeliverySessionId: undefined,
+        pilotDeliveryDeniedAt: undefined, pilotSurfaceLostAt: undefined } : {}),
       reasonCode: undefined, replacesOpportunityId: original._id, replacementReason: input.reason, originalSlot: false, checkSequence: 0 })
     const replacementBinding = LEARN_MEASUREMENT_CAPABILITIES.responses ? { assessmentOpportunityId: id, itemPinsDigest: await privacyDigest(parsed.data) } : undefined
     if (originalLoss) await applyPilotCheckSettlement(ctx, assignment, original, originalLoss, replacementBinding)
@@ -327,7 +338,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     const replacement = (await ctx.db.get(id))!
     await enqueueLearnOpportunityEdges(ctx, replacement)
     await writeMeasurementOpportunityFact(ctx, assignment, replacement)
-    await emitEligibility(ctx, assignment, replacement)
+    if (!pilotCanvas) await emitEligibility(ctx, assignment, replacement)
     return { status: 'replaced' as const, assessmentOpportunityId: id }
   }
   return { status: 'novel_item_unavailable' as const }
@@ -386,7 +397,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
         scopeKind: 'v2', learningVoidId: assignment.learningVoidId, blueprintRevisionId: assignment.blueprintRevisionId,
         objectiveId: assignment.objectiveId, blueprintRecordRevision: assignment.blueprintRecordRevision,
         assessmentContractVersion: assignment.assessmentContractVersion, assessmentContractDigest: assignment.assessmentContractDigest,
-        depth: assignment.depth, contextPins: cold.contextPins, evidenceStatus: assignment.evidenceStatus, delayedCheckId,
+        depth: assignment.depth, contextPins: delayedContextPins(assignment, cold.contextPins), evidenceStatus: assignment.evidenceStatus, delayedCheckId,
         purpose: { kind: 'measurement_delayed', assignmentId: assignment._id, horizonDays: slot.horizonDays, clock },
         assessmentPins: { kind: 'measurement', itemPins: slot.pins }, scoringBinding: assignment.scoringBinding,
         assignmentId: assignment._id, horizonDays: slot.horizonDays, phase: 'preparing', revision: 1,

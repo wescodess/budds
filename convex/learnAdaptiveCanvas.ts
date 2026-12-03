@@ -10,6 +10,7 @@ import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, ownerHasPilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { uncancelledLearnCheckPhase } from './lib/learnV2HelpAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { ConvexError, v } from 'convex/values'
@@ -352,8 +353,7 @@ export const listDueChecks = query({
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [] }
     const checks = []
     for (const phase of ['ready', 'test_open'] as const) {
-      const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_phase_closeAt', q =>
-        q.eq('userId', userId).eq('pilotScoped', undefined).eq('phase', phase)).take(33)
+      const rows = await uncancelledLearnCheckPhase(ctx, userId, phase, undefined).take(33)
       if (rows.length > 32) return unavailable('discovery_limit')
       for (const row of rows) {
         if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt

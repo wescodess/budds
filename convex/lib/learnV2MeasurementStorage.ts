@@ -223,7 +223,7 @@ export const measurementAssignmentValidator = v.union(
     randomizationSeed: v.string(), allocationVersion: v.string(), sequenceIndex: v.number(),
     protocolVersion: v.string(), schedulingPolicyVersion: v.string(), enrollmentAt: v.number(), enrollmentTimezone: v.string(),
     anchorKind: v.string(), anchorEventId: v.union(v.string(), v.null()), anchorAt: v.union(v.number(), v.null()),
-    windowPolicyDigest: v.string(), scoringBinding,
+    windowPolicyDigest: v.string(), scoringBinding, pilotCanvasConfigurationVersion: v.optional(v.string()),
   }),
 )
 const purpose = v.union(
@@ -287,6 +287,7 @@ export const responseSlotValidator = v.union(
   v.object({ ...slotBase, ...standaloneScope, stage: v.literal('diagnostic') }),
 )
 const responseBase = {
+  pilotScoped: v.optional(v.literal(true)),
   masteryAtAcceptance: v.optional(v.object({ performanceTimezone: v.string(), opportunityRevision: v.number(), state: masteryStateValidator, recordRevision: v.number(),
     firstIndependentLocalDate: v.union(v.string(), v.null()), firstIndependentTimezone: v.union(v.string(), v.null()) })),
   ...base, ...evidenceState, acceptedAt: v.number(), payloadDigest: v.string(), confidence: v.optional(v.number()),
@@ -295,7 +296,6 @@ const responseBase = {
 }
 const assessmentResponseFields = {
   ...responseBase, ...v2Scope, assessmentOpportunityId: v.id('learnAssessmentOpportunities'), assessmentPins, scoringBinding, deliveryGrantId: v.id('learnAssessmentExposures'),
-  pilotScoped: v.optional(v.literal(true)),
 }
 const currentAssessmentResponseFields = { ...assessmentResponseFields,
   responseContextVersion: v.literal(LEARN_V2_RESPONSE_CONTEXT_VERSION), flow: v.union(v.literal('today'), v.literal('canvas')) }
@@ -334,6 +334,7 @@ export const responseIntegrityFields = {
 }
 const receiptBase = {
   ...base, learningVoidId: v.optional(v.id('learningVoids')), threadId: v.optional(v.id('learningThreads')),
+  pilotScoped: v.optional(v.literal(true)),
   idempotencyKeyHash: v.string(), requestDigest: v.string(), commandVersion: v.string(), target: v.optional(target),
 }
 const terminalizedResult = v.object({ kind: v.literal('terminalized'), target, revision: v.number(),

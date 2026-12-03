@@ -1958,6 +1958,7 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId']),
   learnResponseCommandReceipts: defineTable(measurementStorage.responseReceiptValidator)
     .index('by_userId', ['userId'])
+    .index('by_userId_and_pilotScoped', ['userId', 'pilotScoped'])
     .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
     .index('by_userId_and_threadId', ['userId', 'threadId'])
@@ -2008,6 +2009,8 @@ export default defineSchema({
     .index('by_userId_and_phase_and_openAt', ['userId', 'phase', 'openAt'])
     .index('by_userId_and_phase_and_closeAt', ['userId', 'phase', 'closeAt'])
     .index('by_owner_pilot_phase_closeAt', ['userId', 'pilotScoped', 'phase', 'closeAt'])
+    .index('by_userId_phase_pilotLearnerCancelledAt_closeAt', ['userId', 'phase', 'pilotLearnerCancelledAt', 'closeAt'])
+    .index('by_userId_pilotScoped_phase_pilotLearnerCancelledAt_closeAt', ['userId', 'pilotScoped', 'phase', 'pilotLearnerCancelledAt', 'closeAt'])
     .index('by_userId_and_firstCheckClaim_claimKey_and_checkSequence', ['userId', 'firstCheckClaim.claimKey', 'checkSequence']),
   learnMeasurementAssignments: defineTable(measurementStorage.measurementAssignmentValidator)
     .index('by_userId', ['userId'])

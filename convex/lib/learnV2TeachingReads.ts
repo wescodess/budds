@@ -3,7 +3,7 @@ import { ConvexError, convexToJson, v, type ObjectType, type PropertyValidators,
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import type { Id } from '../_generated/dataModel'
 import { getOptionalAuthUserId, requireAuth } from './auth'
-import { admitLearnHelpForOwner, hasOpenLearnHelp, inspectLearnHelpForOwner } from './learnV2HelpAdmission'
+import { admitLearnHelpForOwner, hasOpenLearnHelp, inspectLearnHelpForOwner, uncancelledLearnCheckPhase } from './learnV2HelpAdmission'
 import { LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_LIMITS, LEARN_HELP_OPEN_PHASES, helpAdmissionKey, helpAdmissionValidator, type LearnHelpAdmission, type LearnHelpRequest } from './learnV2HelpContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { canonicalPrivacyJson, privacyDigest } from './learnV2ResponsePrivacy'
@@ -51,8 +51,7 @@ async function deliveryRevision(ctx: QueryCtx, userId: string, name: string, arg
   if (!secret) reject({ version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' })
   const opportunities: Array<[string, number, string]> = []
   for (const phase of LEARN_HELP_OPEN_PHASES) {
-    const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_phase_closeAt', q =>
-      q.eq('userId', userId).eq('pilotScoped', pilotScoped).eq('phase', phase))
+    const rows = await uncancelledLearnCheckPhase(ctx, userId, phase, pilotScoped)
       .take(LEARN_HELP_LIMITS.openOpportunities + 1 - opportunities.length)
     rows.sort((left, right) => left._creationTime - right._creationTime)
     opportunities.push(...rows.map(row => [row._id, row.revision, row.phase] as [string, number, string]))

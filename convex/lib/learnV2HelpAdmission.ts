@@ -232,11 +232,24 @@ export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequ
   }
 }
 
+export function uncancelledLearnCheckPhase(ctx: ReadCtx, userId: string, phase: typeof LEARN_HELP_OPEN_PHASES[number],
+  scope: 'all' | true | undefined, closeAfter?: number) {
+  const checks = ctx.db.query('learnAssessmentOpportunities')
+  if (scope === 'all') return checks.withIndex('by_userId_phase_pilotLearnerCancelledAt_closeAt', q => {
+    const range = q.eq('userId', userId).eq('phase', phase).eq('pilotLearnerCancelledAt', undefined)
+    return closeAfter === undefined ? range : range.gt('closeAt', closeAfter)
+  })
+  return checks.withIndex('by_userId_pilotScoped_phase_pilotLearnerCancelledAt_closeAt', q => {
+    const range = q.eq('userId', userId).eq('pilotScoped', scope).eq('phase', phase).eq('pilotLearnerCancelledAt', undefined)
+    return closeAfter === undefined ? range : range.gt('closeAt', closeAfter)
+  })
+}
+
 export async function hasOpenLearnHelp(ctx: ReadCtx, userId: string, pilotScoped?: true) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return false
+  const now = Date.now()
   for (const phase of LEARN_HELP_OPEN_PHASES) {
-    if ((await ctx.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_phase_closeAt', q =>
-      q.eq('userId', userId).eq('pilotScoped', pilotScoped).eq('phase', phase).gt('closeAt', Date.now())).take(1)).length) return true
+    if ((await uncancelledLearnCheckPhase(ctx, userId, phase, pilotScoped, now).take(1)).length) return true
   }
   return false
 }
@@ -284,10 +297,9 @@ async function collectOpenChecks(ctx: ReadCtx, userId: string, now: number, base
   const future: Doc<'learnAssessmentOpportunities'>[] = []
   for (const phase of LEARN_HELP_OPEN_PHASES) {
     const limit = LEARN_HELP_LIMITS.openOpportunities + FUTURE_OPPORTUNITY_LIMIT + 1 - open.length - future.length + Number(baselineSessionContent !== null)
-    const openChecks = ctx.db.query('learnAssessmentOpportunities')
-    const { rows, complete } = excludePilot ? await readWithoutLegacyPilotRows(openChecks.withIndex('by_owner_pilot_phase_closeAt', q =>
-      q.eq('userId', userId).eq('pilotScoped', undefined).eq('phase', phase).gt('closeAt', now)), limit, row => row.learningVoidId === excludePilot)
-      : { rows: await openChecks.withIndex('by_userId_and_phase_and_closeAt', q => q.eq('userId', userId).eq('phase', phase).gt('closeAt', now)).take(limit), complete: true }
+    const checks = uncancelledLearnCheckPhase(ctx, userId, phase, excludePilot ? undefined : 'all', now)
+    const { rows, complete } = excludePilot ? await readWithoutLegacyPilotRows(checks, limit, row => row.learningVoidId === excludePilot)
+      : { rows: await checks.take(limit), complete: true }
     const limited = !complete || rows.length === limit
     for (const row of rows) {
       if (baselineSessionContent && row.purpose.kind === 'independent_application' && row.contextPins.kind === 'session'

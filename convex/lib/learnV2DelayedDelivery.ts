@@ -11,7 +11,7 @@ import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
-import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
+import { measurementCanvasReason, measurementCaseExposed, measurementFlowAccessReason, measurementFlowReason, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
 import { materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './learnV2MeasurementDueWork'
 import { isCheckFailurePhase, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
 import { readPilotCheckDisposition } from './learnV2PilotStimulusExposure'
@@ -86,6 +86,21 @@ export function learnCheckUsesCanvasSurface(assignment: Pick<AdmittedAssignment,
   return assignment.checkSurface ? assignment.checkSurface.surface === 'canvas' : assignment.flow === 'v2_canvas'
 }
 
+export function isPilotDelayedCanvasCheck(assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
+  return hasStoredPilotScope(row) && row.purpose.kind === 'measurement_delayed' && learnCheckUsesCanvasSurface(assignment)
+}
+
+type PlanPins = Exclude<Doc<'learnAssessmentOpportunities'>['contextPins'], { kind: 'calibration' }>
+export function plannedLearnDelayedCheckPins(pins: PlanPins) {
+  const { studyPlanId, studyPlanRevisionId, planRevision, planRecordRevision, checkSurface } = pins
+  return { kind: 'planned_measurement' as const, studyPlanId, studyPlanRevisionId, planRevision, planRecordRevision, checkSurface }
+}
+
+function canvasConfigurationVersion(assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, preparation?: CanvasPreparation) {
+  return assignment.pilotCanvasConfigurationVersion ?? preparation?.pilotConfigurationVersion
+    ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
+}
+
 export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx, assignment: AdmittedAssignment,
   row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation, noveltyVerified = false): Promise<string | null> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery || !LEARN_MEASUREMENT_CAPABILITIES.enrollment) return 'disabled'
@@ -102,33 +117,40 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
     || !await measurementAllocationMatches(ctx, assignment.userId, row, assignment)) return 'pins_mismatch'
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
-  if (assignment.checkSurface && learnAssessmentBoundSurface(assignment, row.contextPins) !== assignment.checkSurface.surface) return 'flow_mismatch'
-  if (assignment.checkSurface && canvasSurface && !await hasAdaptiveExperienceAccess(ctx, userId)) return 'canvas_not_admitted'
+  const pilotCanvas = isPilotDelayedCanvasCheck(assignment, row)
+  if (pilotCanvas && (assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion)) return 'protocol_not_frozen'
+  const admissionPins = pilotCanvas ? plannedLearnDelayedCheckPins(row.contextPins) : row.contextPins
+  if (assignment.checkSurface && learnAssessmentBoundSurface(assignment, admissionPins) !== assignment.checkSurface.surface) return 'flow_mismatch'
+  if (canvasSurface && (assignment.checkSurface || pilotCanvas) && !await hasAdaptiveExperienceAccess(ctx, userId)) return 'canvas_not_admitted'
   try { await requireMeasurementCapability(ctx, userId) } catch (error) {
     if (!(error instanceof MeasurementValidationError)) throw error
     return 'unknown_history'
   }
   const reason = await measurementScopeReason(ctx, userId, row)
-    ?? await measurementFlowReason(ctx, userId, assignment.flow, row, protocol)
-    ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
+    ?? (pilotCanvas ? await measurementFlowAccessReason(ctx, userId, assignment.flow, protocol)
+      : await measurementFlowReason(ctx, userId, assignment.flow, row, protocol))
+    ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding, pilotCanvas)
     ?? (hasStoredPilotScope(row) ? (noveltyVerified ? null : (await readPilotCheckDisposition(ctx, row))?.reasonCode ?? null)
       : await measurementCaseExposed(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
   if (row.submissionId || row.pilotLearnerCancelledAt !== undefined || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
   const existing = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.studySessionId) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
-  if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
-    if (!['ready', 'in_progress'].includes(existing.status) || priorContent.status !== 'published'
+  const bound = existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id
+  const wasBound = pilotCanvas && (assignment.pilotCanvasConfigurationVersion !== undefined || row.pilotDeliveryWitness !== undefined
+    || existing?.assessmentOpportunityId === row._id || priorContent?.assessmentOpportunityId === row._id)
+  if (row.contextPins.kind === 'session' && (bound || wasBound)) {
+    if (!bound || !['ready', 'in_progress'].includes(existing.status) || priorContent.status !== 'published'
       || existing.revision !== row.contextPins.sessionRevision || priorContent.revision !== row.contextPins.contentRevision
       || priorContent.inputDigest !== row.contextPins.contentInputDigest || priorContent.generatorVersion !== row.contextPins.generatorVersion) return 'pins_mismatch'
-    return canvasSurface && assignment.checkSurface ? await measurementCanvasReason(ctx, userId, row) : null
+    if (pilotCanvas && learnAssessmentBoundSurface(assignment, row.contextPins) !== 'canvas') return 'flow_mismatch'
+    return canvasSurface && (assignment.checkSurface || pilotCanvas) ? await measurementCanvasReason(ctx, userId, row, pilotCanvas) : null
   }
   if (row.deliveryGrantId) return 'disclosure_unknown'
   const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
-  if (canvasSurface && (item.responseSpec.kind !== 'bounded_rubric' || !canvasPreparation && (row.contextPins.kind !== 'session' || !row.contextPins.canvas))) return 'response_format_unavailable'
+  if (canvasSurface && (item.responseSpec.kind !== 'bounded_rubric' || !pilotCanvas && !canvasPreparation && (row.contextPins.kind !== 'session' || !row.contextPins.canvas))) return 'response_format_unavailable'
   if (canvasSurface) {
-    const pilotConfigurationVersion = canvasPreparation?.pilotConfigurationVersion
-      ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
+    const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
     if (pilotConfigurationVersion === undefined || pilotConfigurationVersion !== process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
       || !adaptiveV2PilotDecision(pilotConfigurationVersion, { model: row.scoringBinding.kind === 'model' ? row.scoringBinding.requestedModel : '', now: Date.now(),
         activityContractVersion: 'learn-adaptive.activity-contract.v1', evaluationContractVersion: 'learn-adaptive.evaluation.v1',
@@ -160,6 +182,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   if (row.purpose.kind !== 'measurement_delayed' && !cold || row.assessmentPins.kind !== 'measurement') return blocked('pins_mismatch')
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
+  const pilotCanvas = isPilotDelayedCanvasCheck(assignment, row)
   if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
     await recordPilotDeliveryWitness(ctx, row)
     return { kind: 'ready', sessionId: existing._id, scheduledStartAt: existing.scheduledStartAt }
@@ -167,8 +190,9 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
   const timezone = row.purpose.kind === 'measurement_delayed' ? row.purpose.clock.timezone : assignment.enrollmentTimezone
   const purpose = cold ? 'measurement_cold' as const : 'measurement_delayed' as const
-  const pilotConfigurationVersion = canvasPreparation?.pilotConfigurationVersion
-    ?? (row.contextPins.kind === 'session' ? row.contextPins.canvas?.pilotConfigurationVersion : undefined)
+  const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
+  const providerModel = pilotCanvas && assignment.scoringBinding.kind === 'model' ? assignment.scoringBinding.requestedModel
+    : canvasPreparation?.providerModel ?? priorContent?.providerModel
   if (target && (target.userId !== userId || target.primaryObjectiveId !== row.objectiveId
     || target.placementKind !== 'retained_review' || !['planned', 'blocked'].includes(target.status))) return blocked('pins_mismatch')
   if (target && target.studyPlanRevisionId !== row.contextPins.studyPlanRevisionId) {
@@ -188,7 +212,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const inputDigest = await privacyDigest([VERSION, row._id, row.assessmentPins.itemPins, sessionId, assignment.flow])
   const contentId = await ctx.db.insert('sessionContent', { userId, studySessionId: sessionId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, revision: 1, status: 'published', inputDigest,
-    generatorVersion: VERSION, providerModel: canvasPreparation?.providerModel ?? priorContent?.providerModel, assessmentPurpose: purpose, assessmentOpportunityId: row._id,
+    generatorVersion: VERSION, providerModel, assessmentPurpose: purpose, assessmentOpportunityId: row._id,
     createdAt: now, publishedAt: now })
   const contextPins = { kind: 'session' as const, studyPlanId: row.contextPins.studyPlanId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     planRevision: row.contextPins.planRevision, planRecordRevision: row.contextPins.planRecordRevision, studySessionId: sessionId, sessionRevision,
@@ -225,6 +249,8 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   await ctx.db.patch(row._id, { contextPins: { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }, revision: row.revision + 1,
     ...(assignment.checkSurface ? { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } } : {}) })
   const bound = (await ctx.db.get(row._id))!
+  if (pilotCanvas && (learnAssessmentBoundSurface(assignment, bound.contextPins) !== 'canvas'
+    || await measurementCanvasReason(ctx, userId, bound, true))) throw new Error('New pilot Canvas binding is unavailable')
   await recordPilotDeliveryWitness(ctx, bound)
   await writeMeasurementOpportunityFact(ctx, assignment, bound)
   return { kind: 'ready', sessionId, scheduledStartAt: row.openAt }

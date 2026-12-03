@@ -502,11 +502,13 @@ async function findLiveCommandReceipt(ctx: MutationCtx, userId: string, key: str
 async function saveRejection(ctx: MutationCtx, userId: string, row: Target, key: string, requestDigest: string, reason: Rejection) {
   const { idempotencyKeyHash, receipt } = await findLiveCommandReceipt(ctx, userId, key)
   if (!receipt) {
+    const learningVoidId = row.scopeKind === 'v2' ? row.learningVoidId : undefined
+    const pilotScoped = learningVoidId && hasStoredPilotScope(await ctx.db.get(learningVoidId)) ? true : undefined
     const now = Date.now()
     const recent = await ctx.db.query('learnResponseCommandReceipts')
-      .withIndex('by_userId', q => q.eq('userId', userId).gte('_creationTime', now - 60_000)).take(8)
+      .withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', pilotScoped).gte('_creationTime', now - 60_000)).take(8)
     if (recent.length < 8) {
-      if (row.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+      if (learningVoidId && pilotScoped) ctx = await withPilotMembership(ctx, userId, learningVoidId)
       await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
         ...anchors(row), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION, target: targetReference(row),
         result: { kind: 'rejected', reasonCode: reason }, expiresAt: now + REJECTION_RETENTION_MS })
