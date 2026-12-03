@@ -421,3 +421,11 @@ An assessment retains its pin while a sealed response awaits scoring or feedback
 Opening work only counts as processed if it finished before the check's exclusive deadline. The close reason is the same when opening work dispatched in the window runs at the deadline before or after close.
 
 The off-state parity corpus replays registered mutations captured at `dev` head `24532072`, including plan previews, successive reflow and expiry, Today starts, Canvas attachment and submission, assistance, account deletion and source purge. Each measured continuation starts from the captured pre-upgrade state. The second ordinary reflow with preserved work matches `dev` at nine index ranges, nine documents and one scheduled job.
+
+### Pinned measurement work defers reflow
+
+This provisional policy, auto-accepted under the owner's 2026-12-01 standing instruction, supersedes the live-work reflow behavior above. `reflowFutureIncomplete` returns `{ status: 'unavailable', reasonCode: 'live_measurement_work' }` while the Void has an unreleased measurement pin. The command leaves the original revision, scheduled intervals and work intact. It writes no receipt and schedules no work. The learner can continue on the same plan and retry the same request after release.
+
+The Void-scoped pin index covers active admissions, fixed checks in their playable window, started applications and sealed work awaiting scoring or feedback. Pre-window delayed checks keep a historical plan reference and acquire an active pin when their binding opens. Addressed and bulk expiry use stored ownership during rollback, including work on an older revision. Today expiry still uses the window journal to decide the outcome. Ending a Canvas thread leaves its assessment pin active so the sealed answer can still be scored and its feedback published. An assessment releases its active pin when feedback is published or it reaches a terminal transition.
+
+Reflow schedules ordinary work after all active pins release. It uses the existing schedule path for pre-upgrade ordinary work. The parity corpus includes ended Canvas state captured from `dev` and three successive ordinary reflows for an owner with Canvas entitlement.

@@ -29,7 +29,7 @@ import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '
 import { activityResponseAvailable, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
-import { acceptedPlanRecordRevision } from './lib/learnV2PlanPins'
+import { acceptedPlanRecordRevision, matchesEndedSealedCanvasThread } from './lib/learnV2PlanPins'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../shared/adaptive-v2-pilot-policy'
 import type { LearnV2AssessmentDelivery } from './lib/learnV2PublicContract'
 import { canvasCheckReadArgs, disabledResponseReceipt, responseReceiptValidator, retryableResponseReceipt } from './lib/learnV2PublicContract'
@@ -915,7 +915,8 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
 
 const resolvedTodayCanvas = new WeakMap<QueryCtx['meta'], { threadId: Id<'learningThreads'>, reference?: string }>()
 
-async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, validateClaims = true) {
+async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, validateClaims = true,
+  scoringSubmissionId?: Id<'learnResponses'>) {
   const thread = await ctx.db.get(threadId)
   const activity = thread?.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   const content = activity?.sessionContentId ? await ctx.db.get(activity.sessionContentId) : null
@@ -925,6 +926,9 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
   if (legacy.incomplete !== priorIncomplete) throwLearnReadBudgetExceeded()
   const opportunityId = session?.assessmentOpportunityId ?? content?.assessmentOpportunityId
   const opportunity = opportunityId ? await ctx.db.get(opportunityId) : null
+  const endedAfterSeal = opportunity?.userId === userId && thread?.userId === userId && thread.lifecycle === 'ended'
+    && scoringSubmissionId !== undefined && opportunity.submissionId === scoringSubmissionId
+    && matchesEndedSealedCanvasThread(opportunity, thread, await ctx.db.get(scoringSubmissionId))
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && thread?.userId === userId && activity?.userId === userId
     && activity.threadId === threadId && opportunity?.userId === userId
     && opportunity.todayAdmission === 'open' && opportunity.contextPins.kind === 'session'
@@ -935,7 +939,7 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
     || [thread, activity, content, session, opportunity].some(row => row.userId !== userId)
     || thread.authorityKind !== 'v2_mission' || thread.deletionStartedAt !== undefined
     || thread.currentActivityId !== activity._id || activity.threadId !== thread._id || activity.activityClass !== 'factual'
-    || ['ended', 'replaced', 'blocked'].includes(activity.status) || ['ended', 'rollback'].includes(thread.lifecycle)
+    || ['ended', 'replaced', 'blocked'].includes(activity.status) || thread.lifecycle === 'rollback' || thread.lifecycle === 'ended' && !endedAfterSeal
     || thread.learningVoidId !== opportunity.learningVoidId || activity.learningVoidId !== opportunity.learningVoidId
     || activity.blueprintRevisionId !== opportunity.blueprintRevisionId || activity.objectiveId !== opportunity.objectiveId
     || !assessmentContentBound(content, opportunity) || session.assessmentOpportunityId !== opportunity._id
@@ -944,7 +948,7 @@ async function canvasAssessmentScope(ctx: QueryCtx | MutationCtx, userId: string
   const pins = opportunity.contextPins
   const canvas = pins.canvas
   if (!canvas || canvas.threadId !== thread._id || canvas.activityId !== activity._id
-    || canvas.threadRevision !== thread.revision || canvas.activityRevision !== activity.planRevision
+    || canvas.threadRevision !== thread.revision && !endedAfterSeal || canvas.activityRevision !== activity.planRevision
     || canvas.planVersion !== activity.planVersion || canvas.replayVersion !== activity.replayVersion
     || canvas.rendererVersion !== activity.rendererVersion || canvas.evaluationVersion !== activity.evaluationContract.version
     || pins.studySessionId !== session._id || pins.sessionContentId !== content._id
@@ -1662,7 +1666,7 @@ export const getCanvasSubmissionAuthority = internalQuery({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('Canvas submissions are disabled')
-    const scope = await canvasAssessmentScope(ctx, userId, args.threadId)
+    const scope = await canvasAssessmentScope(ctx, userId, args.threadId, true, args.submissionId)
     if (!scope || scope.activity.activityId !== args.activityId || scope.opportunity.submissionId !== args.submissionId
       || !await canvasPilotAllowed(userId, scope) || !(await replayAdaptiveActivityPlan(storedPlan(scope.activity))).ok) throw new Error('Canvas submission is unavailable')
     return { phase: scope.opportunity.phase, replayed: Boolean(scope.opportunity.authoritativeAttemptId) }
@@ -1674,7 +1678,7 @@ export const recordCanvasSubmissionOutcome = internalMutation({
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) throw new Error('Canvas submissions are disabled')
-    const scope = await canvasAssessmentScope(ctx, userId, args.threadId)
+    const scope = await canvasAssessmentScope(ctx, userId, args.threadId, true, args.submissionId)
     if (!scope || scope.activity.activityId !== args.activityId || scope.opportunity.submissionId !== args.submissionId
       || !await canvasPilotAllowed(userId, scope)) throw new Error('Canvas submission is unavailable')
     const { opportunity, activity } = scope

@@ -18,7 +18,7 @@ import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { matchesLearnPlanReference, readLearnAssessmentPlanPin, retainLearnAssessmentPlanPin } from './learnV2PlanPins'
+import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { measurementDeliveryProviderAvailable, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 import { LEARN_HELP_ADMISSION_VERSION } from './learnV2HelpContract'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
@@ -762,36 +762,4 @@ export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<
     }
   }
   await ctx.db.delete(work._id)
-}
-
-export async function retainTodayPlanPins(ctx: MutationCtx, ledger: Ledger, previous: Doc<'studyPlanRevisions'>,
-  now: number, ancestors: ReadonlyArray<{ id: Id<'studyPlanRevisions'>, acceptedRecordRevision: number }>) {
-  if (ledger.userId !== previous.userId || ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
-  const nextPins = new Map(ancestors.map(pin => [pin.id, pin.acceptedRecordRevision]))
-  const legacyPins: Array<{ row: Opportunity, plan: Doc<'studyPlanRevisions'> }> = []
-  let pinsPrevious = false
-  for (const entry of ledger.entries) {
-    if (entry.learningVoidId !== previous.learningVoidId || now >= entry.closeAt) continue
-    const authority = await readLearnAuthorityDocument(ctx, entry.authorityId)
-    if (!authority || authority.userId !== previous.userId || authority.opportunityId !== entry.opportunityId
-      || authority.learningVoidId !== previous.learningVoidId) return null
-    if (authority.studyPlanId !== previous.studyPlanId || (authority.invalidatedAt ?? Infinity) <= now) continue
-    const origin = authority.originPlanRevisionId
-    if (!origin || authority.originPlanRecordRevision === undefined || nextPins.get(origin) !== authority.originPlanRecordRevision) return null
-    const row = await readLearnAuthorityDocument(ctx, entry.opportunityId)
-    if (row?.userId !== ledger.userId || row.learningVoidId !== entry.learningVoidId || row.todayAdmission !== 'open'
-      || row.contextPins.kind !== 'session' || row.contextPins.studyPlanId !== previous.studyPlanId || row.contextPins.studyPlanRevisionId !== origin
-      || row.contextPins.planRecordRevision !== authority.originPlanRecordRevision
-      || row.contextPins.studySessionId !== entry.studySessionId || await bindingDigest(row) !== entry.bindingDigest) return null
-    if (row.workPlanPinId) {
-      if (!await readLearnAssessmentPlanPin(ctx, row)) return null
-    } else {
-      const plan = origin === previous._id ? previous : await readLearnAuthorityDocument(ctx, origin)
-      if (!plan || plan.learningVoidId !== row.learningVoidId || !matchesLearnPlanReference(plan, row.userId, row.contextPins)) return null
-      legacyPins.push({ row, plan })
-    }
-    if (origin === previous._id) pinsPrevious = true
-  }
-  for (const { row, plan } of legacyPins) if (!await retainLearnAssessmentPlanPin(ctx, row, plan)) return null
-  return { pinsPrevious }
 }

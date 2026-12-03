@@ -30,6 +30,7 @@ import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readT
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
 import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
+import { getLearnSession } from './learnV2SessionStates'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
 
@@ -91,6 +92,35 @@ export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: st
   await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode, todayWindowOutcome,
     ...(row.todayAdmission !== 'open' ? { todayAdmission: 'closed' as const } : {}) })
   return isFrozenTodayMiss({ closeAt: row.closeAt, todayWindowOutcome })
+}
+
+async function closeExpiredLegacyCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
+  protocol: LearnMeasurementProtocol | null) {
+  let reasonCode: string
+  if (row.workPlanPinId && !learnDueWorkEnabled()) reasonCode = LEARN_SYSTEM_DUE_WORK_LATE
+  else if (row.purpose.kind === 'measurement_cold') reasonCode = 'missing_cold'
+  else {
+    const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
+      && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
+    const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
+    const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
+    reasonCode = !blocked ? unblocked : !protocol || !learnDueWorkEnabled() ? row.reasonCode!
+      : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
+  }
+  if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
+  await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
+  return reasonCode
+}
+
+export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>) {
+  if (row.userId !== userId || !row.assignmentId || row.submissionId || Date.now() < row.closeAt
+    || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
+  const assignment = await ctx.db.get(row.assignmentId)
+  if (!assignment || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId || assignment.status !== 'admitted') return null
+  if (await usesTodayAdmission(ctx, row, assignment)) return await finalizeExpiredTodayAdmission(ctx, userId, row) ? 'missed' : 'closed'
+  const reason = await closeExpiredLegacyCheck(ctx, assignment, row, getFrozenLearnMeasurementProtocol())
+  return reason === 'missed_window' && row.contextPins.kind === 'session'
+    && (await getLearnSession(ctx, row.contextPins.studySessionId))?.status === 'missed' ? 'missed' : 'closed'
 }
 
 export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, reasonCode: string) {
@@ -325,14 +355,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (observedAt >= row.closeAt) {
-    const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
-      && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
-    const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
-    const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
-    const reasonCode = !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
-      : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
-    if (reasonCode === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
-    await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
+    await closeExpiredLegacyCheck(ctx, assignment, row, protocol)
     return
   }
   const reason = await openingBlockReason(ctx, assignment, protocol, row)

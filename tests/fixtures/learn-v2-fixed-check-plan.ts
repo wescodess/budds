@@ -22,3 +22,21 @@ export async function seedFixedCheckPlan(ctx: MutationCtx, userId: string, graph
     placementKind: 'learning', schedulingPriority: 'new_learning', schedulerVersion: 'learn-v2.scheduler.v1', timezone: 'UTC' })
   return { input, futureId }
 }
+
+export async function seedPreDeferralReflow(ctx: MutationCtx, planId: Id<'studyPlanRevisions'>, now: number,
+  replacedSessionIds: Id<'studySessions'>[] = []) {
+  const plan = (await ctx.db.get(planId))!
+  const root = (await ctx.db.get(plan.studyPlanId))!
+  const { _id, _creationTime, ...fields } = plan
+  const successorId = await ctx.db.insert('studyPlanRevisions', { ...fields, status: 'accepted', revision: plan.revision + 1, recordRevision: 1,
+    parentRevisionId: planId, changeReason: 'future_incomplete_reflow', acceptedAt: now, createdAt: now, updatedAt: now })
+  const ancestors = [...(root.reflowAuthority?.ancestors ?? []), { id: planId, revision: plan.revision, acceptedRecordRevision: plan.recordRevision! }].slice(-32)
+  await ctx.db.patch(root._id, { activeRevisionId: successorId, updatedAt: now,
+    reflowAuthority: { headRevisionId: successorId, blueprintRevisionId: plan.blueprintRevisionId!, blueprintRecordRevision: plan.blueprintRecordRevision!, ancestors } })
+  for (const id of replacedSessionIds) {
+    const { _id: _session, _creationTime: _time, ...session } = (await ctx.db.get(id))!
+    await ctx.db.insert('studySessions', { ...session, studyPlanRevisionId: successorId })
+    await ctx.db.patch(id, { status: 'needs_reschedule', revision: session.revision + 1 })
+  }
+  return successorId
+}

@@ -509,7 +509,7 @@ test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery fee
   }
 })
 
-test.each(['attach', 'attached', 'started', 'submitted'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
+test.each(['attach', 'attached', 'started', 'submitted', 'ended'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
   const f = await fixture('learning', false)
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
@@ -550,6 +550,28 @@ test.each(['attach', 'attached', 'started', 'submitted'] as const)('off-state Ca
     return
   }
   await restoreDevState(f.t.run, 'canvas.start')
+  if (phase === 'ended') {
+    const end = Date.now() + 60_000
+    await f.t.run(async ctx => {
+      await ctx.db.patch(f.ids.studyPlanRevisionId, { acceptedAt: Date.now() })
+      await ctx.db.patch(f.ids.studySessionId, { scheduledEndAt: end })
+    })
+    await restoreDevState(f.t.run, 'canvas.end')
+    vi.setSystemTime(end + 1)
+    const before = await f.t.run(ctx => ctx.db.get(f.ids.studySessionId))
+    const expiry = await f.owner.mutation(async ctx => {
+      let error
+      try {
+        await ctx.runMutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: f.ids.studySessionId, expectedSessionRevision: 2,
+          idempotencyKey: 'off_state_canvas_ended_expiry_12345' })
+      } catch (failure) { error = (failure as Error).message }
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { error, reads: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used] }
+    })
+    expect(expiry).toEqual({ error: 'Study Session revision conflict', reads: [1_763, 6, 8, 0] })
+    expect(await f.t.run(ctx => ctx.db.get(f.ids.studySessionId))).toEqual(before)
+    return
+  }
   const stage = { threadId, activityId, studySessionId: f.ids.studySessionId,
     expectedSessionRevision: 2, expectedRevision: 2, response: 'My committed response.', confidence: 3,
     idempotencyKey: 'adaptive-canvas-submit-12345678-1234-1234-1234-123456789012' }
@@ -588,14 +610,22 @@ test('off-state Today learning start and replay match pinned dev', async () => {
   }
 }, 30_000)
 
-test.each(['elapsed', 'future', 'preserved'] as const)('three off-state ordinary reflows match dev reads and scheduling for %s sessions', async mode => {
+test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'] as const)(
+  'three off-state ordinary reflows match dev reads and scheduling for %s sessions', async scenario => {
+  const canvasEntitled = scenario === 'preserved with Canvas entitlement'
+  const mode = canvasEntitled ? 'preserved' : scenario
   const later = mode === 'elapsed' ? [6_477, 10, 10, 2] : [6_969, 11, 10, 2]
-  const dev = mode === 'preserved' ? [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]] : [[9_497, 10, 10, 2], later, later]
+  const dev = canvasEntitled ? [[9_547, 10, 9, 1], [5_610, 9, 9, 1], [5_542, 9, 9, 1]]
+    : mode === 'preserved' ? [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]] : [[9_497, 10, 10, 2], later, later]
   for (const index of [0, 1, 2] as const) {
     vi.setSystemTime(1_800_000_000_001)
     const f = await fixture('learning', false, true)
     if (mode !== 'elapsed') vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
     await f.t.run(async ctx => {
+      if (canvasEntitled) {
+        const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+        await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: 1_800_000_000_001 } })
+      }
       await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
       if (mode === 'preserved') await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
     })

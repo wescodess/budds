@@ -450,6 +450,72 @@
         }
       ]
     },
+    "canvas.end": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "00000000000010021learningThreads",
+          "value": {
+            "lifecycle": "ended",
+            "lifecycleBeforePause": {
+              "$undefined": null
+            },
+            "lifecycleChangedAt": 1800000000001,
+            "nextAction": {
+              "activityId": "ready-session:0000000000000010008studySessions",
+              "kind": "return_to_learn",
+              "label": "Back to Learn",
+              "reasonCode": "thread_ended"
+            },
+            "revision": 3,
+            "unresolvedPoint": "Apply a rule",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "table": "learnActivityEvents",
+          "value": {
+            "contractVersion": "learn-adaptive.thread.v1",
+            "dedupeKeyHash": "sha256:9e026e89ce0aaacd6e89953962ce34d91e5952e01b944b0b3d9a249c4481d400",
+            "eventType": "explicit_end",
+            "eventVersion": "explicit_end.v1",
+            "metadata": {},
+            "occurredAt": 1800000000001,
+            "outcomeCode": "ended",
+            "reasonCode": "learner_ended_thread",
+            "sourceVersion": "learn-adaptive.lifecycle.v1",
+            "taxonomyVersion": "learn-adaptive.activity-events.v6",
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000010029learnActivityEvents"
+        },
+        {
+          "table": "learnActivityCommandReceipts",
+          "value": {
+            "commandName": "endThread",
+            "createdAt": 1800000000001,
+            "errorReference": null,
+            "idempotencyKeyHash": "sha256:d556339848409d9ad99c2080a224f2fd275645dbea7cb47c79a74f14e67bfaa5",
+            "redactionStatus": "pending",
+            "requestFingerprint": "sha256:a88f16df516d86e4e7fb7f91d99fcbb16f05a0471478c35d8737ace191fc5237",
+            "resultExpiresAt": 1802592000001,
+            "resultKind": "ok",
+            "resultReference": null,
+            "targetRevision": 2,
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "10030learnActivityCommandReceipts"
+        },
+        {
+          "patch": "10030learnActivityCommandReceipts",
+          "value": {
+            "resultReference": "{\"kind\":\"ok\",\"value\":{\"lifecycle\":\"ended\",\"changedAt\":1800000000001},\"revision\":3,\"receiptId\":\"10030learnActivityCommandReceipts\"}"
+          }
+        }
+      ]
+    },
     "canvas.stage": {
       "now": 1800000000001,
       "actions": [

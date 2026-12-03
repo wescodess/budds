@@ -209,8 +209,7 @@ test.each([7, 30] as const)('Canvas delivers and scores the recorded day-%s rese
   await s.t.run(ctx => seedFixedCheckPlan(ctx, OWNER.tokenIdentifier, s.family.graph, Date.now()))
   const reflow = await s.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: s.f.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'canvas_reserve_reflow_1234567890' })
-  expect(reflow.preservedSessionIds).toContain(prior.checks[0].studySessionId)
-  expect(reflow.preservedSessionIds).toContain(s.f.studySessionId)
+  expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   await s.t.run(ctx => ctx.db.patch(original._id, { reasonCode: 'contaminated' }))
   const replaced = await s.owner.mutation(replaceMeasurementOpportunity, { assessmentOpportunityId: original._id, reason: 'contaminated' })
   if (replaced.status !== 'replaced') throw new Error('Expected reserve')
@@ -357,14 +356,14 @@ test('an open Canvas cold check still blocks teaching from the preserved instruc
   expect(await s.t.run(ctx => getLearnSession(ctx, s.family.graph.studySessionId))).toEqual(before)
 })
 
-test('Canvas cold keeps its exact session and remains playable through a plan reflow', async () => {
+test('Canvas cold keeps its exact session and remains playable after a deferred reflow', async () => {
   const s = await fixture({ attach: false })
   const before = (await s.t.run(ctx => getLearnSession(ctx, s.f.studySessionId)))!
   expect(before._id).not.toBe(s.family.graph.studySessionId)
   await s.t.run(ctx => seedFixedCheckPlan(ctx, OWNER.tokenIdentifier, s.family.graph, Date.now()))
   const reflow = await s.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: s.f.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'canvas_cold_reflow_1234567890' })
-  expect(reflow.preservedSessionIds).toContain(before._id)
+  expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   expect(await s.t.run(ctx => getLearnSession(ctx, before._id))).toEqual(before)
   const attached = await s.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { ...s.attach, studySessionId: before._id })
   if (attached.kind !== 'attached') throw new Error(JSON.stringify(attached))

@@ -82,7 +82,8 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : missed ? 'missed' : storedToday && row.phase === 'abandoned' ? 'cancelled' : null
   if (!status) return null
-  const binding = storedToday ? await readPinnedDelayedSession(ctx, userId, row, current) : await readLearnDelayedCheckBinding(ctx, userId, row, current)
+  const binding = storedToday || !LEARN_MEASUREMENT_CAPABILITIES.responses && await readLearnAssessmentPlanPin(ctx, row, undefined, true)
+    ? await readPinnedDelayedSession(ctx, userId, row, current) : await readLearnDelayedCheckBinding(ctx, userId, row, current)
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   if (isDedicatedLearnCheck(session) && !session.hasCompactState) await promoteLearnSession(ctx, session)
@@ -214,6 +215,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
   if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
+    await retainLearnAssessmentPlanPin(ctx, row)
     if (row.todayAdmission !== undefined) await promoteLearnSession(ctx, existing)
     return { kind: 'ready', sessionId: existing._id, scheduledStartAt: existing.scheduledStartAt }
   }
@@ -233,7 +235,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     const root = targetPlan && await ctx.db.get(targetPlan.studyPlanId)
     if (!sourcePlan || !targetPlan || targetPlan.userId !== userId || targetPlan.status !== 'accepted'
       || sourcePlan.studyPlanId !== targetPlan.studyPlanId || root?.activeRevisionId !== targetPlan._id
-      || !(await readLearnAssessmentPlanPin(ctx, row, sourcePlan)
+      || !(await readLearnAssessmentPlanPin(ctx, row, sourcePlan, true)
         || await hasLearnReflowPlanAuthority(ctx, userId, sourcePlan, row.contextPins.planRecordRevision))) return blocked('pins_mismatch')
     target = undefined
   }

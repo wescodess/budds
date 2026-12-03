@@ -14,7 +14,7 @@ import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, type LearnResponsePayload } from '../shared/learn-v2-responses'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol, type DeliveryTeachingShape } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
-import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
+import { seedFixedCheckPlan, seedPreDeferralReflow } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import * as assessmentDelivery from './lib/learnV2AssessmentDelivery'
 import * as scoringContract from '../server/utils/learn-v2-measurement-item-contract'
 import { createResponsePrivacyReadContext, privacyRead } from './lib/learnV2PrivacyReadContext'
@@ -23,6 +23,7 @@ import { requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { LEARN_DUE_WORK_LEASE_MS } from './learnV2MeasurementDueWork'
 import { enqueueLearnDueWork } from './lib/learnV2DueWorkQueue'
+import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 
 const measurementItems = (anyApi as unknown as ApiFromModules<{ learnV2MeasurementItems: typeof import('./learnV2MeasurementItems') }>).learnV2MeasurementItems
 const mastery = (anyApi as unknown as ApiFromModules<{ learnV2Mastery: typeof import('./learnV2Mastery') }>).learnV2Mastery
@@ -42,6 +43,15 @@ vi.mock('./lib/learnV2MeasurementAssignment', async original => {
 vi.mock('./lib/learnV2MeasurementScorerInventory', () => ({ getLearnMeasurementScorer: async () => policy.scorer }))
 
 const userId = deliveryIdentity.tokenIdentifier
+
+async function releaseFinishedFixturePins(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.t.run(async ctx => {
+    const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(12)
+    for (const row of rows) if (row.authoritativeAttemptId && row.submissionId)
+      await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+  })
+}
 
 async function ownerSessions(ctx: MutationCtx) {
   const rows = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)
@@ -405,7 +415,7 @@ async function readAssessmentState(f: Awaited<ReturnType<typeof fixture>>, asses
     idempotencyKey: 'authority_assessment_state_handoff_12345' })).value
 }
 
-test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('plan reflow preserves %s fixed checks and their recovery', async state => {
+test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('reflow defers for %s fixed checks with live work and keeps their recovery', async state => {
   const f = await fixture()
   const first = await openDelayedCheck(f, 7, state !== 'ready')
   if (state === 'placed') await f.t.run(ctx => patchLearnSession(ctx, first.today.sessionId, { placementId: 'retained-placement', placementKind: 'retained_review' }))
@@ -422,12 +432,10 @@ test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('pl
   const fixed = await f.t.run(ownerSessions)
   const checks = fixed.filter(row => row.assessmentPurpose === 'measurement_delayed')
   const pins = (await f.opportunities()).map(row => ({ id: row._id, contextPins: row.contextPins }))
-  const { futureId } = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const command = { studyPlanRevisionId: f.graph.studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'fixed_check_reflow_1234567890' }
   const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)
-  if (!reflow.successorPlanRevisionId) throw new Error('Expected successor')
-  expect(reflow.changedSessionIds).toContain(futureId)
-  expect(reflow.preservedSessionIds).toEqual(expect.arrayContaining(checks.map(row => row._id)))
+  expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual(reflow)
   for (const check of checks) {
     expect(await f.t.run(ctx => getLearnSession(ctx, check._id))).toEqual(check)
@@ -436,7 +444,7 @@ test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('pl
     expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: check._id })).not.toBeNull()
   }
   expect((await f.opportunities()).map(row => ({ id: row._id, contextPins: row.contextPins }))).toEqual(pins)
-  const preview = await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: reflow.successorPlanRevisionId })
+  const preview = await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId })
   expect(preview).toMatchObject({ status: 'accepted' })
   const planDelivery = await f.owner.mutation(api.learnV2Journey.getMissionDelivery, { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'fixed_plan_view_1234567890' })
   if (state === 'completed') expect(planDelivery.value?.plan.fixedChecks?.map(row => row._id)).toContain(first.today.sessionId)
@@ -471,15 +479,13 @@ async function reflowWithMixedChecks() {
   const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
   vi.setSystemTime(day30.openAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })
-  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  const { futureId } = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const before = await f.t.run(ownerSessions)
   const checks = before.filter(row => row.assessmentPurpose === 'measurement_delayed')
   expect(checks.map(row => row.status).sort()).toEqual(['completed', 'ready'])
-  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
-    expectedPlanRecordRevision: 1, idempotencyKey: 'consumer_reflow_1234567890' })
-  if (!reflow.successorPlanRevisionId) throw new Error('Expected successor')
+  const successorId = await f.t.run(ctx => seedPreDeferralReflow(ctx, f.graph.studyPlanRevisionId, Date.now(), [futureId]))
   for (const check of checks) expect(await f.t.run(ctx => getLearnSession(ctx, check._id))).toEqual(check)
-  return { ...f, first, day30, checks, successorId: reflow.successorPlanRevisionId }
+  return { ...f, first, day30, checks, successorId }
 }
 
 test('plan and session consumer sweep handles live and terminal fixed checks after reflow', async () => {
@@ -548,7 +554,7 @@ test.each(['void', 'account'] as const)('%s deletion drains fixed checks retaine
   const f = await reflowWithMixedChecks()
   const next = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.successorId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'deletion_second_reflow_1234567890' })
-  expect(next.preservedSessionIds).toEqual(expect.arrayContaining(f.checks.map(row => row._id)))
+  expect(next).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   const learningVoid = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!
   if (scope === 'account') await f.t.mutation(internal.accountDeletion.deleteAccountCascade, { userId })
   for (let batch = 0; batch < 250; batch++) {
@@ -569,7 +575,13 @@ test('fixed checks do not change ordinary reflow placements, status transitions 
     vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
     policy.protocol = syntheticDeliveryProtocol()
     const f = await fixture()
-    if (withCheck) await openDelayedCheck(f)
+    const open = withCheck ? await openDelayedCheck(f) : null
+    if (open) {
+      const check = (await f.t.run(ctx => ctx.db.get(open.before._id)))!
+      expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
+        target: { assessmentOpportunityId: check._id }, expectedRevision: check.revision, reason: 'cancelled',
+        idempotencyKey: 'ordinary_control_cancel_fixed_1234567890' })).toMatchObject({ status: 'terminal' })
+    }
     else {
       const cold = await f.seal()
       await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
@@ -577,6 +589,7 @@ test('fixed checks do not change ordinary reflow placements, status transitions 
       const day7 = (await f.opportunities()).find(row => row.horizonDays === 7)!
       vi.setSystemTime(day7.openAt + 1000)
     }
+    await releaseFinishedFixturePins(f)
     const setup = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
     const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
       expectedPlanRecordRevision: 1, idempotencyKey: 'ordinary_control_reflow_1234567890' })
@@ -599,14 +612,12 @@ test.each(['valid', 'wrong_reason', 'wrong_blueprint', 'record_revision', 'cycle
   const f = await fixture()
   const check = await openDelayedCheck(f)
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
-  const first = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
-    expectedPlanRecordRevision: 1, idempotencyKey: 'chain_first_reflow_1234567890' })
-  if (!first.successorPlanRevisionId) throw new Error('Expected first successor')
-  const second = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: first.successorPlanRevisionId,
-    expectedPlanRecordRevision: 1, idempotencyKey: 'chain_second_reflow_1234567890' })
-  if (!second.successorPlanRevisionId) throw new Error('Expected second successor')
+  const second = await f.t.run(async ctx => {
+    const first = await seedPreDeferralReflow(ctx, f.graph.studyPlanRevisionId, Date.now())
+    return await seedPreDeferralReflow(ctx, first, Date.now())
+  })
   await f.t.run(async ctx => {
-    const current = (await ctx.db.get(second.successorPlanRevisionId!))!
+    const current = (await ctx.db.get(second))!
     if (change === 'wrong_reason') await ctx.db.patch(current._id, { changeReason: 'availability_changed' })
     if (change === 'wrong_blueprint') await ctx.db.patch(current._id, { blueprintRecordRevision: current.blueprintRecordRevision! + 1 })
     if (change === 'record_revision') {
@@ -652,6 +663,7 @@ async function independentWithReflow(count = 1) {
     expectedSessionRevision: 3, expectedContentRevision: 1, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
     response: 'My separate-case application.', confidence: 3, idempotencyKey: 'outcome_route_independent_1234567890' }))
     .toMatchObject({ status: 'completed', state: 'independent' })
+  await releaseFinishedFixturePins(f)
   let activePlanId = f.graph.studyPlanRevisionId
   if (count) await f.t.run(async ctx => {
     await seedFixedCheckPlan(ctx, userId, f.graph, Date.now())
@@ -763,6 +775,7 @@ async function successorLesson() {
   const cold = await f.seal()
   await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: cold.accepted.submissionId, idempotencyKey: 'creator_cold_score_1234567890' })
+  await releaseFinishedFixturePins(f)
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'creator_reflow_1234567890' })
@@ -797,6 +810,7 @@ test.each(['guided_review', 'retained_unavailable'] as const)('the %s creator an
     expect(followUp).toMatchObject({ placementKind: 'review', schedulingPriority: 'due_review' })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: followUp._id })
   } else expect(followUp).toMatchObject({ status: 'blocked', assessmentPurpose: 'retained_transfer', auditReasonCode: 'protocol_not_frozen' })
+  await releaseFinishedFixturePins(f)
   const again = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'creator_second_reflow_1234567890' })
   if (!again.successorPlanRevisionId) throw new Error('Expected second successor')
@@ -824,6 +838,7 @@ test('a remediation follow-up survives its own reflow and scoring replay', async
   if (result.status !== 'scored') throw new Error('Expected scored check')
   const followUp = (await f.t.run(ownerSessions))
     .find(row => row.auditReasonCode === `mastery_followup:${result.result.attemptId}`)!
+  await releaseFinishedFixturePins(f)
   const again = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.activePlanId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'remediation_second_reflow_1234567890' })
   if (!again.successorPlanRevisionId) throw new Error('Expected successor')
@@ -861,7 +876,7 @@ test.each(['draft_off', 'archived'] as const)('follow-up generation revalidates 
   if (change === 'draft_off') {
     policy.responses = false
     expect(await f.t.run(async ctx => requireLearnActiveWorkPlan(ctx, userId, (await ctx.db.get(f.graph.studyPlanRevisionId))!)))
-      .toMatchObject({ _id: f.graph.studyPlanRevisionId, status: 'accepted', recordRevision: 1 })
+      .toMatchObject({ _id: f.graph.studyPlanRevisionId, status: 'superseded', recordRevision: 2 })
   }
   expect(await f.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration,
     { tokenIdentifier: userId, jobId: job._id, expectedRevision: job.revision })).toMatchObject({ kind: 'blocked' })
@@ -941,6 +956,7 @@ test('a retained follow-up after reflow binds the frozen original plan instead o
   const first = await sealedDay7(f)
   await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: first.accepted.submissionId, idempotencyKey: 'retained_reflow_day7_score_1234567890' })
+  await releaseFinishedFixturePins(f)
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'retained_reflow_plan_1234567890' })
@@ -962,9 +978,11 @@ test('a retained follow-up after reflow binds the frozen original plan instead o
   expect(bound).toEqual([expect.objectContaining({ studyPlanRevisionId: f.graph.studyPlanRevisionId, status: 'ready',
     assessmentPurpose: 'measurement_delayed', schedulerVersion: 'learn-v2.delayed-delivery.v1', scheduledStartAt: day30.openAt, scheduledEndAt: day30.closeAt })])
   expect(sessions.some(row => row.assessmentPurpose === 'retained_transfer' && row.status === 'blocked')).toBe(false)
+  await releaseFinishedFixturePins(f)
   const again = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'retained_reflow_again_1234567890' })
-  expect(again.preservedSessionIds).toContain(bound[0]!._id)
+  expect(again.successorPlanRevisionId).toBeDefined()
+  expect(again.preservedSessionIds).not.toContain(bound[0]!._id)
   expect(await f.t.run(ctx => getLearnSession(ctx, bound[0]!._id))).toEqual(bound[0])
 })
 
