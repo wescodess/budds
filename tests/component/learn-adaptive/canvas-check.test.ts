@@ -252,7 +252,8 @@ describe('Canvas check', () => {
       await wrapper.get('[data-testid="learn-canvas-check-start"]').trigger('click')
       await vi.waitFor(() => expect(attach).toHaveBeenCalledOnce())
       const request = attach.mock.calls[0]![0] as { studySessionId: string, expectedSessionRevision: number, idempotencyKey: string }
-      expect(request).toEqual({ studySessionId: 'session_1', expectedSessionRevision: 2, idempotencyKey: request.idempotencyKey })
+      expect(request).toEqual({ studySessionId: 'session_1', expectedSessionRevision: 2, idempotencyKey: request.idempotencyKey,
+        assessmentOpportunityId: OPPORTUNITY })
       expect(learnResponseIdempotencyKeySchema.parse(request.idempotencyKey)).toBe(request.idempotencyKey)
       expect(todayCommands).not.toHaveBeenCalled()
       await wrapper.setProps({ canvas: canvas() })
@@ -452,7 +453,7 @@ describe('Canvas check', () => {
       await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce())
       const request = acceptArgs()
       expect(request).toEqual({ threadId: 'thread_1', activityId: 'activity_1', studySessionId: 'session_1', expectedSessionRevision: 2, expectedRevision: 7,
-        response: ANSWER, confidence: 3, idempotencyKey: request.idempotencyKey })
+        response: ANSWER, confidence: 3, idempotencyKey: request.idempotencyKey, assessmentOpportunityId: OPPORTUNITY })
       expect(learnResponseIdempotencyKeySchema.safeParse(request.idempotencyKey).success).toBe(true)
       expect(todayCommands).not.toHaveBeenCalled()
     })

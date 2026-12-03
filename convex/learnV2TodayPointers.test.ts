@@ -34,6 +34,8 @@ import * as todayAdmissions from './lib/learnV2TodayAdmission'
 import { TODAY_ADMISSION_BYTES } from './lib/learnV2TodayAdmission'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
 import { runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
+import { bindCanvasCheckProjection, canvasCheckStartArgs, canvasCheckSubmitArgs } from '../app/utils/learn-canvas-check'
+import { studySessionAssistanceArgs } from '../app/utils/learn-session-requests'
 
 let policy = vi.hoisted(() => ({ pointers: true, responses: true, enrollment: true, delivery: true, scoring: true, reports: false, evidenceRows: 64, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-item-limits', async original => {
@@ -4348,6 +4350,66 @@ async function sampleTodayWindow(f: TodayFixture, check: Doc<'learnAssessmentOpp
   }
 }
 
+test.each(['Canvas submission', 'Today assistance'] as const)('a refused %s built by the client closes as system loss during full shutdown', async action => {
+  const { f, check } = await presentedTodayCheck(action === 'Canvas submission' ? 'canvas' : 'today', 4)
+  let run: () => Promise<unknown>
+  if (action === 'Canvas submission') {
+    const { canvas } = await attach(f, check, true)
+    const binding = bindCanvasCheckProjection(canvas)
+    if (!binding) throw new Error('Expected the bound Canvas check')
+    const request = canvasCheckSubmitArgs(binding, { response: 'A learner answer.', confidence: 3, idempotencyKey: 'canvas_client_shutdown_12345' })
+    if (!request) throw new Error('Expected a Canvas response request')
+    run = () => f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, request)
+  } else {
+    const { row, session } = await readTodayDomainState(f, check)
+    if (!session || row.contextPins.kind !== 'session') throw new Error('Expected the native check session')
+    expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { studySessionId: session._id, learningVoidId: row.learningVoidId }))
+      .toMatchObject({ studySessionId: session._id, assessmentOpportunityId: check._id })
+    const start = await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: session._id,
+      expectedSessionRevision: session.revision, expectedContentRevision: row.contextPins.contentRevision, idempotencyKey: 'study_client_start_12345' })
+    if (start.status !== 'assessment' || start.deliveryGrant?.status !== 'granted') throw new Error('Expected the Study start grant')
+    const request = studySessionAssistanceArgs(session._id, session.revision + 1, 'substantive_hint', start.deliveryGrant.assessmentOpportunityId)
+    run = () => f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request)
+  }
+  await sampleTodayWindow(f, check, () => duringTodayGateOutage('responses', () => duringTodayGateOutage('scoring', () =>
+    duringTodayGateOutage('LEARN_V2_ENABLED', async () => {
+      const result = await run().catch((error: Error) => ({ error: error.message }))
+      expect.soft(result).toMatchObject(action === 'Canvas submission' ? { kind: 'rejected', reasonCode: 'disabled' }
+        : { status: 'denied', reasonCode: 'unavailable' })
+    }))))
+  await processTodayClose(f, check)
+  expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({ closedAt: check.closeAt,
+    reasonCode: action === 'Canvas submission' ? 'system_today_response_refused_v1' : 'system_today_authority_lost_v1' })
+}, 30_000)
+
+test('a Canvas paused before its first grant withholds the prompt and keeps the resume action', async () => {
+  const { f, check } = await presentedTodayCheck('canvas', 4)
+  const { row } = await readTodayDomainState(f, check)
+  if (row.contextPins.kind !== 'session' || !row.contextPins.canvas) throw new Error('Expected the Canvas check binding')
+  const { threadId } = row.contextPins.canvas
+  const args = { threadId, checkReference: row.delayedCheckId }
+  const awaiting = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
+  expect(awaiting).toMatchObject({ assessment: { reasonCode: 'awaiting_start', phase: 'ready' }, responsePrompt: null })
+  const paused = await f.owner.mutation(api.learnAdaptive.leaveThread, { threadId, expectedRevision: awaiting!.thread.revision,
+    idempotencyKey: 'pause_before_first_canvas_grant' })
+  if (paused.kind !== 'ok') throw new Error('Expected the prepared Canvas to pause')
+  const projection = { status: 'paused', thread: { revision: paused.revision }, responsePrompt: null, responseSpec: null, declaredStimulus: null,
+    activity: { id: awaiting!.activity.id, primitive: null, requiredAction: { kind: 'resume_thread' } },
+    assessment: { assessmentOpportunityId: check._id, phase: 'ready', reasonCode: 'paused' } }
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)).toMatchObject(projection)
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'deliver_canvas_paused_before_grant' }))
+    .toMatchObject({ value: projection })
+  expect((await readTodayDomainState(f, check)).row.deliveryGrantId).toBeUndefined()
+
+  expect(await f.owner.mutation(api.learnAdaptive.resumeThread, { threadId, expectedRevision: paused.revision,
+    idempotencyKey: 'resume_before_first_canvas_grant' })).toMatchObject({ kind: 'ok' })
+  const resumed = bindCanvasCheckProjection(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args))
+  const start = resumed && canvasCheckStartArgs(resumed, 'attach_resumed_prepared_canvas')
+  expect(start).toBeTruthy()
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, start!)).toMatchObject({ kind: 'attached' })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)).toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
+}, 30_000)
+
 test.each(['resume and submit', 'reach the deadline'] as const)('a presented Canvas check can %s after a learner pause', async finish => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
   const { attached, canvas, stage } = await attach(f, check, true)
@@ -4403,6 +4465,7 @@ test.each([
   if (!session) throw new Error('Expected the Canvas admission session')
   const prepare = () => f.owner.mutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
     studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'between_samples_canvas_prepare_12345',
+    ...(gate === 'LEARN_V2_ENABLED' ? { assessmentOpportunityId: check._id } : {}),
   })
   expect(await prepare()).toMatchObject({ kind: 'prepared', assessmentOpportunityId: check._id })
   await sampleTodayWindow(f, check, async () => {
@@ -4679,12 +4742,12 @@ test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-as
             break
           }
           case 'rollback-canvas-delivery': case 'rollback-canvas-delivery-shutdown': {
-            const deliver = async (args: { threadId: Id<'learningThreads'>, checkReference?: string }) => {
+            const deliver = async (args: { threadId: Id<'learningThreads'>, checkReference?: string, assessmentOpportunityId?: Id<'learnAssessmentOpportunities'> }) => {
               await expect(f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)).rejects.toMatchObject({ data: { code: 'help_delivery_required' } })
               expect(await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey })).toMatchObject({ value: null })
             }
             if (step === 'rollback-canvas-delivery') await deliver({ threadId: pins.canvas!.threadId, checkReference: check.delayedCheckId })
-            else await duringTodayGateOutage('LEARN_V2_ENABLED', () => deliver({ threadId: pins.canvas!.threadId }))
+            else await duringTodayGateOutage('LEARN_V2_ENABLED', () => deliver({ threadId: pins.canvas!.threadId, assessmentOpportunityId: check._id }))
             break
           }
           case 'acknowledgment': {
@@ -4740,7 +4803,7 @@ test.each(['start', 'rollback-start', 'grant', 'delivery', 'canvas-attach', 'can
   const { row, session } = await readTodayDomainState(f, check)
   if (row.contextPins.kind !== 'session' || !session) throw new Error('Expected an admission binding')
   const request = { studySessionId: session._id, expectedSessionRevision: session.revision, expectedContentRevision: row.contextPins.contentRevision,
-    idempotencyKey: 'between_samples_start_12345' }
+    idempotencyKey: 'between_samples_start_12345', ...(step === 'rollback-start' ? {} : { assessmentOpportunityId: row._id }) }
   if (step === 'delivery') await f.owner.mutation(api.learnV2SessionContent.startStudySession, request)
   if (step === 'canvas-delivery') await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
     studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'between_samples_canvas_attach_12345',
@@ -4758,16 +4821,16 @@ test.each(['start', 'rollback-start', 'grant', 'delivery', 'canvas-attach', 'can
       version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: row._id, expectedRevision: row.revision, idempotencyKey: 'between_samples_grant_12345',
     })).toMatchObject({ status: 'unavailable' })
     if (step === 'delivery') {
-      const args = { studySessionId: session._id }
+      const args = { studySessionId: session._id, assessmentOpportunityId: row._id }
       await expect(f.owner.query(api.learnV2SessionContent.getSessionContent, args)).rejects.toMatchObject({ data: { code: 'help_delivery_required' } })
       expect(await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, { ...args, idempotencyKey: 'between_samples_delivery_12345' }))
         .toMatchObject({ value: null })
     }
     if (step === 'canvas-attach') expect(await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
-      studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'between_samples_canvas_attach_12345',
+      studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'between_samples_canvas_attach_12345', assessmentOpportunityId: row._id,
     })).toMatchObject({ kind: 'not_admitted' })
     if (step === 'canvas-delivery') {
-      const args = { threadId: row.contextPins.canvas!.threadId, checkReference: check.delayedCheckId }
+      const args = { threadId: row.contextPins.canvas!.threadId, checkReference: check.delayedCheckId, assessmentOpportunityId: row._id }
       await expect(f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)).rejects.toMatchObject({ data: { code: 'help_delivery_required' } })
       expect(await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'between_samples_canvas_delivery_12345' }))
         .toMatchObject({ value: null })

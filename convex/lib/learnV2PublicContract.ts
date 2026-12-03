@@ -49,7 +49,8 @@ export const todayCheckPointersValidator = v.object({
   status: literals(['available', 'unavailable', 'disabled', 'restart_required']), reasonCode: nullableString, checks: v.array(todayCheckPointerValidator),
   isDone: v.boolean(), continueCursor: nullableString,
 })
-export const canvasCheckReadArgs = { threadId: v.id('learningThreads'), checkReference: v.optional(v.string()) }
+export const canvasCheckReadArgs = { threadId: v.id('learningThreads'), checkReference: v.optional(v.string()),
+  assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) }
 export const responseTargetValidator = v.union(
   v.object({ responseSlotId: v.id('learnResponseSlots') }),
   v.object({ assessmentOpportunityId: v.id('learnAssessmentOpportunities') }),

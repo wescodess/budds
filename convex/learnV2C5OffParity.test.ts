@@ -743,7 +743,7 @@ async function ordinaryOffReflowFixture() {
   return f
 }
 
-async function measureDeniedMutation(ctx: MutationCtx, run: (ctx: MutationCtx) => Promise<unknown>) {
+async function measureDeniedMutation<Ctx extends QueryCtx>(ctx: Ctx, run: (ctx: Ctx) => Promise<unknown>) {
   let outcome
   try { outcome = { value: await run(ctx) } }
   catch (error) { outcome = { error: (error as Error).message } }
@@ -751,6 +751,75 @@ async function measureDeniedMutation(ctx: MutationCtx, run: (ctx: MutationCtx) =
   return { outcome, usage: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used,
     metrics.documentsWritten.used, metrics.functionsScheduled.used] }
 }
+
+test('every public Canvas, Today, Study and Journey read or mutation keeps ordinary Learn shutdown parity', async () => {
+  const f = await fixture('learning', false, true)
+  await restoreDevState(f.t.run, 'today.start')
+  const { studySessionId, learningVoidId } = f.ids
+  const session = (await f.t.run(ctx => ctx.db.get(studySessionId)))!
+  const threadId = await f.t.run(ctx => ctx.db.insert('learningThreads', { userId, authorityKind: 'v2_mission', intent: 'master',
+    originalNeed: 'Apply the rule', availableTime: '15', learningVoidId, sourceScope: { kind: 'none' }, lifecycle: 'active',
+    evidenceState: 'ready', revision: 1, createdAt: Date.now(), updatedAt: Date.now() }))
+  const { owner: legacyOwner, assessmentOpportunityId } = await legacyCheckFixture()
+  const idempotencyKey = 'ordinary_learn_shutdown_12345'
+  const attachment = { studySessionId, expectedSessionRevision: session.revision, idempotencyKey }
+  const start = { ...attachment, expectedContentRevision: 1 }
+  const queries = {
+    'learnAdaptiveCanvas:getCanvas': (ctx: QueryCtx) => ctx.runQuery(api.learnAdaptiveCanvas.getCanvas, { threadId }),
+    'learnAdaptiveCanvas:listDueChecks': (ctx: QueryCtx) => ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks, {}),
+    'learnV2Today:getToday': (ctx: QueryCtx) => ctx.runQuery(api.learnV2Today.getToday, {}),
+    'learnV2Today:getCheckPointers': (ctx: QueryCtx) => ctx.runQuery(api.learnV2Today.getCheckPointers, {}),
+    'learnV2SessionContent:getSessionContent': (ctx: QueryCtx) => ctx.runQuery(api.learnV2SessionContent.getSessionContent, { studySessionId }),
+    'learnV2Journey:listHub': (ctx: QueryCtx) => ctx.runQuery(api.learnV2Journey.listHub, {}),
+    'learnV2Journey:getMission': (ctx: QueryCtx) => ctx.runQuery(api.learnV2Journey.getMission, { learningVoidId }),
+    'learnV2Journey:getCurrentMission': (ctx: QueryCtx) => ctx.runQuery(api.learnV2Journey.getCurrentMission, {}),
+    'learnV2Journey:getSessionCandidate': (ctx: QueryCtx) => ctx.runQuery(api.learnV2Journey.getSessionCandidate, { studySessionId, learningVoidId }),
+  }
+  const mutations = {
+    'learnAdaptiveCanvas:prepareCanvasSession': (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.prepareCanvasSession, attachment),
+    'learnAdaptiveCanvas:startCanvasSession': (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.startCanvasSession, start),
+    'learnAdaptiveCanvas:attachReadySession': (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.attachReadySession, attachment),
+    'learnAdaptiveCanvas:getCanvasDelivery': (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.getCanvasDelivery, { threadId, idempotencyKey }),
+    'learnAdaptiveCanvas:submitCanvasResponse': (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+      ...attachment, threadId, activityId: 'ordinary-application', expectedRevision: 1, response: 'My answer', confidence: 3,
+    }),
+    'learnAdaptiveCanvas:reportRenderFailure': (ctx: MutationCtx) => ctx.runMutation(api.learnAdaptiveCanvas.reportRenderFailure, {
+      threadId, activityId: 'ordinary-application', expectedPlanRevision: 1, reasonCode: 'renderer_unavailable',
+    }),
+    'learnV2SessionContent:getSessionContentDelivery': (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.getSessionContentDelivery, { studySessionId, idempotencyKey }),
+    'learnV2SessionContent:retrySessionContentGeneration': (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.retrySessionContentGeneration, attachment),
+    'learnV2SessionContent:startStudySession': (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.startStudySession, start),
+    'learnV2SessionContent:recordMeaningfulActivityStarted': (ctx: MutationCtx) => ctx.runMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, { studySessionId, expectedContentRevision: 1 }),
+    'learnV2Today:recordCheckPresentation': (ctx: MutationCtx) => ctx.runMutation(api.learnV2Today.recordCheckPresentation, { assessmentOpportunityId, ledgerRevision: 1 }),
+    'learnV2Journey:getMissionDelivery': (ctx: MutationCtx) => ctx.runMutation(api.learnV2Journey.getMissionDelivery, { learningVoidId, idempotencyKey }),
+    'learnV2Journey:getCurrentMissionDelivery': (ctx: MutationCtx) => ctx.runMutation(api.learnV2Journey.getCurrentMissionDelivery, { idempotencyKey }),
+  }
+  const registered = {
+    learnAdaptiveCanvas: await import('./learnAdaptiveCanvas'),
+    learnV2Today: await import('./learnV2Today'),
+    learnV2SessionContent: await import('./learnV2SessionContent'),
+    learnV2Journey: await import('./learnV2Journey'),
+  }
+  const publicRoutes = (kind: 'isQuery' | 'isMutation') => Object.entries(registered).flatMap(([module, exports]) =>
+    Object.entries(exports).filter(([, value]) => Reflect.get(Object(value), 'isPublic') === true && Reflect.get(Object(value), kind) === true)
+      .map(([name]) => `${module}:${name}`)).sort()
+  expect(publicRoutes('isQuery')).toEqual(Object.keys(queries).sort())
+  expect(publicRoutes('isMutation')).toEqual(Object.keys(mutations).sort())
+
+  vi.stubEnv('LEARN_V2_ENABLED', 'false')
+  const adaptiveError = JSON.stringify({ code: 'adaptive_access_denied', message: 'Adaptive Learn access denied',
+    fallbackRoute: { name: 'index', href: '/', label: 'Open your folders for classic Voids' } })
+  const expectedOutcome = (name: string) => ({ error: name.startsWith('learnAdaptiveCanvas:') ? adaptiveError : 'Learn V2 access denied' })
+  const noWork = [0, 0, 0, 0, 0]
+  for (const [name, run] of Object.entries(queries)) expect.soft(await f.owner.query(ctx => measureDeniedMutation(ctx, run)), name)
+    .toEqual({ outcome: expectedOutcome(name), usage: noWork })
+  for (const [name, run] of Object.entries(mutations)) {
+    const presentation = name === 'learnV2Today:recordCheckPresentation'
+    const owner = presentation ? legacyOwner : f.owner
+    expect.soft(await owner.mutation(ctx => measureDeniedMutation(ctx, run)), name)
+      .toEqual({ outcome: expectedOutcome(name), usage: presentation ? [0, 0, 2, 0, 0] : noWork })
+  }
+}, 30_000)
 
 test('consecutive off-state commands after Learn revocation match dev reads', async () => {
   const f = await fixture('learning', false, true)

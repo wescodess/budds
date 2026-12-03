@@ -673,17 +673,12 @@ const recordAssistanceUseTeaching = defineTeachingMutation({name:'learnV2Mastery
 export const recordAssistanceUse = mutation({
   args: { ...recordAssistanceUseTeaching.args, assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) },
   handler: async (ctx, { assessmentOpportunityId, ...args }) => {
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses && await queueTodayDeliveryInterruption(ctx, {
-      sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision,
-    }, undefined, true))
+    const target = { sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision, opportunityId: assessmentOpportunityId }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && assessmentOpportunityId && await queueTodayDeliveryInterruption(ctx, target, undefined, true))
       return assistanceDenied(args.expectedSessionRevision)
     try { return await recordAssistanceUseTeaching.handler(ctx, args) }
     catch (error) {
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses || !todayDeliveryAccessDenied(error)) throw error
-      const identity = await ctx.auth.getUserIdentity()
-      const active = identity && observedTodayAdmission(ctx, identity.tokenIdentifier, args)
-      const opportunityId = active?.opportunityId ?? assessmentOpportunityId
-      if (opportunityId && await queueTodayDeliveryInterruption(ctx, { opportunityId, sessionId: args.studySessionId, sessionRevision: args.expectedSessionRevision }, error, true))
+      if (todayDeliveryAccessDenied(error) && await queueTodayDeliveryInterruption(ctx, target, error, true))
         return assistanceDenied(args.expectedSessionRevision)
       throw error
     }

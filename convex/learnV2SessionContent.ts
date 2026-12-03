@@ -1435,6 +1435,7 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
     expectedContentRevision: v.number(),
     idempotencyKey: v.string(),
     entryPoint: v.optional(v.union(v.literal('today'), v.literal('session_deep_link'))),
+    assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
   },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx);
@@ -1652,7 +1653,8 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
       || result.deliveryGrant?.status === 'disabled'
       || result.deliveryGrant?.status === 'unavailable' && result.deliveryGrant.reasonCodes.some(isTodayDeliveryRefusal));
   return refused && await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId,
-    sessionRevision: args.expectedSessionRevision, contentRevision: args.expectedContentRevision, idempotencyKey: args.idempotencyKey }, error);
+    sessionRevision: args.expectedSessionRevision, contentRevision: args.expectedContentRevision, idempotencyKey: args.idempotencyKey,
+    opportunityId: args.assessmentOpportunityId }, error);
 });
 export const startStudyWithinBudget = internalMutation(studyStart.internal);
 export const startStudySession = mutation(studyStart.public);
@@ -1704,7 +1706,7 @@ const getSessionContentRead = defineTeachingRead({
   scope: async (ctx, userId, args) => await lessonTeachingScope(ctx, userId, args.studySessionId),
   baselineSessionContent: async (ctx, userId, args) => await lessonBaselineSessionContent(ctx, userId, args.studySessionId),
 
-  args: { studySessionId: v.id("studySessions") },
+  args: { studySessionId: v.id("studySessions"), assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) },
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx);
     const session = await getLearnSession(ctx, args.studySessionId);
@@ -1814,11 +1816,11 @@ function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionCont
 export const getSessionContent = query({
   args: getSessionContentRead.query.args,
   handler: (ctx, args) => withLearnReadBudget(ctx, async ctx => {
-    const target = { surface: 'today' as const, sessionId: args.studySessionId };
+    const target = { surface: 'today' as const, sessionId: args.studySessionId, opportunityId: args.assessmentOpportunityId };
     let gate: TodayContentGate;
     try { gate = await todayContentGate(ctx, args.studySessionId, false); }
     catch (error) {
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target);
+      if (todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target);
       throw error;
     }
     if (gate.kind === 'withheld') {
@@ -1832,9 +1834,11 @@ export const getSessionContent = query({
       if (todayDeliveryAccessDenied(error)) await requireTodayDeliveryMutation(ctx, target);
       throw error;
     }
-    if (!content && !LEARN_MEASUREMENT_CAPABILITIES.responses
-      && (await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId))?.assessmentPurpose === 'measurement_delayed')
-      await requireTodayDeliveryMutation(ctx, target);
+    if (!content && !LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const state = await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId);
+      if (target.opportunityId || state?.assessmentPurpose === 'measurement_delayed')
+        await requireTodayDeliveryMutation(ctx, { ...target, opportunityId: target.opportunityId ?? state?.assessmentOpportunityId });
+    }
     return gate.kind === 'teach' ? todayTeachingProjection(content) : content;
   }, null),
 });
@@ -1854,11 +1858,12 @@ const studyDelivery = budgetLearnMutation('learnV2SessionContent:deliverStudyWit
 }, { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null },
 async (ctx, args, result, error) => {
   const accessDenied = todayDeliveryAccessDenied(error);
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !accessDenied
-    && (await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId))?.assessmentPurpose !== 'measurement_delayed') return false;
   const refused = accessDenied || result && (!result.value
     || 'delivered' in result.value && result.value.delivered?.status !== 'delivered');
-  return Boolean(refused) && await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId }, error);
+  if (!refused) return false;
+  const state = await readPreviouslyLoadedLearnSessionState(ctx, args.studySessionId);
+  return await queueTodayDeliveryInterruption(ctx, { surface: 'today', sessionId: args.studySessionId,
+    opportunityId: args.assessmentOpportunityId ?? (state?.assessmentPurpose === 'measurement_delayed' ? state.assessmentOpportunityId : undefined) }, error);
 });
 export const deliverStudyWithinBudget = internalMutation(studyDelivery.internal);
 export const getSessionContentDelivery = mutation(studyDelivery.public);

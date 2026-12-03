@@ -9,7 +9,7 @@ import { internalMutation, query, mutation } from './_generated/server'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
 import type { Doc, Id } from './_generated/dataModel'
-import { requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { observedTodayAdmission, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
@@ -361,6 +361,7 @@ export const getSessionCandidate = query({
   args: { learningVoidId: v.id('learningVoids'), studySessionId: v.id('studySessions') },
   returns: v.union(v.object({ status: sessionSummary.fields.status, studySessionId: v.id('studySessions'), sessionRevision: v.number(),
     scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()),
+    assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
     objective: v.object({ title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.union(v.number(), v.null()) }),
     plan: v.object({ recordRevision: v.number() }), blueprint: v.object({ recordRevision: v.number() }), content: v.union(v.object({ revision: v.number() }), v.null()) }), v.null()),
   handler: async (ctx, args) => await withLearnReadBudget(ctx, async ctx => {
@@ -395,6 +396,9 @@ export const getSessionCandidate = query({
       && content.objectiveId === objective._id
       && (session.status !== 'in_progress'
         || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision)
-    return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes ?? null }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: contentIsPinned ? { revision: content.revision } : null }
+    const admission = contentIsPinned && observedTodayAdmission(ctx, userId, args)
+    return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: objective.estimatedMinutes ?? null }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: contentIsPinned ? { revision: content.revision } : null,
+      ...(admission && !admission.canvasThreadId && admission.opportunityId === session.assessmentOpportunityId
+        ? { assessmentOpportunityId: admission.opportunityId } : {}) }
   }, null),
 })

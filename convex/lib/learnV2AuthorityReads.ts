@@ -141,9 +141,15 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
   observeRefusal?: (ctx: MutationCtx, args: ObjectType<Args>, result?: Result, error?: unknown) => Promise<boolean>,
 ) {
   const operation = makeFunctionReference<'mutation', DefaultFunctionArgs, Result>(name)
+  const execute = async (ctx: MutationCtx, args: ObjectType<Args>) => {
+    const result = await definition.handler(ctx, args)
+    // Completed refusals can reuse the access and binding reads in this transaction.
+    await observeRefusal?.(ctx, args, result)
+    return result
+  }
   return {
     internal: { ...definition, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
-      try { return await definition.handler(learnReadContext(ctx), args) }
+      try { return await execute(learnReadContext(ctx), args) }
       catch (error) {
         if (!isLearnReadIncomplete(error)) throw error
         throwLearnReadBudgetExceeded()
@@ -152,14 +158,11 @@ export function budgetLearnMutation<Args extends PropertyValidators, Result, Una
     public: { args: definition.args, handler: async (ctx: MutationCtx, args: ObjectType<Args>) => {
       const bounded = LEARN_MEASUREMENT_CAPABILITIES.responses
       if (!bounded && !observeRefusal) return await definition.handler(ctx, args)
-      let result: Result
-      try { result = bounded ? await ctx.runMutation(operation, args) : await definition.handler(ctx, args) }
+      try { return bounded ? await ctx.runMutation(operation, args) : await execute(ctx, args) }
       catch (error) {
         if (bounded && isLearnReadBudgetExceeded(error) || await observeRefusal?.(ctx, args, undefined, error)) return unavailable
         throw error
       }
-      await observeRefusal?.(ctx, args, result)
-      return result
     } },
   }
 }

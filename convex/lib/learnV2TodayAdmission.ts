@@ -587,15 +587,15 @@ export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: strin
   return true
 }
 
-type DeliveryAttempt =
+type DeliveryAttempt = { opportunityId?: Entry['opportunityId'] } & (
   | { surface: Surface, sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number, idempotencyKey: string }
-  | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number, opportunityId?: Entry['opportunityId'] }
+  | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number }
   | { surface: Surface, opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
   | { surface: 'today', sessionId: Entry['studySessionId'] }
   | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string,
     activity?: { id: Id<'learningThreadActivities'>, revision: number, threadRevision: number, boundRevision?: number } }
   | { surface: 'today', opportunityId: Entry['opportunityId'] }
-  | { opportunityId: Entry['opportunityId'], presentationRevision: number }
+  | { opportunityId: Entry['opportunityId'], presentationRevision: number })
 
 type TodayInterruption = { entry: Entry, row: Opportunity, userId: string }
 
@@ -626,20 +626,19 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
   const identity = await ctx.auth.getUserIdentity()
   if (!identity) return null
   const userId = identity.tokenIdentifier
-  const addressed = 'opportunityId' in target ? target.opportunityId : undefined
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !addressed && ('sessionId' in target
-    ? observedTodayAdmission(ctx, userId, { studySessionId: target.sessionId })
-    : 'threadId' in target ? observedTodayAdmission(ctx, userId, { canvasThreadId: target.threadId }) : undefined) === null) return null
+  const opportunityId = target.opportunityId ?? ('sessionId' in target
+    ? observedTodayAdmission(ctx, userId, { studySessionId: target.sessionId })?.opportunityId
+    : 'threadId' in target ? observedTodayAdmission(ctx, userId, { canvasThreadId: target.threadId })?.opportunityId : undefined)
+  if (!opportunityId) return null
   if (await hasAccountDeletionTombstone(ctx, userId)) return null
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   const delivery = !('presentationRevision' in target) && !('idempotencyKey' in target) && !('sessionRevision' in target)
     && !('activity' in target && target.activity !== undefined)
   for (const entry of ledger?.entries.slice(0, MAX_TODAY_ADMISSIONS) ?? []) {
-    if ('surface' in target && entry.surface !== target.surface || entry.presentedAt !== undefined && entry.presentedAt > now
+    if (entry.opportunityId !== opportunityId || 'surface' in target && entry.surface !== target.surface || entry.presentedAt !== undefined && entry.presentedAt > now
       || now < entry.openAt || now >= entry.closeAt
       || 'presentationRevision' in target && entry.revision !== target.presentationRevision
       || 'sessionId' in target && entry.studySessionId !== target.sessionId
-      || addressed !== undefined && entry.opportunityId !== addressed
       || 'threadId' in target && entry.canvasThreadId !== undefined && entry.canvasThreadId !== target.threadId) continue
     const row = await ctx.db.get(entry.opportunityId)
     if (!matchesLiveAdmission(row, entry, userId, now) || row.contextPins.kind !== 'session'

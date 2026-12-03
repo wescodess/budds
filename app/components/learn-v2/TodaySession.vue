@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
@@ -13,6 +14,7 @@ import { useOnlineStatus } from '~/composables/useOnlineStatus'
 
 type Candidate = {
   studySessionId: string
+  assessmentOpportunityId?: string
   sessionRevision: number
   contentRevision: number
   planRecordRevision: number
@@ -51,6 +53,8 @@ const submitMutation = import.meta.client ? useConvexAction(api.learnV2Mastery.s
 const started = ref(false)
 const sessionRevision = ref(candidate.sessionRevision)
 const contentRevision = ref(candidate.contentRevision)
+const grantedAssessmentId = ref<string | null>(null)
+const assessmentOpportunityId = computed(() => grantedAssessmentId.value ?? candidate.assessmentOpportunityId)
 const phase = ref<'start' | 'retrieval' | 'prediction' | 'teaching' | 'fading' | 'transfer' | 'confidence' | 'feedback' | 'next_review'>('start')
 const prediction = ref('')
 const fadedResponse = ref('')
@@ -96,7 +100,7 @@ function makeKey(prefix: string) {
 }
 
 const contentQuery = import.meta.client
-  ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, { studySessionId: candidate.studySessionId as never }, { enabled: started })
+  ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: started })
   : { data: ref<SessionContent>(null), failure: computed(() => null), refresh: async () => {} }
 const contentFailure = computed(() => contentQuery.failure.value)
 const contentPaused = computed(() => contentFailure.value && !contentFailure.value.retryable ? contentFailure.value : null)
@@ -206,7 +210,7 @@ async function start() {
   startKey.value ??= makeKey('learn-v2-start')
   const requestedVersion = authoritativeVersion
   try {
-    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown } }
+    const result = await startMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, idempotencyKey: startKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as { sessionContentRevision?: number, status?: string, assessment?: { kind?: string, check?: unknown }, deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null }
     const lock = canvasLock(result)
     if (lock) {
       startKey.value = null
@@ -217,6 +221,7 @@ async function start() {
     }
     sessionRevision.value += 1
     contentRevision.value = result.sessionContentRevision ?? contentRevision.value
+    if (result.deliveryGrant?.status === 'granted') grantedAssessmentId.value = result.deliveryGrant.assessmentOpportunityId ?? null
     started.value = true
     emit('started')
     move('retrieval')
@@ -228,7 +233,7 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
   busy.value = true; error.value = null
   const generation = contentGeneration
   try {
-    const result = await assistanceMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, kind }) as { revision: number, assistance: { content: string } }
+    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(candidate.studySessionId, sessionRevision.value, kind, assessmentOpportunityId.value)) as { revision: number, assistance: { content: string } }
     sessionRevision.value = result.revision
     if (generation !== contentGeneration || contentRevoked.value) return
     if (kind === 'substantive_hint') hint.value = result.assistance.content
@@ -243,7 +248,7 @@ async function submit() {
   const generation = contentGeneration
   submitKey.value ??= makeKey('learn-v2-attempt')
   try {
-    const result = await submitMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value }) as Feedback & { status: 'completed' | 'in_progress' }
+    const result = await submitMutation.mutate({ studySessionId: candidate.studySessionId as never, expectedSessionRevision: sessionRevision.value, expectedContentRevision: contentRevision.value, expectedPlanRecordRevision: candidate.planRecordRevision, expectedBlueprintRecordRevision: candidate.blueprintRecordRevision, response: transferResponse.value.trim(), confidence: confidence.value as number, idempotencyKey: submitKey.value, ...assessmentAddress(assessmentOpportunityId.value) }) as Feedback & { status: 'completed' | 'in_progress' }
     if (generation !== contentGeneration || contentRevoked.value) return
     if (result.status === 'in_progress') { scorePending.value = true; notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'; return }
     feedback.value = result; scorePending.value = false; emit('completed'); move('feedback')

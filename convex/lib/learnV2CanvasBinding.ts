@@ -6,8 +6,8 @@ type Activity = Doc<'learningThreadActivities'>
 type SessionPins = Extract<Assessment['contextPins'], { kind: 'session' }>
 type CanvasPins = NonNullable<SessionPins['canvas']>
 
-export function isLearnCanvasAssessmentPaused(thread: Pick<Thread, 'lifecycle'>, assessment: Pick<Assessment, 'submissionId'>) {
-  return thread.lifecycle === 'paused' && assessment.submissionId === undefined
+export function isLearnCanvasAssessmentPaused(thread: Pick<Thread, 'lifecycle'>, assessment: Pick<Assessment, 'phase' | 'submissionId'>) {
+  return thread.lifecycle === 'paused' && assessment.submissionId === undefined && (assessment.phase === 'ready' || assessment.phase === 'test_open')
 }
 
 export function carriedLearnCanvasThreadRevision(thread: Thread, revision = thread.revision) {

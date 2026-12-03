@@ -53,12 +53,12 @@ describe('LearnV2TodaySession', () => {
     contentError.value = null
     isOnline.value = true
   })
-  function mount(captureFinish?: (finish: () => void) => void) {
+  function mount(captureFinish?: (finish: () => void) => void, address?: { assessmentOpportunityId?: string }) {
     return ownSessionMount(async (check, finish) => {
       captureFinish?.(finish)
       const Comp = await import(path)
       check()
-      return mountSuspended(Comp.default, { props: { candidate }, route: '/login' })
+      return mountSuspended(Comp.default, { props: { candidate: { ...candidate, ...address } }, route: '/login' })
     })
   }
   async function startSession(wrapper: any) { await wrapper.find('[data-testid="learn-v2-start"]').trigger('click'); await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1)) }
@@ -194,12 +194,18 @@ describe('LearnV2TodaySession', () => {
     await wrapper.find('textarea[aria-label="Your transfer response"]').setValue('transfer'); await wrapper.find('[data-testid="learn-v2-continue"]').trigger('click')
     expect((wrapper.find('[data-testid="learn-v2-submit"]').element as HTMLButtonElement).disabled).toBe(true)
   })
-  it('obtains reveal and hint from the server and uses returned revisions', async () => {
-    const wrapper = await mount(); await startSession(wrapper)
+  it.each(['ordinary session', 'granted check', 'advertised check'] as const)('obtains reveal and hint for a %s using returned revisions and binding', async mode => {
+    const address = mode === 'ordinary session' ? {} : { assessmentOpportunityId: 'opportunity_1' }
+    if (mode === 'granted check') start.mockResolvedValueOnce({ status: 'assessment', sessionContentRevision: 2, deliveryGrant: { status: 'granted', ...address } })
+    const advertised = mode === 'advertised check' ? address : {}
+    const wrapper = await mount(undefined, advertised); await startSession(wrapper)
+    expect(start).toHaveBeenCalledWith({ studySessionId: candidate.studySessionId, expectedSessionRevision: 1, expectedContentRevision: 2,
+      idempotencyKey: expect.any(String), ...advertised })
     await wrapper.find('[data-testid="learn-v2-continue"]').trigger('click'); await wrapper.find('textarea[aria-label="Your prediction"]').setValue('guess'); await wrapper.find('[data-testid="learn-v2-continue"]').trigger('click')
-    await wrapper.find('[data-testid="learn-v2-reveal"]').trigger('click'); await vi.waitFor(() => expect(assist).toHaveBeenCalledWith(expect.objectContaining({ kind: 'answer_reveal', expectedSessionRevision: 2 })))
+    await wrapper.find('[data-testid="learn-v2-reveal"]').trigger('click')
+    await vi.waitFor(() => expect(assist).toHaveBeenCalledWith({ studySessionId: candidate.studySessionId, kind: 'answer_reveal', expectedSessionRevision: 2, ...address }))
     await wrapper.find('[data-testid="learn-v2-continue"]').trigger('click'); await wrapper.find('[data-testid="learn-v2-hint"]').trigger('click')
-    await vi.waitFor(() => expect(assist).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'substantive_hint', expectedSessionRevision: 3 })))
+    await vi.waitFor(() => expect(assist).toHaveBeenLastCalledWith({ studySessionId: candidate.studySessionId, kind: 'substantive_hint', expectedSessionRevision: 3, ...address }))
   })
   it('guards duplicate starts and submits while requests are pending', async () => {
     let resolve!: (value: any) => void; start.mockImplementation(() => new Promise(r => { resolve = r }))
