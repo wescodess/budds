@@ -553,7 +553,7 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
           await ctx.db.delete(content._id)
           return true
         }
-        if (session.hasCompactState) await deleteLearnSession(ctx, session._id, userId)
+        if (session.hasCompactState || session.workPlanPinId) await deleteLearnSession(ctx, session, userId)
         else await ctx.db.delete(session._id)
         return true
       }

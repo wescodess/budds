@@ -29,7 +29,7 @@ export function learnUnprocessedOpeningDispatchAt(work: Doc<'learnMeasurementDue
 
 export function learnOpeningWorkFaultedInWindow(work: Doc<'learnMeasurementDueWork'>, closeAt: number, includeDeadline = true) {
   return [work.windowFaultAt, learnUnprocessedOpeningDispatchAt(work),
-    work.lastProcessedAt !== undefined && work.lastProcessedAt > closeAt ? openingDispatchAt(work) : undefined]
+    work.lastProcessedAt !== undefined && work.lastProcessedAt >= closeAt ? openingDispatchAt(work) : undefined]
     .some(at => at !== undefined && (at < closeAt || includeDeadline && at === closeAt))
 }
 

@@ -50,7 +50,8 @@ import { canEmitLearnMeasurementOutcomeEvent, LEARN_MEASUREMENT_EVENT_TAXONOMY_V
 import { freezeFirstIndependentClaimForOwner, writeMeasurementOpportunityFact } from './lib/learnV2Measurement'
 import { materializeLearnMeasurementAssignment } from './lib/learnV2MeasurementDueWork'
 import { resolveLearnRetainedShell } from './lib/learnV2DelayedDelivery'
-import { hasLearnCarriedSessionAuthority, hasLearnDedicatedCheckCapacity, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, hasLearnDedicatedCheckCapacity, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
+import { acceptedPlanRecordRevision } from './lib/learnV2PlanPins'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { appendLearnMeasurementFact, writeLearnResponseAcceptanceFact } from './lib/learnV2MeasurementFacts'
 import { stampPostSealTeachingAttempt } from './lib/learnV2PostSealStamp'
@@ -268,11 +269,12 @@ async function sessionScope(ctx: MutationCtx | QueryCtx, userId: string, target:
   const folder = voidRow && await ctx.db.get(voidRow.folderId)
   if (!plan || !root || !content || !blueprint || !objective || !voidRow || !folder || plan.userId !== userId || root.userId !== userId || content.userId !== userId || blueprint.userId !== userId || objective.userId !== userId || voidRow.userId !== userId || folder.userId !== userId) throw new Error('Started session pin is unavailable')
   await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id)
-  const carried = await hasLearnCarriedSessionAuthority(ctx, userId, session, plan)
-  if ((root.activeRevisionId !== plan._id || plan.status !== 'accepted') && !carried || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id
+  if ((root.activeRevisionId !== plan._id || plan.status !== 'accepted') && !await hasLearnSessionReflowAuthority(ctx, userId, session, plan)
+    || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id
     || content.status !== 'published' || content.studySessionId !== session._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id || content.studyPlanRevisionId !== plan._id
     || session.startedSessionContentRevision !== content.revision) throw new Error('Started session pin is no longer current')
-  return { session, plan, root, content, blueprint, objective, voidRow }
+  return { session, plan, root, content, blueprint, objective, voidRow,
+    planRecordRevision: acceptedPlanRecordRevision(plan) ?? plan.recordRevision }
 }
 
 async function adaptiveScoringAuthority(
@@ -577,10 +579,11 @@ function localDayAtNineUtcMs(localDate: string, timezone: string) {
   return instant
 }
 
-async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: Pick<Awaited<ReturnType<typeof sessionScope>>, 'plan' | 'objective' | 'voidRow' | 'blueprint'>, testOnly?: boolean, attemptId: Id<'masteryAttempts'>, outcome: { state: string, remediation: boolean, setFirstIndependent: boolean }, now: number, timezone: string, firstIndependentLocalDate?: string, sourceIds: Id<'learnSourceSnapshots'>[] }) {
+async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: Pick<Awaited<ReturnType<typeof sessionScope>>, 'plan' | 'objective' | 'voidRow' | 'blueprint'>,
+  work?: Doc<'studySessions'> | Doc<'learnAssessmentOpportunities'>, testOnly?: boolean, attemptId: Id<'masteryAttempts'>, outcome: { state: string, remediation: boolean, setFirstIndependent: boolean }, now: number, timezone: string, firstIndependentLocalDate?: string, sourceIds: Id<'learnSourceSnapshots'>[] }) {
   const kind = input.outcome.remediation ? 'review' as const : input.outcome.state === 'guided' ? 'review' as const : input.outcome.setFirstIndependent ? 'retained_review' as const : null
   if (!kind) return null
-  const plan = await requireLearnActiveWorkPlan(ctx, input.userId, input.scope.plan)
+  const plan = await requireLearnActiveWorkPlan(ctx, input.userId, input.scope.plan, input.work)
   const priority = input.outcome.remediation ? 'prerequisite_remediation' : input.outcome.state === 'guided' ? 'due_review' : 'overdue_retained_review'
   const date = kind === 'retained_review' && input.firstIndependentLocalDate ? addCalendarDays(input.firstIndependentLocalDate, 7) : undefined
   const scheduledStartAt = date ? Math.max(input.now, localDayAtNineUtcMs(date, input.timezone)) : input.now
@@ -740,7 +743,7 @@ export const beginMasteryScoring = internalMutation({
         return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable' as const, message: 'Use the Adaptive Learn submission to continue this scoring request.', retryable: false }
       }
       scope ??= await sessionScope(ctx, args.tokenIdentifier, args.studySessionId)
-      if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.plan.recordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+      if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
       if (args.adaptiveAdmission) {
         const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
         if (!authority.allowed) return { kind: authority.kind, code: authority.code, message: 'Adaptive scoring is unavailable.', retryable: false }
@@ -760,7 +763,7 @@ export const beginMasteryScoring = internalMutation({
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken }
     }
     scope ??= await sessionScope(ctx, args.tokenIdentifier, args.studySessionId)
-    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.plan.recordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
     if (args.adaptiveAdmission) {
       const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
       if (!authority.allowed) return { kind: authority.kind, code: authority.code, message: authority.kind === 'denied' ? 'Adaptive scoring is unavailable.' : 'Adaptive pilot dispatch is not approved.', retryable: false }
@@ -961,7 +964,7 @@ export const getMasteryScoringInput = internalQuery({
       return { kind: 'replay' as const, attemptId: prior._id, scorePercent: prior.serverScorePercent, state: prior.result, nextReviewAt: record?.lastAttemptId === prior._id ? record.nextReviewAt ?? null : null, feedback: feedback(prior) }
     }
     const scope = await sessionScope(ctx, args.tokenIdentifier, args.studySessionId)
-    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.plan.recordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
     const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, criteria: Array<{ key: string, description?: string, weightPercent: number }> } | null
     if (!rubric || rubric.version !== 'learn-v2.assessment.v1' || canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
@@ -1487,7 +1490,7 @@ export const commitSealedMasteryAttempt = internalMutation({
       const voidRow = await ctx.db.get(response.learningVoidId)
       const links = await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.tokenIdentifier).eq('submissionId', response._id)).take(65)
       if (!plan || !objective || !blueprint || !voidRow || links.length > 64) throw new Error('Learn follow-up scope unavailable')
-      followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, testOnly: true,
+      followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope: { plan, objective, blueprint, voidRow }, work: opportunity, testOnly: true,
         attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate,
         sourceIds: links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : []) })
     }
@@ -1591,7 +1594,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
       })
       if (!authority.allowed || authority.activity.scoringJobId !== scoringJob._id) throw new Error('Adaptive scoring reply requires reconciliation')
     }
-    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.plan.recordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
     const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, criteria: Array<{ key: string, description?: string, weightPercent: number }> } | null
     if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
@@ -1616,8 +1619,8 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     const { attemptedAt: now, localDate: attemptLocalDate } = masteryAttemptTime(attemptTimezone)
     const outcome = deriveMastery({ scorePercent, assisted, kind, previousState: record?.state, firstIndependentLocalDate: record?.firstIndependentLocalDate, attemptLocalDate })
     const masteryRecordRevision = (record?.recordRevision ?? 0) + 1
-    const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind, activityContractVersion: 'learn-v2.mastery-attempt.v1', providerVersion: 'openrouter-via-cloudflare-ai-gateway.v1', attemptedAt: now, attemptLocalDate, attemptTimezone, idempotencyKey: args.idempotencyKey, requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response, criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags), feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, feedbackProjectionJson: JSON.stringify(controlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined, usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version, rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion, scorerModel: scope.content.providerModel, verifierVersionsJson: JSON.stringify(evidence.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(scoredSourceSnapshotIds.map(String).sort()), contentRevisionPinsJson: JSON.stringify(scoredContentRevisionPins), sessionRevision: scope.session.revision, contentRevision: scope.content.revision, planRevision: scope.plan.revision, planRecordRevision: scope.plan.recordRevision, blueprintRecordRevision: scope.blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result: outcome.state })
-    const followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope, attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate, sourceIds: evidence.sourceSnapshotIds })
+    const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind, activityContractVersion: 'learn-v2.mastery-attempt.v1', providerVersion: 'openrouter-via-cloudflare-ai-gateway.v1', attemptedAt: now, attemptLocalDate, attemptTimezone, idempotencyKey: args.idempotencyKey, requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response, criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags), feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, feedbackProjectionJson: JSON.stringify(controlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined, usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version, rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion, scorerModel: scope.content.providerModel, verifierVersionsJson: JSON.stringify(evidence.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(scoredSourceSnapshotIds.map(String).sort()), contentRevisionPinsJson: JSON.stringify(scoredContentRevisionPins), sessionRevision: scope.session.revision, contentRevision: scope.content.revision, planRevision: scope.plan.revision, planRecordRevision: scope.planRecordRevision, blueprintRecordRevision: scope.blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result: outcome.state })
+    const followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope, work: scope.session, attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate, sourceIds: evidence.sourceSnapshotIds })
     const patch = { state: outcome.state, schedulingPriority: outcome.remediation ? 'remediation' as const : 'standard' as const, recordRevision: masteryRecordRevision, lastAttemptAt: now, lastAttemptId: attemptId, nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined, ...(outcome.setFirstIndependent ? { firstIndependentPassAt: now, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}), updatedAt: now }
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, historyAttemptId: attemptId, transition: patch })
     if (scoringJob) {
@@ -1626,7 +1629,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
       await projectAdaptiveFeedback(ctx, scoringJob, attemptId, controlledFeedback)
       await emitAdaptiveAttemptEvents(ctx, { job: scoringJob, attemptId, now, scorePercent, kind, assistanceLevel: scope.session.answerRevealedAt !== undefined ? 'reveal' : scope.session.substantiveHintUsedAt !== undefined ? 'hint' : 'none', outcome, scorerVersion: args.scorerVerdict.scorerVersion })
     }
-    await patchLearnSession(ctx, scope.session._id, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
+    await patchLearnSession(ctx, scope.session, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
     await ctx.db.insert('learnPlanAuditEvents', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, reasonCode: 'mastery_attempt_recorded', details: JSON.stringify({ attemptId, kind, scorePercent, state: outcome.state, assisted }), createdAt: now })
     return { attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: controlledFeedback, replayed: false }
 }

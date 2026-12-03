@@ -330,7 +330,7 @@ const getMissionTeaching = defineTeachingRead({
   returns: v.union(journeyValidator, v.null()),
   handler: (ctx, args) => mission(ctx, args.learningVoidId),
   metadataFallback: (ctx, args) => mission(ctx, args.learningVoidId, true),
-}, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)) })
+}, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)), metadataBeforeAdmission: true })
 const missionUnavailable = { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }, value: null } as const
 const missionDelivery = budgetLearnMutation('learnV2Journey:deliverMissionWithinBudget', getMissionTeaching.delivery, missionUnavailable)
 export const getMission = query({ ...getMissionTeaching.query,
@@ -348,7 +348,7 @@ const getCurrentMissionTeaching = defineTeachingRead({
   returns: v.union(journeyValidator, v.null()),
   handler: ctx => mission(ctx),
   metadataFallback: ctx => mission(ctx, undefined, true),
-}, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)) })
+}, { hasContent: value => Boolean(value?.sources.items.some(row => row.excerpt)), metadataBeforeAdmission: true })
 const currentDelivery = budgetLearnMutation('learnV2Journey:deliverCurrentMissionWithinBudget', getCurrentMissionTeaching.delivery, missionUnavailable)
 export const getCurrentMission = query({ ...getCurrentMissionTeaching.query,
   handler: (ctx, args) => withLearnReadBudget(ctx, ctx => getCurrentMissionTeaching.query.handler(ctx, args), null) })

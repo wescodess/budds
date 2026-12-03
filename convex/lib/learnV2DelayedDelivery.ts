@@ -1,4 +1,5 @@
 import { deleteLearnSession, getLearnSession, insertLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession } from './learnV2SessionStates'
+import { deleteLearnPlanPin, patchLearnAssessment, readLearnAssessmentPlanPin, releaseLearnPlanPin, retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -70,6 +71,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const now = Date.now()
   const systemLate = isLearnSystemMissingReason(row.reasonCode)
   const terminal = ['invalid', 'cancelled', 'abandoned'].includes(row.phase)
+  if (terminal) await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
   if (row.todayAdmission === 'open' && (row.submissionId || terminal)) {
     await transitionTodayAdmission(ctx, userId, { kind: 'release', id: row._id })
     await ctx.db.patch(row._id, { todayAdmission: 'closed' })
@@ -109,6 +111,7 @@ export async function deleteLearnCheckBatch(ctx: MutationCtx, userId: string, ro
     }
     if (admitted) await transitionTodayAdmission(ctx, userId,
       { kind: 'release', id: row._id, wake: reasonCode === 'account_deleted' ? false : undefined })
+    await deleteLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
     await ctx.db.delete(row._id)
   }
   return rows.length > 0
@@ -119,7 +122,7 @@ type CanvasPreparation = { providerModel?: string, pilotConfigurationVersion: st
 async function recordCheckCapacityMissing(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id) throw new Error('Learn check capacity scope conflicts')
   if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
-  await ctx.db.patch(row._id, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
+  await patchLearnAssessment(ctx, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
     eligibleAt: undefined, revision: row.revision + 1 })
   const closed = (await ctx.db.get(row._id))!
   await finalizeLearnDelayedCheckSession(ctx, assignment.userId, closed)
@@ -230,7 +233,8 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     const root = targetPlan && await ctx.db.get(targetPlan.studyPlanId)
     if (!sourcePlan || !targetPlan || targetPlan.userId !== userId || targetPlan.status !== 'accepted'
       || sourcePlan.studyPlanId !== targetPlan.studyPlanId || root?.activeRevisionId !== targetPlan._id
-      || !await hasLearnReflowPlanAuthority(ctx, userId, sourcePlan, row.contextPins.planRecordRevision)) return blocked('pins_mismatch')
+      || !(await readLearnAssessmentPlanPin(ctx, row, sourcePlan)
+        || await hasLearnReflowPlanAuthority(ctx, userId, sourcePlan, row.contextPins.planRecordRevision))) return blocked('pins_mismatch')
     target = undefined
   }
   const now = Date.now()
@@ -274,8 +278,10 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   await patchLearnSession(ctx, sessionId, { status: 'ready', revision: sessionRevision, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
     timezone, assistanceRevision: 0, assessmentOpportunityId: row._id, assessmentPurpose: purpose,
     schedulerVersion: VERSION, auditReasonCode: undefined })
-  await ctx.db.patch(row._id, { contextPins: { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }, revision: row.revision + 1,
+  const boundPins = { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }
+  await ctx.db.patch(row._id, { contextPins: boundPins, revision: row.revision + 1,
     ...(assignment.checkSurface ? { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } } : {}) })
+  await retainLearnAssessmentPlanPin(ctx, { ...row, contextPins: boundPins })
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
   return { kind: 'ready', sessionId, scheduledStartAt: row.openAt }
 }

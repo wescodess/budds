@@ -1,3 +1,5 @@
+import { patchLearnAssessment } from './learnV2PlanPins'
+import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
@@ -117,8 +119,14 @@ export async function deterministicLearnScoringReceipt(input: SavedLearnScoringI
 export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string, submissionId: Id<'learnResponses'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return { kind: 'disabled' as const }
   const input = await requireSavedLearnScoringInput(ctx, userId, submissionId)
-  const { job, opportunity } = input
+  const { job, opportunity, response } = input
   if (opportunity.authoritativeAttemptId) return { kind: 'completed' as const }
+  if (opportunity.workPlanPinId && response.validitySnapshot.masteryEligible && opportunity.purpose.kind !== 'measurement_cold'
+    && response.contextPins.kind === 'session') {
+    const source = await ctx.db.get(response.contextPins.studyPlanRevisionId)
+    if (!source) throw new LearnScoringInputError('Learn follow-up active plan unavailable')
+    await requireLearnActiveWorkPlan(ctx, userId, source, opportunity)
+  }
   const executions = await ctx.db.query('learnScoringExecutions').withIndex('by_userId_and_jobId_and_dispatchOrdinal', q => q.eq('userId', userId).eq('jobId', job._id)).take(limits.maxDispatchAttemptsPerJob + 1)
   if (executions.length > limits.maxDispatchAttemptsPerJob) throw new LearnScoringInputError('Learn execution inventory exceeds its bound')
   const verified = executions.find(row => row.outcome === 'validated' && !row.authoritativeAttemptId)
@@ -133,7 +141,7 @@ export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string,
   if (job.status === 'leased' && (job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
   if ((job.attempts ?? 0) >= limits.maxDispatchAttemptsPerJob) {
     await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'scoring_attempt_limit', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
+    await patchLearnAssessment(ctx, opportunity, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   const leaseToken = crypto.randomUUID()

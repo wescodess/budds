@@ -3538,14 +3538,14 @@ test('registered admission, presentation, coverage, reflow and revocation replay
   const successor = await reflow()
   expect(successor.successorPlanRevisionId).toBeDefined()
   const lineage = await readTodayWindowEvents(f, check!)
-  expect(lineage.map(event => event.kind)).toEqual(['admitted', 'lineage', 'presented'])
+  expect(lineage).toEqual(presentation)
   expect(await reflow()).toEqual(successor)
   expect(await readTodayWindowEvents(f, check!)).toEqual(lineage)
 
   const revoke = () => f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
   await revoke()
   const interruption = await readTodayWindowEvents(f, check!)
-  expect(interruption.map(event => event.kind)).toEqual(['admitted', 'interrupted', 'lineage', 'presented'])
+  expect(interruption.map(event => event.kind)).toEqual(['admitted', 'interrupted', 'presented'])
   vi.setSystemTime(Date.now() + 1)
   await revoke()
   expect(await readTodayWindowEvents(f, check!)).toEqual(interruption)
@@ -3959,7 +3959,7 @@ test.each([['today', 'delivery'], ['today', 'enrollment'], ['today', 'responses'
     expect(result.successorPlanRevisionId).toBeTruthy()
     expect(result.preservedSessionIds).toContain(session._id)
     const entry = ledger!.entries[0]!
-    expect(await f.t.run(ctx => ctx.db.get(entry.authorityId))).toMatchObject({ activePlanRevisionId: result.successorPlanRevisionId, planDistance: 1 })
+    expect(await f.t.run(ctx => ctx.db.get(entry.authorityId))).toMatchObject({ activePlanRevisionId: row.contextPins.studyPlanRevisionId, planDistance: 0 })
     const today = await f.owner.query(api.learnV2Today.getToday, {})
     expect(today).toMatchObject({ admittedChecks: [expect.objectContaining({ assessmentOpportunityId: row._id, state: 'ready' })] })
     if (surface === 'canvas') {
@@ -4450,14 +4450,15 @@ test.each(['grant', 'start'] as const)('a native delayed check can resume and su
   const before = await readTodayDomainState(f, check)
   expect(!!before.session?.startedSessionContentId).toBe(step === 'start')
   expect(before.row.phase).toBe('test_open')
-  await duringTodayGateOutage('responses', async () => {
-    expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+  const reflow = await duringTodayGateOutage('responses', async () => {
+    return await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
       studyPlanRevisionId: f.graph.studyPlanRevisionId, expectedPlanRecordRevision: 1,
       idempotencyKey: 'delayed_check_rollback_reflow_12345',
-    })).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    })
   })
+  expect(reflow).toMatchObject({ successorPlanRevisionId: expect.any(String) })
   expect(await readTodayDomainState(f, check)).toEqual(before)
-  expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: f.graph.studyPlanRevisionId })
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: reflow.successorPlanRevisionId })
   const row = step === 'grant' ? await startNativeAdmission(f, check) : before.row
   expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
     version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'delayed_check_submit_after_rollback_reflow_12345',

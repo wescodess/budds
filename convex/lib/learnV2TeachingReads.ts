@@ -63,7 +63,8 @@ async function deliveryRevision(ctx: QueryCtx, userId: string, name: string, arg
   return `hmac-sha256:${Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
-export function defineTeachingRead<Args extends PropertyValidators, Result>(definition: Definition<Args, Result>, options: { hasContent?: (result: Result) => boolean } = {}) {
+export function defineTeachingRead<Args extends PropertyValidators, Result>(definition: Definition<Args, Result>,
+  options: { hasContent?: (result: Result) => boolean, metadataBeforeAdmission?: boolean } = {}) {
   const readArgs = (input: ObjectType<Args> & { idempotencyKey: string }) => {
     const values: Record<string, unknown> = input
     return Object.fromEntries(Object.keys(definition.args).filter(key => values[key] !== undefined).map(key => [key, values[key]])) as ObjectType<Args>
@@ -91,6 +92,8 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return await definition.handler(ctx, args)
       const owner = await getOptionalAuthUserId(ctx)
       ctx = createResponsePrivacyReadContext(ctx, owner ?? 'anonymous_teaching_share').ctx
+      const verifiedMetadata = options.metadataBeforeAdmission && await metadata(ctx, args)
+      if (verifiedMetadata) return verifiedMetadata
 
       const contextual = Boolean(owner && await hasOpenLearnHelp(ctx, owner))
       let authorization = await request(ctx, args, 'query_read_admission', contextual)
@@ -110,17 +113,20 @@ export function defineTeachingRead<Args extends PropertyValidators, Result>(defi
     },
   }
   const deliver = async (ctx: MutationCtx, args: ObjectType<Args>, key: string, delivery: boolean) => {
-    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: await definition.handler(readOnlyTeachingContext(ctx), args) }
+    const ordinary = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { admission: ordinary, value: await definition.handler(readOnlyTeachingContext(ctx), args) }
     const owner = await getOptionalAuthUserId(ctx)
+    const readCtx = readOnlyTeachingContext(definition.metadataFallback && owner ? responsePrivacyReadContext(ctx, owner) : ctx)
+    const verifiedMetadata = options.metadataBeforeAdmission && await metadata(readCtx, args)
+    if (verifiedMetadata) return { admission: ordinary, value: verifiedMetadata }
     const contextual = Boolean(owner && await hasOpenLearnHelp(ctx, owner))
     let authorization = await request(ctx, args, key, contextual)
     const admission = LEARN_MEASUREMENT_CAPABILITIES.responses && authorization.userId && authorization.input
       ? await admitLearnHelpForOwner(ctx, authorization.userId, authorization.input, false, authorization.baselineSessionContent)
       : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }
-    const readCtx = readOnlyTeachingContext(definition.metadataFallback && owner ? responsePrivacyReadContext(ctx, owner) : ctx)
     const withhold = async (admission: LearnHelpAdmission) => {
       const value = await metadata(readCtx, args)
-      return { admission: value === null ? admission : { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value }
+      return { admission: value === null ? admission : ordinary, value }
     }
     if (admission.status === 'denied') return await withhold(admission)
     const result = await definition.handler(readCtx, args)

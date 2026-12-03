@@ -9,7 +9,8 @@ import { LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/
 import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
-import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
+import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority } from './learnV2FixedChecks'
+import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { hasTodayReadRoom, readLearnAuthorityRows, readTodayPreparationRows, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import type { MeasurementScope } from './learnV2Measurement'
@@ -34,17 +35,25 @@ export async function measurementScopeReason(ctx: ReadCtx, userId: string, scope
   const pins = scope.contextPins
   if (pins.kind === 'calibration') return 'pins_mismatch'
   const [plan, revision] = await Promise.all([ctx.db.get(pins.studyPlanId), ctx.db.get(pins.studyPlanRevisionId)])
-  const carriedSession = pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
+  const hasWorkPin = scope.workPlanPinId !== undefined
+  const carriedSession = !hasWorkPin && pins.kind === 'session' && (scope.purpose?.kind === 'independent_application' || scope.purpose?.kind === 'retained_transfer')
     ? await getLearnSession(ctx, pins.studySessionId) : null
-  const frozenPlan = revision && ((scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
+  const frozenPlan = revision && (hasWorkPin ? scope._id && scope.userId === userId
+    && await readLearnAssessmentPlanPin(ctx, { ...scope, _id: scope._id, userId }, revision, true)
+    : (scope.purpose?.kind === 'measurement_cold' || scope.purpose?.kind === 'measurement_delayed')
     && await hasLearnReflowPlanAuthority(ctx, userId, revision, pins.planRecordRevision, dependencies, storedTodayAdmission)
     || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, pins.planRecordRevision))
   if (!plan || !revision || plan.userId !== userId || revision.userId !== userId
     || plan.learningVoidId !== learningVoid._id || revision.learningVoidId !== learningVoid._id
-    || revision.studyPlanId !== plan._id || !frozenPlan && (plan.activeRevisionId !== revision._id
+    || revision.studyPlanId !== plan._id || !frozenPlan && (hasWorkPin || plan.activeRevisionId !== revision._id
       || !['accepted', 'active'].includes(revision.status) || revision.recordRevision !== pins.planRecordRevision) || revision.acceptedAt === undefined
     || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
     || revision.revision !== pins.planRevision) return 'pins_mismatch'
+  if (hasWorkPin && !scope.submissionId && plan.activeRevisionId !== revision._id
+    && scope.purpose?.kind === 'independent_application' && pins.kind === 'session') {
+    const session = await getLearnSession(ctx, pins.studySessionId)
+    if (!session || !await hasLearnSessionReflowAuthority(ctx, userId, session, revision, pins.planRecordRevision)) return 'pins_mismatch'
+  }
   if (dependencies) for (const row of [learningVoid, blueprint, objective, folder, plan, revision]) dependencies.add(row._id)
   return null
 }

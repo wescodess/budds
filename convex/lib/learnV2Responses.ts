@@ -1,3 +1,4 @@
+import { patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
@@ -45,7 +46,7 @@ import { hasTodayReadRoom, queueTodayDeliveryInterruption, readTodayAdmission, r
 import { finalizeExpiredTodayAdmission } from './learnV2MeasurementDueWork'
 import { todayMeasurementCaseExposed } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
-import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
+import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority } from './learnV2FixedChecks'
 import {
   appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readLearnFirstCheckFact, writeLearnMeasurementEnrollmentFact, writeLearnResponseAcceptanceFact,
 } from './learnV2MeasurementFacts'
@@ -129,13 +130,19 @@ async function currentScope(ctx: ReadCtx, userId: string, row: Target) {
   if (context.kind === 'calibration') return { pins, session: null, content: null }
   const [plan, revision] = await Promise.all([ctx.db.get(context.studyPlanId), ctx.db.get(context.studyPlanRevisionId)])
   const carriedSession = context.kind === 'session' ? await getLearnSession(ctx, context.studySessionId) : null
-  const frozenPlan = revision && ('purpose' in row && (row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
-    && await hasLearnReflowPlanAuthority(ctx, userId, revision, context.planRecordRevision)
-    || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, context.planRecordRevision))
-  if (!plan || !revision || !frozenPlan && (plan.activeRevisionId !== revision._id || revision.status !== 'accepted'
+  const hasWorkPin = 'purpose' in row && row.workPlanPinId !== undefined
+  const frozenPlan = revision && ('purpose' in row && row.workPlanPinId
+    ? await readLearnAssessmentPlanPin(ctx, row, revision)
+    : 'purpose' in row && (row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
+      && await hasLearnReflowPlanAuthority(ctx, userId, revision, context.planRecordRevision)
+      || carriedSession && (await readLearnSessionPlanPin(ctx, carriedSession, revision)
+        || await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, revision, context.planRecordRevision)))
+  if (!plan || !revision || !frozenPlan && (hasWorkPin || plan.activeRevisionId !== revision._id || revision.status !== 'accepted'
       || revision.recordRevision !== context.planRecordRevision)
     || revision.blueprintRevisionId !== blueprint._id || revision.blueprintRecordRevision !== blueprint.recordRevision
     || revision.revision !== context.planRevision) reject('pins_mismatch')
+  if (hasWorkPin && 'purpose' in row && row.purpose.kind === 'independent_application' && plan.activeRevisionId !== revision._id
+    && (!carriedSession || !await hasLearnSessionReflowAuthority(ctx, userId, carriedSession, revision, context.planRecordRevision))) reject('pins_mismatch')
   if (context.kind === 'planned_measurement') return { pins, session: null, content: null }
   const [session, content] = await Promise.all([getLearnSession(ctx, context.studySessionId), ctx.db.get(context.sessionContentId)])
   if (!session || !content || session.status !== 'in_progress' || session.revision !== context.sessionRevision
@@ -770,7 +777,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (afterTodayDeadline) return terminal
   if ('stage' in row) await ctx.db.patch(row._id, { status: 'terminal', terminalReason: result.reasonCode, revision: result.revision })
   else {
-    await ctx.db.patch(row._id, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
+    await patchLearnAssessment(ctx, row, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     const assignment = await matchingAssignment(ctx, userId, row)
     const firstCheck = await readLearnFirstCheckFact(ctx, userId, row)

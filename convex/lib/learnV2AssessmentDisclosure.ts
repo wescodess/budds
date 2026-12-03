@@ -6,6 +6,7 @@ import { responsePrivacyReadContext, privacyRead } from './learnV2PrivacyReadCon
 import { v, type PropertyValidators, type ObjectType } from 'convex/values'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
 import { hasLearnCarriedSessionAuthority, hasLearnReflowPlanAuthority } from './learnV2FixedChecks'
+import { readLearnAssessmentPlanPin } from './learnV2PlanPins'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import { requireAuth } from './auth'
@@ -238,15 +239,16 @@ export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmen
   const contextPins = row.contextPins
   if (contextPins.kind !== 'calibration') {
     const [root, plan] = await Promise.all([ctx.db.get(contextPins.studyPlanId), ctx.db.get(contextPins.studyPlanRevisionId)])
-    const carriedSession = contextPins.kind === 'session' && (row.purpose.kind === 'independent_application' || row.purpose.kind === 'retained_transfer')
+    const carriedSession = !row.workPlanPinId && contextPins.kind === 'session' && (row.purpose.kind === 'independent_application' || row.purpose.kind === 'retained_transfer')
       ? await getLearnSession(ctx, contextPins.studySessionId) : null
-    const frozenPlan = plan && ((row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
+    const frozenPlan = plan && (row.workPlanPinId ? await readLearnAssessmentPlanPin(ctx, row, plan, postSeal || row.submissionId !== undefined)
+      : (row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
       && await hasLearnReflowPlanAuthority(ctx, userId, plan, contextPins.planRecordRevision)
       || carriedSession && await hasLearnCarriedSessionAuthority(ctx, userId, carriedSession, plan, contextPins.planRecordRevision))
     pinsMatch &&= Boolean(root?.userId === userId && plan?.userId === userId && plan.studyPlanId === root._id
       && root.learningVoidId === row.learningVoidId && plan.learningVoidId === row.learningVoidId
       && plan.blueprintRevisionId === row.blueprintRevisionId && plan.revision === contextPins.planRevision
-      && (plan.recordRevision === contextPins.planRecordRevision || frozenPlan) && plan.blueprintRecordRevision === row.blueprintRecordRevision)
+      && (frozenPlan || !row.workPlanPinId && plan.recordRevision === contextPins.planRecordRevision) && plan.blueprintRecordRevision === row.blueprintRecordRevision)
     if (contextPins.kind === 'session') {
       const [session, content] = await Promise.all([getLearnSession(ctx, contextPins.studySessionId), ctx.db.get(contextPins.sessionContentId)])
       pinsMatch &&= Boolean(session?.userId === userId && content?.userId === userId

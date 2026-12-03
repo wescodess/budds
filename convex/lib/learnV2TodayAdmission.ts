@@ -18,6 +18,7 @@ import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import type { AdmittedAssignment } from './learnV2Measurement'
 import { measurementAllocationMatches } from './learnV2MeasurementAllocation'
+import { readLearnAssessmentPlanPin, retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { measurementDeliveryProviderAvailable, measurementItemReason, measurementScopeReason, todayMeasurementCaseExposed } from './learnV2MeasurementChecks'
 import { LEARN_HELP_ADMISSION_VERSION } from './learnV2HelpContract'
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
@@ -291,7 +292,8 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
   if (!assignment || assignment.userId !== row.userId || assignment.status !== 'admitted' || assignment.invalidatedAt !== undefined
     || assignment.evidenceStatus !== 'available' || assignment.windowPolicyDigest !== entry.protocolDigest
     || learnAssessmentBoundSurface(assignment, pins) !== entry.surface
-    || !root || root.userId !== row.userId || root.activeRevisionId !== authority.activePlanRevisionId
+    || !root || root.userId !== row.userId || root.learningVoidId !== row.learningVoidId
+    || (row.workPlanPinId ? !await readLearnAssessmentPlanPin(ctx, row) : root.activeRevisionId !== authority.activePlanRevisionId)
     || !family || family.userId !== row.userId || family.revision !== itemPins.familyRevision
     || family.evidenceStatus !== 'available' || family.invalidatedAt !== undefined
     || !['provisional_equivalent', 'empirically_supported'].includes(family.status)
@@ -762,7 +764,7 @@ export async function applyTodayAuthorityChangeWork(ctx: MutationCtx, work: Doc<
   await ctx.db.delete(work._id)
 }
 
-export async function carryTodayAuthority(ctx: MutationCtx, ledger: Ledger, previous: Doc<'studyPlanRevisions'>, nextId: Id<'studyPlanRevisions'>,
+export async function retainTodayPlanPins(ctx: MutationCtx, ledger: Ledger, previous: Doc<'studyPlanRevisions'>,
   now: number, pins?: ReadonlyMap<Id<'studyPlanRevisions'>, { acceptedRecordRevision: number }>) {
   if (ledger.userId !== previous.userId || ledger.entries.length > MAX_TODAY_ADMISSIONS) throwLearnReadBudgetExceeded()
   for (const entry of ledger.entries) {
@@ -773,14 +775,12 @@ export async function carryTodayAuthority(ctx: MutationCtx, ledger: Ledger, prev
       || authority.activePlanRevisionId !== previous._id || (authority.invalidatedAt ?? Infinity) < entry.closeAt) continue
     if (now >= entry.closeAt) continue
     const origin = authority.originPlanRevisionId && pins?.get(authority.originPlanRevisionId)
-    if (authority.planDistance < 32 && origin && origin.acceptedRecordRevision === authority.originPlanRecordRevision
-      && previous.recordRevision === authority.activePlanRecordRevision) {
-      await appendTodayWindowEvent(ctx, { kind: 'lineage', userId: ledger.userId, opportunityId: entry.opportunityId, learningVoidId: entry.learningVoidId,
-        effectiveAt: now, lineageDigest: await privacyDigest([authority.studyPlanId, origin, previous._id, nextId]) })
-      await ctx.db.patch(authority._id, { activePlanRevisionId: nextId, activePlanRecordRevision: 1, planDistance: authority.planDistance + 1 })
-    } else {
-      await appendTodayWindowInterruption(ctx, { ...entry, userId: ledger.userId }, now, 'binding')
-      await invalidateAdmission(ctx, authority, entry, now)
-    }
+    const row = await readLearnAuthorityDocument(ctx, entry.opportunityId)
+    if (row?.userId !== ledger.userId || row.learningVoidId !== entry.learningVoidId || row.workPlanPinId
+      || row.contextPins.kind !== 'session' || row.contextPins.studyPlanRevisionId !== authority.originPlanRevisionId
+      || row.contextPins.planRecordRevision !== authority.originPlanRecordRevision
+      || row.contextPins.studySessionId !== entry.studySessionId || origin?.acceptedRecordRevision !== authority.originPlanRecordRevision
+      || previous.recordRevision !== authority.activePlanRecordRevision || await bindingDigest(row) !== entry.bindingDigest) continue
+    await retainLearnAssessmentPlanPin(ctx, row)
   }
 }

@@ -289,7 +289,7 @@ export const getUserDataPage = query({
       case 'masteryRecords': return await ctx.db.query('masteryRecords').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'studyPlans': {
         const result = await ctx.db.query('studyPlans').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-        return { ...result, page: result.page.map(({ hasCarriedApplications: _carried, ...plan }) => plan) }
+        return { ...result, page: result.page.map(({ hasCarriedApplications: _carried, hasWorkPlanPins: _pinned, ...plan }) => plan) }
       }
       case 'studyPlanRevisions': return await ctx.db.query('studyPlanRevisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'studySessionRetrievalObjectives': return await ctx.db.query('studySessionRetrievalObjectives').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)

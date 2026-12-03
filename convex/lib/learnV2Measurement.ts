@@ -1,3 +1,4 @@
+import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
 import { getLearnSession } from './learnV2SessionStates'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -42,7 +43,7 @@ export type EnrollmentRequest = {
 export type AdmittedAssignment = Extract<Doc<'learnMeasurementAssignments'>, { status: 'admitted' }>
 export type MeasurementScope = Pick<Doc<'learnAssessmentOpportunities'>,
   'learningVoidId' | 'blueprintRevisionId' | 'objectiveId' | 'blueprintRecordRevision' | 'assessmentContractVersion' | 'assessmentContractDigest' | 'depth' | 'contextPins'>
-  & Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'purpose' | 'submissionId'>>
+  & Partial<Pick<Doc<'learnAssessmentOpportunities'>, '_id' | 'userId' | 'purpose' | 'phase' | 'submissionId' | 'workPlanPinId'>>
 
 export async function requireMeasurementSession(ctx: ReadCtx, userId: string, request: EnrollmentRequest) {
   if (!await hasLearnV2Access(ctx, userId)) throw new Error('Learn V2 access denied')
@@ -199,7 +200,7 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {
       const closed = { ...row, phase: 'abandoned' as const, operationalEligibility: 'blocked' as const, reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-      await ctx.db.patch(row._id, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
+      await patchLearnAssessment(ctx, row, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
       await finalizeLearnDelayedCheckSession(ctx, work.userId, closed)
       const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
       if (assignment?.userId === work.userId && assignment.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, closed)
@@ -308,11 +309,11 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     anchorAt: protocol.anchorKind === 'enrollment' ? Date.now() : null, windowPolicyDigest: await measurementWindowPolicyDigest(protocol), scoringBinding: protocol.scoringBinding })
   const assignment = (await ctx.db.get(assignmentId))! as AdmittedAssignment
   await writeLearnMeasurementEnrollmentFact(ctx, userId, assignment)
-  const id = await ctx.db.insert('learnAssessmentOpportunities', { ...base, ...scope, scopeKind: 'v2', evidenceStatus: 'available',
+  const id = await insertLearnPinnedAssessment(ctx, { ...base, ...scope, scopeKind: 'v2', evidenceStatus: 'available',
     delayedCheckId: await privacyDigest([assignmentId, 'cold']), purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: protocol.version },
     assessmentPins: { kind: 'measurement', itemPins: randomized.allocation.cold }, scoringBinding: protocol.scoringBinding, assignmentId,
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
-    dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true })
+    dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true }, revision)
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(id))!)
   await enqueueLearnOpportunityEdges(ctx, (await ctx.db.get(id))!)
   return { status: 'admitted' as const, assignmentId, reasonCodes: [] }

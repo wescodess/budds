@@ -1,3 +1,4 @@
+import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -274,6 +275,7 @@ export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: 
 
     // Parent ownership and the first bounded receipt batch end atomically.
     const firstReceipts = await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId_and_threadId', q => q.eq('userId', userId).eq('threadId', threadId)).take(THREAD_DELETION_BATCH_SIZE)
+    await releaseLearnPlanPin(ctx, thread.workPlanPinId, userId, { threadId })
     await ctx.db.delete(threadId)
     for (const receipt of firstReceipts) await ctx.db.delete(receipt._id)
     const remaining = await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId_and_threadId', q => q.eq('userId', userId).eq('threadId', threadId)).first()
@@ -315,6 +317,7 @@ export async function initiateAdaptiveThreadDeletion(ctx: MutationCtx, userId: s
     userId, threadId: thread._id, phase: 'children', status: 'queued', attempts: 0, createdAt: now, updatedAt: now,
   })
   await markAdaptiveThreadDeleting(ctx, thread, now)
+  await releaseLearnPlanPin(ctx, thread.workPlanPinId, userId, { threadId: thread._id })
   await ctx.scheduler.runAfter(0, internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
   return { jobId, status: 'queued' as const }
 }

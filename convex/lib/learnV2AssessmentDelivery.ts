@@ -1,3 +1,4 @@
+import { retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -225,6 +226,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
     assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
   const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
   if (reason) return unavailable(reason)
+  await retainLearnAssessmentPlanPin(ctx, row)
   const pins = row.assessmentPins
   const now = Date.now()
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {

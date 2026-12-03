@@ -467,6 +467,16 @@ test('all measurement tables remain enumerated for export and bounded account de
   const t = convexTest({ schema, modules, transactionLimits: true })
   const userId = 'https://fixture.invalid|c64-delete'
   const seeded = await t.run(ctx => seedCompleteMeasurementStorage(ctx, userId))
+  await t.run(async ctx => {
+    const fields = { userId, learningVoidId: seeded.learningVoidId, studyPlanId: seeded.studyPlanId,
+      studyPlanRevisionId: seeded.studyPlanRevisionId, studySessionId: seeded.studySessionId, planRevision: 1, planRecordRevision: 1 }
+    const assessmentPin = await ctx.db.insert('learnPlanWorkPins', { ...fields, fixed: true,
+      assessmentOpportunityId: seeded.rows.learnAssessmentOpportunities })
+    const sessionPin = await ctx.db.insert('learnPlanWorkPins', { ...fields, fixed: false, releasedAt: Date.now() })
+    await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, { workPlanPinId: assessmentPin })
+    await ctx.db.patch(seeded.studySessionId, { workPlanPinId: sessionPin })
+    await ctx.db.patch(seeded.studyPlanId, { hasWorkPlanPins: true })
+  })
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'success', hasTodayAuthorities: true }))
   const responses = policy.responses
   policy.responses = false
@@ -493,6 +503,8 @@ test('all measurement tables remain enumerated for export and bounded account de
   expect(await t.query(internal.accountDeletion.getDeletionTombstone, { userId })).toMatchObject({ phase: 'complete' })
   for (const table of LEARN_MEASUREMENT_COLLECTIONS) expect(await t.run(ctx => ctx.db.query(table)
     .withIndex('by_userId', q => q.eq('userId', userId)).take(1)), table).toEqual([])
+  expect(await t.run(ctx => ctx.db.query('learnPlanWorkPins').withIndex('by_userId_and_releasedAt_and_fixed', q =>
+    q.eq('userId', userId)).first())).toBeNull()
   await t.finishInProgressScheduledFunctions()
   vi.clearAllTimers()
 })

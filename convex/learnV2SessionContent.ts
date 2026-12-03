@@ -60,6 +60,7 @@ import { assertMeasurementScoringContract } from '../server/utils/learn-v2-measu
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits';
 import { readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery';
 import { hasLearnSessionReflowAuthority, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks';
+import { retainLearnSessionPlanPin } from './lib/learnV2PlanPins';
 
 const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
@@ -1567,11 +1568,15 @@ const studyStart = budgetLearnMutation('learnV2SessionContent:startStudyWithinBu
     const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
       : null;
+    const workPlanPinId = LEARN_MEASUREMENT_CAPABILITIES.responses
+      ? await retainLearnSessionPlanPin(ctx, session, plan, adaptive?.thread._id)
+      : undefined;
     await patchLearnSession(ctx, session, {
       status: "in_progress",
       revision: session.revision + 1,
       startedSessionContentId: content._id,
       startedSessionContentRevision: content.revision,
+      ...(workPlanPinId ? { workPlanPinId } : {}),
     });
     await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
     const meaningfulAdaptive = adaptive?.activity.status === "eligible"
@@ -1713,14 +1718,14 @@ const getSessionContentRead = defineTeachingRead({
     if (session.status !== "ready" && session.status !== "in_progress") return null;
     const plan = await ctx.db.get(session.studyPlanRevisionId);
     if (!plan || plan.userId !== userId) return null;
-    const carried = await hasLearnSessionReflowAuthority(ctx, userId, session, plan);
-    if (plan.status !== "accepted" && !carried) return null;
     const stable = await ctx.db.get(plan.studyPlanId);
+    const current = plan.status === "accepted" && stable?.activeRevisionId === plan._id;
+    const carried = !current && await hasLearnSessionReflowAuthority(ctx, userId, session, plan);
     const learningVoid = await ctx.db.get(plan.learningVoidId);
     const blueprint = plan.blueprintRevisionId && await ctx.db.get(plan.blueprintRevisionId);
     if (
       !stable ||
-      (stable.activeRevisionId !== plan._id && !carried) ||
+      (!current && !carried) ||
       !learningVoid ||
       learningVoid.userId !== userId ||
       !blueprint ||

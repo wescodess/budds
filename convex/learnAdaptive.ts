@@ -1,3 +1,4 @@
+import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -1089,6 +1090,7 @@ export const endThread = mutation({
         semanticKey: `thread:${String(thread._id)}:explicit_end`, occurredAt: changedAt,
         reasonCode: 'learner_ended_thread', outcomeCode: 'ended', metadata: {},
       })
+      await releaseLearnPlanPin(commandCtx, thread.workPlanPinId, userId, { threadId: thread._id })
       return { value: { lifecycle: 'ended' as const, changedAt }, revision }
     },
   }),

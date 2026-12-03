@@ -29,6 +29,7 @@ import { decodeSourceComparisonResponse, encodeSourceComparisonResponse } from '
 import { activityResponseAvailable, privacyDigest, retainedSourceExcerpt } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { hasLearnReflowPlanAuthority, hasLearnSessionReflowAuthority, hasLearnDedicatedCheckCapacity, LEARN_DELAYED_DELIVERY_VERSION, requireLearnActiveWorkPlan, readLearnOrdinaryPlanSessions } from './lib/learnV2FixedChecks'
+import { acceptedPlanRecordRevision } from './lib/learnV2PlanPins'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../shared/adaptive-v2-pilot-policy'
 import type { LearnV2AssessmentDelivery } from './lib/learnV2PublicContract'
 import { canvasCheckReadArgs, disabledResponseReceipt, responseReceiptValidator, retryableResponseReceipt } from './lib/learnV2PublicContract'
@@ -902,7 +903,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
         primitive: status !== 'blocked' && replay.ok ? activity.primitivePlan[0] : null,
         fallback: bodyAuthority ? activity.fallback : { ...activity.fallback, title: 'Evidence unavailable', body: '', primaryAction: { type: 'continue_safe' as const, label: 'Continue' } }, requiredAction: activity.requiredAction },
       session: { studySessionId: session._id, revision: session.revision, contentRevision: content.revision,
-        planRecordRevision: plan.recordRevision, blueprintRecordRevision: blueprint.recordRevision,
+        planRecordRevision: acceptedPlanRecordRevision(plan) ?? plan.recordRevision, blueprintRecordRevision: blueprint.recordRevision,
         scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt ?? null,
         timezone: session.timezone ?? plan.timezone ?? 'UTC' },
       responsePrompt: status === 'blocked' ? null : prompt ?? null,
@@ -1522,7 +1523,9 @@ export const submitCanvasResponse = mutation({
           || thread.authorityKind !== 'v2_mission' || thread.learningVoidId !== learningVoid._id
           || activity.learningVoidId !== learningVoid._id
           || plan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId
-          || stablePlan.activeRevisionId !== plan._id || plan.status !== 'accepted' || blueprint.status !== 'accepted'
+          || (stablePlan.activeRevisionId !== plan._id || plan.status !== 'accepted')
+            && !await hasLearnSessionReflowAuthority(commandCtx, userId, session, plan)
+          || blueprint.status !== 'accepted'
           || plan.blueprintRecordRevision !== blueprint.recordRevision || activity.blueprintRevisionId !== blueprint._id
           || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id
           || !(await hasLearnActivityEvent(commandCtx, userId, activity._id, 'activity_started'))) throw new Error('Started Canvas activity is unavailable')

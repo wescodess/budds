@@ -14,11 +14,11 @@ export async function isLearnV2ContentEvidenceReady(
   content: Doc<'sessionContent'>,
   learningVoidId: Id<'learningVoids'>,
   supportManifestDigest?: string,
+  bound = supportManifestDigest !== undefined,
 ): Promise<boolean> {
   if (content.userId !== userId || content.status !== 'published') return false
   const claimsRange = ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
-  const bound = supportManifestDigest !== undefined
   const claims = bound ? await readLearnAuthorityRows(ctx, claimsRange, 32, CARRY_EVIDENCE_BYTES) : await claimsRange.take(33)
   if (!claims?.length || claims.length > 32) return false
   const sourceIds = new Set<string>()
@@ -29,7 +29,7 @@ export async function isLearnV2ContentEvidenceReady(
       .withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
     const supports = bound ? await readLearnAuthorityRows(ctx, supportsRange, 8, CARRY_EVIDENCE_BYTES) : await supportsRange.take(9)
     if (!supports?.length || supports.length > 8) return false
-    if (bound) manifest.push(...supports)
+    if (supportManifestDigest !== undefined) manifest.push(...supports)
     for (const support of supports) {
       if (bound) await requireLearnAuthorityReadRoom(ctx, 8)
       const excerpt = await ctx.db.get(support.sourceExcerptId)

@@ -486,7 +486,8 @@ test('plan and session consumer sweep handles live and terminal fixed checks aft
   const f = await reflowWithMixedChecks()
   const acceptedPins = await f.t.run(async ctx => responseContextPins(await ctx.db.get(f.first.accepted.submissionId)))
   expect(await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.successorId })).toMatchObject({ status: 'accepted' })
-  expect(await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId })).toMatchObject({ status: 'superseded' })
+  expect(await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId }))
+    .toMatchObject({ status: 'accepted', recordRevision: 1 })
   expect((await f.owner.query(api.learnV2Journey.listHub, {})).items).toEqual([expect.objectContaining({ nextScheduledAt: f.day30.openAt })])
   expect(await f.owner.mutation(api.learnV2Journey.getCurrentMissionDelivery, { idempotencyKey: 'consumer_current_view_1234567890' }))
     .toMatchObject({ admission: { status: 'denied' }, value: null })
@@ -614,8 +615,8 @@ test.each(['valid', 'wrong_reason', 'wrong_blueprint', 'record_revision', 'cycle
     }
     if (change === 'cycle') await ctx.db.patch(current._id, { parentRevisionId: current._id })
   })
-  const state = await readAssessmentState(f, check.before._id, change !== 'valid')
-  if (change === 'valid') {
+  const state = await readAssessmentState(f, check.before._id, change === 'record_revision')
+  if (change !== 'record_revision') {
     expect(state).toMatchObject({ status: 'available', phase: 'test_open' })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: check.today.sessionId })
   } else {
@@ -860,7 +861,7 @@ test.each(['draft_off', 'archived'] as const)('follow-up generation revalidates 
   if (change === 'draft_off') {
     policy.responses = false
     expect(await f.t.run(async ctx => requireLearnActiveWorkPlan(ctx, userId, (await ctx.db.get(f.graph.studyPlanRevisionId))!)))
-      .toMatchObject({ _id: f.graph.studyPlanRevisionId, status: 'superseded' })
+      .toMatchObject({ _id: f.graph.studyPlanRevisionId, status: 'accepted', recordRevision: 1 })
   }
   expect(await f.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration,
     { tokenIdentifier: userId, jobId: job._id, expectedRevision: job.revision })).toMatchObject({ kind: 'blocked' })

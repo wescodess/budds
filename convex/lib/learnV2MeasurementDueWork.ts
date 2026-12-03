@@ -29,6 +29,7 @@ import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readT
   isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
+import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
 
 export { learnDueWorkEnabled } from './learnV2DueWorkQueue'
 
@@ -57,7 +58,7 @@ export async function extendLearnDueWorkCoverage(ctx: MutationCtx, watermark: Do
 async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
   patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding' | 'todayAdmission' | 'todayCapacityWaited' | 'todayWindowOutcome'>>) {
   if (Object.entries(patch).every(([key, value]) => row[key as keyof typeof row] === value)) return
-  await ctx.db.patch(row._id, { ...patch, revision: row.revision + 1 })
+  await patchLearnAssessment(ctx, row, { ...patch, revision: row.revision + 1 })
   if (patch.phase && ['invalid', 'cancelled', 'abandoned'].includes(patch.phase)) {
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, { ...row, ...patch })
     if (row.todayAdmission === undefined) await wakeTodayAdmission(ctx, assignment.userId, false)
@@ -399,9 +400,9 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     if (assigned.some(row => row.assessmentPins.kind === 'measurement' && row.assessmentPins.itemPins.caseId === item.caseId)) continue
     const { _id, _creationTime, deliveryGrantId: _grant, submissionId: _submission, scoringJobId: _job,
       authoritativeAttemptId: _attempt, firstCheckClaim: _claim, eligibleAt: _eligible, replacementBinding: _replacement,
-      todayAdmission: _admission, todayCapacityWaited: _capacity, ...fields } = original
+      todayAdmission: _admission, todayCapacityWaited: _capacity, workPlanPinId: _pin, ...fields } = original
     const today = todayAdmissionEnabled() && isTodayDelayedAssignment(assignment, original)
-    const id = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, createdAt: Date.now(), delayedCheckId,
+    const id = await insertLearnPinnedAssessment(ctx, { ...fields, createdAt: Date.now(), delayedCheckId,
       assessmentPins: { kind: 'measurement', itemPins: parsed.data }, phase: today ? 'preparing' : 'ready', revision: 1,
       ...(today ? { todayAdmission: 'queued' as const, operationalEligibility: 'pending' as const } : { operationalEligibility: 'eligible' as const, eligibleAt: Date.now() }),
       reasonCode: undefined, replacesOpportunityId: original._id, replacementReason: input.reason, originalSlot: false, checkSequence: 0 })
@@ -449,7 +450,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
     let row = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q => q.eq('userId', assignment.userId).eq('delayedCheckId', delayedCheckId)).unique()
     if (!row) {
       const clock = measurementClock(protocol, { at: assignment.anchorAt, eventId: assignment.anchorEventId }, assignment.enrollmentTimezone, slot.horizonDays)
-      const id = await ctx.db.insert('learnAssessmentOpportunities', {
+      const id = await insertLearnPinnedAssessment(ctx, {
         userId: assignment.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
         scopeKind: 'v2', learningVoidId: assignment.learningVoidId, blueprintRevisionId: assignment.blueprintRevisionId,
         objectiveId: assignment.objectiveId, blueprintRecordRevision: assignment.blueprintRecordRevision,

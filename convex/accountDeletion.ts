@@ -359,7 +359,7 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
   if (table === 'studySessions') {
     const sessions = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     for (const session of sessions) {
-      if (session.hasCompactState) await deleteLearnSession(ctx, session._id, userId)
+      if (session.hasCompactState || session.workPlanPinId) await deleteLearnSession(ctx, session, userId)
       else await ctx.db.delete(session._id)
     }
     return sessions.length

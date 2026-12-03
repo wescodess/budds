@@ -763,6 +763,36 @@ test.each([60_000, 0])('retirement checks the exclusive deadline for an opening 
   await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
 })
 
+test.each(['opening', 'close'] as const)('opening dispatched inside the window is late when %s runs first at the deadline', async first => {
+  const f = await materialized({ transactionLimits: true })
+  const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+  vi.setSystemTime(slot.openAt)
+  await runLearnDueCron(f.t)
+  const opening = (await f.work()).find(row => row.key === `${slot._id}:open`)!
+  vi.setSystemTime(slot.closeAt - 60_000)
+  await f.t.run(ctx => ctx.db.patch(opening._id, { nextAttemptAt: Date.now() }))
+  await tick(f)
+  const dispatched = (await f.work()).find(row => row._id === opening._id)!
+  expect(dispatched.lastDispatchedAt).toBe(slot.closeAt - 60_000)
+  vi.setSystemTime(slot.closeAt)
+  const finishOpening = () => f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:processDelayedCheckWork'), {
+    userId, workId: dispatched._id, generation: dispatched.generation, recovering: false,
+  })
+  const close = () => f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  if (first === 'opening') {
+    await finishOpening()
+    await close()
+  } else {
+    await close()
+    await finishOpening()
+  }
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({
+    todayWindowOutcome: { closedAt: slot.closeAt, reasonCode: 'system_due_work_late' },
+  })
+  expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_due_work_late' })
+})
+
 type InterruptedOpening = 'gc' | 'cancelled' | 'dropped' | 'unrecorded_success' | 'unknown'
 async function interruptedOpening(mode: InterruptedOpening, beforeClose = 60_000) {
   let interruptedId = ''

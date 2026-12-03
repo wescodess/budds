@@ -103,12 +103,14 @@ test.each([[1, 'learning'], [2, 'review']] as const)('ordinary started content k
   expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
   const before = await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })
   expect(before).not.toBeNull()
+  let head = f.graph.planRevisionId
   for (let index = 0; index < count; index++) {
-    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.planRevisionId,
+    const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
       expectedPlanRecordRevision: 1, idempotencyKey: `ordinary_started_reflow_${index}_12345` })
-    expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(reflow).toMatchObject({ successorPlanRevisionId: expect.any(String) })
+    head = reflow.successorPlanRevisionId!
     expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.sessionId })).toEqual(before)
-    expect(await f.t.run(ctx => ctx.db.get(f.graph.planId))).toMatchObject({ activeRevisionId: f.graph.planRevisionId })
+    expect(await f.t.run(ctx => ctx.db.get(f.graph.planId))).toMatchObject({ activeRevisionId: head })
     expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, start)).toMatchObject({ status: 'in_progress' })
   }
 })

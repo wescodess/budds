@@ -1,3 +1,4 @@
+import { deleteLearnPlanPin, releaseLearnPlanPin } from './learnV2PlanPins'
 import { getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -24,7 +25,7 @@ function stateFields(row: SessionFields, sessionId: Session['_id'], sessionCreat
     userId: row.userId, studyPlanRevisionId: row.studyPlanRevisionId, carriedPlanRevisionId: row.carriedPlanRevisionId,
     primaryObjectiveId: row.primaryObjectiveId, canvasColdCheckId: row.canvasColdCheckId,
     status: row.status, revision: row.revision, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt,
-    assessmentOpportunityId: row.assessmentOpportunityId, assessmentPurpose: row.assessmentPurpose,
+    assessmentOpportunityId: row.assessmentOpportunityId, assessmentPurpose: row.assessmentPurpose, workPlanPinId: row.workPlanPinId,
     startedSessionContentId: row.startedSessionContentId, startedSessionContentRevision: row.startedSessionContentRevision,
     substantiveHintUsedAt: row.substantiveHintUsedAt, answerRevealedAt: row.answerRevealedAt,
     assistanceRevision: row.assistanceRevision, missedAt: row.missedAt, placementKind: row.placementKind, offsetMinutes: row.offsetMinutes,
@@ -170,27 +171,33 @@ export async function insertLearnSession(ctx: MutationCtx, fields: SessionFields
   return sessionId
 }
 
-export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessions'> | Pick<Session, '_id' | 'hasCompactState'>, patch: Partial<SessionFields>) {
+export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessions'> | Pick<Session, '_id' | 'hasCompactState' | 'workPlanPinId' | 'userId'>,
+  patch: Partial<SessionFields>) {
   const id = typeof target === 'string' ? target : target._id
+  const terminal = patch.status === 'completed' || patch.status === 'missed' || patch.status === 'cancelled'
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && typeof target !== 'string' && !target.hasCompactState) {
     await ctx.db.patch(id, patch)
+    if (terminal) await releaseLearnPlanPin(ctx, target.workPlanPinId, target.userId, { studySessionId: id })
     return
   }
   const state = await compactSession(ctx, id)
   if (state) {
-    if (patch.status !== undefined && patch.status !== state.status) {
+    if (patch.status !== undefined && patch.status !== state.status || patch.workPlanPinId !== undefined) {
       await requireLearnAuthorityReadRoom(ctx)
       if ((await ctx.meta.getTransactionMetrics()).bytesWritten.remaining < FULL_SESSION_BYTES + MAX_LEARN_SESSION_STATE_BYTES)
         throwLearnReadBudgetExceeded()
-      await ctx.db.patch(id, { status: patch.status })
+      await ctx.db.patch(id, { status: patch.status ?? state.status,
+        ...(patch.workPlanPinId ? { workPlanPinId: patch.workPlanPinId } : {}) })
     }
     await ctx.db.patch(state._id, stateFields({ ...state, ...patch }, id, state.sessionCreatedAt))
+    if (terminal) await releaseLearnPlanPin(ctx, state.workPlanPinId, state.userId, { studySessionId: id })
     clearReadSessionState(ctx, id)
     return
   }
   const reads = transactionLegacyReads.get(ctx.meta)
-  const previous = reads?.sessions.get(id)
-  const updated = previous ? { ...previous, ...patch } : null
+  const previous = typeof target === 'string' ? reads?.sessions.get(id) : target
+  const original = reads?.sessions.get(id)
+  const updated = original ? { ...original, ...patch } : null
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && updated && (updated.canvasColdCheckId || updated.carriedPlanRevisionId
     || updated.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
     await ctx.db.insert('learnSessionStates', stateFields(updated, id, updated._creationTime))
@@ -199,6 +206,7 @@ export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessi
     return
   }
   await ctx.db.patch(id, patch)
+  if (terminal && previous) await releaseLearnPlanPin(ctx, previous.workPlanPinId, previous.userId, { studySessionId: id })
   if (updated) reads?.sessions.set(id, updated)
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && (patch.canvasColdCheckId || patch.carriedPlanRevisionId || patch.schedulerVersion === LEARN_DELAYED_DELIVERY_VERSION)) {
     const row = await ctx.db.get(id)
@@ -206,9 +214,13 @@ export async function patchLearnSession(ctx: MutationCtx, target: Id<'studySessi
   }
 }
 
-export async function deleteLearnSession(ctx: MutationCtx, id: Id<'studySessions'>, owner?: string) {
-  const state = await compactSession(ctx, id)
+export async function deleteLearnSession(ctx: MutationCtx, target: Id<'studySessions'> | Session, owner?: string) {
+  const id = typeof target === 'string' ? target : target._id
+  const state = typeof target === 'string' || target.hasCompactState ? await compactSession(ctx, id) : null
   if (state && (owner === undefined || state.userId === owner)) await ctx.db.delete(state._id)
+  const row = typeof target === 'string' ? state : target
+  if (row && (owner === undefined || row.userId === owner))
+    await deleteLearnPlanPin(ctx, row.workPlanPinId, row.userId, { studySessionId: id })
   await ctx.db.delete(id)
   clearReadSessionState(ctx, id)
   transactionLegacyReads.get(ctx.meta)?.sessions.delete(id)
