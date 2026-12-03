@@ -35,6 +35,23 @@ export async function nextLearnMeasurementSourceSequence(ctx: QueryCtx | Mutatio
   return { watermark, sequence }
 }
 
+export async function retireLearnReportFact(ctx: MutationCtx, row: Doc<'learnMeasurementReportFacts'>) {
+  if (row.fact.kind === 'scope_retired' && row.learningVoidId === undefined) return
+  const left = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
+    q.eq('userId', row.userId).eq('fact.kind', 'scope_retired').lt('sequence', row.sequence)).order('desc').first()
+  const right = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
+    q.eq('userId', row.userId).eq('fact.kind', 'scope_retired').eq('sequence', row.sequence + 1)).unique()
+  const adjacent = right?.learningVoidId === undefined ? right : null
+  const retiredThrough = adjacent?.retiredThrough ?? adjacent?.sequence ?? row.sequence
+  if (left && left.learningVoidId === undefined && (left.retiredThrough ?? left.sequence) === row.sequence - 1) {
+    await ctx.db.patch(left._id, { retiredThrough })
+    await ctx.db.delete(row._id)
+  } else {
+    await ctx.db.patch(row._id, { learningVoidId: undefined, fact: { kind: 'scope_retired' }, retiredThrough })
+  }
+  if (adjacent) await ctx.db.delete(adjacent._id)
+}
+
 // Source writers call this in their mutation, after their own semantic replay.
 export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: string, input: FactInput) {
   const { watermark, sequence } = await nextLearnMeasurementSourceSequence(ctx, userId)

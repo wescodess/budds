@@ -4,6 +4,7 @@ import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary
 import { readPilotCheckDisposition, retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
 import { closePilotCheckForSeparation, recordPilotCheckDenial } from './learnV2MeasurementDueWork'
 import { recordPilotDeliveryDenial } from './learnV2PilotCheckDisposition'
+import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -251,6 +252,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
   if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, caseId, stimulusHash)
+  await recordPilotDeliveryWitness(ctx, row)
   return result
 }
 

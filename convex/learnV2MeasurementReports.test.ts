@@ -1524,6 +1524,50 @@ test('a lost live watermark invalidates cached output and internal reads enforce
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
 })
 
+test('report extraction skips retired facts and verifies the gaps in source sequence', async () => {
+  const f = await fixture(1, 'scored', {}, true)
+  const ordinary = f.sources[0]!
+  const userId = ordinary.base.userId
+  const owner = f.t.withIdentity({ tokenIdentifier: userId })
+  capabilities.responses = true
+  capabilities.enrollment = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await owner.mutation(api.users.upsertUser, {})
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  await f.t.run(ctx => ctx.db.patch(ordinary.rows.learnAssessmentCatalogs, { measurementCapability: { enabled: true } }))
+  const learningVoidId = await f.t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId, idempotencyKey: 'report-retired-sequence-span' })
+  if (!learningVoidId) throw new Error('Expected a provisioned pilot')
+  const { start, ordinaryId } = await f.t.run(async ctx => {
+    const watermark = (await ctx.db.get(ordinary.watermarkId))!
+    const { _id: _id, _creationTime, ...opportunity } = (await ctx.db.get(ordinary.rows.learnAssessmentOpportunities))!
+    const pilotId = await ctx.db.insert('learnAssessmentOpportunities', { ...opportunity, learningVoidId, pilotScoped: true })
+    const fact = { kind: 'opportunity' as const, assessmentOpportunityId: pilotId,
+      recordRevision: 100, status: 'eligible' as const, dueAt: null, closeAt: REPORT_END, clock: null, originalSlot: true }
+    const appendPilot = (count: number) => appendLearnMeasurementFact(ctx, userId, {
+      epoch: 'fixture-epoch', learningVoidId, occurredAt: REPORT_NOW, fact: { ...fact, recordRevision: 100 + count },
+    })
+    for (let count = 0; count < 12; count++) await appendPilot(count)
+    await appendLearnMeasurementFact(ctx, userId, { epoch: 'another-epoch', learningVoidId: opportunity.learningVoidId, occurredAt: REPORT_NOW,
+      fact: { ...fact, assessmentOpportunityId: ordinary.rows.learnAssessmentOpportunities } })
+    const ordinaryFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_sequence', q =>
+      q.eq('userId', userId).eq('sequence', watermark.sequence + 13)).unique()
+    for (let count = 12; count < 22; count++) await appendPilot(count)
+    return { start: watermark.sequence, ordinaryId: ordinaryFact!._id }
+  })
+  await owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1000)
+  expect(await f.t.run(ctx => ctx.db.get(learningVoidId))).toBeNull()
+  capabilities.responses = false
+  capabilities.enrollment = false
+  vi.setSystemTime(Date.now() + 1)
+  const runId = await f.begin({ cutoff: Date.now(), idempotencyKey: 'report-after-retired-sequence-span' })
+  expect(await f.t.mutation(internal.learnV2MeasurementReports.pinReportOwners, { reportRunId: runId })).toBeNull()
+  const read = () => f.t.query(internal.learnV2MeasurementReports.readInventoryPage, { reportRunId: runId, ownerIndex: 0, after: start })
+  expect(await read()).toMatchObject({ records: [{ sequence: start + 13, inScope: false }], isDone: true })
+  await f.t.run(ctx => ctx.db.delete(ordinaryId))
+  await expect(read()).rejects.toThrow('missing_source_fact')
+})
+
 test('registered multi-owner report pages stay within the pinned ordinary read budget after pilot retirement', async () => {
   const f = await fixture(5, 'scored', {}, true)
   const first = await f.begin()

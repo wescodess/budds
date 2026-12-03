@@ -28,6 +28,7 @@ import { retirementTablePolicy } from './learnV2PilotRetirement'
 import { LEARN_DELAYED_DELIVERY_VERSION } from './lib/learnV2FixedChecks'
 import { openOwnerCursor } from './lib/ownerCursor'
 import { withPilotMembership } from './lib/learnV2PilotBoundary'
+import { recordPilotDeliveryDenial } from './lib/learnV2PilotCheckDisposition'
 import { localDateAt } from '../shared/learn-v2-mastery'
 import { freezeFirstIndependentClaimForOwner } from './lib/learnV2Measurement'
 import { transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
@@ -991,7 +992,8 @@ test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Ca
     vi.stubEnv('CONVEX_CLOUD_URL', 'http://127.0.0.1:3210')
     await f.owner.mutation(api.learnAdaptiveAccess.setLocalE2eEntitlement, { enabled: true })
   } else if (surface === 'thread ended') {
-    await f.t.run(ctx => ctx.db.patch(attached.threadId, { lifecycle: 'ended', lifecycleChangedAt: Date.now() }))
+    await f.t.run(async ctx => (await withPilotMembership(ctx, userId, f.graph.learningVoidId)).db.patch(attached.threadId,
+      { lifecycle: 'ended', lifecycleChangedAt: Date.now() }))
   } else if (surface !== 'playable') {
     const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })
     if (surface === 'reattach denied') {
@@ -1018,6 +1020,41 @@ test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Ca
   vi.setSystemTime(delayed.closeAt)
   await materialize()
   await expectCheckClosureReport(f, cold.assignmentId!, disposition, disposition, null)
+})
+
+const deliveryBoundaries = (['thread deletion', 'entitlement revocation', 'thread revision', 'activity blocked', 'delivery denial', 'learner cancellation'] as const)
+  .flatMap(event => [-1, 0, 1].map(offset => ({ event, offset })))
+
+test.each(deliveryBoundaries)('Canvas expiry uses the effective time of $event at close plus $offset ms', async ({ event, offset }) => {
+  const { f, attached } = await attachPilotCanvas()
+  const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+  if (cold.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected a bound Canvas check')
+  const canvas = cold.contextPins.canvas
+  vi.setSystemTime(cold.closeAt + offset)
+  if (event === 'thread deletion') {
+    const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })
+    for (let batch = 0; batch < 12 && await f.t.run(ctx => ctx.db.get(attached.threadId)); batch++)
+      await f.t.mutation(internal.learnAdaptiveCommands.runThreadDeletionJob, { jobId })
+    expect(await f.t.run(ctx => ctx.db.get(attached.threadId))).toBeNull()
+  } else if (event === 'entitlement revocation') {
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  } else if (event === 'learner cancellation') {
+    await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
+      version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: cold._id }, expectedRevision: cold.revision,
+      idempotencyKey: 'pilot_boundary_cancellation', reason: 'cancelled',
+    })).resolves.toMatchObject({ status: 'terminal' })
+  } else {
+    await f.t.run(async ctx => {
+      const writer = await withPilotMembership(ctx, userId, f.graph.learningVoidId)
+      if (event === 'thread revision') await writer.db.patch(canvas.threadId, { revision: canvas.threadRevision + 1 })
+      else if (event === 'activity blocked') await writer.db.patch(canvas.activityId, { status: 'blocked' })
+      else await recordPilotDeliveryDenial(writer, cold)
+    })
+  }
+  vi.setSystemTime(cold.closeAt + 2)
+  await f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(offset >= 0 ? { phase: 'abandoned', reasonCode: 'missing_cold' }
+    : event === 'learner cancellation' ? { phase: 'abandoned', reasonCode: 'abandoned' } : { phase: 'cancelled', reasonCode: 'evidence_unavailable' })
 })
 
 test.each([
@@ -1088,6 +1125,8 @@ test.each([
 test.each([
   ['delayed', 'missing delivery content'],
   ['first check', 'missing delivery content'],
+  ['delayed', 'delivery content removed at close'],
+  ['first check', 'delivery content removed at close'],
   ['delayed', 'entitlement revoked at opening'],
   ['first check', 'entitlement revoked at opening'],
   ['delayed', 'entitlement revoked after the window'],
@@ -1123,12 +1162,12 @@ test.each([
     vi.setSystemTime(ready.openAt + 1_000)
     await setAccess(true)
   } else {
-    vi.setSystemTime(ready.openAt + 1)
-    await f.t.run(ctx => ctx.db.delete(sessionContentId))
+    vi.setSystemTime(loss === 'delivery content removed at close' ? ready.closeAt : ready.openAt + 1)
+    await f.t.run(async ctx => (await withPilotMembership(ctx, userId, f.graph.learningVoidId)).db.delete(sessionContentId))
   }
   vi.setSystemTime(ready.closeAt)
   await materialize()
-  if (loss === 'entitlement revoked after the window') {
+  if (loss === 'entitlement revoked after the window' || loss === 'delivery content removed at close') {
     expect(await day7()).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
     return
   }

@@ -29,11 +29,25 @@ function factValue(row: Fact): LearnReportSourceFact {
 export async function readLearnReportFactPage(ctx: QueryCtx, userId: string, epoch: string, after: number, through: number) {
   if (await hasAccountDeletionTombstone(ctx, userId)) incomplete('source_invalidated')
   const rows = await ctx.db.query('learnMeasurementReportFacts')
-    .withIndex('by_userId_and_sequence', q => q.eq('userId', userId).gt('sequence', after).lte('sequence', through)).take(4)
+    .withIndex('by_userId_and_retiredThrough_and_sequence', q => q.eq('userId', userId).eq('retiredThrough', undefined)
+      .gt('sequence', after).lte('sequence', through)).take(4)
+  const verifyGap = async (from: number, to: number) => {
+    if (from > to) return
+    const retired = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_kind_and_sequence', q =>
+      q.eq('userId', userId).eq('fact.kind', 'scope_retired').lte('sequence', from)).order('desc').first()
+    if (!retired || retired.learningVoidId !== undefined || (retired.retiredThrough ?? retired.sequence) < to) incomplete('missing_source_fact')
+  }
   const bytes = learnSerializedBytes(rows.map(factValue), limits.maxReportPageBytes)
-  if (rows.some((row, index) => row.sequence !== after + index + 1)) incomplete('missing_source_fact')
-  const end = rows.at(-1)?.sequence ?? after
-  if (rows.length < 4 && end !== through) incomplete('missing_source_page')
+  let end = after
+  for (const row of rows) {
+    if (row.sequence <= end) incomplete('missing_source_fact')
+    await verifyGap(end + 1, row.sequence - 1)
+    end = row.sequence
+  }
+  if (rows.length < 4) {
+    await verifyGap(end + 1, through)
+    end = through
+  }
   return { records: rows.map(row => ({ id: row._id, sequence: row.sequence, inScope: row.epoch === epoch && ['enrollment', 'independent_claim', 'independent_claim_v2'].includes(row.fact.kind) })), isDone: end === through, bytes }
 }
 async function opportunityFacts(ctx: QueryCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, through: number) {

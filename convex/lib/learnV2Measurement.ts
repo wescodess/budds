@@ -32,6 +32,7 @@ import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
+import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
@@ -116,9 +117,8 @@ export async function measurementFlowReason(ctx: ReadCtx, userId: string, flow: 
   return await measurementCanvasReason(ctx, userId, scope)
 }
 
-export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope,
-  pilotPlayability?: { asOf: number, availableSince?: number, accessVerified?: true }) {
-  if ((!pilotPlayability?.accessVerified && !await hasAdaptiveExperienceAccess(ctx, userId))
+export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope, requirePlayable = false, asOf = Date.now()) {
+  if (!await hasAdaptiveExperienceAccess(ctx, userId)
     || scope.contextPins.kind !== 'session' || !scope.contextPins.canvas) return 'canvas_not_admitted'
   const pins = scope.contextPins.canvas
   const [thread, activity, content] = await Promise.all([ctx.db.get(pins.threadId), ctx.db.get(pins.activityId), ctx.db.get(scope.contextPins.sessionContentId)])
@@ -130,11 +130,10 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
     || activity.sessionContentId !== content._id || activity.planRevision !== pins.activityRevision
     || activity.planVersion !== pins.planVersion || activity.replayVersion !== pins.replayVersion
     || activity.rendererVersion !== pins.rendererVersion || activity.evaluationContract.version !== pins.evaluationVersion
-    || pilotPlayability && (['ended', 'rollback'].includes(thread.lifecycle)
-      || pilotPlayability.availableSince !== undefined && Math.max(thread.createdAt, activity.createdAt) > pilotPlayability.availableSince)
+    || requirePlayable && ['ended', 'rollback', 'paused'].includes(thread.lifecycle)
     || ['ended', 'replaced', 'blocked'].includes(activity.status)) return 'canvas_not_admitted'
   const pilot = adaptiveV2PilotDecision(pins.pilotConfigurationVersion, {
-    model: content.providerModel ?? '', now: pilotPlayability?.asOf ?? Date.now(), activityContractVersion: activity.contractVersion,
+    model: content.providerModel ?? '', now: asOf, activityContractVersion: activity.contractVersion,
     evaluationContractVersion: activity.evaluationContract.version,
     learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
   })
@@ -469,7 +468,9 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
     ...(pilotSpaceId ? { pilotDeliverySessionId: session._id } : {}),
     dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true })
-  await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(id))!)
+  const cold = (await ctx.db.get(id))!
+  if (pilotSpaceId && flow === 'v2_today' && checkSurface?.surface !== 'canvas') await recordPilotDeliveryWitness(ctx, cold)
+  await writeMeasurementOpportunityFact(ctx, assignment, cold)
   await enqueueLearnOpportunityEdges(ctx, (await ctx.db.get(id))!)
   return { status: 'admitted' as const, assignmentId, reasonCodes: [] }
 }

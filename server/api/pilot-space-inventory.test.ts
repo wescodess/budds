@@ -46,7 +46,7 @@ const alternateAuthority = {
     'pinReportOwners', 'prepareComputedReport', 'purgeExpiredAccessAudits', 'readBuildState', 'readEvidenceLinkPage', 'readInventoryPage',
     'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
     'sealReport', 'validateEvidenceBatch'],
-  learnV2PilotRetirement: ['deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
+  learnV2PilotRetirement: ['clearInventoryFrontier', 'deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
@@ -435,7 +435,7 @@ test('activation validates the active revision against every pilot root and its 
     const registeredId = await ctx.db.insert('learnPilotContentIds', { userId, rowId: revisionId })
     return { markerId: roots.markerId, revisionId, membershipId, registeredId, fields, otherVoidId: other.learningVoidId, otherBlueprintId: other.blueprintId, ownerId: roots.ownerId }
   })
-  const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
+  const read = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
   expect(await read()).toMatchObject({ unresolvedRows: 0 })
   await t.run(ctx => ctx.db.patch(ownerId, { hasPilotAuthority: undefined }))
   await expect(read()).rejects.toThrow('Pilot inventory scope tags conflict')
@@ -485,7 +485,7 @@ test('activation validates sealed responses and enrollment keys on assignments a
     await ctx.db.patch(assignmentId, { ...values, [path]: responseId, anchorAt: fixture.base.createdAt })
     return { markerId, assignmentId, assignmentKey: assignment.assignmentKey, opportunityId, factId, responseId, anchorAt: fixture.base.createdAt }
   })
-  const read = (kind: TableNames = table) => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+  const read = (kind: TableNames = table) => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === kind), cursor: null,
   })
   expect(await read()).toMatchObject({ rowsChecked: 1, unresolvedRows: 0 })
@@ -526,7 +526,7 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
     const id = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Ordinary reference.md', text: 'Ordinary reference' })
     expect(await owner.mutation(api.folders.setReferenceScope, { folderId, scope: { fileIds: [id] } })).toEqual({ cleared: false })
     await owner.mutation(api.documents.deleteDocument, { id })
-    const read = (table: TableNames) => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
+    const read = (table: TableNames) => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
       tableIndex: Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table),
     })
     expect(await t.run(ctx => ctx.db.get(folderId))).toMatchObject({ referenceScope: { fileIds: [id] } })
@@ -576,7 +576,7 @@ test.each(['quiz', 'course'] as const)('activation accepts the retained source I
       .withIndex('by_courseId', q => q.eq('courseId', course.courseId)).unique())).toMatchObject({ documentId })
     const table = kind === 'quiz' ? 'quizQuestions' : 'courseSourceDocs'
     const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
-    await expect(t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
+    await expect(t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
       .resolves.toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0 } })
   } finally {
     vi.useRealTimers()
@@ -616,7 +616,7 @@ test('activation uses the content registry for every independently classified mi
     let next: InventoryNext = { tableIndex, cursor: null }
     let rowsChecked = 0, unresolvedRows = 0
     for (let page = 0; next?.tableIndex === tableIndex && page < 12; page++) {
-      const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+      const result = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
       rowsChecked += result.rowsChecked
       unresolvedRows += result.unresolvedRows
       next = result.next
@@ -666,7 +666,7 @@ test('activation checks pending document cleanup after deletion and failed inges
     await t.mutation(internal.documents.removeFailedDocument, { id: failedId })
     expect(await t.run(ctx => ctx.db.get(failedId))).toBeNull()
     const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'pendingCleanup')
-    const inventory = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+    const inventory = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
     expect(await inventory()).toMatchObject({ unresolvedRows: 0, matches: { cleanupReferences: 0 } })
     await t.run(async ctx => {
       const row = (await ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', pilotOwner)).first())!
@@ -696,7 +696,7 @@ test('activation resumes through an ordinary saved scope that exceeds one read p
   let checked = 0
   let resumedWithinRow = false
   for (let page = 0; page < 64 && next?.tableIndex === tableIndex; page++) {
-    const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    const result = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
     expect(result).toMatchObject({ table: 'folders', unresolvedRows: 0, matches: { savedScopes: 0 } })
     expect(result.next).not.toEqual(next)
     checked += result.rowsChecked
@@ -732,7 +732,7 @@ test.each([[4094, 8], [4094, 5906]])('activation covers %i selected ordinary fol
   const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'folders')
   let next: InventoryNext = { tableIndex, cursor: null }
   for (let page = 0; page < 128 && next?.tableIndex === tableIndex; page++) {
-    const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    const result = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
     expect(result).toMatchObject({ table: 'folders', unresolvedRows: 0, matches: { savedScopes: 0 } })
     expect(result.next).not.toEqual(next)
     next = result.next
@@ -740,6 +740,55 @@ test.each([[4094, 8], [4094, 5906]])('activation covers %i selected ordinary fol
   }
   expect(typeof next?.cursor).toBe('string')
 }, 60000)
+
+test('activation walks a 10,001-revision ordinary plan history with a bounded continuation', async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const userId = 'https://inventory.example|long-plan-history'
+  const now = Date.now()
+  const { markerId, learningVoidId, studyPlanId, objectiveId } = await t.run(async ctx => {
+    const { markerId } = await seedInventoryRoots(ctx, 'https://inventory.example|long-plan-history-pilot', now)
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Ordinary plan', documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Ordinary Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+    const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
+    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
+      revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
+    const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Ordinary objective', depth: 'working' })
+    return { markerId, learningVoidId, studyPlanId, objectiveId }
+  })
+  let parentRevisionId: Id<'studyPlanRevisions'> | undefined
+  for (let start = 1; start <= 10_001; start += 500) {
+    parentRevisionId = await t.run(async ctx => {
+      let previous = parentRevisionId
+      for (let revision = start; revision < Math.min(start + 500, 10_002); revision++) previous = await ctx.db.insert('studyPlanRevisions', {
+        userId, studyPlanId, learningVoidId, revision, status: 'superseded', createdAt: now, parentRevisionId: previous,
+      })
+      return previous
+    })
+  }
+  await t.run(ctx => ctx.db.insert('studySessions', { userId, studyPlanRevisionId: parentRevisionId!, primaryObjectiveId: objectiveId,
+    status: 'planned', revision: 1, scheduledStartAt: now, placementKind: 'learning' }))
+  const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'studySessions')
+  let next: InventoryNext = { tableIndex, cursor: null }
+  let checked = 0, replayed = false
+  for (let page = 0; page < 250 && next?.tableIndex === tableIndex; page++) {
+    const result = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    expect(result).toMatchObject({ table: 'studySessions', unresolvedRows: 0, matches: { classicOrForeignRows: 0 } })
+    expect(JSON.stringify(result.next).length).toBeLessThan(64 * 1024)
+    if (!replayed && typeof next.cursor === 'object' && next.cursor?.traversal?.spill) {
+      expect(await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })).toEqual(result)
+      replayed = true
+    }
+    checked += result.rowsChecked
+    next = result.next
+  }
+  expect(checked).toBe(1)
+  expect(replayed).toBe(true)
+  expect(next?.tableIndex).toBe(tableIndex + 1)
+  const frontier = await t.run(ctx => ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
+    q.eq('markerId', markerId)).take(2))
+  expect(frontier).toMatchObject([{ depth: 0 }])
+}, 90_000)
 
 test('activation holds a missing or foreign content registration for any membership', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
@@ -752,7 +801,7 @@ test('activation holds a missing or foreign content registration for any members
     return { markerId, rowId }
   })
   const tableIndex = Object.values(retirementTablePolicy).filter(policy => policy.kind !== 'authority').length
-  const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+  const read = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
   const hold = { table: 'learnPilotRetirementRows', unresolvedRows: 1, rowsChecked: 5, next: null }
   expect(await read()).toMatchObject(hold)
   const registryId = await t.run(ctx => ctx.db.insert('learnPilotContentIds', { userId: 'https://inventory.example|other-owner', rowId }))
@@ -791,14 +840,14 @@ test('activation checks ordinary audio sources without loading their completed i
       capability: await deriveAudioOverviewJobCapability(jobSecret, userId, idempotencyKey) })).toMatchObject({ status: 'accepted' })
     const tables = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority')
     const tableIndex = tables.findIndex(([name]) => name === 'audioOverviewJobs')
-    const { page, bytes } = await t.query(async ctx => {
-      const page = await ctx.runQuery(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+    const { page, bytes } = await t.mutation(async ctx => {
+      const page = await ctx.runMutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
       return { page, bytes: (await ctx.meta.getTransactionMetrics()).bytesRead.used }
     })
     expect(page).toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0 }, next: { tableIndex: tableIndex + 1 } })
     expect(bytes).toBeLessThan(512 * 1024)
 
-    const taskPage = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
+    const taskPage = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
       tableIndex: tables.findIndex(([name]) => name === 'tasks') })
     await t.run(async ctx => {
       const documentId = await ctx.db.insert('documents', { userId: 'https://inventory.example|audio-pilot', folderId: pilotFolderId,
@@ -832,7 +881,7 @@ test.each([null, 0, 11])('activation resumes within one transitive link with a p
   let next: InventoryNext = { tableIndex, cursor: null }
   let checked = 0, matches = 0, resumes = 0
   for (let index = 0; index < 8 && next?.tableIndex === tableIndex; index++) {
-    const page = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    const page = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
     expect(page.unresolvedRows).toBe(0)
     expect(page.next).not.toEqual(next)
     if (page.next?.tableIndex === tableIndex) {
@@ -880,7 +929,7 @@ test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as 
       return { markerId, targetId, targetMembershipId: memberships.get(target)! }
     })
     const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
-    const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+    const read = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
     expect(await read()).toMatchObject({ table, rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0, extraObjectives: 0 } })
     await t.run(ctx => ctx.db.delete(target, targetId))
     const unresolved = { rowsChecked: 0, unresolvedRows: 1, matches: { classicOrForeignRows: 0, extraObjectives: 0 }, next: { tableIndex: tableIndex + 1 } }
@@ -908,7 +957,7 @@ test('activation inventory covers every table and detects stored links across ow
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     let pages = 0
     while (next) {
-      const page = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+      const page = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
       expect(page.next).not.toEqual(next)
       expect(page.rowsChecked).toBeLessThanOrEqual(8)
       expect(page.unresolvedRows, page.table).toBe(0)
@@ -944,7 +993,7 @@ test('activation inventory covers every table and detects stored links across ow
     for (const rowId of [studyPlanId, studyPlanRevisionId, session]) await ctx.db.insert('learnPilotContentIds', { userId, rowId })
     return { session, membership }
   })
-  expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+  expect(await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: [...clean.rows.keys()].indexOf('studySessions'), cursor: null,
   })).toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { extraObjectives: 1, classicOrForeignRows: 0 } })
   await t.run(async ctx => { await ctx.db.delete(mismatched.session); await ctx.db.delete(mismatched.membership) })
@@ -957,7 +1006,7 @@ test('activation inventory covers every table and detects stored links across ow
     const membershipId = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learnObjectives', rowId: objectiveId, deleted: false })
     return { objectiveId, membershipId }
   })
-  const readObjectives = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+  const readObjectives = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: [...clean.rows.keys()].indexOf('learnObjectives'), cursor: null,
   })
   expect(await readObjectives()).toMatchObject({ table: 'learnObjectives', rowsChecked: 3, unresolvedRows: 0, matches: { extraObjectives: 1 } })
@@ -1012,7 +1061,7 @@ test('activation inventory covers every table and detects stored links across ow
   const dirty = await scan()
   expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 2, savedScopes: 1, extraObjectives: 0 })
   await t.run(async ctx => { await ctx.db.delete(retiredTargetMembership); await ctx.db.delete(retiredTargetRegistry) })
-  const readCleanup = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+  const readCleanup = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: [...dirty.rows.keys()].indexOf('pendingCleanup'), cursor: null,
   })
   expect(await readCleanup()).toMatchObject({ table: 'pendingCleanup', rowsChecked: 2, unresolvedRows: 0, matches: { cleanupReferences: 1 } })
@@ -1031,7 +1080,7 @@ test('activation inventory covers every table and detects stored links across ow
   let savedScopes = 0
   let sawReferenceCursor = false
   for (let page = 0; page < 20 && folderNext?.tableIndex === folderIndex; page++) {
-    const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...folderNext })
+    const result = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...folderNext })
     expect(result).toMatchObject({ table: 'folders', unresolvedRows: 0 })
     checked += result.rowsChecked
     savedScopes += result.matches.savedScopes
@@ -1041,7 +1090,7 @@ test('activation inventory covers every table and detects stored links across ow
   expect(sawReferenceCursor).toBe(true)
   expect({ checked, savedScopes }).toEqual({ checked: 4, savedScopes: 1 })
   expect(folderNext?.tableIndex).toBe(folderIndex + 1)
-  const checkRoots = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
+  const checkRoots = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
   for (const id of rootMembers) {
     await t.run(ctx => ctx.db.patch(id, { deleted: true }))
     await expect(checkRoots()).rejects.toThrow('Pilot inventory root membership incomplete')
@@ -1075,7 +1124,7 @@ test.each(['note', 'document', 'folder', 'other account'] as const)('activation 
     const provenance = await signMessageProvenance(secret, userId, content, sources, [{ kind: 'document', id: documentId }, { kind: 'folder', id: folderId }])
     const messageId = await owner.mutation(api.messages.appendMessage, { conversationId, content, sources, provenance, role: 'assistant' })
     const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([table]) => table === 'messages')
-    const scan = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
+    const scan = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
     await expect(scan()).resolves.toMatchObject({ table: 'messages', rowsChecked: 1, unresolvedRows: 0, matches: { chatSources: 0 } })
     if (kind === 'folder') await owner.mutation(api.folders.deleteFolder, { id: folderId })
     else if (kind === 'other account') {
@@ -1218,6 +1267,7 @@ test('registered retirement handles every scoped table and independent secondary
       }
     }
     await t.run(async ctx => {
+      expect((await ctx.db.get(markerId))?.retirement, 'retirement worker finished').toBeUndefined()
       for (const [table, id] of rows) {
         const row = await ctx.db.get(ctx.db.normalizeId(table as TableNames, id)!)
         if (table === 'learnMeasurementReportFacts') {
@@ -1226,7 +1276,6 @@ test('registered retirement handles every scoped table and independent secondary
         }
         else expect(row, table).toBeNull()
       }
-      expect(await ctx.db.get(markerId)).toBeNull()
       expect(await ctx.db.query('learnPilotRetirementRows').first()).toBeNull()
       expect(await ctx.db.system.get(fileId)).toBeNull()
     })
@@ -1289,7 +1338,7 @@ test('malformed membership holds activation and retirement clears it without fol
       return { markerId, learningVoidId, ordinaryFolder, ordinaryDoc }
     })
     const tableIndex = Object.values(retirementTablePolicy).filter(policy => policy.kind !== 'authority').length
-    expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
+    expect(await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
       .toMatchObject({ table: 'learnPilotRetirementRows', rowsChecked: 5, unresolvedRows: 2, next: null })
 
     await t.withIdentity({ tokenIdentifier: userId }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })

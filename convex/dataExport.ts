@@ -112,8 +112,7 @@ export const getUserDataPage = pilotQuery({
       return result
     }
     if (args.collection === 'messages') {
-      const page = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('messages')
-        .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      const page = await ctx.db.query('messages').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       return { ...page, page: await Promise.all(page.page.map(row => exportRetainedMessage(ctx, userId, row))) }
     }
     if (args.collection === 'tasks') {

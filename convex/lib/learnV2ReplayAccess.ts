@@ -8,7 +8,7 @@ import { responsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { projectStoredMessage, inspectStoredMessageProof } from './learnV2MessageProvenance'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { isPilotTarget } from './learnV2PilotBoundary'
+import { hasStoredPilotScope } from './learnV2PilotBoundary'
 
 export async function messageReplayAccess(ctx: QueryCtx | MutationCtx, userId: string, row: Doc<'messages'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { proof: { state: 'unknown' as const }, available: true, unavailable: false, ownText: row.role === 'user' }
@@ -26,7 +26,6 @@ export async function exportRetainedMessage(ctx: QueryCtx, userId: string, row: 
 
 export async function currentMessageSourceAccess(ctx: QueryCtx | MutationCtx, userId: string, references: MessageScopeReference[] | null | undefined) {
   if (!references?.some(reference => reference.kind === 'document') || references.length > LEARN_HELP_LIMITS.references) return false
-  if (await isPilotTarget(ctx, references.map(({ kind, id }) => ({ table: kind === 'folder' ? 'folders' : 'documents', id })), userId)) return false
   ctx = responsePrivacyReadContext(ctx, userId)
   const folders = new Set<string>()
   const documents = new Set<Id<'documents'>>()
@@ -40,7 +39,7 @@ export async function currentMessageSourceAccess(ctx: QueryCtx | MutationCtx, us
       if (folders.has(current)) return true
       path.add(current)
       const row: Doc<'folders'> | null = await ctx.db.get(current)
-      if (!row || row.userId !== userId) return false
+      if (!row || row.userId !== userId || hasStoredPilotScope(row)) return false
       current = row.parentId
     }
     for (const item of path) folders.add(item)
@@ -55,7 +54,7 @@ export async function currentMessageSourceAccess(ctx: QueryCtx | MutationCtx, us
     if (documents.has(reference.id)) continue
     documents.add(reference.id)
     const document = await ctx.db.get(reference.id)
-    if (!document || document.userId !== userId || document.status !== 'success' || !await folder(document.folderId)) return false
+    if (!document || document.userId !== userId || document.status !== 'success' || hasStoredPilotScope(document) || !await folder(document.folderId)) return false
     const identities = await ctx.db.query('learnSourceIdentities').withIndex('by_userId_and_folderDocumentId', q =>
       q.eq('userId', userId).eq('folderDocumentId', document._id)).take(LEARN_HELP_LIMITS.sources + 1 - retainedIdentities)
     retainedIdentities += identities.length

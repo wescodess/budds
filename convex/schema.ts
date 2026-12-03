@@ -79,6 +79,13 @@ export default defineSchema({
     .index('by_table', ['table'])
     .index('by_rowId', ['rowId']),
 
+  learnPilotInventoryFrontiers: defineTable({
+    markerId: v.id('learnPilotFolderTombstones'), walkId: v.string(), depth: v.number(),
+    targetKey: v.optional(v.string()), previousId: v.optional(v.id('learnPilotInventoryFrontiers')),
+    ancestorFilter: v.optional(v.bytes()), data: v.string(),
+  }).index('by_markerId_and_walkId_and_depth', ['markerId', 'walkId', 'depth'])
+    .index('by_markerId_and_walkId_and_targetKey', ['markerId', 'walkId', 'targetKey']),
+
   learnPilotContentIds: defineTable({
     userId: v.string(),
     rowId: v.string(),
@@ -1977,6 +1984,8 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
+    .index('by_userId_and_pilotScoped', ['userId', 'pilotScoped'])
+    .index('by_userId_and_pilotDeliverySessionId', ['userId', 'pilotDeliverySessionId'])
     .index('by_userId_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_owner_pilot_canvasPlan_purpose_phase_closeAt_delayedCheckId', ['userId', 'pilotScoped', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', ['userId', 'objectiveId', 'firstSlotEpoch', 'openAt'])
@@ -2039,6 +2048,7 @@ export default defineSchema({
     .index('by_userId_and_subject_scoringSpecId', ['userId', 'subject.scoringSpecId'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
   learnMeasurementReportFacts: defineTable(measurementStorage.reportFactFields)
+    .index('by_userId_and_retiredThrough_and_sequence', ['userId', 'retiredThrough', 'sequence'])
     .index('by_userId', ['userId'])
     .index('by_userId_and_sequence', ['userId', 'sequence'])
     .index('by_userId_and_fact_kind_and_sequence', ['userId', 'fact.kind', 'sequence'])

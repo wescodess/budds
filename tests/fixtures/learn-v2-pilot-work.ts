@@ -2,10 +2,10 @@ import type { Id } from '../../convex/_generated/dataModel'
 import type { MutationCtx } from '../../convex/_generated/server'
 
 export async function seedParityPilotWork(ctx: MutationCtx, userId: string, templateId: Id<'learnAssessmentOpportunities'>,
-  open: boolean, existingMarkerId?: Id<'learnPilotFolderTombstones'>) {
+  open: boolean, existingMarkerId?: Id<'learnPilotFolderTombstones'>, templateOwner = userId) {
   const now = Date.now()
   const template = await ctx.db.get(templateId)
-  if (template?.userId !== userId) throw new Error('Missing check fixture')
+  if (template?.userId !== templateOwner) throw new Error('Missing check fixture')
   let marker = existingMarkerId ? await ctx.db.get(existingMarkerId) : null
   if (!marker) {
     const folderId = await ctx.db.insert('folders', { userId, name: 'Separate pilot', documentCount: 0 })
@@ -21,7 +21,7 @@ export async function seedParityPilotWork(ctx: MutationCtx, userId: string, temp
   }
   if (!marker?.learningVoidId || marker.userId !== userId) throw new Error('Missing pilot scope fixture')
   const { _id, _creationTime, ...fields } = template
-  const rowId = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, learningVoidId: marker.learningVoidId,
+  const rowId = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, userId, learningVoidId: marker.learningVoidId,
     pilotScoped: true, phase: open ? 'ready' : 'cancelled', operationalEligibility: open ? 'eligible' : 'blocked', delayedCheckId: 'parity-pilot-work',
     deliveryGrantId: undefined, submissionId: undefined, openAt: now - 1, closeAt: now + 60000 })
   await ctx.db.insert('learnPilotRetirementRows', { markerId: marker._id, table: 'learnAssessmentOpportunities', rowId, deleted: false })

@@ -57,11 +57,11 @@ const interjectionWorkflow = new Set(['reserve', 'claimScripting', 'startRenderi
   .map(name => `audioOverviewInterjectionsV2:${name}`))
 const assessmentWorkflow = new Set((registrations.quizAnswerAssessments ?? []).map(name => `quizAnswerAssessments:${name}`))
 const successfulWorkflows = new Set([...audioWorkflow, ...adaptiveWorkflow, ...canvasWorkflow, ...interjectionWorkflow, ...assessmentWorkflow])
-const capabilities = vi.hoisted(() => ({ responses: false }))
+const capabilities = vi.hoisted(() => ({ responses: false, delivery: false }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return capabilities.responses } } }
+    get responses() { return capabilities.responses }, get delivery() { return capabilities.delivery } } }
 })
 
 async function fixture(ctx: MutationCtx, audioFileId: Id<'_storage'>) {
@@ -346,7 +346,7 @@ async function invoke(owner: Owner, endpoint: string, registered: Registration, 
   })
 }
 
-afterEach(() => { capabilities.responses = false; vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => { capabilities.responses = false; capabilities.delivery = false; vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 test('the pinned results cover the ordinary registration inventory', () => {
   expect(endpoints.map(({ endpoint }) => endpoint).sort()).toEqual(Object.keys(pinned).sort())
@@ -389,6 +389,36 @@ test.each(Object.entries(golden.nextSectionResponses))('ordinary %s stays within
   }
 })
 
+test.each([0, 32])('Canvas due-check discovery reads only the %i ordinary phase entries', async ordinaryCount => {
+  capabilities.responses = true
+  capabilities.delivery = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity({ tokenIdentifier: userId })
+  await owner.mutation(api.users.upsertUser, {})
+  await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+  const templateId = await t.run(async ctx => {
+    const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
+    const f = await seedMeasurementStorage(ctx, userId)
+    const row = (await ctx.db.get(f.rows.learnAssessmentOpportunities))!
+    const { _id, _creationTime, ...template } = row
+    await ctx.db.patch(_id, { phase: 'cancelled' })
+    for (let index = 0; index < ordinaryCount; index++) await ctx.db.insert('learnAssessmentOpportunities', { ...template,
+      delayedCheckId: `ordinary-due-check-${index}`, phase: 'ready', submissionId: undefined, closeAt: Date.now() - 1 })
+    return _id
+  })
+  const read = () => owner.query(async ctx => {
+    const value = await ctx.runQuery(api.learnAdaptiveCanvas.listDueChecks, {})
+    const meta = await ctx.meta.getTransactionMetrics()
+    return { value, ranges: meta.databaseQueries.used, rows: meta.documentsRead.used }
+  })
+  const ordinary = await read()
+  expect(ordinary).toEqual({ value: { status: 'available', reasonCode: null, checks: [] }, ranges: 5, rows: 2 + ordinaryCount })
+  await t.run(ctx => seedParityPilotWork(ctx, userId, templateId, true))
+  expect(await read()).toEqual(ordinary)
+})
+
 test.each(endpoints.map(registration => [registration.endpoint, registration] as const))('%s matches the pinned ordinary result', async (_, { module, name, endpoint }) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
@@ -408,7 +438,7 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
   let ordinaryCost: Cost | undefined
   let idlePilot: { cost: Cost, digest: string } | undefined
   const scenarios = setups.map(setup => ({ setup, pilotWork: null as boolean | null }))
-  if (completedPaths.has(endpoint)) for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
+  if (expected.status === 'ok') for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
   for (const { setup, pilotWork } of scenarios) {
     const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
     const t = convexTest({ schema, modules: registered.isAction ? actionModules(cost) : modules, transactionLimits: true })

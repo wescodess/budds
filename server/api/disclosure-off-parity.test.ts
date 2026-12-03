@@ -7,12 +7,14 @@ import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
 import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
+import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
 import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
 import { buildQuizPrompt, parseQuizResponse } from '../utils/quiz-prompt'
 import { buildFlashcardPrompt, parseFlashcardResponse } from '../utils/flashcard-prompt'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
+import { signMessageProvenance } from '../../shared/learn-v2-message-provenance'
 import { CLAIM_ENTAILMENT_VERSION, type SpokenUtteranceEntailmentInput } from '../utils/audio-overview-grounding'
 
 const { mutation, query, fetchMedia, evaluateTypedDecision } = vi.hoisted(() => ({ mutation: vi.fn(), query: vi.fn(), fetchMedia: vi.fn(), evaluateTypedDecision: vi.fn() }))
@@ -279,7 +281,8 @@ test('off-state interjection deletion accepts an ordinary ready answer with dev 
   expectRequestCost('interjectionDelete', cost, 1)
 }))
 
-test('off-state personal ZIP keeps dev data, entries and transaction costs', async () => {
+test('off-state personal ZIP keeps dev data, entries and transaction costs', withSameOwnerPilotWork(async () => {
+  await addPilotWork()
   vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
   let bytes: Uint8Array | undefined
   vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
@@ -291,9 +294,50 @@ test('off-state personal ZIP keeps dev data, entries and transaction costs', asy
   const entries = unzipSync(bytes!)
   const digest = createHash('sha256')
   for (const name of Object.keys(entries).sort()) digest.update(name).update('\0').update(entries[name]!)
-  expect(digest.digest('hex')).toBe(devRequests.personalZipSha256)
+  if (!pilotWork) expect(digest.digest('hex')).toBe(devRequests.personalZipSha256)
+  expectPilotWorkResult('personalZip', Object.keys(entries).sort())
   expectRequestCost('personalZip', cost)
-})
+}))
+
+async function seedExportMessage(responses: boolean) {
+  disclosure.responses = responses
+  const secret = 'fixture_message_export_signing_secret'
+  vi.stubEnv('BETTER_AUTH_SECRET', secret)
+  const conversationId = await s.owner.mutation(api.conversations.createConversation, { folderId: s.f.folderId, title: 'Ordinary chat' })
+  const documentId = await s.t.run(ctx => ctx.db.insert('documents', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId,
+    filename: 'message-export.txt', fileSize: 21, status: 'success' }))
+  const content = 'The ordinary source supports this answer.'
+  const sources = [{ content: 'Ordinary evidence', score: 0.9, filename: 'message-export.txt' }]
+  const provenance = await signMessageProvenance(secret, HELP_OWNER.tokenIdentifier, content, sources,
+    [{ kind: 'document', id: documentId }, { kind: 'folder', id: s.f.folderId }])
+  if (!provenance) throw new Error('Message fixture unavailable')
+  await s.owner.mutation(api.messages.appendMessage, { conversationId, role: 'assistant', content, sources, provenance })
+  return content
+}
+
+async function readExportMessage() {
+  const authorizationId = await authorizeExport(s.owner)
+  return await s.owner.query(async ctx => {
+    const result = await ctx.runQuery(api.dataExport.getUserDataPage, { collection: 'messages', authorizationId,
+      paginationOpts: { numItems: 1, cursor: null } })
+    const meta = await ctx.meta.getTransactionMetrics()
+    return { result, cost: { ranges: meta.databaseQueries.used, rows: meta.documentsRead.used, writes: 0 } }
+  })
+}
+
+test.each([false, true])('message export matches the ordinary page budget (responses=%s)', withSameOwnerPilotWork(async responses => {
+  const content = await seedExportMessage(responses)
+  if (pilotWork) vi.setSystemTime(Date.now() + 1)
+  await addPilotWork()
+  const { result, cost } = await readExportMessage()
+  expect(result.page).toMatchObject([{ content }])
+  const fixture = `messageExport.${responses ? 'responsesOn' : 'responsesOff'}`
+  expectPilotWorkResult(fixture, result)
+  expectRequestCost(fixture, cost)
+  const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
+  expect(cost.ranges).toBe(baseline.ranges)
+  expect(cost.rows).toBeLessThanOrEqual(baseline.rows + Number(Boolean(pilotWork)))
+}))
 
 test('a reserved folder still refuses chat, retrieval and generation after response capability rollback', async () => {
   await s.t.run(ctx => ctx.db.insert('learnPilotFolderTombstones', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId, learningVoidId: s.f.learningVoidId }))
@@ -381,12 +425,13 @@ async function outcome(run: () => Promise<unknown>) {
   catch (error) { const e = error as { message: string, statusCode?: number, data?: unknown }; return { error: { message: e.message, statusCode: e.statusCode, data: e.data } } }
 }
 
-test.each(['files', 'folders'] as const)('scoped RAG %s search keeps the dev search-then-filter order while off', async scopeKind => {
+test.each(['files', 'folders'] as const)('scoped RAG %s search keeps the dev search-then-filter order while off', withSameOwnerPilotWork(async scopeKind => {
   const { outsideId } = await s.t.run(async ctx => {
     const folderId = await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Other sources', documentCount: 1 })
     const outsideId = await ctx.db.insert('documents', { userId: HELP_OWNER.tokenIdentifier, folderId, filename: 'other.txt', fileSize: 1, status: 'success' })
     return { outsideId }
   })
+  await addPilotWork()
   const selected = [0, 1, 2, 3].map(index => ({ id: `selected-${index}`, content: `SCOPED_SOURCE_${index}`, score: 0.8,
     attributes: { documentId: s.f.documentId, folderId: s.f.folderId, filename: 'source.txt' } }))
   const outside = { id: 'outside', content: 'OUTSIDE_SOURCE', score: 1, attributes: { documentId: outsideId, filename: 'other.txt' } }
@@ -396,10 +441,11 @@ test.each(['files', 'folders'] as const)('scoped RAG %s search keeps the dev sea
   const cost = measureRequestCost()
   const result = await outcome(() => rag(event))
   expect(result).toHaveProperty('value')
-  expectDev(`nitro.rag.scoped.${scopeKind}`, { result, searches: vi.mocked(searchDocuments).mock.calls,
-    dispatches: vi.mocked(generateCompletion).mock.calls })
+  const output = { result, searches: vi.mocked(searchDocuments).mock.calls, dispatches: vi.mocked(generateCompletion).mock.calls }
+  if (!pilotWork) expectDev(`nitro.rag.scoped.${scopeKind}`, output)
+  expectPilotWorkResult(`rag.scoped.${scopeKind}`, output)
   expectRequestCost(`rag.scoped.${scopeKind}`, cost, scopeKind === 'files' ? 1 : 0)
-})
+}))
 const handlers = [
   ['flashcards', flashcards, () => ({ folderId: s.f.folderId })],
   ['topics', topics, () => ({ folderId: s.f.folderId })],
@@ -470,28 +516,31 @@ test('off-state quiz assessment claims and records a pending assessment with dev
   expectRequestCost('quizAssessment', cost, 1)
 }))
 
-test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', async name => {
+test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', withSameOwnerPilotWork(async name => {
   await s.t.run(async ctx => {
     for (let index = 1; index <= 64; index++) await ctx.db.insert('courseSourceDocs', { userId: HELP_OWNER.tokenIdentifier, courseId: r.courseId, folderId: s.f.folderId, documentId: s.f.documentId })
   })
   if (name === 'outline') await s.t.run(ctx => ctx.db.patch(r.courseId, { status: 'generating' }))
+  await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ courseId: r.courseId, sectionId: r.sectionId })
   const cost = measureRequestCost()
   const result = await outcome(() => (name === 'outline' ? outline : section)(event))
   expect(result).toHaveProperty('value')
-  expectDev(`nitro.${name}.65sources`, result)
+  if (!pilotWork) expectDev(`nitro.${name}.65sources`, result)
+  expectPilotWorkResult(`${name}.65sources`, result)
   expectRequestCost(`${name}.65sources`, cost, 1)
-})
+}))
 
-test('off-state course generation completes the section task with one compact range', async () => {
+test('off-state course generation completes the section task with one compact range', withSameOwnerPilotWork(async () => {
   await s.t.run(ctx => ctx.db.patch(r.sectionId, { status: 'locked' }))
   const { taskId } = await s.owner.mutation(api.courses.startCourse, { courseId: r.courseId })
+  await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ courseId: r.courseId, sectionId: r.sectionId, taskId })
   const cost = measureRequestCost()
   await expect(section(event)).resolves.toMatchObject({ sectionId: r.sectionId, status: 'ready', blockCount: 3 })
   expect(await s.t.run(ctx => ctx.db.get(taskId))).toHaveProperty('status', 'completed')
   expectRequestCost('section.task', cost, 1)
-})
+}))
 
 test.each(handlers)('real %s handler retains dev missing-field HTTP errors', async (name, handler) => {
   vi.mocked(readBody).mockResolvedValue({})
@@ -578,15 +627,17 @@ test.each(['provider', 'stream', 'streamPartial'] as const)('real rag handler pr
   expectDev(`nitro.rag.${mode}.error`, await outcome(() => rag(event)))
 })
 
-test.each([false, true])('real flashcard publication retains dev task requirement task=%s', async task => {
+test.each([false, true])('real flashcard publication retains dev task requirement task=%s', withSameOwnerPilotWork(async task => {
   const taskId = await s.t.run(async ctx => { const id = (await ctx.db.get(r.jobId))!.taskId; await ctx.db.patch(id, { type: 'flashcards-generation', status: 'running' }); return id })
+  await addPilotWork()
   vi.mocked(readBody).mockResolvedValue({ folderId: s.f.folderId, roomId: r.roomId, ...(task ? { taskId } : {}) })
   const cost = measureRequestCost()
   const result = await outcome(() => flashcards(event))
   expect(result).toHaveProperty('value')
-  expectDev(`nitro.flashcards.room.task${task}`, result)
+  if (!pilotWork) expectDev(`nitro.flashcards.room.task${task}`, result)
+  expectPilotWorkResult(`flashcards.room.task${task}`, result)
   expectRequestCost(`flashcards.room.task${task}`, cost, 1)
-})
+}))
 
 test.each(['flashcards', 'quiz'] as const)('real %s handler retains dev output above the requested count', async name => {
   const cards = Array.from({ length: 7 }, (_, index) => ({ order: index, front: `Term ${index}`, back: 'Definition', sourceIndex: 0 }))

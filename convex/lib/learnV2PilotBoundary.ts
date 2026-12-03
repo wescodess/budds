@@ -6,6 +6,7 @@ import { internal } from '../_generated/api'
 import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, retirementReferences, type PilotTarget } from './learnV2PilotReferences'
+import { recordPilotSurfaceMutation } from './learnV2PilotSurfaceFacts'
 
 export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
@@ -197,6 +198,13 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): Mutation
           return await insertPilotMember(ctx, pilot, table, insert)
         }
         return await insert()
+      }
+      if (key === 'patch' || key === 'replace' || key === 'delete') return async (...args: unknown[]) => {
+        const id = args.at(key === 'delete' ? -1 : -2)
+        const fields = args.at(-1)
+        if (typeof id === 'string' && (key === 'delete' || fields && typeof fields === 'object'))
+          await recordPilotSurfaceMutation(ctx, pilot.userId, id, key === 'delete' ? null : fields as Record<string, unknown>)
+        return await Reflect.apply(target[key], target, args)
       }
       return Reflect.get(target, key)
     },

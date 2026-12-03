@@ -237,6 +237,8 @@ export const assessmentOpportunityFields = {
   ...base, ...v2Scope, ...evidenceState, delayedCheckId: v.string(), purpose, assessmentPins, scoringBinding,
   pilotScoped: v.optional(v.literal(true)),
   pilotDeliverySessionId: v.optional(v.id('studySessions')), pilotDeliveryDeniedAt: v.optional(v.number()), pilotLearnerCancelledAt: v.optional(v.number()),
+  pilotDeliveryWitness: v.optional(v.object({ effectiveAt: v.number(), openAt: v.number(), closeAt: v.number(), surface: v.union(v.literal('today'), v.literal('canvas')) })),
+  pilotSurfaceLostAt: v.optional(v.number()),
   assignmentId: v.optional(v.id('learnMeasurementAssignments')), horizonDays: v.optional(horizon),
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),
   revision: v.number(), eligibilityPolicyVersion: v.string(), operationalEligibility: v.union(v.literal('pending'), v.literal('eligible'), v.literal('blocked')),
@@ -367,7 +369,7 @@ const linkedFirstSlot = v.object({
   linkedAt: v.number(), clock, stratum: learnReportFirstSlotStratumValidator,
 })
 export const reportFactFields = {
-  ...base, learningVoidId: v.optional(v.id('learningVoids')), sequence: v.number(), epoch: v.string(),
+  ...base, learningVoidId: v.optional(v.id('learningVoids')), sequence: v.number(), retiredThrough: v.optional(v.number()), epoch: v.string(),
   factVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION), occurredAt: v.number(),
   fact: v.union(
     v.object({ kind: v.literal('scope_retired') }),

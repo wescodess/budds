@@ -68,7 +68,8 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
     || authorization.provenanceVersion !== PENDING || authorization.status !== 'possible' || authorization.projectionDigest !== inventory.digest
     || authorization.deliveryReceiptHash !== await privacyDigest(args.cursor ?? null)) throw new Error('Export authorization unavailable')
-  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId))
+  const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_pilotScoped', q =>
+    q.eq('userId', userId).eq('pilotScoped', undefined))
     .paginate({ cursor: args.cursor ?? null, numItems: 8 })
   // An export of only the current own response has no help exposure. A full
   // archive that also releases prior records or original material is unknown

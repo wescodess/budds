@@ -1,5 +1,6 @@
 import { closePilotCheckForSeparation } from './lib/learnV2MeasurementDueWork'
 import { recordPilotDeliveryDenial } from './lib/learnV2PilotCheckDisposition'
+import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
@@ -254,6 +255,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   await ctx.db.patch(opportunity._id, { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } })
   await ctx.db.patch(sessionContentId, { assessmentOpportunityId: opportunity._id })
   await ctx.db.patch(checkSessionId, { assessmentOpportunityId: opportunity._id, assessmentPurpose: 'measurement_cold' })
+  await recordPilotDeliveryWitness(ctx, opportunity)
   return await complete(threadId, opportunity._id, sessionContentId)
 }
 
@@ -350,7 +352,8 @@ export const listDueChecks = query({
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return { status: 'disabled' as const, reasonCode: 'disabled', checks: [] }
     const checks = []
     for (const phase of ['ready', 'test_open'] as const) {
-      const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_phase', q => q.eq('userId', userId).eq('phase', phase)).take(33)
+      const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_phase_closeAt', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).eq('phase', phase)).take(33)
       if (rows.length > 32) return unavailable('discovery_limit')
       for (const row of rows) {
         if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || Date.now() < row.openAt || Date.now() >= row.closeAt
@@ -450,7 +453,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   const attemptedAt = Date.now()
   if (hasStoredPilotScope(opportunity) && opportunity.contextPins.kind === 'session' && opportunity.contextPins.canvas
     && !opportunity.submissionId && ['ready', 'test_open'].includes(opportunity.phase) && attemptedAt >= opportunity.openAt && attemptedAt < opportunity.closeAt) {
-    const reason = await measurementCanvasReason(ctx, userId, opportunity, { asOf: attemptedAt })
+    const reason = await measurementCanvasReason(ctx, userId, opportunity, true)
     if (reason) {
       await recordPilotDeliveryDenial(ctx, opportunity)
       return unavailable(reason)

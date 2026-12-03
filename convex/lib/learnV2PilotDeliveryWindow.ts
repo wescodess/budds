@@ -1,0 +1,54 @@
+import type { Doc } from '../_generated/dataModel'
+import type { MutationCtx } from '../_generated/server'
+import { learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
+import { localDateAt } from '../../shared/learn-v2-mastery'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { hasLearnV2Access } from './learnV2Access'
+import { measurementCanvasReason, measurementScopeReason } from './learnV2Measurement'
+import { pilotHadDeliveryAccess } from './learnV2PilotAccess'
+import { hasStoredPilotScope } from './learnV2PilotBoundary'
+import type { PilotCheckFact } from './learnV2PilotCheckDisposition'
+
+type Opportunity = Doc<'learnAssessmentOpportunities'>
+
+export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportunity) {
+  const { userId, contextPins: pins, openAt, closeAt } = row
+  const now = Date.now()
+  if (!hasStoredPilotScope(row) || row.pilotDeliveryWitness || now >= closeAt || row.pilotLearnerCancelledAt !== undefined
+    || !LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery
+    || row.operationalEligibility !== 'eligible' || pins.kind === 'calibration') return
+  const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
+  if (assignment?.status !== 'admitted' || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId
+    || assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined) return
+  const surface = learnAssessmentBoundSurface(assignment, pins)
+  if (!surface || (surface === 'canvas' ? await measurementCanvasReason(ctx, userId, row, true, closeAt - 1) !== null : !await hasLearnV2Access(ctx, userId))
+    || await measurementScopeReason(ctx, userId, row)) return
+  const sessionId = pins.kind === 'session' ? pins.studySessionId : row.pilotDeliverySessionId
+  const session = sessionId ? await ctx.db.get(sessionId) : null
+  if (!session || session.userId !== userId || session.studyPlanRevisionId !== pins.studyPlanRevisionId
+    || session.primaryObjectiveId !== row.objectiveId || !['ready', 'in_progress'].includes(session.status)
+    || session.scheduledEndAt !== undefined && session.scheduledEndAt < closeAt - 1
+    || session.assessmentOpportunityId !== undefined && session.assessmentOpportunityId !== row._id) return
+  const timezone = session.timezone ?? assignment.enrollmentTimezone
+  if (session.scheduledStartAt > openAt && localDateAt(session.scheduledStartAt, timezone) !== localDateAt(openAt, timezone)) return
+  const content = pins.kind === 'session' ? await ctx.db.get(pins.sessionContentId)
+    : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
+  if (!content || content.userId !== userId || content.studySessionId !== session._id || content.studyPlanRevisionId !== pins.studyPlanRevisionId
+    || content.objectiveId !== row.objectiveId || content.blueprintRevisionId !== row.blueprintRevisionId
+    || content.status !== 'published' || pins.kind === 'session' && (session.revision !== pins.sessionRevision || content.revision !== pins.contentRevision
+      || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion)) return
+  await ctx.db.patch(row._id, { pilotDeliveryWitness: { effectiveAt: Math.max(now, content.publishedAt ?? content.createdAt), openAt, closeAt, surface } })
+}
+
+export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity): Promise<PilotCheckFact | null> {
+  const { openAt, closeAt, pilotDeliveryWitness: witness, pilotSurfaceLostAt, pilotDeliveryDeniedAt } = row
+  if (pilotDeliveryDeniedAt !== undefined && pilotDeliveryDeniedAt >= openAt && pilotDeliveryDeniedAt < closeAt) return 'evidence_lost'
+  const surface = witness?.surface ?? (row.contextPins.kind !== 'calibration' ? row.contextPins.checkSurface?.surface : undefined)
+    ?? (row.contextPins.kind === 'session' && row.contextPins.canvas ? 'canvas' : 'today')
+  if (!await pilotHadDeliveryAccess(ctx, row, surface, openAt, closeAt)) return 'evidence_lost'
+  if (!witness) return row.purpose.kind === 'measurement_delayed' && row.eligibleAt === undefined ? 'delivery_window_unavailable' : 'evidence_lost'
+  if (witness.openAt !== openAt || witness.closeAt !== closeAt
+    || pilotSurfaceLostAt !== undefined && pilotSurfaceLostAt >= witness.effectiveAt && pilotSurfaceLostAt < closeAt) return 'evidence_lost'
+  return witness.effectiveAt > openAt ? 'delivery_window_unavailable' : null
+}
+

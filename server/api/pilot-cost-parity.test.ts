@@ -12,6 +12,7 @@ import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { canvasFamilyFixture, canvasIdentity } from '../../tests/fixtures/learn-v2-canvas'
 import { assessmentDeliveryFixture, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../../tests/fixtures/learn-v2-assessment-delivery'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
+import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from '../../convex/lib/learnV2ScorerConfig'
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
@@ -159,7 +160,7 @@ async function loadScopedChat(owner: Owner, folderIds: Id<'folders'>[], rootFold
   return result
 }
 
-async function loadExportZip(owner: Owner) {
+async function loadExportZip(owner: Owner, pilotWork?: { learningVoidId: Id<'learningVoids'>, open: boolean }) {
   query.mockReset().mockImplementation((reference: FunctionReference<'query'>, args: never) => owner.query(reference, args))
   mutation.mockReset().mockImplementation((reference: FunctionReference<'mutation'>, args: never) => owner.mutation(reference, args))
   vi.stubEnv('CONVEX_URL', 'https://parity.example')
@@ -173,7 +174,14 @@ async function loadExportZip(owner: Owner) {
   expect(entries).not.toHaveProperty('learnSeparationProofs.json')
   expect(manifest.counts).not.toHaveProperty('learnSeparationProofs')
   expect(manifest.measurementStorage.policies.map((entry: { collection: string }) => entry.collection)).not.toContain('learnSeparationProofs')
-  return Object.entries(entries).map(([file, bytes]) => [file, Buffer.from(bytes).toString('base64')])
+  return Object.entries(entries).map(([file, bytes]) => {
+    if (pilotWork && file === 'learnAssessmentOpportunities.json') {
+      const checks = JSON.parse(Buffer.from(bytes).toString('utf8')) as { learningVoidId?: string, phase: string }[]
+      expect(checks.filter(row => row.learningVoidId === pilotWork.learningVoidId)).toMatchObject([{ phase: pilotWork.open ? 'ready' : 'cancelled' }])
+      return [file, checks.filter(row => row.learningVoidId !== pilotWork.learningVoidId)]
+    }
+    return [file, Buffer.from(bytes).toString('base64')]
+  })
 }
 
 async function pointerWorkload(t: Test, owner: Owner) {
@@ -239,7 +247,7 @@ type Case = {
   branchOnly?: boolean
   ownPilotReads?: ReadCounts
   pilotSessions?: number
-  setup: (t: Test, owner: Owner) => Promise<(pilot: Awaited<ReturnType<typeof studySpaceFixture>>, condition: Setup) => Promise<unknown>>
+  setup: (t: Test, owner: Owner) => Promise<(pilot: Awaited<ReturnType<typeof studySpaceFixture>>, condition: Setup, openPilotWork?: boolean) => Promise<unknown>>
 }
 
 const cases: Case[] = [
@@ -489,7 +497,7 @@ const cases: Case[] = [
     ownPilotReads: { ranges: 14, rows: responses ? 291 : 292 },
     setup: async (t, owner) => {
       await largeTasks(t, owner, 1, 1)
-      return async () => await loadExportZip(owner)
+      return async (pilot, _condition, open) => await loadExportZip(owner, open === undefined ? undefined : { learningVoidId: pilot.marker.learningVoidId, open })
     },
   })),
   {
@@ -628,10 +636,14 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
   vi.useFakeTimers()
   vi.setSystemTime(now)
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
-  const setups: Setup[] = ['no pilot', 'another owner', 'same owner']
+  const setups: { condition: Setup, openPilotWork?: boolean }[] = [
+    { condition: 'no pilot' }, { condition: 'another owner' }, { condition: 'same owner' },
+    { condition: 'same owner', openPilotWork: false }, { condition: 'same owner', openPilotWork: true },
+  ]
   const results = new Map<Setup, unknown>()
+  let idlePilot: { result: unknown, reads: ReadCounts } | undefined
   const requestingIdentity = pointers ? canvasIdentity : identity
-  for (const condition of setups) {
+  for (const { condition, openPilotWork } of setups) {
     const t = convexTest({ schema, modules, transactionLimits: true })
     const owner = t.withIdentity(requestingIdentity)
     await owner.mutation(api.users.upsertUser, {})
@@ -651,10 +663,19 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
         await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
         if (table === 'studySessions') await ctx.db.patch(rowId, { pilotScoped: true })
       }
+      if (openPilotWork !== undefined) {
+        const template = await seedMeasurementStorage(ctx, 'https://parity.example|pilot-work-template')
+        await seedParityPilotWork(ctx, pilotOwner, template.rows.learnAssessmentOpportunities, openPilotWork, markerId, template.base.userId)
+      }
     })
     reads.ranges = 0
     reads.rows = 0
-    const result = await workload(pilot, condition)
+    const result = await workload(pilot, condition, openPilotWork)
+    if (openPilotWork !== undefined) {
+      if (openPilotWork) expect({ result, reads }, 'open pilot work').toEqual(idlePilot)
+      else idlePilot = { result, reads }
+      continue
+    }
     if (condition !== 'no pilot') expect(result, condition).toEqual(results.get('no pilot'))
     let baseReads: ReadCounts
     if (branchOnly) baseReads = { ranges: 4, rows: 1 }

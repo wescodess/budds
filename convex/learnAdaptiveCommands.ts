@@ -1,4 +1,5 @@
-import { assertPilotGenerationAllowed, isRetiringPilot, isRetiringPilotTarget, withPilotMembership, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, withPilotMembership, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { recordPilotCanvasSurfaceLoss } from './lib/learnV2PilotSurfaceFacts'
 import { readMeasurementThreadDescendants } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
@@ -159,6 +160,8 @@ export async function executeAdaptiveThreadCommand<T>(ctx: MutationCtx, input: C
   if (!authoritativeThread || authoritativeThread.userId !== userId || committed.revision < input.expectedRevision || (!input.allowNoop && committed.revision === input.expectedRevision) || authoritativeThread.revision !== committed.revision) {
     throw new Error('Adaptive command reported a non-authoritative revision')
   }
+  if (hasStoredPilotScope(thread) && thread.currentActivityId && authoritativeThread.revision !== thread.revision)
+    await recordPilotCanvasSurfaceLoss(ctx, userId, thread.currentActivityId, now)
   const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
     userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
@@ -190,7 +193,11 @@ export async function deleteAdaptiveThreadAuthorityBatch(ctx: MutationCtx, job: 
   const thread = await ctx.db.get(threadId)
   if (thread && thread.userId !== userId) throw new Error('Thread deletion authority mismatch')
 
-  if (thread && thread.deletionStartedAt === undefined) await ctx.db.patch(threadId, { deletionStartedAt: Date.now() })
+  if (thread && thread.deletionStartedAt === undefined) {
+    const now = Date.now()
+    if (hasStoredPilotScope(thread) && thread.currentActivityId) await recordPilotCanvasSurfaceLoss(ctx, userId, thread.currentActivityId, now)
+    await ctx.db.patch(threadId, { deletionStartedAt: now })
+  }
   if (thread?.authorityKind === 'v2_mission' && thread.nextAction?.reasonCode !== 'canvas_history_detached') {
     const detached: boolean = await ctx.runMutation(internal.learnAdaptiveCommands.detachV2CanvasHistory, { userId, threadId, table: 'learnResponses' })
     if (!detached) return { phase: 'responses' as const, deleted: 0, done: false, waitingExternal: true, jobId: job._id }
