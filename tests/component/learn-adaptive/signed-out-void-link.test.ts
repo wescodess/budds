@@ -3,6 +3,8 @@ import { mockNuxtImport, mountSuspended } from '@nuxt/test-utils/runtime'
 import { useNuxtApp } from '#app'
 import LoginPage from '~/pages/login.vue'
 
+vi.mock('~/pages/app/learn/void/[threadId].vue', () => ({ default: { render: () => null } }))
+
 const { execute } = vi.hoisted(() => ({ execute: vi.fn() }))
 const loggedIn = ref(false)
 const ready = ref(false)

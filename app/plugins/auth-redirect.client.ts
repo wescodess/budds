@@ -8,14 +8,14 @@ function isProtectedPath(path: string) {
 }
 
 export default defineNuxtPlugin(() => {
-  const route = useRoute()
+  const { currentRoute } = useRouter()
   const { loggedIn, ready } = useUserSession()
 
   watch(
-    [loggedIn, ready, () => route.fullPath],
-    async ([isLoggedIn, isReady, fullPath]) => {
+    [loggedIn, ready, currentRoute],
+    async ([isLoggedIn, isReady, route]) => {
       if (!isReady || isLoggedIn || !isProtectedPath(route.path)) return
-      const destination = validateLearnSignInDestination(fullPath)
+      const destination = validateLearnSignInDestination(route.fullPath)
       const login = destination ? { path: '/login', query: { [SIGN_IN_REDIRECT_QUERY]: destination } } : '/login'
       await navigateTo(login, { replace: true })
     },
