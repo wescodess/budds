@@ -30,7 +30,7 @@ import {
   hasRevokedPilotEvidence, readPilotSeparationChecks, readSeparationChecks, readSeparationSession, requireSeparation, separationProofMatches, separationTeachingPins, writeSeparationProofs, type SeparationTeachingEvidence,
 } from './learnV2SeparationEvidence'
 import { compareLearnSeparation, isPackTeaching, SEPARATION_LIMITS, SEPARATION_POLICY, SEPARATION_VERIFICATION_INCOMPLETE, type SeparationComparison, type SeparationTeaching } from './learnV2SeparationPolicy'
-import { assertPilotGenerationAllowed, hasStoredPilotScope, pilotMarkerForOwner } from './learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, pilotMarkerForOwner } from './learnV2PilotBoundary'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -371,7 +371,9 @@ async function liveDocument(scope: Invocation, userId: string, id: Id<'documents
     const row = await scope.get(id)
     // Mirrors learnAdaptive.loadContributionSource; content pins are bound below.
     if (!row || row.userId !== userId || (row.status !== 'success' && !(id === indexingDocument && row.status === 'indexing'))) unavailable()
-    await liveFolder(scope, userId, row.folderId)
+    const folder = await liveFolder(scope, userId, row.folderId)
+    assertStoredOrdinaryScope(folder)
+    assertStoredOrdinaryScope(row)
     return row
   })
 }
@@ -1320,8 +1322,10 @@ async function admitInput(scope: Invocation, userId: string, input: unknown, gra
 
 async function admitInputGraph(scope: Invocation, userId: string, reference: LearnArtifactReference, graph: InputAdmissionGraph): Promise<AdmittedInput> {
   const version = LEARN_ARTIFACT_INPUT_ADMISSION_VERSION
-  if (reference.artifact.kind === 'measurement_item' || reference.artifact.kind === 'scoring_spec') restrictedLineage()
-  await assertPilotGenerationAllowed(scope.ctx, [artifactPilotTarget(reference.artifact)], userId)
+  const { artifact } = reference
+  if (artifact.kind === 'measurement_item' || artifact.kind === 'scoring_spec') restrictedLineage()
+  if (artifact.kind !== 'document' && artifact.kind !== 'document_chunk')
+    await assertPilotGenerationAllowed(scope.ctx, [artifactPilotTarget(artifact)], userId)
   if (reference.artifact.kind === 'session_block') {
     const block = await scope.get(reference.artifact.id)
     const content = block ? await scope.get(block.sessionContentId) : null

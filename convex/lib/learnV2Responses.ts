@@ -418,7 +418,7 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
     }
   }
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
-  if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open') reject('unavailable')
+  if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open' || row.pilotLearnerCancelledAt !== undefined) reject('unavailable')
   const authority = await currentScope(ctx, userId, row)
   await requireDelivery(ctx, userId, row, now)
   const dependencies = await responseDependencies(ctx, userId, authority, row)
@@ -677,7 +677,8 @@ export async function getLearnResponseStateForOwner(ctx: ReadCtx, userId: string
       body: await retainedBody(ctx, userId, response), result: null })
   }
   return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'available', target, revision: row.revision,
-    state: row.submissionId ? 'accepted' : 'stage' in row ? row.status : ['invalid', 'cancelled', 'abandoned'].includes(row.phase) ? 'terminal' : 'open', work }
+    state: row.submissionId ? 'accepted' : 'stage' in row ? row.status
+      : row.pilotLearnerCancelledAt !== undefined || ['invalid', 'cancelled', 'abandoned'].includes(row.phase) ? 'terminal' : 'open', work }
 }
 
 export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId: string, input: z.infer<typeof terminalizeResponseSchema>): Promise<LearnV2Terminalization> {
@@ -711,11 +712,18 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (pilot) {
     const assignment = await matchingAssignment(ctx, userId, row)
     if (assignment?.status !== 'admitted') return unavailable('unavailable')
-    const settled = await settlePilotCheck(ctx, assignment, row, { kind: 'learner_request', separation: 'available' })
-    if (settled?.kind === 'retry') return unavailable(settled.reasonCode)
-    if (!settled) return unavailable('unavailable')
-    reason = settled.phase === 'abandoned' ? 'abandoned' : 'cancelled'
-    revision = settled.row.revision
+    const now = Date.now()
+    if (now < row.closeAt) {
+      if (now < row.openAt || row.pilotLearnerCancelledAt !== undefined) return unavailable('unavailable')
+      await ctx.db.patch(row._id, { pilotLearnerCancelledAt: now, revision })
+      reason = 'cancelled'
+    } else {
+      const settled = await settlePilotCheck(ctx, assignment, row, { kind: 'terminalization_request', separation: 'available' })
+      if (settled?.kind === 'retry') return unavailable(settled.reasonCode)
+      if (!settled) return unavailable('unavailable')
+      reason = settled.phase === 'abandoned' ? 'abandoned' : 'cancelled'
+      revision = settled.row.revision
+    }
   }
   const result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
     revision, reasonCode: reason, terminalizedAt: Date.now() })
@@ -747,6 +755,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
   const row = request.assessmentOpportunityId ? await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: request.assessmentOpportunityId }) : null
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return deny('disabled')
   if (!row || 'stage' in row) return deny('disclosure_unknown')
+  if (row.pilotLearnerCancelledAt !== undefined) return deny('unavailable')
   try {
     requireAvailable(row)
     if (!row.submissionId) {

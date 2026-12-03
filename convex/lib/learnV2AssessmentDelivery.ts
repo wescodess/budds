@@ -45,6 +45,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   const row = target
   const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return deny('disabled')
+  if (row.pilotLearnerCancelledAt !== undefined) return deny('assessment_unavailable')
   const purpose = learnAssessmentPurposeSchema.safeParse(row.purpose)
   const pins = learnAssessmentPinsSchema.safeParse(row.assessmentPins)
   if (!purpose.success || !pins.success || !learnScorerBindingSchema.safeParse(row.scoringBinding).success

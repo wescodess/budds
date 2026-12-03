@@ -240,10 +240,10 @@ async function checkReportDispositions(f: Pilot, assignmentId: Id<'learnMeasurem
     falseMastery: cells.find(cell => cell.metric === 'false_mastery_next_delayed.v1') }
 }
 
-type SystemLossDisposition = 'missing_cold' | 'missing_delayed' | 'evidence_unavailable'
+type CheckClosureDisposition = 'missing_cold' | 'missing_delayed' | 'evidence_unavailable' | 'abandoned'
 
-async function expectSystemLossReport(f: Pilot, assignmentId: Id<'learnMeasurementAssignments'>, reasonCode: string,
-  episodeDisposition: SystemLossDisposition, firstDisposition: SystemLossDisposition | null) {
+async function expectCheckClosureReport(f: Pilot, assignmentId: Id<'learnMeasurementAssignments'>, reasonCode: string,
+  episodeDisposition: CheckClosureDisposition, firstDisposition: CheckClosureDisposition | null) {
   const report = await checkReportDispositions(f, assignmentId)
   expect(report.episode).toMatchObject({ disposition: episodeDisposition, closureDisposition: episodeDisposition, reasonCodes: expect.arrayContaining([reasonCode]) })
   expect(report.gain).toMatchObject({ counts: { maturedEpisodes: 1, comparablePairs: 0,
@@ -403,7 +403,7 @@ test.each([
       vi.setSystemTime(day7.closeAt)
       await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
     }
-    await expectSystemLossReport(f, closed.assignmentId!, 'system_due_work_late', episodeDisposition!, firstDisposition)
+    await expectCheckClosureReport(f, closed.assignmentId!, 'system_due_work_late', episodeDisposition!, firstDisposition)
   }
 })
 
@@ -439,7 +439,7 @@ test.each([
   vi.setSystemTime(delayed.closeAt)
   await materialize()
   expect(await f.t.run(ctx => ctx.db.get(kind === 'cold' ? cold._id : delayed._id))).toMatchObject({ phase: 'cancelled', reasonCode })
-  await expectSystemLossReport(f, cold.assignmentId!, reasonCode, episodeDisposition, firstDisposition)
+  await expectCheckClosureReport(f, cold.assignmentId!, reasonCode, episodeDisposition, firstDisposition)
 })
 
 test('registered check writers reject direct terminal fields', async () => {
@@ -1017,7 +1017,72 @@ test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Ca
     q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
   vi.setSystemTime(delayed.closeAt)
   await materialize()
-  await expectSystemLossReport(f, cold.assignmentId!, disposition, disposition, null)
+  await expectCheckClosureReport(f, cold.assignmentId!, disposition, disposition, null)
+})
+
+test.each([
+  { order: 'cancel only', reason: 'abandoned', phase: 'abandoned' },
+  { order: 'cancel then revoke', reason: 'evidence_unavailable', phase: 'cancelled' },
+  { order: 'revoke then cancel', reason: 'evidence_unavailable', phase: 'cancelled' },
+] as const)('Canvas waits for the window to close after $order', async ({ order, reason, phase }) => {
+  const { f, attached } = await attachPilotCanvas()
+  const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+  if (cold.contextPins.kind !== 'session') throw new Error('Expected a bound Canvas check')
+  const { studySessionId, sessionRevision } = cold.contextPins
+  const snapshot = () => f.t.run(async ctx => ({
+    session: await ctx.db.get(studySessionId),
+    facts: await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('fact.assessmentOpportunityId', cold._id)).take(16),
+  }))
+  const before = await snapshot()
+  const request = { version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: cold._id }, expectedRevision: cold.revision,
+    idempotencyKey: 'canvas_learner_cancellation_123456', reason: 'cancelled' as const }
+  const cancel = () => f.owner.mutation(api.learnV2Responses.terminalizeResponse, request)
+  const revokeAndRestore = async () => {
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    vi.setSystemTime(Date.now() + 1)
+    vi.stubEnv('BUDDS_E2E_MODE', 'true')
+    vi.stubEnv('BUDDS_E2E_AUTH_TOKEN', 'fixture-token'.repeat(3))
+    vi.stubEnv('CONVEX_CLOUD_URL', 'http://127.0.0.1:3210')
+    await f.owner.mutation(api.learnAdaptiveAccess.setLocalE2eEntitlement, { enabled: true })
+  }
+  vi.setSystemTime(cold.openAt + 1)
+  if (order === 'revoke then cancel') await revokeAndRestore()
+  const receipt = await cancel()
+  expect(receipt).toMatchObject({ status: 'terminal', reason: 'cancelled' })
+  expect(await cancel()).toEqual(receipt)
+  expect(await snapshot()).toEqual(before)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'test_open', pilotLearnerCancelledAt: Date.now() })
+  expect(await f.owner.query(api.learnV2Responses.getResponseState, { version: LEARN_V2_PUBLIC_API_VERSION, target: request.target }))
+    .toMatchObject({ state: 'terminal' })
+  expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).toMatchObject({ responsePrompt: null })
+  const thread = (await f.t.run(ctx => ctx.db.get(attached.threadId)))!
+  expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+    threadId: attached.threadId, activityId: attached.activityId, studySessionId, expectedRevision: thread.revision,
+    expectedSessionRevision: sessionRevision, response: '26 items', confidence: 3, idempotencyKey: 'answer_cancelled_canvas_123456',
+  })).toMatchObject({ kind: 'rejected', reasonCode: 'evidence_unavailable' })
+  if (order === 'cancel then revoke') {
+    vi.setSystemTime(Date.now() + 1)
+    await revokeAndRestore()
+  }
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  vi.setSystemTime(cold.closeAt - 1)
+  await materialize()
+  expect(await snapshot()).toEqual(before)
+  vi.setSystemTime(cold.closeAt)
+  await materialize()
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase, reasonCode: reason })
+  const closed = await snapshot()
+  expect(closed.session).toMatchObject({ status: 'cancelled', auditReasonCode: reason })
+  expect(closed.session).not.toHaveProperty('missedAt')
+  expect(closed.facts).toHaveLength(before.facts.length + 1)
+  expect(closed.facts.at(-1)?.fact).toMatchObject({ status: phase, reasonCode: reason })
+  const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(delayed.closeAt)
+  await materialize()
+  await expectCheckClosureReport(f, cold.assignmentId!, reason, reason, null)
 })
 
 test.each([
@@ -1068,7 +1133,7 @@ test.each([
     return
   }
   expect(await day7()).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
-  await expectSystemLossReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', kind === 'first check' ? 'evidence_unavailable' : null)
+  await expectCheckClosureReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', kind === 'first check' ? 'evidence_unavailable' : null)
 })
 
 async function withdrawPilotPair(f: Pilot) {

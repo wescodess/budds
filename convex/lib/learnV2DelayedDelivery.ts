@@ -53,7 +53,8 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   if (pilot && !row.submissionId && !isCheckFailurePhase(row.phase)) return null
   const now = Date.now()
   const systemLate = isLearnSystemMissingReason(row.reasonCode)
-  const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
+  const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase)
+    || pilot && row.reasonCode === 'abandoned' ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
   if (!status || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)) return null
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
@@ -112,7 +113,7 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
     ?? (hasStoredPilotScope(row) ? (noveltyVerified ? null : (await readPilotCheckDisposition(ctx, row))?.reasonCode ?? null)
       : await measurementCaseExposed(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
-  if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
+  if (row.submissionId || row.pilotLearnerCancelledAt !== undefined || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
   const existing = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.studySessionId) : null
   const priorContent = row.contextPins.kind === 'session' ? await ctx.db.get(row.contextPins.sessionContentId) : null
   if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {

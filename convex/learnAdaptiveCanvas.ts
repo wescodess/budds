@@ -930,7 +930,7 @@ async function canvasPilotAllowed(userId: string, scope: NonNullable<Awaited<Ret
 }
 
 function canvasAssessmentUngranted(opportunity: Doc<'learnAssessmentOpportunities'>) {
-  return !opportunity.deliveryGrantId && !opportunity.submissionId && opportunity.phase === 'ready'
+  return !opportunity.deliveryGrantId && !opportunity.submissionId && opportunity.pilotLearnerCancelledAt === undefined && opportunity.phase === 'ready'
 }
 
 async function canvasAssessmentReplayAllowed(scope: NonNullable<Awaited<ReturnType<typeof canvasAssessmentScope>>>) {
@@ -1080,7 +1080,7 @@ async function savedCanvasCheckForThread(ctx: QueryCtx | MutationCtx, userId: st
 export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx, userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>,
   pointerVersion: typeof LEARN_TODAY_CHECK_POINTER_VERSION | typeof LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION = LEARN_TODAY_CHECK_POINTER_LEGACY_VERSION): Promise<LearnTodayCheckPointer | null> {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.userId !== userId || opportunity.contextPins.kind !== 'session'
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || opportunity.pilotLearnerCancelledAt !== undefined || opportunity.userId !== userId || opportunity.contextPins.kind !== 'session'
     || !opportunity.contextPins.canvas || !['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(opportunity.purpose.kind)) return null
   ctx = measurementReadContext(ctx, userId)
   if (opportunity.submissionId) {

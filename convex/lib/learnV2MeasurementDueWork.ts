@@ -83,7 +83,7 @@ export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: Ad
 }
 
 type ReportScope = Pick<AdmittedAssignment, 'userId' | 'learningVoidId' | 'epoch'>
-type CheckSettlement = { kind: 'expiry' | 'learner_request' | 'unplayable' | 'replace', separation?: SeparationStatus }
+type CheckSettlement = { kind: 'expiry' | 'terminalization_request' | 'unplayable' | 'replace', separation?: SeparationStatus }
   | { kind: 'withdrawn' | 'capacity_exhausted' | 'scoring_exhausted' }
 
 export async function closePilotCheckForSeparation(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
@@ -136,20 +136,22 @@ async function settlementFact(ctx: MutationCtx, row: Doc<'learnAssessmentOpportu
   if (event.kind === 'scoring_exhausted' || event.kind === 'capacity_exhausted') return event.kind
   const now = Date.now()
   const expired = now >= row.closeAt
-  if (event.kind === 'expiry' && !expired) return null
+  if ((event.kind === 'expiry' || event.kind === 'terminalization_request') && !expired) return null
   const separation = ('separation' in event ? event.separation : undefined) ?? await pilotCheckSeparationStatus(ctx, row.userId, row)
   if (separation === 'incomplete') return 'verification_pending'
   if (separation === 'unavailable') return 'evidence_lost'
+  const learnerCancelled = row.pilotLearnerCancelledAt !== undefined && row.openAt <= row.pilotLearnerCancelledAt && row.pilotLearnerCancelledAt < row.closeAt
+  if (learnerCancelled && await pilotDeliveryLoss(ctx, row)) return 'evidence_lost'
   const novelty = await readPilotCheckDisposition(ctx, row)
-  if (novelty?.kind === 'retry') return event.kind === 'expiry' && now >= row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS
-    ? 'delivery_window_unavailable' : 'verification_pending'
-  if (novelty?.reasonCode === 'novel_item_unavailable') return 'stimulus_exposed'
+  if (novelty?.kind === 'retry') {
+    if (event.kind !== 'expiry' || now < row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS) return 'verification_pending'
+    return learnerCancelled ? 'evidence_lost' : 'delivery_window_unavailable'
+  }
+  if (novelty?.reasonCode === 'novel_item_unavailable') return learnerCancelled ? 'evidence_lost' : 'stimulus_exposed'
   if (novelty?.reasonCode === 'evidence_unavailable' || event.kind === 'unplayable') return 'evidence_lost'
   if (event.kind === 'replace') return row.phase === 'abandoned' && row.reasonCode === 'abandoned' ? 'learner_ended' : null
-  if (!expired && !row.deliveryGrantId) return null
-  const loss = await pilotDeliveryLoss(ctx, row)
-  if (loss) return loss
-  return !expired ? 'learner_ended' : row.purpose.kind === 'measurement_cold' ? 'cold_window_ended' : 'playable_window_ended'
+  if (learnerCancelled) return 'learner_ended'
+  return await pilotDeliveryLoss(ctx, row) ?? (row.purpose.kind === 'measurement_cold' ? 'cold_window_ended' : 'playable_window_ended')
 }
 
 export async function settlePilotCheck(ctx: MutationCtx, scope: ReportScope | null, row: Doc<'learnAssessmentOpportunities'>, event: CheckSettlement) {
@@ -158,6 +160,10 @@ export async function settlePilotCheck(ctx: MutationCtx, scope: ReportScope | nu
   ctx = pilotMarkerReadContext(ctx)
   if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
   if (row.submissionId ? event.kind !== 'withdrawn' && event.kind !== 'scoring_exhausted' : !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
+  if (row.pilotLearnerCancelledAt !== undefined && Date.now() < row.closeAt) {
+    if (event.kind === 'withdrawn' || event.kind === 'unplayable' && event.separation !== 'incomplete') await recordPilotDeliveryDenial(ctx, row)
+    return null
+  }
   const fact = await settlementFact(ctx, row, event).catch((error: unknown) => {
     if (error instanceof PrivacyReadBudgetExceeded) return 'verification_pending' as const
     throw error
@@ -181,6 +187,7 @@ export async function recordPilotCheckDenial(ctx: MutationCtx, assignment: Admit
   if (assignment._id !== row.assignmentId || assignment.userId !== row.userId || assignment.learningVoidId !== row.learningVoidId)
     throw new Error('Pilot check scope conflicts')
   if (!LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase) || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
+  if (row.pilotLearnerCancelledAt !== undefined) return await recordPilotDeliveryDenial(ctx, row)
   const result = await writePilotCheckDisposition(ctx, row, fact, false)
   if (result?.kind === 'closed')
     await writeMeasurementOpportunityFact(await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId), assignment, result.row)
@@ -255,6 +262,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
     return
   }
+  if (row.pilotLearnerCancelledAt !== undefined) return
   const disposition = await readPilotCheckDisposition(ctx, row)
   if (disposition?.kind === 'retry') return disposition.reasonCode
   const reason = disposition?.reasonCode ?? await openingBlockReason(ctx, assignment, protocol, row)
@@ -303,7 +311,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !await measurementAllocationMatches(ctx, userId, previous, assignment)) return { status: 'replacement_not_allowed' as const }
     return { status: 'replaced' as const, assessmentOpportunityId: previous._id }
   }
-  if (!original.originalSlot || original.submissionId || original.authoritativeAttemptId
+  if (!original.originalSlot || original.submissionId || original.authoritativeAttemptId || original.pilotLearnerCancelledAt !== undefined
     || ['submitted_sealed', 'scoring_pending', 'scored_pass', 'scored_fail', 'retryable_failure', 'reconciliation_required'].includes(original.phase)
     || original.purpose.kind !== 'measurement_delayed' || original.assessmentPins.kind !== 'measurement'
     || !protocol.replacementReasons.includes(input.reason) || original.reasonCode !== input.reason

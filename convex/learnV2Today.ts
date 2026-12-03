@@ -94,13 +94,14 @@ async function assessmentState(ctx: QueryCtx | MutationCtx, userId: string, oppo
 }
 
 function coldOpen(opportunity: Doc<'learnAssessmentOpportunities'>, now: number) {
-  return opportunity.submissionId === undefined && ['ready', 'test_open'].includes(opportunity.phase)
+  return opportunity.submissionId === undefined && opportunity.pilotLearnerCancelledAt === undefined && ['ready', 'test_open'].includes(opportunity.phase)
     && opportunity.operationalEligibility === 'eligible' && now < opportunity.closeAt
 }
 
 function dueTodayChecks(checks: Doc<'learnAssessmentOpportunities'>[], now: number) {
   return checks.filter(row => ['measurement_cold', 'measurement_delayed', 'retained_transfer'].includes(row.purpose.kind)
-    && row.submissionId === undefined && ['preparing', 'ready', 'test_open'].includes(row.phase) && row.openAt <= now && now < row.closeAt)
+    && row.submissionId === undefined && row.pilotLearnerCancelledAt === undefined
+    && ['preparing', 'ready', 'test_open'].includes(row.phase) && row.openAt <= now && now < row.closeAt)
 }
 
 type UnplayableCheck = { row: Doc<'learnAssessmentOpportunities'>, assignment: AdmittedAssignment, reasonCode: string, separation: 'available' | 'unavailable' }
@@ -141,6 +142,7 @@ async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, sess
   if (locked) return locked
   const unplayable: UnplayableCheck[] = []
   for (const { row, resolved } of disclosure.checks) {
+    if (row.pilotLearnerCancelledAt !== undefined) continue
     const assignment = row.assignmentId && !row.submissionId && isLearnAssessmentTestOnly(row.purpose) ? await ctx.db.get(row.assignmentId) : null
     if (assignment?.userId === userId && canvasTodayAssignment(assignment)) {
       const separation = await pilotCheckSeparationStatus(ctx, userId, row)

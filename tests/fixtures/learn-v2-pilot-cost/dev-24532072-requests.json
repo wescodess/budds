@@ -250,6 +250,46 @@
       "ranges": 0,
       "rows": 0,
       "writes": 0
+    },
+    "rag.folder.answer.responsesOff": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "rag.scoped.answer.responsesOff": {
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.folder.stream.responsesOff": {
+      "ranges": 0,
+      "rows": 0,
+      "writes": 0
+    },
+    "rag.scoped.stream.responsesOff": {
+      "ranges": 4,
+      "rows": 2,
+      "writes": 0
+    },
+    "rag.folder.answer.responsesOn": {
+      "ranges": 67,
+      "rows": 22,
+      "writes": 0
+    },
+    "rag.scoped.answer.responsesOn": {
+      "ranges": 69,
+      "rows": 22,
+      "writes": 0
+    },
+    "rag.folder.stream.responsesOn": {
+      "ranges": 119,
+      "rows": 38,
+      "writes": 0
+    },
+    "rag.scoped.stream.responsesOn": {
+      "ranges": 121,
+      "rows": 38,
+      "writes": 0
     }
   },
   "audioLaunchSha256": {
@@ -277,5 +317,15 @@
     "audio.step.publish.responsesOn": "0b96324e369ece69688d9ebdf4e03e78f343a21173f7de21d69c7be13a8a8dfb",
     "audio.step.scene-context.responsesOn": "5dfc097c457b65d6ee97e2ced2a5dd6288332ea19daec98e1f47daa645f2d090",
     "audioInterjection.responsesOn": "1607bde5faaf8a353d6ffb51b9156861c0ca8de6ab33226a427cbde929998bcd"
+  },
+  "ragSha256": {
+    "rag.folder.answer.responsesOff": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.scoped.answer.responsesOff": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.folder.stream.responsesOff": "ee1985589dd70a892f16abd97fb613b6ade4308868f39acd4ca1aac1e8135233",
+    "rag.scoped.stream.responsesOff": "ee1985589dd70a892f16abd97fb613b6ade4308868f39acd4ca1aac1e8135233",
+    "rag.folder.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.scoped.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.folder.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291",
+    "rag.scoped.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291"
   }
 }

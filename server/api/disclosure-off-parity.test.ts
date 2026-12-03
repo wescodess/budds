@@ -515,6 +515,58 @@ test.each(['general', 'rag'] as const)('real %s handler preserves raw dev citati
   expectDev(`nitro.${name}.rawText`, await outcome(() => (name === 'general' ? general : rag)(event)))
 })
 
+const ragWorkflows = [false, true].flatMap(responses => [false, true].flatMap(stream =>
+  [false, true].map(scoped => ({ responses, stream, scoped }))))
+
+async function runRagWorkflow({ responses, stream, scoped }: typeof ragWorkflows[number], beforeSecondChunk?: () => Promise<unknown>) {
+  disclosure.responses = responses
+  vi.stubEnv('BETTER_AUTH_SECRET', 'fixture_signing_secret_for_rag_parity')
+  vi.mocked(getRequestHeader).mockReturnValue('rag_admission_fixture_123456')
+  await s.t.run(ctx => ctx.db.patch(s.f.rows.learnAssessmentOpportunities, { phase: 'cancelled' }))
+  await addPilotWork()
+  const pin = { documentId: s.f.documentId, folderId: s.f.folderId, filename: 'source.txt', contentHash: 'a'.repeat(64), sourceRevision: 'source.r1' }
+  vi.mocked(searchDocuments).mockResolvedValue({ data: [0, 1, 2].map(index => ({ id: `chunk-${index}`, content: 'SOURCE_CONTENT', score: 0.9, attributes: pin })) })
+  vi.mocked(generateCompletion).mockResolvedValue({ model: SERVER_DEFAULT_MODEL, choices: [{ message: { content: 'Answer from the source [1]' } }] })
+  vi.mocked(generateCompletionStream).mockImplementation(async () => {
+    const parts = ['Answer ', 'from the ', 'source [1]']
+    return new ReadableStream({ async pull(controller) {
+      if (parts.length === 2) await beforeSecondChunk?.()
+      const content = parts.shift()
+      if (!content) return controller.close()
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`))
+    } }, { highWaterMark: 0 })
+  })
+  vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, stream, folderId: s.f.folderId,
+    ...(scoped ? { scope: { folderIds: [s.f.folderId] } } : {}) })
+  const cost = measureRequestCost()
+  const result = await rag(event)
+  const fixture = `rag.${scoped ? 'scoped' : 'folder'}.${stream ? 'stream' : 'answer'}.${responses ? 'responsesOn' : 'responsesOff'}`
+  return { fixture, cost, result }
+}
+
+test.each(ragWorkflows)('real RAG success matches dev (responses=$responses stream=$stream scoped=$scoped)', withSameOwnerPilotWork(async workflow => {
+  const { fixture, cost, result } = await runRagWorkflow(workflow)
+  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
+  if (workflow.responses && !pilotWork) expect(cost).toEqual((devRequests.requests as Record<string, Cost>)[fixture])
+  else expectRequestCost(fixture, cost, 1)
+}))
+
+test('RAG checks live source authority before returning each stream chunk', async () => {
+  const sent: string[] = []
+  vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
+    const reader = (stream as ReadableStream<Uint8Array>).getReader()
+    while (true) {
+      const part = await reader.read()
+      if (part.done) return sent.join('')
+      sent.push(new TextDecoder().decode(part.value))
+    }
+  })
+  await expect(runRagWorkflow({ responses: true, scoped: false, stream: true }, () =>
+    s.owner.mutation(api.documents.deleteDocument, { id: s.f.documentId }))).rejects.toMatchObject({ statusCode: 502 })
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toContain('Answer ')
+})
+
 test.each(['provider', 'stream', 'streamPartial'] as const)('real rag handler preserves dev %s failures', async mode => {
   vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, folderId: s.f.folderId, stream: mode !== 'provider' })
   const error = Object.assign(new Error('Fixture provider failure'), { statusCode: 429 })
