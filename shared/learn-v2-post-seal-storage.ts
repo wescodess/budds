@@ -17,6 +17,7 @@ export const LEARN_V2_PRACTICE_HELP_FINGERPRINT_VERSION = 'learn-v2.practice-hel
 const base = {
   userId: z.string().min(1).max(500), storageVersion: learnVersionSchema, createdAt: learnTimestampSchema,
   postSealStorageVersion: learnVersionSchema, learningVoidId: learnIdSchema<'learningVoids'>(),
+  pilotScoped: z.literal(true).optional(),
 }
 const check = { assessmentOpportunityId: learnIdSchema<'learnAssessmentOpportunities'>(), submissionId: learnIdSchema<'learnResponses'>() }
 const evidence = { evidenceStatus: z.enum(['available', 'evidence_unavailable']), invalidatedAt: learnTimestampSchema.optional() }

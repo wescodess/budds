@@ -1,7 +1,7 @@
 import { paginationOptsValidator, type PaginationResult } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { exportMeasurementPage, exportResponseReceiptPage, withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
+import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
@@ -12,7 +12,7 @@ import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } 
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, personalArchiveRows, pilotMarkerForTargets } from './lib/learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, personalArchiveRows, type PersonalArchiveAuthority } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
 
 // A single Convex document can approach 1 MiB. Keep pages comfortably below
@@ -29,8 +29,8 @@ function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: strin
 }
 
 async function exportOwnedPage<T extends PaginationResult<{ _id: string, userId?: unknown }>>(ctx: QueryCtx, userId: string,
-  collection: PersonalExportCollection, result: T, ordinaryPartition = false): Promise<T> {
-  return { ...result, page: await personalArchiveRows(ctx, userId, collection, result.page, ordinaryPartition) }
+  collection: PersonalExportCollection, result: T, ordinaryPartition = false, authority?: PersonalArchiveAuthority): Promise<T> {
+  return { ...result, page: await personalArchiveRows(ctx, userId, collection, result.page, ordinaryPartition, authority) }
 }
 
 function exportPublicLocator(value: string | undefined) {
@@ -82,7 +82,7 @@ export const getResponseReceiptPage = pilotMutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     const readCtx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
-    await requirePersonalExportAuthorization(readCtx, userId, args.authorizationId, { includeScope: true })
+    await requirePersonalExportAuthorization(readCtx, userId, args.authorizationId)
     return await exportResponseReceiptPage(readCtx, userId, boundedPaginationOpts(args.paginationOpts), Date.now())
   },
 })
@@ -98,17 +98,11 @@ export const getUserDataPage = pilotQuery({
     const partitioned = usesOrdinaryExportPartition(args.collection, args.paginationOpts.cursor)
     ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
-    const ordinaryFolderId = await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: !partitioned
-      && !withholdsMeasurementExport(args.collection) && isPilotScopedTable(args.collection)
-      && !['folders', 'documents', 'learningVoids', 'messages', 'tasks', 'sessionContent'].includes(args.collection) })
+    const authority = await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
+    const ordinaryPage = async <Collection extends Parameters<typeof personalOwnerPage>[2]>(collection: Collection) =>
+      await exportOwnedPage(ctx, userId, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts), partitioned, authority)
 
-    if (args.collection === 'documents') {
-      const result = await personalOwnerPage(ctx, userId, 'documents', paginationOpts)
-      const rows = result.page.filter(row => !row.pilotScoped)
-      const extraFolders = new Set(rows.filter(row => row.folderId !== ordinaryFolderId).map(row => row.folderId))
-      const marker = await pilotMarkerForTargets(ctx, userId, [...extraFolders].map(id => ({ table: 'folders', id })))
-      return { ...result, page: rows.filter(row => row.folderId !== marker?.folderId) }
-    }
+    if (args.collection === 'documents') return await ordinaryPage('documents')
     if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row))
     if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row))
     if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
@@ -120,8 +114,6 @@ export const getUserDataPage = pilotQuery({
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')
       return result
     }
-    const ordinaryPage = async <Collection extends Parameters<typeof personalOwnerPage>[2]>(collection: Collection) =>
-      await exportOwnedPage(ctx, userId, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts), partitioned)
     if (args.collection === 'messages') {
       const page = await ordinaryPage('messages')
       return { ...page, page: await Promise.all(page.page.map(row => exportRetainedMessage(ctx, userId, row))) }
@@ -410,8 +402,8 @@ export const getAttemptAnswersPage = pilotQuery({
     const userId = await requireAuth(ctx)
     const attempt = await ctx.db.get('quizAttempts', args.attemptId)
     if (!attempt || attempt.userId !== userId) return null
-    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: true })
-    await assertPilotGenerationAllowed(ctx, [{ table: 'quizzes', id: attempt.quizId }], userId)
+    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
+    assertStoredOrdinaryScope(attempt)
 
     return await ctx.db
       .query('attemptAnswers')

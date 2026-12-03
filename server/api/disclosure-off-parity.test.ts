@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto'
 import { getFunctionName, type FunctionReference } from 'convex/server'
 import { unzipSync } from 'fflate'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { api, internal } from '../../convex/_generated/api'
+import { api } from '../../convex/_generated/api'
 import { HELP_OWNER, helpConsumerFixture } from '../../tests/fixtures/learn-v2-help-consumers'
-import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
+import { expectIdlePilotParity, provisionParityPilot, seedParityPilotWork, type OrdinaryPilotCost as Cost } from '../../tests/fixtures/learn-v2-pilot-work'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
@@ -107,30 +107,35 @@ async function resetFixture() {
 beforeEach(resetFixture)
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
-type Cost = { ranges: number, rows: number, writes: number }
-let pilotWork: { open: boolean, idleCosts: Map<string, Cost>, idleResults: Map<string, string> } | null = null
+let pilotWork: { open: boolean, registeredIdle?: true, idleCosts: Map<string, Cost>, idleResults: Map<string, string> } | null = null
+let ordinaryRequestCosts: Map<string, Cost> | null = null
 
 function withSameOwnerPilotWork<Args extends unknown[]>(run: (...args: Args) => Promise<void>) {
   return async (...args: Args) => {
-    await run(...args)
     const idleCosts = new Map<string, Cost>(), idleResults = new Map<string, string>()
+    ordinaryRequestCosts = new Map()
     try {
+      await run(...args)
+      await resetFixture()
+      pilotWork = { open: false, registeredIdle: true, idleCosts, idleResults }
+      await run(...args)
       for (const open of [false, true]) {
         await resetFixture()
         pilotWork = { open, idleCosts, idleResults }
         await run(...args)
       }
-    } finally { pilotWork = null }
+    } finally { pilotWork = null; ordinaryRequestCosts = null }
   }
 }
 
 async function addPilotWork() {
   const state = pilotWork
+  if (state?.registeredIdle) return await provisionIdlePilot()
   if (state) await s.t.run(ctx => seedParityPilotWork(ctx, HELP_OWNER.tokenIdentifier, s.f.rows.learnAssessmentOpportunities, state.open))
 }
 
 function expectPilotWorkResult(name: string, value: unknown) {
-  if (!pilotWork) return
+  if (!pilotWork || pilotWork.registeredIdle) return
   const actual = createHash('sha256').update(JSON.stringify(value)).digest('hex')
   if (pilotWork.open) expect(actual, `${name} with open pilot work`).toBe(pilotWork.idleResults.get(name))
   else pilotWork.idleResults.set(name, actual)
@@ -157,11 +162,18 @@ function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> =
 }
 
 function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0) {
+  if (pilotWork?.registeredIdle) {
+    const ordinary = ordinaryRequestCosts?.get(name)
+    expect(ordinary, name).toBeDefined()
+    expectIdlePilotParity(name, ordinary!, cost)
+    return
+  }
   if (pilotWork) {
     if (pilotWork.open) expect(cost, `${name} with open pilot work`).toEqual(pilotWork.idleCosts.get(name))
     else pilotWork.idleCosts.set(name, cost)
     return
   }
+  ordinaryRequestCosts?.set(name, { ...cost })
   const baseline = (devRequests.requests as Record<string, typeof cost>)[name]!
   expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + extraRanges)
   expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
@@ -283,8 +295,10 @@ test('off-state interjection deletion accepts an ordinary ready answer with dev 
   expectRequestCost('interjectionDelete', cost, 1)
 }))
 
+let ordinaryArchiveEntries: Record<string, string>
 test('off-state personal ZIP keeps dev data, entries and transaction costs', withSameOwnerPilotWork(async () => {
   await addPilotWork()
+  const storedExposures = new Set<string>((await s.exposures()).map(row => row._id))
   vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
   let bytes: Uint8Array | undefined
   vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
@@ -296,7 +310,21 @@ test('off-state personal ZIP keeps dev data, entries and transaction costs', wit
   const entries = unzipSync(bytes!)
   const digest = createHash('sha256')
   for (const name of Object.keys(entries).sort()) digest.update(name).update('\0').update(entries[name]!)
-  if (!pilotWork) expect(digest.digest('hex')).toBe(devRequests.personalZipSha256)
+  const entryDigests = Object.fromEntries(Object.entries(entries).map(([file, content]) => {
+    if (file !== 'learnAssessmentExposures.json') return [file, createHash('sha256').update(content).digest('hex')]
+    const rows = JSON.parse(new TextDecoder().decode(content)) as Array<{ _id: string, _creationTime: number }>
+    const exposureFacts = rows.map(row => {
+      if (storedExposures.has(row._id)) return row
+      const { _id, _creationTime, ...fact } = row
+      return fact
+    })
+    return [file, createHash('sha256').update(JSON.stringify(exposureFacts)).digest('hex')]
+  }))
+  if (!pilotWork) {
+    expect(digest.digest('hex')).toBe(devRequests.personalZipSha256)
+    ordinaryArchiveEntries = entryDigests
+  } else if (pilotWork.registeredIdle) for (const file of new Set([...Object.keys(entryDigests), ...Object.keys(ordinaryArchiveEntries)]))
+    expect.soft(entryDigests[file], file).toBe(ordinaryArchiveEntries[file])
   expectPilotWorkResult('personalZip', Object.keys(entries).sort())
   expectRequestCost('personalZip', cost)
 }))
@@ -368,7 +396,7 @@ test('off-state Nitro folder chat handles 65 references and classifies the final
   expect(await rag(event)).toBeDefined()
   expect(generateCompletion).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
-  await s.t.run(ctx => ctx.db.patch(fileIds.at(-1)!, { folderId: pilotFolder }))
+  await s.t.run(ctx => ctx.db.patch(fileIds.at(-1)!, { folderId: pilotFolder, pilotScoped: true }))
   await expect(rag(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
   expect(generateCompletion).toHaveBeenCalledOnce()
 })
@@ -598,25 +626,83 @@ async function runRagWorkflow({ responses, stream, scoped }: typeof ragWorkflows
 test.each(ragWorkflows)('real RAG success matches dev (responses=$responses stream=$stream scoped=$scoped)', withSameOwnerPilotWork(async workflow => {
   const { fixture, cost, result } = await runRagWorkflow(workflow)
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
-  if (workflow.responses && !pilotWork) expect(cost).toEqual((devRequests.requests as Record<string, Cost>)[fixture])
-  else expectRequestCost(fixture, cost, 1)
+  expectRequestCost(fixture, cost, Number(!workflow.responses))
 }))
 
-test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (responses=$responses stream=$stream scoped=$scoped)', async workflow => {
-  disclosure.responses = true
-  disclosure.enrollment = true
-  const catalog = s.f.rows.learnAssessmentCatalogs
-  await s.t.run(ctx => ctx.db.patch(catalog, { measurementCapability: { enabled: true } }))
-  await expect(s.t.mutation(internal.learnV2PilotSpaces.create, {
-    tokenIdentifier: HELP_OWNER.tokenIdentifier, idempotencyKey: 'idle-rag-parity-pilot',
-  })).resolves.not.toBeNull()
-  await s.t.run(ctx => ctx.db.patch(catalog, { measurementCapability: undefined }))
-  disclosure.enrollment = false
+async function provisionIdlePilot() {
+  return await provisionParityPilot(s.t, HELP_OWNER.tokenIdentifier, s.f.rows.learnAssessmentCatalogs, disclosure)
+}
 
+test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (responses=$responses stream=$stream scoped=$scoped)', async workflow => {
+  await provisionIdlePilot()
   const { fixture, cost, result } = await runRagWorkflow(workflow)
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
   const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
   expect(cost).toEqual({ ...baseline, ranges: baseline.ranges + Number(!workflow.responses && !workflow.scoped) })
+})
+
+test.each([false, true])('responses-off RAG reuses file scope across folders with an idle pilot (stream=%s)', async stream => {
+  const folderId = await s.owner.mutation(api.folders.createFolder, { name: 'Ordinary chat context' })
+  const run = async () => {
+    vi.mocked(getRequestHeader).mockReturnValue('rag_admission_fixture_123456')
+    vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, stream, folderId, scope: { fileIds: [s.f.documentId] } })
+    vi.mocked(generateCompletionStream).mockImplementation(async () => new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Answer [1]"}}]}\n\n'))
+      controller.close()
+    } }))
+    const cost = measureRequestCost()
+    const result = await rag(event)
+    return { result, cost }
+  }
+  const before = await run()
+  await provisionIdlePilot()
+  const after = await run()
+  expect(after.result).toEqual(before.result)
+  expect(after.cost).toEqual(before.cost)
+  expectRequestCost('rag.scoped.files', after.cost, 1)
+})
+
+test('quiz generation refuses an idle pilot folder when the wizard includes an ordinary task', async () => {
+  const spaceId = await provisionIdlePilot()
+  const folderId = (await s.t.run(ctx => ctx.db.get(spaceId)))!.folderId
+  const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'quiz-generation', title: 'Quiz' })
+  vi.mocked(readBody).mockResolvedValue({ folderId, taskId, model: SERVER_DEFAULT_MODEL, topics: ['Topic'] })
+  await expect(quiz(event)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+  expect(generateCompletion).not.toHaveBeenCalled()
+})
+
+test('ordinary Void listing reuses access authority with a registered idle pilot', async () => {
+  const run = async () => {
+    const cost = measureRequestCost()
+    const { page, isDone } = await query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor: null, numItems: 8 } })
+    return { page, isDone, cost }
+  }
+  const before = await run()
+  expect(before.page).toHaveLength(1)
+  await provisionIdlePilot()
+  expect(await run()).toEqual(before)
+})
+
+test('Void listing resumes on the index that issued each cursor', async () => {
+  const folderId = await s.owner.mutation(api.folders.createFolder, { name: 'Second ordinary Void' })
+  const { _id: learningVoidId } = await s.owner.mutation(api.learnV2Lifecycle.createLearningVoid, {
+    folderId, title: 'Second ordinary Void', idempotencyKey: 'second-ordinary-void',
+  })
+  const read = (cursor: string | null, numItems = 1) =>
+    s.owner.query(api.learnV2Lifecycle.listLearningVoids, { paginationOpts: { cursor, numItems } })
+  const legacy = await read(null)
+  expect(legacy.page.map(row => row._id)).toEqual([s.f.learningVoidId])
+  expect(legacy.isDone).toBe(false)
+
+  await provisionIdlePilot()
+  const scoped = await read(null)
+  expect(scoped.page).toEqual(legacy.page)
+  expect(scoped.continueCursor).not.toBe(legacy.continueCursor)
+  for (const cursor of [legacy.continueCursor, scoped.continueCursor]) {
+    const page = await read(cursor, 8)
+    expect(page.page.map(row => row._id)).toEqual([learningVoidId])
+    expect(page.isDone).toBe(true)
+  }
 })
 
 test('RAG checks live source authority before returning each stream chunk', async () => {

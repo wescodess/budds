@@ -1,6 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { ownerPilotMarker, pilotWriteContext } from './learnV2PilotBoundary'
+import { ownerPilotMarker, pilotMarkerForOwner, pilotWriteContext } from './learnV2PilotBoundary'
 
 type AccessKind = Doc<'learnPilotAccessLosses'>['entitlement']
 type AccessScope = { userId: string, learningVoidId: Id<'learningVoids'> }
@@ -18,7 +18,8 @@ function accessLosses(ctx: QueryCtx | MutationCtx, scope: AccessScope, entitleme
 export async function recordPilotEntitlementChange(ctx: MutationCtx, user: Doc<'users'>, kind: AccessKind, change: Entitlement) {
   const previous = accessFor(user, kind)
   if (!user.hasPilotAuthority || user.hasRetiringPilot || previous?.enabled === change.enabled || change.enabled && !previous) return
-  const marker = await ownerPilotMarker(ctx, user.tokenIdentifier)
+  const marker = user.pilotLearningVoidId ? await pilotMarkerForOwner(ctx, user.tokenIdentifier, { learningVoidId: user.pilotLearningVoidId })
+    : await ownerPilotMarker(ctx, user.tokenIdentifier)
   if (!marker?.learningVoidId || marker.retirement) return
   const scope = { userId: user.tokenIdentifier, learningVoidId: marker.learningVoidId }
   if (change.enabled) {

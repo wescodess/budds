@@ -374,7 +374,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
   const targets = (references: LearnHelpReference[]) => references.flatMap(reference => [...pilotTargets(helpReference, reference)])
   const scopeTargets = targets(input.scope?.references ?? [])
   const secondaryTargets = targets(ordinarySecondary ?? [])
-  const pilot = await pilotMarkerForTargets(ctx, userId, [...scopeTargets, ...secondaryTargets], ordinarySecondary !== undefined)
+  const pilot = await pilotMarkerForTargets(ctx, userId, [...scopeTargets, ...secondaryTargets], { indexedSingleTarget: ordinarySecondary !== undefined })
   const requireOrdinary = async (inputs: PilotTarget[]) => {
     if (pilot && inputs.length && await matchesPilotTargets(ctx, pilot, inputs)) throw new PilotHelpScope()
   }

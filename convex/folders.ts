@@ -579,7 +579,6 @@ export const resolveScope = pilotQuery({
         const doc = await ctx.db.get(id)
         if (doc?.userId !== userId) continue
         add(doc)
-        if (args.rootFolderId && !checkedFolders.has(doc.folderId)) uncheckedFolders.add(doc.folderId)
       }
       return { documentIds: [...documents.keys()], documents: [...documents.values()], ownedFolderIds,
         ...(uncheckedFolders.size ? { uncheckedFolderIds: [...uncheckedFolders] } : {}) }

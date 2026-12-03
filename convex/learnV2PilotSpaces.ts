@@ -28,7 +28,7 @@ export const assertRouteTarget = query({
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new LearnAccessError('Unauthenticated')
     const targets = [...args.references.flatMap(reference => [...pilotTargets(helpReference, reference)]), ...(args.targets ?? [])]
-    const marker = await pilotMarkerForTargets(ctx, identity.tokenIdentifier, targets)
+    const marker = await pilotMarkerForTargets(ctx, identity.tokenIdentifier, targets, { routeScope: true })
     if (marker && await matchesPilotTargets(ctx, marker, targets)) throw new ConvexError({ code: PILOT_GENERATION_OFF })
     return null
   },
@@ -68,10 +68,11 @@ export const create = internalMutation({
       revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
     const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working',
       assessmentContract: renderEqualGroupsSession('unused').assessmentRubric })
-    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId,
+      creationKey: idempotencyKey, provisionedOnly: true })
     const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!user) throw new Error('Pilot owner unavailable')
-    await ctx.db.patch(user._id, { hasPilotAuthority: true })
+    await ctx.db.patch(user._id, { hasPilotAuthority: true, pilotLearningVoidId: learningVoidId })
     forgetOwnerPilotMarker(ctx, userId)
     const scope = { markerId, userId }
     await registerPilotMember(ctx, scope, 'folders', folderId)

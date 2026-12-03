@@ -1,4 +1,4 @@
-import { ownerPilotMarkerForObservedScope, pilotPartitionPage } from './lib/learnV2PilotBoundary'
+import { hasObservedPilotAuthority, hasStoredPilotScope, pilotPartitionPage } from './lib/learnV2PilotBoundary'
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
@@ -304,14 +304,17 @@ export const listLearningVoids = query({
   returns: v.object({ page: v.array(voidSummary), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx)
-    const marker = await ownerPilotMarkerForObservedScope(ctx, userId)
-    const paging = pilotPartitionPage(args.paginationOpts.cursor, !!marker)
+    const paging = pilotPartitionPage(args.paginationOpts.cursor, hasObservedPilotAuthority(ctx, userId))
     const voids = ctx.db.query('learningVoids')
     const page = await (paging.partitioned ? voids.withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
       : voids.withIndex('by_userId', q => q.eq('userId', userId)))
       .paginate({ cursor: paging.cursor, numItems: Math.min(MAX_LIST_PAGE_SIZE, Math.max(1, Math.floor(args.paginationOpts.numItems))) })
     const live = []
-    for (const row of page.page) if (!row.pilotScoped && row.folderId !== marker?.folderId && await isLiveOwnedVoid(ctx, userId, row._id)) live.push(projectFields(voidSummary.fields, row))
+    for (const row of page.page) {
+      if (row.pilotScoped) continue
+      const folder = await ctx.db.get(row.folderId)
+      if (folder?.userId === userId && !hasStoredPilotScope(folder)) live.push(projectFields(voidSummary.fields, row))
+    }
     return { page: live, isDone: page.isDone, continueCursor: paging.continuation(page.continueCursor),
       splitCursor: page.splitCursor ? paging.continuation(page.splitCursor) : page.splitCursor, pageStatus: page.pageStatus }
   },

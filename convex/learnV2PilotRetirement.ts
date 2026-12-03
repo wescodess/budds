@@ -552,7 +552,7 @@ export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, use
   if (marker.retirement) return
   await recordPilotEvidenceChange(ctx, userId, true)
   await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
-  await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
+  await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now(), provisionedOnly: undefined })
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   if (user) await ctx.db.patch(user._id, { hasRetiringPilot: true, hasPilotCanvasChecks: undefined })
   forgetOwnerPilotMarker(ctx, userId)
@@ -783,7 +783,7 @@ export const runBatch = internalMutation({
           await ctx.db.delete(marker._id)
           await clearPilotReportRetirement(ctx, args.userId)
           const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', args.userId)).unique()
-          if (user) await ctx.db.patch(user._id, { hasPilotAuthority: undefined, hasRetiringPilot: undefined, hasPilotProofs: undefined })
+          if (user) await ctx.db.patch(user._id, { hasPilotAuthority: undefined, pilotLearningVoidId: undefined, hasRetiringPilot: undefined, hasPilotProofs: undefined })
           if (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', args.userId)).first())
             await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId: args.userId })
           return

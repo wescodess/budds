@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed, outsidePilotSpace, ownerPilotMarkerForObservedScope, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasObservedPilotAuthority, observedPilotVoidId, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
 import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
@@ -1326,8 +1326,7 @@ export const listResumeCandidates = query({
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner) return []
-    const pilot = await ownerPilotMarkerForObservedScope(ctx, userId)
-    const pilotVoid = pilot?.learningVoidId
+    const pilotVoid = owner.pilotLearningVoidId
     const recent = ctx.db.query('learningThreads')
     const recentThreads = pilotVoid ? await takeWithoutLegacyPilotRows(recent.withIndex('by_owner_pilot_updatedAt', q =>
       q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc'), RESUME_CANDIDATE_LIMIT, row => row.learningVoidId === pilotVoid)
@@ -1351,8 +1350,8 @@ export const listResumeCandidates = query({
       for (const thread of changedThreads) threads.set(String(thread._id), thread)
     }
     const vulnerable = ctx.db.query('masteryRecords')
-    const vulnerableRecords = pilot?.objectiveId ? await takeWithoutLegacyPilotRows(vulnerable.withIndex('by_owner_pilot_state_updatedAt', q =>
-      q.eq('userId', userId).eq('pilotScoped', undefined).eq('state', 'needs_review')).order('desc'), RESUME_SIGNAL_LIMIT, row => row.objectiveId === pilot.objectiveId)
+    const vulnerableRecords = owner.hasPilotAuthority ? await vulnerable.withIndex('by_owner_pilot_state_updatedAt', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined).eq('state', 'needs_review')).order('desc').take(RESUME_SIGNAL_LIMIT)
       : await vulnerable.withIndex('by_userId_and_state_and_updatedAt', q => q.eq('userId', userId).eq('state', 'needs_review')).order('desc').take(RESUME_SIGNAL_LIMIT)
     for (const record of vulnerableRecords) {
       const activityQuery = ctx.db.query('learningThreadActivities')
@@ -1366,7 +1365,8 @@ export const listResumeCandidates = query({
       }
     }
     const candidates = []
-    for (const thread of await outsidePilotSpace(ctx, 'learningThreads', [...threads.values()])) {
+    for (const thread of threads.values()) {
+      if (thread.pilotScoped || pilotVoid && thread.learningVoidId === pilotVoid) continue
       if (thread.deletionStartedAt !== undefined || ['ended', 'rollback'].includes(thread.lifecycle)) continue
       const projectionFallback = unavailableThreadProjection(thread, owner._id)
       const fallback = { ownerId: owner._id, threadId: thread._id, outcome: projectionFallback.thread.outcome, intent: thread.intent,
@@ -1416,9 +1416,8 @@ export const listThreadHistory = query({
   returns: v.object({ page: v.array(v.object({ threadId: v.id('learningThreads'), outcome: v.string(), lifecycle: adaptiveLifecycle, updatedAt: v.number() })), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    const position = pilotPartitionPage(args.cursor, false)
-    const pilotVoid = position.partitioned ? undefined : (await ownerPilotMarkerForObservedScope(ctx, userId))?.learningVoidId
-    const paging = args.cursor === null && pilotVoid ? pilotPartitionPage(null, true) : position
+    const paging = pilotPartitionPage(args.cursor, hasObservedPilotAuthority(ctx, userId))
+    const pilotVoid = observedPilotVoidId(ctx, userId)
     const history = ctx.db.query('learningThreads')
     const result = await (paging.partitioned ? history.withIndex('by_owner_pilot_updatedAt', q => q.eq('userId', userId).eq('pilotScoped', undefined))
       : history.withIndex('by_userId_and_updatedAt', q => q.eq('userId', userId))).order('desc')

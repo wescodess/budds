@@ -1,7 +1,7 @@
 import { makeFunctionReference } from 'convex/server'
 import { asObjectValidator, type GenericValidator, type PropertyValidators } from 'convex/values'
 import * as server from '../_generated/server'
-import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, pilotMarkerReadContext, pilotTargets, storesPilotScope, type PilotTarget } from './learnV2PilotBoundary'
+import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope, pilotMarkerReadContext, pilotTargets, storesPilotScope, type PilotTarget } from './learnV2PilotBoundary'
 import { isPilotScopedTable, scopeFields } from './learnV2PilotReferences'
 import { protectLearnCheckWrites } from './learnV2PilotCheckDisposition'
 
@@ -36,6 +36,7 @@ async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, 
   }
   const beforeWrite = (target: object, method: (...args: never[]) => unknown) => async (...args: unknown[]) => {
     await finish()
+    if (userId && unresolved.size) await assertUnloadedPilotRoots(ctx, userId, unresolved.values())
     return Reflect.apply(method, target, args)
   }
   const observe = (row: unknown) => {

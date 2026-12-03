@@ -1,8 +1,18 @@
 import type { GenericValidator } from 'convex/values'
-import type { TableNames } from '../_generated/dataModel'
+import type { Doc, TableNames } from '../_generated/dataModel'
 import schema from '../schema'
 
 export type PilotTarget = { table: string, id: string }
+
+const acceptsPilotTag = (validator: GenericValidator): boolean =>
+  validator.kind === 'object' ? 'pilotScoped' in validator.fields
+    : validator.kind === 'union' && validator.members.every(acceptsPilotTag)
+
+type PilotTaggedTable = { [Table in TableNames]: 'pilotScoped' extends keyof Doc<Table> ? Table : never }[TableNames]
+
+export function supportsPilotTag(table: TableNames): table is PilotTaggedTable {
+  return acceptsPilotTag(schema.tables[table].validator)
+}
 
 export const contributionSourceTables = {
   chat: 'messages',
@@ -125,7 +135,8 @@ export function* referenceTargets(fields: Iterable<Reference>, value: unknown): 
 }
 
 const excludedFields = (table: string, path: string) =>
-  table === 'folders' && path.startsWith('referenceScope.')
+  table === 'users' && path === 'pilotLearningVoidId'
+  || table === 'folders' && path.startsWith('referenceScope.')
   || table === 'searchQuotaBuckets' && path !== 'learningVoidId'
 
 const taskResultFields: Reference[] = [

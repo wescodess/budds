@@ -36,6 +36,7 @@ export default defineSchema({
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
     hasPilotCanvasChecks: v.optional(v.literal(true)),
     hasPilotAuthority: v.optional(v.literal(true)),
+    pilotLearningVoidId: v.optional(v.id('learningVoids')),
     hasRetiringPilot: v.optional(v.literal(true)),
     hasPilotProofs: v.optional(v.literal(true)),
     hasPilotStimulusHistory: v.optional(v.literal(true)),
@@ -48,6 +49,7 @@ export default defineSchema({
     learningVoidId: v.optional(v.id('learningVoids')),
     objectiveId: v.optional(v.id('learnObjectives')),
     creationKey: v.optional(v.string()),
+    provisionedOnly: v.optional(v.literal(true)),
     evidenceWithdrawnAt: v.optional(v.number()),
     noveltyVerificationDeadline: v.optional(v.number()),
     evidenceWithdrawal: v.optional(v.object({
@@ -65,6 +67,7 @@ export default defineSchema({
   }).index('by_folderId', ['folderId'])
     .index('by_learningVoidId', ['learningVoidId'])
     .index('by_userId_and_creationKey', ['userId', 'creationKey'])
+    .index('by_userId_and_provisionedOnly', ['userId', 'provisionedOnly'])
     .index('by_evidenceWithdrawal_updatedAt', ['evidenceWithdrawal.updatedAt'])
     .index('by_retirementUpdatedAt', ['retirementUpdatedAt']),
 
@@ -1226,6 +1229,7 @@ export default defineSchema({
   courseSections: defineTable({
     courseId: v.id('courses'),
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     order: v.number(),
     title: v.string(),
     knowledgeType: v.union(
@@ -1278,6 +1282,7 @@ export default defineSchema({
   })
     .index('by_courseId', ['courseId'])
     .index('by_courseId_and_order', ['courseId', 'order'])
+    .index('by_owner_pilot', ['userId', 'pilotScoped'])
     .index('by_userId', ['userId']),
 
   courseSourceDocs: defineTable({

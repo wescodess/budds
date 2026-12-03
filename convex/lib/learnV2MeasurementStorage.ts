@@ -13,7 +13,8 @@ export { postSealTeachingSourceValidator, postSealPracticeBindingFields, postSea
 
 // Storage shapes only. Admission, payload limits and command validators are
 // supplied by the following serial contracts; no current player writes these.
-const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number() }
+const base = { userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(),
+  pilotScoped: v.optional(v.literal(true)) }
 const evidenceState = {
   evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable')),
   invalidatedAt: v.optional(v.number()),
@@ -235,10 +236,9 @@ const purpose = v.union(
 )
 export const assessmentOpportunityFields = {
   ...base, ...v2Scope, ...evidenceState, delayedCheckId: v.string(), purpose, assessmentPins, scoringBinding,
-  pilotScoped: v.optional(v.literal(true)),
   pilotDeliverySessionId: v.optional(v.id('studySessions')), pilotDeliveryDeniedAt: v.optional(v.number()), pilotLearnerCancelledAt: v.optional(v.number()),
   pilotDeliveryWitness: v.optional(v.object({ effectiveAt: v.number(), openAt: v.number(), closeAt: v.number(), surface: v.union(v.literal('today'), v.literal('canvas')),
-    surfaceEndsAt: v.optional(v.number()) })),
+    discoveredAtOpening: v.optional(v.literal(true)), surfaceEndsAt: v.optional(v.number()) })),
   pilotSurfaceLostAt: v.optional(v.number()),
   assignmentId: v.optional(v.id('learnMeasurementAssignments')), horizonDays: v.optional(horizon),
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),
@@ -275,7 +275,7 @@ export const assessmentExposureValidator: Validator<Infer<typeof legacyExposureV
   & { practiceHelp?: Infer<typeof practiceHelpExposureValidator> }, 'required', string>
   = v.union(legacyExposureValidator, practiceExposureValidator)
 const slotBase = {
-  ...base, ...evidenceState, pilotScoped: v.optional(v.literal(true)),
+  ...base, ...evidenceState,
   slotKey: v.string(), blockId: v.string(), promptDigest: v.string(), promptRevision: v.number(), responseFormatVersion: v.string(),
   deliveryExposureId: v.id('learnAssessmentExposures'), revision: v.number(),
   status: v.union(v.literal('open'), v.literal('accepted'), v.literal('terminal')),
@@ -288,7 +288,6 @@ export const responseSlotValidator = v.union(
   v.object({ ...slotBase, ...standaloneScope, stage: v.literal('diagnostic') }),
 )
 const responseBase = {
-  pilotScoped: v.optional(v.literal(true)),
   masteryAtAcceptance: v.optional(v.object({ performanceTimezone: v.string(), opportunityRevision: v.number(), state: masteryStateValidator, recordRevision: v.number(),
     firstIndependentLocalDate: v.union(v.string(), v.null()), firstIndependentTimezone: v.union(v.string(), v.null()) })),
   ...base, ...evidenceState, acceptedAt: v.number(), payloadDigest: v.string(), confidence: v.optional(v.number()),
@@ -315,9 +314,11 @@ const responseChildScope = v.union(
   v.object({ threadId: v.id('learningThreads') }),
 )
 // Child aggregate anchors are repeated for indexed, child-first cleanup.
+const responseBodyFields = { ...base, submissionId: v.id('learnResponses'),
+  payload: body, payloadBytes: v.number(), payloadDigest: v.string() }
 export const responseBodyValidator = v.union(
-  v.object({ ...base, submissionId: v.id('learnResponses'), learningVoidId: v.id('learningVoids'), payload: body, payloadBytes: v.number(), payloadDigest: v.string() }),
-  v.object({ ...base, submissionId: v.id('learnResponses'), threadId: v.id('learningThreads'), payload: body, payloadBytes: v.number(), payloadDigest: v.string() }),
+  v.object({ ...responseBodyFields, learningVoidId: v.id('learningVoids') }),
+  v.object({ ...responseBodyFields, threadId: v.id('learningThreads') }),
 )
 export const responseEvidenceLinkFields = {
   ...base, ...evidenceState, submissionId: v.id('learnResponses'), aggregate: responseChildScope,
@@ -335,7 +336,6 @@ export const responseIntegrityFields = {
 }
 const receiptBase = {
   ...base, learningVoidId: v.optional(v.id('learningVoids')), threadId: v.optional(v.id('learningThreads')),
-  pilotScoped: v.optional(v.literal(true)),
   idempotencyKeyHash: v.string(), requestDigest: v.string(), commandVersion: v.string(), target: v.optional(target),
 }
 const terminalizedResult = v.object({ kind: v.literal('terminalized'), target, revision: v.number(),

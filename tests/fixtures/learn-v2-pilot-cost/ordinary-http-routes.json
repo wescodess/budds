@@ -1,0 +1,20 @@
+{
+  "audio-overview/generate.post.ts": ["audio.generate.folder", "audio.generate.explicit", "audio.generate.legacy"],
+  "audio-overview/interject.post.ts": ["audioInterjection", "audio.interject.ready"],
+  "audio-overview/interjections/[interjectionId]/index.delete.ts": ["interjectionDelete"],
+  "audio-overview/interjections/[interjectionId]/media.get.ts": ["media.interjection"],
+  "audio-overview/jobs/step.post.ts": ["audio.step.existing", "audio.step.commit-scene", "audio.step.scene-context", "audio.step.claim-render", "audio.step.publish", "audio.step.align", "audio.step.fail"],
+  "audio-overview/media/[artifactId].get.ts": ["media.owner"],
+  "audio-overview/public/[token]/media.get.ts": ["media.shared"],
+  "chat/general.post.ts": ["general.success"],
+  "course/generate-outline.post.ts": ["outline.success", "outline.65sources"],
+  "course/generate-section.post.ts": ["section.success", "section.65sources", "section.task"],
+  "export/me.get.ts": ["personalZip"],
+  "flashcards/generate.post.ts": ["flashcards.success", "flashcards.room.tasktrue", "flashcards.room.taskfalse"],
+  "learn/section-cache-payload.get.ts": ["sectionCache", "sectionCache.responsesOn.unrelatedCheck", "sectionCache.responsesOn.idle"],
+  "quiz/assess-attempt.post.ts": ["quizAssessment"],
+  "quiz/generate.post.ts": ["quiz.success", "quizWizard"],
+  "quiz/topics.post.ts": ["topics.success"],
+  "rag/chat.post.ts": ["rag.scoped.files", "rag.scoped.folders", "rag.success", "rag.folder.answer.responsesOff", "rag.folder.stream.responsesOff", "rag.folder.answer.responsesOn", "rag.folder.stream.responsesOn", "rag.scoped.answer.responsesOff", "rag.scoped.stream.responsesOff", "rag.scoped.answer.responsesOn", "rag.scoped.stream.responsesOn"],
+  "rag/search.post.ts": ["search.success"]
+}

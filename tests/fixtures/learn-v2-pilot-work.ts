@@ -1,5 +1,40 @@
 import type { Id } from '../../convex/_generated/dataModel'
 import type { MutationCtx } from '../../convex/_generated/server'
+import type { TestConvex } from 'convex-test'
+import { expect } from 'vitest'
+import { internal } from '../../convex/_generated/api'
+import type schema from '../../convex/schema'
+
+export type OrdinaryPilotCost = { ranges: number, rows: number, writes: number }
+
+export function expectIdlePilotParity(name: string, ordinary: OrdinaryPilotCost, idle: OrdinaryPilotCost) {
+  expect.soft(idle.ranges, `${name} idle pilot ranges`).toBeLessThanOrEqual(ordinary.ranges + 1)
+  expect.soft(idle.rows, `${name} idle pilot documents`).toBe(ordinary.rows)
+  expect(idle.writes, `${name} idle pilot writes`).toBe(ordinary.writes)
+}
+
+export async function provisionParityPilot(t: TestConvex<typeof schema>, userId: string,
+  catalogId: Id<'learnAssessmentCatalogs'>, flags: { responses: boolean, enrollment: boolean }) {
+  const { responses, enrollment } = flags
+  const { original } = await t.run(async ctx => {
+    const catalog = await ctx.db.get(catalogId)
+    if (!catalog || catalog.userId !== userId) throw new Error('Missing ordinary parity catalog')
+    await ctx.db.patch(catalogId, { measurementCapability: { enabled: true } })
+    return { original: catalog.measurementCapability }
+  })
+  flags.responses = true
+  flags.enrollment = true
+  try {
+    const spaceId = await t.mutation(internal.learnV2PilotSpaces.create, { tokenIdentifier: userId,
+      idempotencyKey: 'idle-parity-pilot' })
+    if (!spaceId) throw new Error('Could not provision the idle parity pilot')
+    return spaceId
+  } finally {
+    await t.run(ctx => ctx.db.patch(catalogId, { measurementCapability: original }))
+    flags.responses = responses
+    flags.enrollment = enrollment
+  }
+}
 
 export async function seedParityPilotWork(ctx: MutationCtx, userId: string, templateId: Id<'learnAssessmentOpportunities'>,
   open: boolean, existingMarkerId?: Id<'learnPilotFolderTombstones'>, templateOwner = userId) {

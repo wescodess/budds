@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { convexTest, type TestConvex } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
 import { convexToJson, ConvexError, jsonToConvex, type JSONValue, type Value } from 'convex/values'
+import ts from 'typescript'
 import { afterEach, expect, test, vi } from 'vitest'
 import { api, internal } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
@@ -13,22 +14,26 @@ import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measuremen
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canvas'
-import { seedParityPilotWork } from '../../tests/fixtures/learn-v2-pilot-work'
+import { expectIdlePilotParity, provisionParityPilot, seedParityPilotWork, type OrdinaryPilotCost as Cost } from '../../tests/fixtures/learn-v2-pilot-work'
 import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
 import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 import registrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-registrations.json'
 import golden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-registrations.json'
+import httpGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
+import httpRoutes from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-http-routes.json'
 import fallbacks from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-scope-fallbacks.json'
+import ownerMarkerFallbacks from '../../tests/fixtures/learn-v2-pilot-cost/owner-marker-fallbacks.json'
 
 const modules = import.meta.glob('../../convex/**/*.ts')
+const sourceFiles = import.meta.glob(['../../convex/**/*.ts', '!../../convex/**/*.test.ts', '!../../convex/_generated/**'],
+  { eager: true, import: 'default', query: '?raw' }) as Record<string, string>
 const userId = 'https://parity.example|ordinary-registration'
 const now = 1_800_000_000_001
 const endpoints = Object.entries(registrations).flatMap(([module, names]) => names.map(name => ({ module, name, endpoint: `${module}:${name}` })))
 type Owner = ReturnType<TestConvex<typeof schema>['withIdentity']>
 type Test = TestConvex<typeof schema>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
-type Cost = { ranges: number, rows: number, writes: number }
 type Context = MutationCtx | QueryCtx
 type Validator = { type: string, tableName?: string, value?: unknown, keys?: Validator, values?: Validator }
 type Fields = Record<string, { fieldType: Validator, optional: boolean }>
@@ -57,11 +62,12 @@ const interjectionWorkflow = new Set(['reserve', 'claimScripting', 'startRenderi
   .map(name => `audioOverviewInterjectionsV2:${name}`))
 const assessmentWorkflow = new Set((registrations.quizAnswerAssessments ?? []).map(name => `quizAnswerAssessments:${name}`))
 const successfulWorkflows = new Set([...audioWorkflow, ...adaptiveWorkflow, ...canvasWorkflow, ...interjectionWorkflow, ...assessmentWorkflow])
-const capabilities = vi.hoisted(() => ({ responses: false, delivery: false }))
+const capabilities = vi.hoisted(() => ({ responses: false, delivery: false, enrollment: false }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return capabilities.responses }, get delivery() { return capabilities.delivery } } }
+    get responses() { return capabilities.responses }, get delivery() { return capabilities.delivery },
+    get enrollment() { return capabilities.enrollment } } }
 })
 
 async function fixture(ctx: MutationCtx, audioFileId: Id<'_storage'>) {
@@ -356,6 +362,50 @@ test('the pinned results cover the ordinary registration inventory', () => {
   expect([...successfulWorkflows].every(endpoint => completedPaths.has(endpoint))).toBe(true)
 })
 
+test('the idle-pilot comparison covers every scoped HTTP route', () => {
+  const routes = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'], { eager: true, import: 'default', query: '?raw' }) as Record<string, string>
+  const scoped = Object.entries(routes).filter(([, source]) => source.includes('export default definePilotRoute(')
+    || /\bapi\.(folders|documents|learnV2Lifecycle|learnV2Assistance|dataExport)\./u.test(source)).map(([path]) => path.slice(2))
+  expect(scoped.sort()).toEqual(Object.keys(httpRoutes).sort())
+  for (const names of Object.values(httpRoutes)) {
+    for (const name of names) expect(Object.hasOwn(httpGolden.requests, name), name).toBe(true)
+  }
+})
+
+test('each owner-wide marker lookup has an ordinary parity case or a pilot-only purpose', () => {
+  const markerReaders = new Set(['ownerPilotMarker', 'markerForUnresolvedContent', 'ownerHasPilotSpace',
+    'retiringPilotMarkerForObservedScope', 'potentiallyDeliverablePilot'])
+  const found: string[] = []
+  for (const [path, text] of Object.entries(sourceFiles)) {
+    const file = ts.createSourceFile(path.slice(6), text, ts.ScriptTarget.ESNext, true)
+    const visit = (node: ts.Node, scope: string) => {
+      if (ts.isFunctionDeclaration(node) && node.name) scope = node.name.text
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
+        && node.parent.parent.parent === file) scope = node.name.text
+      if (ts.isCallExpression(node)) {
+        const call = node.expression
+        if (ts.isIdentifier(call) && markerReaders.has(call.text)) found.push(`${file.fileName}:${scope}:${call.text}`)
+        if (ts.isPropertyAccessExpression(call) && call.name.text === 'query'
+          && node.arguments[0] && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === 'learnPilotFolderTombstones') {
+          const indexCall = node.parent.parent
+          const index = ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'withIndex'
+            && ts.isCallExpression(indexCall) ? indexCall.arguments[0] : undefined
+          if (!index || !ts.isStringLiteral(index)) found.push(`${file.fileName}:${scope}:unindexed`)
+          else if (index.text.startsWith('by_userId')) found.push(`${file.fileName}:${scope}:${index.text}`)
+        }
+      }
+      ts.forEachChild(node, child => visit(child, scope))
+    }
+    visit(file, 'module')
+  }
+  expect(found.sort()).toEqual(Object.keys(ownerMarkerFallbacks).sort())
+  for (const cases of Object.values(ownerMarkerFallbacks)) {
+    if (Array.isArray(cases)) for (const name of cases) {
+      expect(name.startsWith('http:') ? Object.hasOwn(httpGolden.requests, name.slice(5)) : Object.hasOwn(pinned, name), name).toBe(true)
+    }
+  }
+})
+
 test.each(Object.entries(golden.nextSectionResponses))('ordinary %s stays within the pinned responses-on cost with open pilot work', async (key, expected) => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
@@ -437,7 +487,7 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
   const fallbackRanges = needsScope.has(endpoint) || earlyRefusals.has(endpoint) ? 1 : 0
   let ordinaryCost: Cost | undefined
   let idlePilot: { cost: Cost, digest: string } | undefined
-  const scenarios = setups.map(setup => ({ setup, pilotWork: null as boolean | null }))
+  const scenarios = [...setups, 'registered idle' as const].map(setup => ({ setup, pilotWork: null as boolean | null }))
   if (expected.status === 'ok') for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
   for (const { setup, pilotWork } of scenarios) {
     const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
@@ -446,10 +496,12 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
     await owner.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
     const { ids, common } = await t.run(async ctx => fixture(ctx, await ctx.storage.store(new Blob(['fixture']))))
-    const markerId = await setUpPilot(t, setup)
+    const markerId = setup === 'registered idle' ? null : await setUpPilot(t, setup)
+    if (setup === 'registered idle')
+      await provisionParityPilot(t, userId, ids.learnAssessmentCatalogs as Id<'learnAssessmentCatalogs'>, capabilities)
     const overrides: Record<string, Value> = { 'paginationOpts.cursor': null }
     if (pilotWork !== null) await t.run(ctx => seedParityPilotWork(ctx, userId,
-      ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, pilotWork, markerId ?? undefined))
+      ids.learnAssessmentOpportunities as Id<'learnAssessmentOpportunities'>, pilotWork, markerId || undefined))
     if (module === 'learnV2Assistance' && (name === 'admitHelp' || name === 'deliverHelp'))
       overrides.scope = { references: [{ kind: 'folder', id: ids.folders! }] }
     if (module === 'dataExport' && name !== 'authorizePersonalExport') overrides.authorizationId = await authorizeExport(owner)
@@ -476,6 +528,10 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
       continue
     }
     expect(result.status, setup).toBe(expected.status)
+    if (setup === 'registered idle') {
+      expectIdlePilotParity(endpoint, ordinaryCost!, cost)
+      continue
+    }
     expect(digest, setup).toBe(expected.sha256)
     if (setup === 'no pilot') ordinaryCost = cost
     if (setup === 'another owner') expect(cost, setup).toEqual(ordinaryCost)

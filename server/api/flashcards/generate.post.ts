@@ -1,4 +1,5 @@
 import { definePilotRoute } from '../../utils/pilot-space-route'
+import { isPilotGenerationError } from '../../../shared/learn-v2-pilot-space'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { assertTeachingCommand, createTeachingHelpGuard, TeachingSourceError } from '../../utils/teaching-source-scope'
 import { getErrorMessage, getErrorStatusCode } from '../../../shared/errors'
@@ -61,7 +62,9 @@ export default definePilotRoute(async (event) => {
     if (!taskId || !convexClient) return
     try {
       await convexClient.mutation(api.tasks.setProgress, { taskId, progress })
-    } catch { /* best-effort */ }
+    } catch (error) {
+      if (isPilotGenerationError(error)) throw error
+    }
   }
 
   async function failTask(error: string) {

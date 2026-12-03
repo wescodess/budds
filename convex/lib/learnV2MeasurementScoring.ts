@@ -207,7 +207,7 @@ export async function saveLearnModelScoringResult(ctx: MutationCtx, userId: stri
 
 export function receiptFields(row: Doc<'learnScoringExecutions'>) {
   const { _id: _id, _creationTime: _time, userId: _user, storageVersion: _version, createdAt: _created,
-    evidenceStatus: _evidence, invalidatedAt: _invalidated,
+    evidenceStatus: _evidence, invalidatedAt: _invalidated, pilotScoped: _pilotScoped,
     learningVoidId: _void, blueprintRevisionId: _blueprint, objectiveId: _objective, blueprintRecordRevision: _revision,
     assessmentContractVersion: _contract, assessmentContractDigest: _digest, depth: _depth, ...receipt } = row
   return learnScoringExecutionReceiptSchema.parse(receipt)

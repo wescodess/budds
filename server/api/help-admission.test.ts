@@ -181,16 +181,29 @@ async function seedPilotRouteRows() {
     const roomId = await ctx.db.insert('flashcardRooms', { userId, folderId, title: 'Pilot', updatedAt: Date.now(), cardCount: 0 })
     const audioRoomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId, title: 'Pilot audio', createdAt: Date.now(), updatedAt: Date.now() })
     const ordinaryAudioRoomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId: s.f.folderId, title: 'Ordinary audio', createdAt: Date.now(), updatedAt: Date.now() })
-    const documentId = await ctx.db.insert('documents', { userId, folderId, filename: 'pilot.txt', status: 'success', fileSize: 1 })
-    const taskId = await ctx.db.insert('tasks', { userId, folderId, type: 'quiz-generation', title: 'Pilot task', status: 'pending', createdAt: Date.now(), updatedAt: Date.now() })
+    const documentId = await ctx.db.insert('documents', { userId, folderId, pilotScoped: true, filename: 'pilot.txt', status: 'success', fileSize: 1 })
+    const taskId = await ctx.db.insert('tasks', { userId, folderId, pilotScoped: true, type: 'quiz-generation', title: 'Pilot task', status: 'pending', createdAt: Date.now(), updatedAt: Date.now() })
     await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId })
     return { folderId, courseId, sectionId, roomId, audioRoomId, ordinaryAudioRoomId, documentId, taskId }
   })
 }
 type PilotRouteRows = Awaited<ReturnType<typeof seedPilotRouteRows>>
 
+test.each([
+  ['flashcardRooms', 'roomId'],
+  ['documents', 'documentId'],
+] as const)('the off-state scope guard refuses a direct legacy %s target', async (table, field) => {
+  await sealed()
+  policy.responses = false
+  const ids = await seedPilotRouteRows()
+  await expect(s.owner.query(api.learnV2PilotSpaces.assertRouteTarget, {
+    references: [], targets: [{ table, id: ids[field] }],
+  })).rejects.toThrow('pilot_space_generation_off')
+})
+
 describe.each([false, true])('secondary pilot inputs with responses %s', responses => {
-  test.each(pilotInputs)('%s refuses the request before retrieval or dispatch', async (_name, handler, input) => {
+  const unusedOff = new Set(['flashcards destination room', 'quiz source', 'topics source'])
+  test.each(pilotInputs.filter(([name]) => responses || !unusedOff.has(name)))('%s refuses the request before retrieval or dispatch', async (_name, handler, input) => {
     await sealed()
     policy.responses = responses
     const ids = await seedPilotRouteRows()

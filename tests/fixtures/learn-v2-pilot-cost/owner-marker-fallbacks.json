@@ -1,0 +1,19 @@
+{
+  "convex/learnV2PilotRetirement.ts:readActivationInventoryPage:by_userId_and_creationKey": "pilot activation inventory",
+  "convex/learnV2PilotRetirement.ts:startNextAccountPilotRetirement:by_userId_and_creationKey": "account deletion retirement dispatch",
+  "convex/learnV2PilotSpaces.ts:create:ownerPilotMarker": "pilot provisioning",
+  "convex/learnV2Today.ts:readTodayCheckPointers:retiringPilotMarkerForObservedScope": ["learnV2Today:getCheckPointers"],
+  "convex/learnV2Today.ts:selectTodayLesson:potentiallyDeliverablePilot": ["learnV2Today:getToday"],
+  "convex/lib/learnV2AssessmentLineage.ts:assertAudioJobSources:ownerHasPilotSpace": ["audioOverviewJobs:getStepContext"],
+  "convex/lib/learnV2PilotAccess.ts:recordPilotEntitlementChange:ownerPilotMarker": "legacy pilot entitlement authority",
+  "convex/lib/learnV2PilotBoundary.ts:assertNoPilotMembership:markerForUnresolvedContent": ["audioOverviewJobs:getStepContext"],
+  "convex/lib/learnV2PilotBoundary.ts:isPilotTarget:markerForUnresolvedContent": ["quizzes:getWithQuestions", "audioOverviewV2:getForWorkflow"],
+  "convex/lib/learnV2PilotBoundary.ts:markerForUnresolvedContent:by_userId_and_provisionedOnly": ["learnV2Assistance:admitHelp", "audioOverviewJobs:getStepContext"],
+  "convex/lib/learnV2PilotBoundary.ts:outsidePilotSpace:markerForUnresolvedContent": ["calendarEvents:listByUser", "dataExport:getUserDataPage"],
+  "convex/lib/learnV2PilotBoundary.ts:ownerHasPilotSpace:markerForUnresolvedContent": ["audioOverviewJobs:getStepContext"],
+  "convex/lib/learnV2PilotBoundary.ts:ownerPilotMarker:by_userId_and_creationKey": "pilot authority and legacy owner state",
+  "convex/lib/learnV2PilotBoundary.ts:pilotMarkerForTargets:markerForUnresolvedContent": ["learnV2Assistance:admitHelp", "http:quizWizard"],
+  "convex/lib/learnV2PilotBoundary.ts:pilotMarkerForTargets:ownerPilotMarker": ["http:rag.scoped.folders"],
+  "convex/lib/learnV2PilotBoundary.ts:potentiallyDeliverablePilot:ownerPilotMarker": "legacy pilot proof authority",
+  "convex/lib/learnV2PilotBoundary.ts:retiringPilotMarkerForObservedScope:ownerPilotMarker": "legacy pilot retirement authority"
+}

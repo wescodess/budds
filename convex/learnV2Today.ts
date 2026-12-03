@@ -82,7 +82,7 @@ async function measurementCatalogEnabled(ctx: QueryCtx | MutationCtx, userId: st
   return rows.length === 1 && rows[0]!.measurementCapability?.enabled === true
 }
 
-async function assessmentState(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>): Promise<TodayAssessment> {
+async function assessmentState(ctx: QueryCtx | MutationCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'>, verifiedOwner?: true): Promise<TodayAssessment> {
   const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
   const canvas = assignment?.status === 'admitted' ? learnCheckUsesCanvasSurface(assignment)
     : opportunity.contextPins.kind === 'session' && !!opportunity.contextPins.canvas
@@ -92,7 +92,7 @@ async function assessmentState(ctx: QueryCtx | MutationCtx, userId: string, oppo
     return pointer ? { kind: 'check', flow: 'canvas', opportunity, state: null, pointer }
       : { kind: 'blocked', reasonCode: 'canvas_not_admitted', opportunity, state: null }
   }
-  const state = await readLearnAssessmentStateForOwner(ctx, userId, opportunity._id, 'today')
+  const state = await readLearnAssessmentStateForOwner(ctx, userId, opportunity._id, 'today', verifiedOwner)
   if (state.status !== 'available') return { kind: 'blocked', reasonCode: state.status === 'disabled' ? 'disabled' : state.reasonCodes[0] ?? 'assessment_unavailable', opportunity, state }
   return { kind: 'check', flow: 'today', opportunity, state }
 }
@@ -174,8 +174,8 @@ async function lessonGate(ctx: QueryCtx | MutationCtx, userId: string, session: 
     : await gateTodayLesson(ctx, userId, session)
 }
 
-export async function resolveTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>): Promise<TodayLesson> {
-  const assessment = await resolveTodayAssessment(ctx, userId, session)
+export async function resolveTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>, verifiedOwner?: true): Promise<TodayLesson> {
+  const assessment = await resolveTodayAssessment(ctx, userId, session, verifiedOwner)
   return gatedLesson(assessment, await lessonGate(ctx, userId, session, assessment))
 }
 
@@ -201,7 +201,7 @@ async function teachToday(ctx: QueryCtx | MutationCtx, userId: string, session: 
   return await learnMeasurementInstructionBlock(ctx, userId, assignment, session) ? { kind: 'ordinary' } : teach
 }
 
-export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>): Promise<TodayAssessment> {
+export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId: string, session: Doc<'studySessions'>, verifiedOwner?: true): Promise<TodayAssessment> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return { kind: 'ordinary' }
   const blocked = (reasonCode: string): TodayAssessment => ({ kind: 'blocked', reasonCode, opportunity: null, state: null })
   if (isTestOnlyMeasurementSession(session)) {
@@ -218,7 +218,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
       || session.assessmentPurpose !== undefined && opportunity.purpose.kind !== session.assessmentPurpose
       || session.placementKind === 'retained_review' && !['retained_transfer', 'measurement_delayed'].includes(opportunity.purpose.kind)) return blocked('pins_mismatch')
     if (await pilotCheckSeparationStatus(ctx, userId, opportunity) === 'incomplete') return blocked(SEPARATION_VERIFICATION_INCOMPLETE)
-    return await assessmentState(ctx, userId, opportunity)
+    return await assessmentState(ctx, userId, opportunity, verifiedOwner)
   }
   if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment || !await measurementCatalogEnabled(ctx, userId)) return { kind: 'ordinary' }
   const protocol = getFrozenLearnMeasurementProtocol()
@@ -241,7 +241,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
       const actionability = await readLearnCheckActionability(ctx, row)
       if (actionability === 'incomplete') return blocked(SEPARATION_VERIFICATION_INCOMPLETE)
       if (actionability === 'inactive') continue
-      const state = await assessmentState(ctx, userId, row)
+      const state = await assessmentState(ctx, userId, row, verifiedOwner)
       if (state.kind === 'check' || state.kind === 'blocked' && state.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE
         || !hasStoredPilotScope(row) && assignment.flow !== 'v2_today') return state
     }
@@ -255,7 +255,7 @@ export async function resolveTodayAssessment(ctx: QueryCtx | MutationCtx, userId
   if (actionability === 'incomplete') return blocked(SEPARATION_VERIFICATION_INCOMPLETE)
   if (actionability === 'inactive' || !coldOpen(opportunity, Date.now())) return await teachToday(ctx, userId, session, opportunity, assignment as AdmittedAssignment)
   if (assignment.flow !== 'v2_today' && !todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return blocked('flow_mismatch')
-  const state = await assessmentState(ctx, userId, opportunity)
+  const state = await assessmentState(ctx, userId, opportunity, verifiedOwner)
   return hasStoredPilotScope(opportunity) && state.kind === 'blocked' && state.reasonCode !== SEPARATION_VERIFICATION_INCOMPLETE
     ? await teachToday(ctx, userId, session, opportunity, assignment as AdmittedAssignment) : state
 }
@@ -618,7 +618,7 @@ async function currentTodayContent(ctx: QueryCtx, userId: string, session: Doc<'
 
 // The projection intentionally verifies current pins again. A stale shell is not a
 // to-do item: it remains invisible until the plan/generation path repairs it.
-async function projectToday(ctx: QueryCtx, userId: string) {
+async function selectTodayLesson(ctx: QueryCtx, userId: string, verifiedOwner?: true) {
     const sessions: Doc<'studySessions'>[] = []
     const dedicated: Doc<'studySessions'>[] = []
     let dedicatedOverflow = false
@@ -691,7 +691,7 @@ async function projectToday(ctx: QueryCtx, userId: string) {
           if (evidence === 'incomplete') verificationIncomplete = true
           if (evidence !== 'available') continue
         }
-        const { assessment } = await resolveTodayLesson(ctx, userId, session)
+        const { assessment } = await resolveTodayLesson(ctx, userId, session, verifiedOwner)
         if (assessment.kind === 'blocked' && assessment.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) verificationIncomplete = true
         if (assessment.kind === 'blocked' || testOnly && assessment.kind !== 'check') continue
         pilot = { content, assessment }
@@ -713,7 +713,20 @@ async function projectToday(ctx: QueryCtx, userId: string) {
       return { status: 'empty' as const, nextScheduledAt }
     }
     selectable.sort((a, b) => rank(a.session, a.record, now) - rank(b.session, b.record, now) || a.session.scheduledStartAt - b.session.scheduledStartAt || String(a.session._id).localeCompare(String(b.session._id)))
-    const candidate = selectable[0]!
+    return { status: 'selected' as const, candidate: selectable[0]!, nextScheduledAt }
+}
+
+export async function isTodayCheckDiscovered(ctx: QueryCtx, row: Doc<'learnAssessmentOpportunities'>) {
+  const selected = await selectTodayLesson(ctx, row.userId, true)
+  if (selected.status !== 'selected') return false
+  const assessment = selected.candidate.pilot?.assessment
+  return assessment?.kind === 'check' && assessment.flow === 'today' && assessment.opportunity._id === row._id
+}
+
+async function projectToday(ctx: QueryCtx, userId: string) {
+    const selected = await selectTodayLesson(ctx, userId)
+    if (selected.status !== 'selected') return selected
+    const { candidate, nextScheduledAt } = selected
     if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') return {
       status: 'blocked' as const,
       reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',

@@ -171,6 +171,8 @@ The historical validity and separate exclusion count apply to pilot checks. Ordi
 
 Canvas-native preparation and Today or session deep-link binding record readiness once a playable route can be discovered. A verified Canvas binding enables its Today pointer in the same transaction. When ordinary Today pointers are off, the pilot listing uses the pilot index partition and its own owner-bound continuation. Canvas due-check discovery also scans a separate bounded range for active pilot delayed checks. Today enrollment records readiness for an existing lesson, and pilot publication supplies it when the enrolled lesson becomes ready later. Delayed work records it when the bound check becomes eligible. A successful grant supplies a missing witness after verifying the prompt and its delivery route, including a Today check whose lesson is still planned. A later verified opening can restore a live route. Earlier loss facts remain available at settlement. Surface deletion is recorded for the check bound to the surface, even if a readiness witness is absent.
 
+The Today opening witness uses the same lesson selection as `getToday`. If an earlier ordinary session occupies the slot and the check has no discoverable Canvas pointer, a later appearance leaves the opening uncovered and an unanswered check settles as `evidence_unavailable`.
+
 Delayed pilot Canvas checks use the assignment's frozen configuration and current entitlement to bind their own session, content, thread and activity. Day 7 and a linked first check can open after deletion of the cold thread. Verify the new surface and readiness witness against the delayed check's own pins.
 
 Canvas and Today prompt delivery require a readiness witness for the current window. The grant records it atomically using the live delivery route. A Canvas manifest ending inside the window supplies a separate, effective-time route-loss fact for settlement. Today fallback and lesson delivery share the pilot instruction-admission decision. When Canvas instruction is unavailable, verified teaching can proceed without a measurement exposure, and the check remains available for settlement.
@@ -185,6 +187,7 @@ Canvas and Today prompt delivery require a readiness witness for the current win
 | Canvas-native or Today-bound cancellation followed by deletion of the bound surface before close, including a check without a readiness witness | `evidence_unavailable` | `evidence_unavailable` |
 | Canvas-native or Today-bound cold check remains playable through close without a grant or learner action | `missing_cold` | `missing_cold` |
 | An otherwise bound Canvas check has no discoverable route before close | `evidence_unavailable` | `evidence_unavailable` |
+| An earlier ordinary Today slot hides the check at opening | `evidence_unavailable` | `evidence_unavailable` |
 | Canvas serves a witnessed prompt, then its manifest expires before close | `evidence_unavailable` | `evidence_unavailable` |
 | Today serves the cold prompt after opening while the linked lesson is still planned, or publication first makes the check discoverable after opening | `evidence_unavailable` | `evidence_unavailable` |
 | An ordinary grant exposes an ungranted pilot stimulus and the learner cancels, in either order | `novel_item_unavailable` | `invalid_item_novelty` |

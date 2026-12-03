@@ -159,7 +159,7 @@ export async function readSeparationCheck(ctx: ReadCtx, userId: string, caseRow:
       || support.locatorDigest !== await privacyDigest(source.projection.locator)) return null
     const { _id, _creationTime, userId: _owner, createdAt, storageVersion, learningVoidId, blueprintRevisionId,
       blueprintRecordRevision, objectiveId, assessmentContractVersion, assessmentContractDigest, depth, evidenceStatus,
-      itemId, scoringSpecId, claimId, invalidatedAt, ...fields } = support
+      itemId, scoringSpecId, claimId, invalidatedAt, pilotScoped: _pilotScoped, ...fields } = support
     const parsed = learnMeasurementSupportSchema.safeParse(fields)
     if (!parsed.success) return null
     const { supportDigest, ...pin } = parsed.data

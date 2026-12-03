@@ -4,6 +4,7 @@ import { artifactSourceDependencyValidator } from './learnV2ArtifactLineageContr
 const base = {
   userId: v.string(), storageVersion: v.string(), createdAt: v.number(), postSealStorageVersion: v.string(),
   learningVoidId: v.id('learningVoids'),
+  pilotScoped: v.optional(v.literal(true)),
 }
 const check = { assessmentOpportunityId: v.id('learnAssessmentOpportunities'), submissionId: v.id('learnResponses') }
 const evidence = { evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable')), invalidatedAt: v.optional(v.number()) }

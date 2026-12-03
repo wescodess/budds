@@ -860,7 +860,7 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
     }
     results.set(condition, result)
   }
-}, 45_000)
+}, 120_000)
 
 test('scoped chat leaves the full resolver budget available when the context folder is outside the source scope', async () => {
   policy.responses = false

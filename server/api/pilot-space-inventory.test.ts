@@ -176,8 +176,10 @@ function testArguments(validator: ArgValidator, selected: Input & { id?: string 
 test('schema scope references have a pilot retirement policy', () => {
   const policies: string[] = []
   for (const [table, definition] of Object.entries(schema.tables)) {
-    const fields = [...new Set([...scopeFields(definition.validator)].flatMap(({ path, tables }) =>
-      tables.filter(isPilotScopedTable).map(target => `${path} -> ${target}`)))].sort()
+    const fields = [...new Set([...scopeFields(definition.validator)].flatMap(({ path, tables }) => {
+      if (table === 'users' && path === 'pilotLearningVoidId') return []
+      return tables.filter(isPilotScopedTable).map(target => `${path} -> ${target}`)
+    }))].sort()
     if (!fields.length && !isPilotScopedTable(table)) continue
     const policy = retirementTablePolicy[table]
     expect(policy, table).toBeDefined()
@@ -395,7 +397,8 @@ test('the retirement classifier follows schema-declared IDs outside the primary 
     const validator = definition.validator.json as ArgValidator
     for (const field of validatorPaths(validator, '', { path: '', target: '' })) {
       if (!expectedTables.has(field.target) || table === 'folders' && field.path.startsWith('referenceScope.')
-        || table === 'searchQuotaBuckets' && field.path !== 'learningVoidId') continue
+        || table === 'searchQuotaBuckets' && field.path !== 'learningVoidId'
+        || table === 'users' && field.path === 'pilotLearningVoidId') continue
       const id = fixtureId(field.target, true)
       const row = testArguments(validator, { ...field, id }, new Set(), '', true)
       expect([...retirementReferences(table, row)], `${table}.${field.path}`).toContainEqual({ table: field.target, id })

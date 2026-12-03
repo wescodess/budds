@@ -1055,7 +1055,7 @@ test('Today admission and the shared grant can each witness a pilot cold check',
   await f.publish()
   const cold = await enrollTodayCold(f)
   const window = { surface: 'today', openAt: cold.openAt, closeAt: cold.closeAt }
-  expect(cold.pilotDeliveryWitness).toEqual({ ...window, effectiveAt: cold.openAt })
+  expect(cold.pilotDeliveryWitness).toEqual({ ...window, effectiveAt: cold.openAt, discoveredAtOpening: true })
   await f.t.run(ctx => ctx.db.patch(cold._id, { pilotDeliveryWitness: undefined }))
   vi.setSystemTime(cold.openAt + 1)
   await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
@@ -1113,6 +1113,28 @@ test('publishing the bound lesson late witnesses the Today check without countin
   await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ status: 'ready', assessment: { kind: 'check' } })
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'ready',
     pilotDeliveryWitness: { surface: 'today', effectiveAt: publishedAt, openAt: cold.openAt, closeAt: cold.closeAt } })
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
+})
+
+test('a pilot check displaced by the ordinary Today session at opening is a system loss', async () => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'today-opening-ordinary-priority', adapters: false })
+  await publishDeliveryTeaching(ordinary)
+  const earlier = ordinary.graph.studySessionId
+  const slotEnd = Date.now() + 60_000
+  await f.t.run(ctx => ctx.db.patch(earlier, { scheduledStartAt: Date.now() - 60_000, scheduledEndAt: slotEnd }))
+  const cold = await enrollTodayCold(f)
+
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ status: 'ready', sessionId: earlier })
+  await expect(f.owner.query(api.learnV2Today.getCheckPointers, {})).resolves.toMatchObject({ checks: [] })
+  vi.setSystemTime(slotEnd + 1)
+  await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ status: 'ready', sessionId: f.graph.studySessionId,
+    assessment: { kind: 'check', state: { assessmentOpportunityId: cold._id } } })
+
   vi.setSystemTime(cold.closeAt)
   await materializePilotDueWork(f)
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
@@ -1262,7 +1284,7 @@ test('a session deep link records Canvas readiness before a grant', async () => 
   const { f, prepared } = await preparePilotCanvas(undefined, 'session_deep_link')
   const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
   expect(cold.deliveryGrantId).toBeUndefined()
-  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'canvas', effectiveAt: cold.openAt, openAt: cold.openAt, closeAt: cold.closeAt })
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'canvas', effectiveAt: cold.openAt, openAt: cold.openAt, closeAt: cold.closeAt, discoveredAtOpening: true })
 })
 
 test.each(['canvas', 'today'] as const)('%s attachment can witness a bound Canvas check at grant', async entryPoint => {
@@ -1484,7 +1506,7 @@ test.each(canvasSettlementCases)('$deliveryPath settles the cold check when $sur
   vi.setSystemTime(delayed.closeAt)
   await materializePilotDueWork(f)
   await expectCheckClosureReport(f, cold.assignmentId!, disposition, disposition, null)
-  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'canvas', effectiveAt: cold.openAt, openAt: cold.openAt, closeAt: cold.closeAt })
+  expect(cold.pilotDeliveryWitness).toEqual({ surface: 'canvas', effectiveAt: cold.openAt, openAt: cold.openAt, closeAt: cold.closeAt, discoveredAtOpening: true })
 })
 
 const deliveryBoundaries = (['thread deletion', 'entitlement revocation', 'thread revision', 'activity blocked', 'delivery denial', 'learner cancellation', 'proof withdrawal'] as const)
@@ -2198,6 +2220,8 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   expect(await accessLosses()).toMatchObject([{ entitlement: 'learn_v2', revokedAt: revokeAt, restoredAt: revokeAt + 1 }])
 
   const marker = (await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique()))!
+  expect(await user()).toMatchObject({ pilotLearningVoidId: f.graph.learningVoidId })
+  expect(marker.provisionedOnly).toBeUndefined()
   const expectedTables = ['folders', 'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives', 'studyPlans', 'studyPlanRevisions',
     'studySessions', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnSourceExcerpts', 'learnObjectiveSources', 'sessionContent', 'sessionContentClaims',
     'sessionContentBlocks', 'learnClaimSupports', 'learnJobs', 'learnSeparationProofs', 'learnArtifactLineages', 'learnMeasurementAssignments', 'learnAssessmentOpportunities',
@@ -2235,6 +2259,7 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
   await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
   expect(await f.t.run(ctx => ctx.db.get(marker._id))).toBeNull()
+  expect((await user())?.pilotLearningVoidId).toBeUndefined()
   expect(await f.t.run(ctx => ctx.db.get(check._id))).toBeNull()
   expect(await accessLosses()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).first())).toBeNull()
