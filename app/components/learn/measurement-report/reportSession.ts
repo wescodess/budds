@@ -40,7 +40,7 @@ export type ReportSessionDeps = {
   installed?: () => ReportAuthority | null
   onEnd: (session: ReportSession, reason: SessionEnd) => void
   onNoGrant?: () => void
-  onGrantRefused?: () => void
+  onGrantRefused?: () => number
   onGrantConfirmed?: (listedFrom: number) => void
   stamp?: () => number
   runRefusals?: Map<string, 'refused' | 'closed'>
@@ -496,26 +496,25 @@ export function createReportSession(deps: ReportSessionDeps) {
   function refuse(error: unknown, run?: { id: string, at: number }, grantScoped = false) {
     const reason = refusalOf(error)
     if (!reason) return false
-    if (!authorized()) return true
+    if (!deps.owns(principal)) return true
+    const refusedAt = deps.onGrantRefused?.() || ++localStamps
+    heldView.value = null
+    if (!alive) return true
+    state.grantRefused = true
+    refusedOrder = ++issued
     const grantIn = grant.value?.viewerGrantId
     const episode = run ? episodes.get(run.id) ?? (runRefusals.get(refusalKey(run.id)) ? 1 : 0) : 0
     const unresolved = awaitingListing(run?.id ?? '')
     if (reason === 'denied' && run && (closed(run.id) || run.at < episode || unresolved)) {
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
-      if (unresolved && !closed(run.id)) {
-        refusedOrder = ++issued
-        commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
-      }
+      if (unresolved && !closed(run.id)) commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+      if (lastDiscoveryStart <= refusedAt) void verification({}, attempt => rediscover(attempt))
       return true
     }
-    refusedOrder = ++issued
-    deps.onGrantRefused?.()
     if (reason !== 'denied' || (!run && !grantScoped)) {
       destroy(reason)
       return true
     }
-    heldView.value = null
-    state.grantRefused = true
     const blocked = run?.id ?? target.value
     if (run) {
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
@@ -621,18 +620,23 @@ export function createReportSession(deps: ReportSessionDeps) {
   function disabledBy(value: unknown, at: number) {
     if ((value as { status?: unknown } | null)?.status === 'disabled') dispatch({ type: 'disabled', at })
   }
+  function boundary<T>(call: Promise<T>, run?: { id: string, at: number }, grantScoped = false) {
+    const grantIn = grant.value?.viewerGrantId
+    call.catch((error: unknown) => {
+      if (!refusalOf(error)) return
+      if (run && grant.value?.viewerGrantId !== grantIn) refuse(error, undefined, true)
+      else refuse(error, run, grantScoped)
+    })
+    return call
+  }
   function observe<T>(call: Promise<T>, at: number, run: string, apply: (value: T) => void, failed?: (error: unknown) => void) {
     const grantIn = grant.value?.viewerGrantId
     const sameAuthority = () => authorized() && grant.value?.viewerGrantId === grantIn
-    call.then((value) => {
+    boundary(call, { id: run, at }).then((value) => {
       if (sameAuthority()) disabledBy(value, at)
       if (owns()) apply(value)
     }, (error) => {
-      if (refusalOf(error)) {
-        if (sameAuthority()) refuse(error, { id: run, at })
-        return
-      }
-      if (owns()) failed?.(error)
+      if (!refusalOf(error) && owns()) failed?.(error)
     })
     return call
   }
@@ -699,7 +703,7 @@ export function createReportSession(deps: ReportSessionDeps) {
 
   async function discoverBounded(order: number, late: (found: ReportDiscovery) => void) {
     const startedAt = monotonic()
-    const call = deps.discover().then((found) => {
+    const call = boundary(deps.discover()).then((found) => {
       if (typeof found.serverTime === 'number' && Number.isFinite(found.serverTime) && alive && (!shared.value || startedAt >= shared.value.mono)) {
         shared.value = { at: found.serverTime, mono: startedAt, received: monotonic() }
         armExpiry()
@@ -709,7 +713,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     try {
       return await bounded(call, false, () => markReadFailure(order, null))
     } catch (error) {
-      if (error instanceof TimedOut) call.then((found) => { if (authorized()) late(found) }, (cause) => { if (!refuse(cause)) markReadFailure(order, null) })
+      if (error instanceof TimedOut) call.then((found) => { if (authorized()) late(found) }, (cause) => { if (!refusalOf(cause)) markReadFailure(order, null) })
       throw error
     }
   }
@@ -733,12 +737,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!commit(() => {})) return
     await verification({}, async (attempt) => {
       const order = ++issued
-      const startedAt = deps.stamp?.() ?? 0
+      const startedAt = lastDiscoveryStart = deps.stamp?.() || ++localStamps
       let found: ReportDiscovery
       try {
         found = await discoverBounded(order, (late) => { if (state.phase === 'failed') enter(late, order) })
       } catch (error) {
-        if (!refuse(error)) commit(() => dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order }))
+        if (!refusalOf(error)) commit(() => dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order }))
         selected(attempt)
         return
       }
@@ -780,7 +784,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const ordinal = ++discoverySequence
     const order = ++issued
     const requestId = state.facts.request?.id ?? null
-    const startedAt = deps.stamp?.() ?? 0
+    const startedAt = lastDiscoveryStart = deps.stamp?.() || ++localStamps
     activeDiscovery = ordinal
     let found: ReportDiscovery
     try {
@@ -788,7 +792,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     } catch (error) {
       if (!alive) return 'ended'
       if (ordinal !== discoverySequence) return 'superseded'
-      if (!refuse(error)) {
+      if (!refusalOf(error)) {
         commit(() => {
           dispatch({ type: 'listed', requestId, latest: null, discovery: null, at: order })
           if (state.facts.phase === 'discovering') dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order })
@@ -899,8 +903,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     replacedRead = (async () => {
       try {
         await readExact(requestId, at)
-      } catch (error) {
-        if (!(error instanceof Stopped) && !refusalOf(error) && alive && at === generation) refuse(error)
+      } catch {
+        return
       } finally {
         replacedRead = null
       }
@@ -1019,6 +1023,8 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   let gates = 0
   let listedFrom = 0
+  let lastDiscoveryStart = 0
+  let localStamps = 0
   let deferredOutcome: 'retry' | 'recheck' | null = null
   async function verification(options: { action?: 'retry' | 'recheck', prepare?: () => void }, body: (attempt: number) => Promise<unknown>) {
     if (!alive) return false
@@ -1104,14 +1110,14 @@ export function createReportSession(deps: ReportSessionDeps) {
       })
       const send = async () => {
         const attempt = ++issued
-        const call = transport.request(args)
+        const call = boundary(transport.request(args), undefined, true)
         try {
           return { attempt, result: await bounded(call, false) }
         } catch (error) {
           if (error instanceof TimedOut) call.then((late) => {
             if (owns()) disabledBy(late, attempt)
             if (owned() && owns() && late.status === 'requested') accept(late.reportRunId, attempt)
-          }, (cause) => { if (owns()) refuse(cause, undefined, true) })
+          }, () => {})
           throw error
         }
       }
@@ -1144,8 +1150,7 @@ export function createReportSession(deps: ReportSessionDeps) {
           : { tone: 'warning', title: 'Refresh didn’t start', body: reason === 'protocol_not_frozen' ? 'The report couldn’t start.' : `${reasonText(reason)}.`, recovery: reason === 'protocol_not_frozen' ? 'repeat' : undefined } }
       }
     } catch (error) {
-      if (error instanceof Stopped || !owned() || state.facts.requesting !== token) return
-      if (refuse(error, undefined, true)) return
+      if (error instanceof Stopped || !owned() || state.facts.requesting !== token || refusalOf(error)) return
       outcome = { notice: { tone: 'destructive', title: 'Refresh didn’t start', body: 'The request failed.', recovery: 'repeat' } }
     } finally {
       if (owned() && state.facts.requesting === token) dispatch({ type: 'requesting', token: 0 })

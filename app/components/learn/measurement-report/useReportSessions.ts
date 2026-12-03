@@ -72,7 +72,11 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
       owns: principal => viewer.current()?.principal === principal,
       onNoGrant: () => { invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id } },
       stamp: () => ++discoveries.value,
-      onGrantRefused: () => { refused.value = { account: viewer.account.value ?? '', at: ++discoveries.value } },
+      onGrantRefused: () => {
+        const at = ++discoveries.value
+        refused.value = { account: viewer.account.value ?? '', at }
+        return at
+      },
       onGrantConfirmed: (listedFrom) => {
         if (refused.value && refused.value.account === (viewer.account.value ?? '') && listedFrom > refused.value.at) refused.value = null
       },

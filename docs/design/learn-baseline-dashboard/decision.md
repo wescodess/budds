@@ -792,6 +792,21 @@ Resolve these against the real report API before building:
 - **Auth plugin:** with reports off, ordinary sign-in and renewal schedule nothing after a token fetch and never read token claims, as on dev.
 - **Every ending refusal:** every refusal code that ends access sets the shared gate for both the dashboard and the sidebar, under the same rule that only a later discovery clears it. That covers access denied, account deletion and unauthenticated.
 - **Default layout:** with reports off, the layout no longer mounts the report sidebar controller, so ordinary pages run no report code and add no report state to the payload.
+
+### 2026-12-03: an ending refusal is never stale (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- **One boundary:** every RPC promise is wrapped where it is issued, by one boundary that handles refusals. That covers discovery, the manifest and exact reads, pages, Refresh and Export downloads. Its handler runs on rejection, before any supersession, staleness or attempt-ownership check in the caller. Callers only skip refusals; none of them can drop one.
+- **Hide first:** for the current account, the refusal handler first sets the shared account gate and drops the held snapshot, hiding the dashboard and the sidebar. It then classifies the refusal. A refused discovery is the account denial. Account deletion and unauthenticated end the session and force a session refresh. A refused run reopens once or closes.
+- **Recovery:** if no discovery has started since the refusal, the handler starts one, so the gate can only be cleared by a discovery that started after it.
+- **Harness:**
+  - the `refuse_superseded` action holds one discovery, manifest, exact or page call, runs two renewals so it is superseded, then refuses it with access denied, account deletion or unauthenticated;
+  - the hide invariant covers all three codes. It requires no cells, no heading and the shared gate set until a discovery issued after the refusal succeeds;
+  - the model times refusals by delivery, and drops a pending request when the session restarts.
+- **Tests:** the discovery suite mocks `fetchSession` and asserts the forced refresh. It reproduces both ending codes from a superseded renewal discovery.
+- **Contract docs:** the docs now state the exact disabled discovery envelope and the uncoded errors while reports are off.
 - **Tests:**
   - the route test compares the reports-off rule table and page list against dev's;
   - the Convex tests check dev's envelope and uncoded errors on every disabled branch;

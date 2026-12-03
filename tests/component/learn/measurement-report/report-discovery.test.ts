@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { ConvexError } from 'convex/values'
@@ -13,7 +13,7 @@ import SidebarItem from '~/components/learn/measurement-report/SidebarItem.vue'
 import { HANDSHAKE_MS } from '~/components/learn/measurement-report/useReportViewer'
 import type { ConvexTokenClaims } from '~/utils/convex-token'
 
-type Session = { user: Ref<{ id: string } | null>, loggedIn: Ref<boolean>, ready: Ref<boolean> }
+type Session = { user: Ref<{ id: string } | null>, loggedIn: Ref<boolean>, ready: Ref<boolean>, fetchSession: Mock<(options?: { force?: boolean }) => Promise<void>> }
 const auth = vi.hoisted(() => ({
   session: null as unknown as Session,
   installed: null as { subject: string, expiresAt: number } | null,
@@ -36,7 +36,7 @@ vi.mock('~~/shared/learn-v2-measurement-storage-manifest', async (importOriginal
 const showError = vi.fn()
 mockNuxtImport('showError', () => (...args: unknown[]) => showError(...args))
 mockNuxtImport('useUserSession', () => () => {
-  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true) }
+  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true), fetchSession: vi.fn(async () => {}) }
   return auth.session
 })
 const FULL = admission('published', 'not_admitted', 'not_admitted')
@@ -136,7 +136,8 @@ async function startExport(page: Awaited<ReturnType<typeof mountPage>>['page']) 
 const status = (page: Awaited<ReturnType<typeof mountPage>>['page']) => page.get('[data-testid="baseline-report-page"]').attributes('data-report-status')
 
 beforeEach(() => {
-  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true) }
+  auth.session ??= { user: ref(null), loggedIn: ref(false), ready: ref(true), fetchSession: vi.fn(async () => {}) }
+  auth.session.fetchSession.mockClear()
   convex.ready = authRef('convexAuthReady', true)
   convex.authenticated = authRef('convexAuthenticated', true)
   convex.token = authRef<ConvexTokenClaims | null>('convexToken', null)
@@ -347,6 +348,30 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await settle()
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    if (code === 'report_account_deletion') expect(auth.session.fetchSession).toHaveBeenCalledWith({ force: true })
+  })
+
+  it.each(['report_account_deletion', 'report_unauthenticated'])('regression: a %s refusal from a superseded renewal discovery still hides the report and the sidebar link', async (code) => {
+    const user = nextUser()
+    signIn(user)
+    server.discover = async () => grantFor()
+    const { page, sidebar } = await mountPage()
+    await settle()
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    const held: { reject: (error: unknown) => void }[] = []
+    server.discover = () => new Promise((_resolve, reject) => { held.push({ reject }) })
+    token(user, Date.now() + 2 * TOKEN_LIFETIME)
+    await settle()
+    token(user, Date.now() + 3 * TOKEN_LIFETIME)
+    await settle()
+    expect(held.length).toBeGreaterThanOrEqual(2)
+    held[0]!.reject(Object.assign(new ConvexError({ code, message: 'redacted' }), { message: 'Server Error' }))
+    await settle()
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(false)
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    expect(auth.session.fetchSession).toHaveBeenCalledWith({ force: true })
   })
 
   it('regression: a sidebar discovery started before a refusal never clears it, even when its response arrives during recovery', async () => {
