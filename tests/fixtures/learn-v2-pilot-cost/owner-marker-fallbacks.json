@@ -11,7 +11,7 @@
   "convex/lib/learnV2PilotBoundary.ts:markerForUnresolvedContent:by_userId_and_provisionedOnly": ["learnV2Assistance:admitHelp", "audioOverviewJobs:getStepContext"],
   "convex/lib/learnV2PilotBoundary.ts:outsidePilotSpace:markerForUnresolvedContent": ["calendarEvents:listByUser", "dataExport:getUserDataPage"],
   "convex/lib/learnV2PilotBoundary.ts:ownerHasPilotSpace:markerForUnresolvedContent": ["audioOverviewJobs:getStepContext"],
-  "convex/lib/learnV2PilotBoundary.ts:legacyPilotArchiveFolder:markerForUnresolvedContent": ["dataExport:authorizePersonalExport", "http:personalZip.25Folders"],
+  "convex/lib/learnV2PersonalExport.ts:authorizePersonalExportPage:ownerPilotMarker": ["dataExport:authorizePersonalExport", "http:personalZip.25Folders"],
   "convex/lib/learnV2PilotBoundary.ts:ownerPilotMarker:by_userId_and_creationKey": "pilot authority and legacy owner state",
   "convex/lib/learnV2PilotBoundary.ts:pilotMarkerForTargets:markerForUnresolvedContent": ["learnV2Assistance:admitHelp", "http:quizWizard"],
   "convex/lib/learnV2PilotBoundary.ts:pilotMarkerForTargets:ownerPilotMarker": ["http:rag.scoped.folders"],

@@ -11,7 +11,7 @@ import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
 import { assertOrdinaryParityCost, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
 import { recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
-import { captureOrdinaryState, expectOrdinaryEffects } from '../../tests/support/ordinary-parity-effects'
+import { captureOrdinaryState, expectOrdinaryEffects, verifyPilotArchiveReceipt } from '../../tests/support/ordinary-parity-effects'
 import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import ordinarySavings from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-savings.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
@@ -190,8 +190,13 @@ function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> =
 }
 
 async function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges: 0 | 1 = 0, sharedBudget = false) {
-  const before = requestStates.get(cost)
-  if (before) expectOrdinaryEffects(`${pilotWork?.registeredIdle ? 'http-idle' : 'http'}:${name}`, await before, await captureOrdinaryState(s.t))
+  const before = await requestStates.get(cost)
+  if (before) {
+    const after = await captureOrdinaryState(s.t)
+    const idle = pilotWork?.registeredIdle
+    const pilotArchive = !recordingOrdinaryParity && idle && ['personalZip', 'personalZip.25Folders', 'personalZip.pagedCourse'].includes(name)
+    expectOrdinaryEffects(`${idle ? 'http-idle' : 'http'}:${name}`, before, pilotArchive ? verifyPilotArchiveReceipt(before, after) : after)
+  }
   if (recordingOrdinaryParity) {
     if (!pilotWork) recordOrdinaryParityCase(`http:${name}`, { ...cost })
     return

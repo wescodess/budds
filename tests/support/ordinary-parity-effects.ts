@@ -55,6 +55,16 @@ export function ordinaryEffects(before: State, after: State) {
   return { documents, scheduled }
 }
 
+export function verifyPilotArchiveReceipt(before: State, after: State): State {
+  const receipts = [...after].filter(([id, row]) => !before.has(id) && id.endsWith('learnAssessmentExposures')
+    && row.policyVersion === 'learn-v2.personal-export.v1' && row.provenanceVersion === row.policyVersion
+    && row.status === 'granted' && row.assessmentOpportunityId === undefined)
+  expect(receipts).toHaveLength(1)
+  const [id, { archivePilotPartition, ...ordinaryFields }] = receipts[0]!
+  expect(archivePilotPartition).toBe(true)
+  return new Map(after).set(id, ordinaryFields)
+}
+
 export function expectOrdinaryEffects(id: string, before: State, after: State) {
   const effects = ordinaryEffects(before, after)
   const observation = effects.documents.length || effects.scheduled.length

@@ -78,10 +78,6 @@ export async function ownerHasPilotSpace(ctx: ReadCtx, userId: string) {
   return !!await markerForUnresolvedContent(ctx, userId)
 }
 
-export async function legacyPilotArchiveFolder(ctx: ReadCtx, userId: string) {
-  return (await markerForUnresolvedContent(ctx, userId))?.folderId
-}
-
 export async function retiringPilotMarkerForObservedScope(ctx: ReadCtx, userId: string) {
   const scope = observedOwnerScopes(ctx)?.get(userId)
   if (scope && scope.state !== 'retiring') return null
@@ -531,6 +527,7 @@ export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table:
 }
 
 export type PersonalArchiveAuthority = {
+  pilotPartition?: true
   ordinaryCourseId?: Id<'courses'>
   folderScopeVerified?: true
   excludesFolder?: (folderId: string) => Promise<boolean>

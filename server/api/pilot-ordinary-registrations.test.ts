@@ -22,7 +22,7 @@ import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canva
 import { expectIdlePilotParity, provisionParityPilot, seedParityPilotWork, type OrdinaryPilotCost as Cost } from '../../tests/fixtures/learn-v2-pilot-work'
 import { assertExecutedParityCases, assertOrdinaryParityCost, ORDINARY_PARITY_DEV, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
 import { addOrdinaryTransactionCost, instrumentOrdinaryTransactions, recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
-import { captureOrdinaryState, expectOrdinaryEffects, ordinaryEffects } from '../../tests/support/ordinary-parity-effects'
+import { captureOrdinaryState, expectOrdinaryEffects, ordinaryEffects, verifyPilotArchiveReceipt } from '../../tests/support/ordinary-parity-effects'
 import { assertUnchangedDisposition, ordinaryReachability } from '../../tests/support/ordinary-parity-reachability'
 import { ordinaryParitySuites, verifyPinnedParityObservations, workerParityRegistrations } from '../../tests/support/ordinary-parity-inventory'
 import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
@@ -667,7 +667,11 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
         recordOrdinaryParityCase(`lesson-off:${endpoint}`, recordingOrdinaryParity ? value : true)
       } finally { capabilities.responses = true }
     }
-    if (before) expectOrdinaryEffects(`convex:${endpoint}`, before, await captureOrdinaryState(t))
+    if (before) {
+      const after = await captureOrdinaryState(t)
+      const pilotArchive = setup === 'registered idle' && endpoint === 'dataExport:authorizePersonalExport'
+      expectOrdinaryEffects(`convex:${endpoint}`, before, pilotArchive ? verifyPilotArchiveReceipt(before, after) : after)
+    }
     if (endpoint === 'learnV2SessionContent:getSessionContent') expect(result.value, setup).toHaveProperty('blocks.0.content', 'Gravity attracts masses.')
     if (endpoint === 'learnV2SessionContent:getSessionContentDelivery') expect(result.value, setup).toHaveProperty('value.blocks.0.content', 'Gravity attracts masses.')
     if (completedPaths.has(endpoint)) {

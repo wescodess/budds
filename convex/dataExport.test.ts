@@ -91,7 +91,7 @@ test('a partitioned archive split resumes on its issuing index', async () => {
     return folders
   })
   const options = { cursor: null, numItems: 8, maximumRowsRead: 4 }
-  const first = await t.query(ctx => personalOwnerPage(ctx, userId, 'folders', options))
+  const first = await t.query(ctx => personalOwnerPage(ctx, userId, 'folders', options, true))
   expect(first).toMatchObject({ pageStatus: 'SplitRequired', isDone: false })
   expect(first.page.map(row => row._id)).toEqual(ordinaryFolderIds.slice(0, 4))
   expect(pilotBoundary.pilotPartitionPage(first.splitCursor ?? null, false).partitioned).toBe(true)

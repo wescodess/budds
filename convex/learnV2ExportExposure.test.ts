@@ -115,30 +115,36 @@ test('the measurement control is unassisted and eligible before any personal exp
   })
 })
 
-test('ZIP authorization resumes the dev owner index after its boundary opportunity is deleted', async () => {
+test.each(['native', 'pilot partition'] as const)('ZIP authorization resumes the issuing %s index after its boundary opportunity is deleted', async (mode) => {
   const f = await measurementExportFixture(convexTest(schema, modules), identity.tokenIdentifier)
+  const userId = identity.tokenIdentifier
   const opportunities = await f.t.run(async ctx => {
     const { _id, _creationTime, ...fields } = (await ctx.db.get(f.assessmentOpportunityId))!
     const ids = [_id]
     for (let i = 1; i < 17; i++) ids.push(await ctx.db.insert('learnAssessmentOpportunities', fields))
     return ids
   })
-  const devPage = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
-    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).paginate({ cursor: null, numItems: 8 }))
-  expect(devPage.page.map(row => row._id)).toEqual(opportunities.slice(0, 8))
+  const issuingPage = (cursor: string | null) => f.t.run(ctx => {
+    const rows = ctx.db.query('learnAssessmentOpportunities')
+    return (mode === 'native' ? rows.withIndex('by_userId', q => q.eq('userId', userId))
+      : rows.withIndex('by_userId_and_pilotScoped', q => q.eq('userId', userId).eq('pilotScoped', undefined))).paginate({ cursor, numItems: 8 })
+  })
+  const encode = (cursor: string) => mode === 'native' ? cursor : `learn-export:v1:${cursor}`
+  const page = await issuingPage(null)
+  expect(page.page.map(row => row._id)).toEqual(opportunities.slice(0, 8))
   const first = await f.owner.mutation(api.dataExport.authorizePersonalExport, {})
   expect(first.done).toBe(false)
   const authorizationId = first.authorizationId
-  const hash = await privacyDigest(devPage.continueCursor)
+  const cursor = encode(page.continueCursor)
+  const hash = await privacyDigest(cursor)
   await f.t.run(async ctx => {
     await ctx.db.patch(authorizationId, { deliveryReceiptHash: hash })
-    await ctx.db.delete(devPage.page.at(-1)!._id)
+    await ctx.db.delete(page.page.at(-1)!._id)
   })
 
-  const second = await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId, cursor: devPage.continueCursor })
-  const devSecond = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities')
-    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).paginate({ cursor: devPage.continueCursor, numItems: 8 }))
-  expect(second).toEqual({ authorizationId, cursor: devSecond.continueCursor, done: false })
+  const second = await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId, cursor })
+  const nextPage = await issuingPage(page.continueCursor)
+  expect(second).toEqual({ authorizationId, cursor: encode(nextPage.continueCursor), done: false })
   expect(await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId, cursor: second.cursor! }))
     .toEqual({ authorizationId, cursor: null, done: true })
   const authorized = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures')
@@ -153,8 +159,8 @@ test.each(['unknown version', 'incompatible native index'] as const)('ZIP author
     for (let i = 1; i < 9; i++) await ctx.db.insert('learnAssessmentOpportunities', fields)
   })
   const first = await f.owner.mutation(api.dataExport.authorizePersonalExport, {})
-  expect(first).toMatchObject({ cursor: expect.stringMatching(/^learn-export:v1:/), done: false })
-  const cursor = mode === 'unknown version' ? first.cursor!.replace('v1:', 'v0:') : first.cursor!
+  expect(first).toMatchObject({ cursor: expect.any(String), done: false })
+  const cursor = mode === 'unknown version' ? `learn-export:v0:${first.cursor}` : first.cursor!
   const hash = await privacyDigest(cursor)
   await f.t.run(ctx => ctx.db.patch(first.authorizationId, { deliveryReceiptHash: hash }))
 
@@ -172,7 +178,7 @@ test.each(['unknown version', 'incompatible native index'] as const)('ZIP author
     finally { syscall.mockRestore() }
   } else await expect(resume()).rejects.toThrow('personal_export_cursor_restart')
   const restarted = await f.owner.mutation(api.dataExport.authorizePersonalExport, {})
-  expect(restarted).toMatchObject({ cursor: expect.stringMatching(/^learn-export:v1:/), done: false })
+  expect(restarted).toMatchObject({ cursor: first.cursor, done: false })
   expect(await f.owner.mutation(api.dataExport.authorizePersonalExport, { authorizationId: restarted.authorizationId, cursor: restarted.cursor! }))
     .toMatchObject({ cursor: null, done: true })
 })

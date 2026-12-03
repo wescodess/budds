@@ -118,6 +118,7 @@ function projectBody(payload: Doc<'learnResponseBodies'>['payload']) {
 export async function exportMeasurementPage(
   ctx: QueryCtx, userId: string, collection: MeasurementQueryCollection,
   paginationOpts: { cursor: string | null, numItems: number },
+  pilotPartition = false,
 ) {
   if (collection === 'learnPilotStimulusExposures') {
     const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
@@ -128,7 +129,7 @@ export async function exportMeasurementPage(
     return { page: [], isDone: true, continueCursor: '' }
   }
   if (collection === 'learnMeasurementDueWork') {
-    const result = await personalOwnerPage(ctx, userId, collection, paginationOpts)
+    const result = await personalOwnerPage(ctx, userId, collection, paginationOpts, pilotPartition)
     return { ...result, page: [] }
   }
   const result = await ctx.db.query(collection)

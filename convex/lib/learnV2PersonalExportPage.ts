@@ -19,8 +19,8 @@ type PagePosition = Pick<z.infer<typeof continuation>, 'cursor' | 'done' | 'spli
 type OwnerCollection = Exclude<PersonalExportCollection, 'quizAnswerAssessments' | 'audioOverviewEpisodes' | 'audioOverviewAlignments'>
 type PageOptions = { cursor: string | null, numItems: number }
 
-export function usesOrdinaryExportPartition(collection: PersonalExportCollection, cursor: string | null) {
-  return partitionsPilotExport(collection) && pilotPartitionPage(cursor, true).partitioned
+export function usesOrdinaryExportPartition(collection: PersonalExportCollection, cursor: string | null, pilotPartition = false) {
+  return partitionsPilotExport(collection) && pilotPartitionPage(cursor, pilotPartition).partitioned
 }
 
 export function ordinaryExportRange(ctx: QueryCtx, userId: string, collection: PersonalExportCollection) {
@@ -30,8 +30,9 @@ export function ordinaryExportRange(ctx: QueryCtx, userId: string, collection: P
   return null
 }
 
-export async function personalOwnerPage<C extends OwnerCollection>(ctx: QueryCtx, userId: string, collection: C, options: PageOptions): Promise<PaginationResult<Doc<C>>> {
-  const position = pilotPartitionPage(options.cursor, true)
+export async function personalOwnerPage<C extends OwnerCollection>(ctx: QueryCtx, userId: string, collection: C, options: PageOptions,
+  pilotPartition = false): Promise<PaginationResult<Doc<C>>> {
+  const position = pilotPartitionPage(options.cursor, pilotPartition)
   const ordinary = position.partitioned ? ordinaryExportRange(ctx, userId, collection) : null
   if (!ordinary) return await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId as never)).paginate(options)
   const result = await ordinary.paginate({ ...options, cursor: position.cursor })
@@ -47,7 +48,7 @@ export async function personalOwnerPage<C extends OwnerCollection>(ctx: QueryCtx
 // resume the remaining IDs before advancing to that page's native cursor.
 // Only identifiers are carried; every resumed row is read and authorized again.
 export async function personalResponsePage<C extends Collection, R>(ctx: QueryCtx, userId: string, collection: C,
-  options: { cursor: string | null, numItems: number }, project: (row: Doc<C>) => Promise<R>) {
+  options: PageOptions, project: (row: Doc<C>) => Promise<R>, pilotPartition = false) {
   let rows: Doc<C>[]
   let position: PagePosition
   if (options.cursor?.startsWith(prefix)) {
@@ -64,11 +65,11 @@ export async function personalResponsePage<C extends Collection, R>(ctx: QueryCt
     position = parsed
   }
   else {
-    const result = await personalOwnerPage(ctx, userId, collection, options)
+    const result = await personalOwnerPage(ctx, userId, collection, options, pilotPartition)
     rows = result.page
     position = { cursor: result.continueCursor, done: result.isDone, splitCursor: result.splitCursor, pageStatus: result.pageStatus }
   }
-  rows = await personalArchiveRows(ctx, userId, collection, rows, usesOrdinaryExportPartition(collection, options.cursor))
+  rows = await personalArchiveRows(ctx, userId, collection, rows, usesOrdinaryExportPartition(collection, options.cursor, pilotPartition))
   const page: R[] = []
   for (const row of rows.slice(0, options.numItems)) {
     const projected = await project(row)

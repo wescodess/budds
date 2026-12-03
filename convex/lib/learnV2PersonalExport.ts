@@ -6,7 +6,7 @@ import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectAttemptHistory } from '.
 import { learnAssistanceSnapshotSchema, learnValiditySnapshotSchema } from '../../shared/learn-v2-responses'
 import { activityResponseAvailable, legacyResponseAvailable, privacyDigest, privateFields, retainedResponsePayload } from './learnV2ResponsePrivacy'
 import { PERSONAL_EXPORT_COLLECTION_POLICY, PERSONAL_EXPORT_CONTENT_COLLECTIONS, type PersonalExportContentCollection } from './learnV2PersonalExportCollections'
-import { assertStoredOrdinaryScope, hasStoredPilotScope, legacyPilotArchiveFolder, type PersonalArchiveAuthority } from './learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, hasStoredPilotScope, ownerPilotMarker, type PersonalArchiveAuthority } from './learnV2PilotBoundary'
 import { isInvalidPaginationCursor } from './ownerCursor'
 import { ordinaryExportRange } from './learnV2PersonalExportPage'
 
@@ -14,6 +14,12 @@ export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
 const AUTHORIZATION_CURSOR_PREFIX = 'learn-export:'
 const AUTHORIZATION_CURSOR_VERSION = `${AUTHORIZATION_CURSOR_PREFIX}v1:`
+type Authorization = Pick<Doc<'learnAssessmentExposures'>, 'userId' | 'policyVersion' | 'provenanceVersion' | 'status'
+  | 'projectionDigest' | 'deliveryReceiptHash' | 'archiveExcludedFolderDigest' | 'archivePilotPartition'>
+
+function archiveUsesPilotPartition(authorization: Authorization) {
+  return authorization.archiveExcludedFolderDigest === undefined ? authorization.archivePilotPartition : true
+}
 
 function archiveFolderDigest(folderId: string) {
   return privacyDigest([PERSONAL_EXPORT_POLICY, 'excluded-folder', folderId])
@@ -61,26 +67,32 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   const inventory = await inventoryDigest(ctx, userId, args.documentId)
   const completeReceiptHash = await privacyDigest('personal-export-complete')
   let authorizationId = args.authorizationId
+  let authorization: Authorization | null
   if (!authorizationId) {
     if (args.cursor !== undefined) throw new Error('Export authorization unavailable')
-    const excludedFolderId = !args.documentId && inventory.hasFolderContent
-      ? await legacyPilotArchiveFolder(ctx, userId) : undefined
-    const archiveExcludedFolderDigest = excludedFolderId === undefined ? undefined : await archiveFolderDigest(excludedFolderId)
+    const pilot = await ownerPilotMarker(ctx, userId)
+    const archiveExcludedFolderDigest = pilot && !pilot.provisionedOnly && !args.documentId && inventory.hasFolderContent
+      ? await archiveFolderDigest(pilot.folderId) : undefined
+    const archivePilotPartition = pilot && archiveExcludedFolderDigest === undefined ? true as const : undefined
     const previous = await ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', completeReceiptHash)).order('desc').take(8)
     const reusable = previous.find(row => row.policyVersion === PERSONAL_EXPORT_POLICY && row.provenanceVersion === PERSONAL_EXPORT_POLICY
       && row.status === 'granted' && row.projectionDigest === inventory.digest
-      && row.archiveExcludedFolderDigest === archiveExcludedFolderDigest)
+      && row.archiveExcludedFolderDigest === archiveExcludedFolderDigest && row.archivePilotPartition === archivePilotPartition)
     if (reusable) return { authorizationId: reusable._id, cursor: null, done: true }
-    authorizationId = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+    const receipt = { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       createdAt: Date.now(), purpose: 'imported', status: 'possible', projectionDigest: inventory.digest,
       deliveryReceiptHash: await privacyDigest(null), serverTime: Date.now(), policyVersion: PERSONAL_EXPORT_POLICY, provenanceVersion: PENDING,
-      archiveExcludedFolderDigest })
+      archiveExcludedFolderDigest, archivePilotPartition } as const
+    authorizationId = await ctx.db.insert('learnAssessmentExposures', receipt)
+    authorization = pilot ? receipt : await ctx.db.get(authorizationId)
   }
-  const authorization = await ctx.db.get(authorizationId)
+  else {
+    authorization = await ctx.db.get(authorizationId)
+  }
   if (!authorization || authorization.userId !== userId || authorization.policyVersion !== PERSONAL_EXPORT_POLICY
     || authorization.provenanceVersion !== PENDING || authorization.status !== 'possible' || authorization.projectionDigest !== inventory.digest
     || authorization.deliveryReceiptHash !== await privacyDigest(args.cursor ?? null)) throw new Error('Export authorization unavailable')
-  const partitioned = args.cursor === undefined || args.cursor.startsWith(AUTHORIZATION_CURSOR_VERSION)
+  const partitioned = args.cursor === undefined ? archiveUsesPilotPartition(authorization) : args.cursor.startsWith(AUTHORIZATION_CURSOR_VERSION)
   if (!partitioned && args.cursor?.startsWith(AUTHORIZATION_CURSOR_PREFIX)) restartExportAuthorization()
   const cursor = partitioned ? args.cursor?.slice(AUTHORIZATION_CURSOR_VERSION.length) ?? null : args.cursor ?? null
   const opportunities = ctx.db.query('learnAssessmentOpportunities')
@@ -129,6 +141,7 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
   }
   const { archiveExcludedFolderDigest } = authorization
   return {
+    pilotPartition: archiveUsesPilotPartition(authorization),
     ordinaryCourseId: full.ordinaryCourseId,
     folderScopeVerified: true,
     excludesFolder: archiveExcludedFolderDigest === undefined ? undefined

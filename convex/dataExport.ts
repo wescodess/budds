@@ -95,22 +95,22 @@ export const getUserDataPage = pilotQuery({
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const partitioned = usesOrdinaryExportPartition(args.collection, args.paginationOpts.cursor)
     ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
     const authority = await requirePersonalExportAuthorization(ctx, userId, args.authorizationId)
+    const partitioned = usesOrdinaryExportPartition(args.collection, paginationOpts.cursor, authority.pilotPartition)
     const ordinaryPage = async <Collection extends Parameters<typeof personalOwnerPage>[2]>(collection: Collection) =>
-      await exportOwnedPage(ctx, userId, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts), partitioned, authority)
+      await exportOwnedPage(ctx, userId, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts, authority.pilotPartition), partitioned, authority)
 
     if (args.collection === 'documents') return await ordinaryPage('documents')
-    if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row))
-    if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row))
-    if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row))
-    if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row))
+    if (args.collection === 'masteryAttempts') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row), authority.pilotPartition)
+    if (args.collection === 'learningThreadActivities') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row), authority.pilotPartition)
+    if (args.collection === 'learnResponses') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row), authority.pilotPartition)
+    if (args.collection === 'learnResponseBodies') return await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponseBody(ctx, userId, row), authority.pilotPartition)
     // Keep older ZIP handlers working during rollout without caching expiring rejections.
     if (args.collection === 'learnResponseCommandReceipts') return await exportResponseReceiptPage(ctx, userId, paginationOpts)
     if (isLearnMeasurementCollection(args.collection)) {
-      const result = await exportMeasurementPage(ctx, userId, args.collection, paginationOpts)
+      const result = await exportMeasurementPage(ctx, userId, args.collection, paginationOpts, authority.pilotPartition)
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')
       return result
     }

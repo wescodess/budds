@@ -269,6 +269,7 @@ const { assessmentOpportunityId: _assessmentOpportunityId, ...practiceExposureFi
 const legacyExposureValidator = v.object({
   ...assessmentExposureFields,
   archiveExcludedFolderDigest: v.optional(v.string()),
+  archivePilotPartition: v.optional(v.literal(true)),
 })
 const practiceExposureValidator = v.object({
   ...practiceExposureFields, purpose: v.literal('practice'), status: v.literal('granted'),
