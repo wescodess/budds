@@ -331,7 +331,8 @@ function settledRead(facts: ReportFacts, target: string | null, context: DeriveC
   const exact = exactOf(run)
   const ordinary = run?.ordinary ?? null
   const candidate = usableSeal(facts, target)
-  const withdrawn = !!candidate && ((!!ordinary && ordinary.kind !== 'seal' && ordinary.kind !== 'building' && ordinary.at > candidate.verified)
+  const selectedElsewhere = ordinary?.kind === 'seal' && ordinary.seal !== target && ordinary.at > Math.max(run?.sealedAt ?? 0, candidate?.verified ?? 0)
+  const withdrawn = !!candidate && (selectedElsewhere || (!!ordinary && ordinary.kind !== 'seal' && ordinary.kind !== 'building' && ordinary.at > candidate.verified)
     || (exact?.status === 'unavailable' && exact.at > candidate.verified))
   const own = withdrawn ? null : candidate
   if (own) return sealed(target, 'seal', own)
@@ -339,7 +340,7 @@ function settledRead(facts: ReportFacts, target: string | null, context: DeriveC
   const ownNamed = ordinary?.kind === 'seal' && ordinary.seal === target
   const fallback = named && !ownNamed && (!context.range || inRange(named.manifest, context.range)) ? named : null
   const unverified = ordinary?.kind === 'seal' && !fallback && !(ownNamed && named)
-  const ownSealed = ownSealKnown(facts, target)
+  const ownSealed = !selectedElsewhere && ownSealKnown(facts, target)
   const exactBuilding = exact?.status === 'building' && !ownSealed
   const ordinaryBuilding = ordinary?.kind === 'building'
   if (ordinary && (ordinary.kind === 'unavailable' || ordinary.kind === 'protocol') && !ownSealed && !(exactBuilding && exact!.at > ordinary.at)) {

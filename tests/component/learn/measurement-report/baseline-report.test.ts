@@ -8,7 +8,7 @@ import { POPULATIONS, formatDateTime, type ReportTransport } from '~/components/
 import { useReportSessions, type ReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import { REPORT_PAGE_LIMIT } from '~/components/learn/measurement-report/reportPages'
 import { POLL_MS, READ_DEADLINE_MS, STALL_AFTER } from '~/components/learn/measurement-report/reportSession'
-import type { ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
+import { HANDSHAKE_MS, type ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
 import type { LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS } from '~~/shared/learn-v2-measurement-storage-manifest'
 import {
@@ -5414,6 +5414,72 @@ describe('Baseline report: round 37b regressions', () => {
     expect(wrapper.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
     startup.resolve(discovery(sealedRun()))
     await flushPromises()
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 37a regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('regression: after a failed renewal the page shows the fallback the server selected, not the cached seal', async () => {
+    const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own, exact: own, cells: SCENARIOS.complete() } }
+    const { wrapper, api, authority, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_next' && exactRun) throw refused('report_operational_failure')
+      if (id === 'run_next') return previous
+      return manifest(id, exactRun)
+    })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(reports().session.value!.state.facts.attempt?.ok).toBe(false)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: a held seal for a target that changed during the attempt is shown as unconfirmed', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() } }
+    const { wrapper, api, setFound, authority, reports } = await mount(discovery(sealedRun()), runs)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(false)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    const manifest = api.readManifest.getMockImplementation()!
+    const held = deferred()
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_other') await held.promise
+      return manifest(id, exactRun)
+    })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(reports().session.value!.target.value).toBe('run_other')
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    held.resolve()
+    await flushPromises()
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: shows Reload when no replacement credential arrives after the token expired', async () => {
+    const { wrapper, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    reports().session.value!.destroy('token_expired')
+    await flushPromises()
+    expect(reports().session.value).toBeNull()
+    expect(reports().status.value).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS - 1)
+    expect(reports().status.value).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(reports().status.value).toBe('auth_failed')
+    expect(wrapper.find('[data-testid="baseline-auth-reload"]').exists()).toBe(true)
+    vi.useRealTimers()
     wrapper.unmount()
   })
 })

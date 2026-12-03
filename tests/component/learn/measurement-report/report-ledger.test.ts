@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -301,7 +301,7 @@ describe('Baseline report: model-based ledger', () => {
     let exported: string | null = null
     let retryMark: number | null = null
     let renewal: { at: number, mark: number } | null = null
-    type Shown = { shown: string | null, current: boolean }
+    type Shown = { shown: string | null, current: boolean, target: string | null }
     let lastView: Shown | null = null
     let pendingFrom: { at: number, view: Shown | null } | null = null
     const VERIFYING: Kind[] = ['discover', 'ordinary', 'exact', 'cells']
@@ -346,13 +346,17 @@ describe('Baseline report: model-based ledger', () => {
 
     async function check() {
       const session = wrapper.session()
-      const viewNow: Shown = { shown: onScreen(), current: !!onScreen() && !find('baseline-banner-latest-unconfirmed').exists() }
+      const viewNow: Shown = { shown: onScreen(), current: !!onScreen() && !find('baseline-banner-latest-unconfirmed').exists(), target: session?.target.value ?? null }
       const pendingAttempt = session?.state.facts.attempt
       if (pendingAttempt?.ok === null) {
         if (pendingFrom?.at !== pendingAttempt.at) pendingFrom = { at: pendingAttempt.at, view: lastView }
         const base = pendingFrom.view
         if (viewNow.current) expect(!!base?.current && base.shown === viewNow.shown).toBe(true)
         if (!base?.shown) expect(viewNow.shown).toBeNull()
+        if (base && viewNow.shown && base.target !== viewNow.target) {
+          expect(find('baseline-banner-latest-unconfirmed').exists()).toBe(true)
+          reached.add('changed_target_held_unconfirmed')
+        }
         else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && !session!.blocked && model.usable(base.shown)
           && !ledger.entries.some(entry => entry.run === base.shown && entry.code === 'report_access_denied')) {
           expect(viewNow.shown).toBe(base.shown)
@@ -363,7 +367,21 @@ describe('Baseline report: model-based ledger', () => {
         expect(await session!.copyReference(async () => {})).toBe(false)
         reached.add('pending_kept_restriction')
       }
-      else pendingFrom = null
+      else {
+        pendingFrom = null
+        const current = session?.target.value
+        if (current && ledger.quiet()) {
+          const ordinary = ledger.entries.filter(entry => entry.kind === 'ordinary' && entry.run === current && entry.done && entry.ok).at(-1)
+          const exact = ledger.entries.filter(entry => entry.kind === 'exact' && entry.run === current && entry.done && entry.ok
+            && (entry.value as { status?: string }).status === 'sealed').at(-1)
+          const elsewhere = ordinary && (ordinary.value as { status?: string, reportRunId?: string }).status === 'sealed'
+            && (ordinary.value as { reportRunId?: string }).reportRunId !== current
+          if (elsewhere && (!exact || exact.tick < ordinary.tick)) {
+            expect(viewNow.shown).not.toBe(current)
+            reached.add('settled_shows_selected')
+          }
+        }
+      }
       for (const entry of ledger.entries.slice(readsChecked)) {
         if (entry.kind === 'cells' && !ledger.entries.some(other => other.kind === 'cells' && other.attempt === entry.attempt && other.tick < entry.tick)) {
           const cycle = ledger.entries.filter(other => (other.kind === 'ordinary' || other.kind === 'exact') && other.tick < entry.tick).at(-1)

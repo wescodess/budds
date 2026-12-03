@@ -607,4 +607,16 @@ Resolve these against the real report API before building:
 - When the current attempt's discovery fails before any grant has been confirmed, the session moves to the neutral retry screen, whatever happens to superseded attempts.
 - The model-based harness checks that no page of the requested run is read unless an exact read in the same cycle returned "sealed", and that a session with nothing pending is never left discovering.
 
+### 2026-12-03: settled views come from fresh facts, and every credential wait has a deadline (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- The display hold applies only while an attempt is pending. Once it settles, the view comes from the latest facts.
+  - A run's own cached seal is no longer shown when a newer ordinary read selected a different seal for that run, unless a newer exact read confirmed the run's own seal.
+  - In that case the selected seal is shown as an unconfirmed fallback, and the actions stay gated if verification failed.
+- While an attempt is pending and the target has changed since it started, the held seal shows the unconfirmed banner, never as current.
+- The 15-second monotonic deadline now covers every wait for credential readiness: the first Convex handshake, and waiting for a replacement token after one expires. When that wait stalls, the page shows the existing "Reload the page to continue." state.
+- The model-based harness checks that a settled page never shows a run's own cached seal after a newer ordinary read selected another seal without a newer exact confirmation, and that a pending attempt with a changed target shows its held seal as unconfirmed.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

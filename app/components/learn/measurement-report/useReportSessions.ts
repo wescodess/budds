@@ -6,7 +6,7 @@ import type { ReportDiscovery, ReportTransport } from './model'
 import { screenFor } from './reportDecision'
 import { createReportSession, credentialOf, type ReportSession, type ServerClock, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
-import { useReportViewer, type ReportViewer } from './useReportViewer'
+import { HANDSHAKE_MS, useReportViewer, type ReportViewer } from './useReportViewer'
 
 export type ReportStatus = 'off' | 'waiting' | 'mismatch' | 'active' | 'not_found' | 'failed' | 'denied' | 'signed_out' | 'auth_failed'
 export type ReportSessions = { status: ComputedRef<ReportStatus>, session: ShallowRef<ReportSession | null>, retry: () => void, reload: () => void }
@@ -126,11 +126,30 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     })
   }
 
+  const waitingForCredential = computed(() => !!viewer?.account.value && !session.value && !signedOut.value && !mismatch.value && !denied.value && !hidden.value)
+  const credentialLate = ref(false)
+  let credentialTimer: ReturnType<typeof setTimeout> | undefined
+  if (viewer) {
+    watch(waitingForCredential, (waiting) => {
+      clearTimeout(credentialTimer)
+      credentialLate.value = false
+      if (!waiting) return
+      const started = performance.now()
+      const check = () => {
+        const left = HANDSHAKE_MS - (performance.now() - started)
+        if (left <= 0) credentialLate.value = true
+        else credentialTimer = setTimeout(check, left)
+      }
+      credentialTimer = setTimeout(check, HANDSHAKE_MS)
+    }, { immediate: true })
+    onScopeDispose(() => clearTimeout(credentialTimer))
+  }
+
   const status = computed<ReportStatus>(() => {
     if (!enabled) return 'off'
     const current = session.value
     if (!current && signedOut.value && !mismatch.value) return 'signed_out'
-    if (!current && viewer?.stalled?.value && !mismatch.value && !denied.value) return 'auth_failed'
+    if (!current && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
     const phase = current ? ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase] : 'waiting'
     return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus
   })

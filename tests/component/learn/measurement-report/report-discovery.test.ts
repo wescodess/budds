@@ -266,6 +266,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(status(page)).toBe('auth_failed')
     expect(page.find('[data-testid="baseline-auth-reload"]').exists()).toBe(true)
     expect(calls(user, 'discoverReports')).toHaveLength(0)
+    token(user)
     convex.ready.value = true
     convex.authenticated.value = true
     await settle()

@@ -128,7 +128,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   })
   let alive = true
   const blockedRun = shallowRef<string | null>(null)
-  const heldView = shallowRef<{ view: ReportView, building: BuildingRun | null } | null>(null)
+  const heldView = shallowRef<{ view: ReportView, building: BuildingRun | null, target: string | null } | null>(null)
   let credential = deps.authority
   let grantExpiresAt: number | null = null
   let expiryTimer: ReturnType<typeof setTimeout> | undefined
@@ -301,7 +301,12 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (held.view.kind === 'sealed' && !usableSeal(facts, held.view.manifest.reportRunId)) return null
       return held
     })
-    const reportView = computed<ReportView>(() => holding.value?.view ?? liveView.value)
+    const reportView = computed<ReportView>(() => {
+      const held = holding.value
+      if (!held) return liveView.value
+      if (held.view.kind === 'sealed' && held.target !== target.value) return { ...held.view, latestUnconfirmed: true, latestUnavailable: false }
+      return held.view
+    })
     const building = computed<BuildingRun | null>(() => holding.value ? holding.value.building : liveBuilding.value)
     view.building = building
     const viewKey = computed(() => {
@@ -936,7 +941,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   async function verification(options: { action?: 'retry' | 'recheck', prepare?: () => void }, body: (attempt: number) => Promise<unknown>) {
     if (!alive) return false
     const at = ++issued
-    if (state.facts.phase === 'ready') heldView.value ??= { view: reportView.value, building: building.value }
+    if (state.facts.phase === 'ready') heldView.value ??= { view: reportView.value, building: building.value, target: target.value }
     dispatch({ type: 'verify', at, seal: shownSeal.value, state: read.value.state })
     selectingFor = at
     stopPoll()
