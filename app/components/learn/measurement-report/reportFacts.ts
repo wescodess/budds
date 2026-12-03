@@ -251,7 +251,8 @@ export function ownSealKnown(facts: ReportFacts, target: string | null) {
   if (!sealResolved(facts, target)) return false
   const run = facts.runs[target!]!
   const refused = refusedAt(facts, target!)
-  return !(refused >= run.sealedAt && run.ordinary?.kind === 'seal' && run.ordinary.seal !== target && run.ordinary.at > refused)
+  const unverified = refused >= run.sealedAt || refused >= (facts.seals[target!]?.verified ?? 0)
+  return !(refused > 0 && unverified && run.ordinary?.kind === 'seal' && run.ordinary.seal !== target && run.ordinary.at > refused)
 }
 export const suspended = (facts: ReportFacts) => facts.disabledAt > facts.enabledAt
 export const recheckFailed = (facts: ReportFacts) => suspended(facts) && facts.discoveryErrored && facts.discoveryAt > facts.disabledAt

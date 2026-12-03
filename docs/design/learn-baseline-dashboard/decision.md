@@ -733,4 +733,23 @@ Resolve these against the real report API before building:
   - checks that after any refusal no cells or report heading render until a later discovery confirms a grant;
   - checks, keyed on the paged seal, that a refused seal is never paged again without a later exact "sealed" read.
 
+### 2026-12-03: fail closed on any access refusal, epoch-owned timers, and one focus order after settling (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Decision:** any `report_access_denied` from any request fails closed, including one about a single run. It is treated as a grant refusal: the shared account gate is set, the snapshot is dropped, the neutral shell renders, and discovery runs again. If the grant is still live and the refusal concerned only that run, discovery reopens the dashboard as usual. This costs one extra round-trip and needs no server change. The choke point added in the previous round already does this; this entry records the decision.
+
+**Change:**
+- Every scheduled timer belongs to an attempt or a suspension epoch:
+  - a recheck timer records the suspension epoch it was scheduled in;
+  - it is cancelled as soon as that epoch ends or a newer suspension replaces it, and when an attempt succeeds;
+  - when it fires, it does nothing unless its epoch is still current;
+  - a poll timer does nothing if polling has stopped by the time it fires. Starting an attempt still cancels any pending poll.
+  The credential deadline was already keyed to the account and is unchanged.
+- When the focused control goes away after settling, focus moves to the first enabled action, in this order: the action's own control, Refresh, Export, the recovery control. It falls back to the heading only if none is enabled. Focus the viewer has moved elsewhere is still left alone. This replaces the earlier rule that sent focus from a refused download's failed recovery straight to the recovery control.
+- A seal refused after its last verification no longer counts as the Refresh's own known seal while the ordinary read names a different seal. This matches the rule for showing a usable seal.
+- The model-based harness:
+  - checks that a recheck attempt only starts inside a current suspension, and that no recheck timer outlives its suspension;
+  - counts run-scoped access refusals as refusals of that seal when it predicts which seal is shown.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

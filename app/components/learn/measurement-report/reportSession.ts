@@ -151,6 +151,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   const deniedRuns = new Set<string>()
   let rechecks = 0
   let recheckTimer: ReturnType<typeof setTimeout> | undefined
+  let recheckEpoch = 0
   let running: Promise<void> | null = null
   let cycle = -1
   let again = false
@@ -594,6 +595,10 @@ export function createReportSession(deps: ReportSessionDeps) {
     return {}
   }
   function drive() {
+    if (recheckTimer !== undefined && (!suspended(state.facts) || state.facts.disabledAt !== recheckEpoch)) {
+      clearTimeout(recheckTimer)
+      recheckTimer = undefined
+    }
     if (!owns()) return
     const effects = nextEffects({
       facts: state.facts, target: target.value, read: liveRead.value, poll: polling.value, running: running !== null,
@@ -603,8 +608,10 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (!suspended(state.facts)) void rediscover()
       else if (rechecks++ === 0) void recheck()
       else if (recheckTimer === undefined) {
+        const epoch = recheckEpoch = state.facts.disabledAt
         recheckTimer = setTimeout(() => {
           recheckTimer = undefined
+          if (!alive || !suspended(state.facts) || state.facts.disabledAt !== epoch) return
           void recheck()
         }, POLL_MS)
       }
@@ -663,7 +670,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!alive || !polling.value || running || suspended(state.facts) || selectingFor !== null) return
     pollTimer = setTimeout(async () => {
       pollTimer = undefined
-      if (selectingFor !== null) return
+      if (selectingFor !== null || !polling.value) return
       if (attemptFailed(state.facts)) {
         await verification({}, async (attempt) => {
           if (await rediscover(attempt) === 'current') await load()
@@ -1028,6 +1035,9 @@ export function createReportSession(deps: ReportSessionDeps) {
           deniedRuns.clear()
           state.grantRefused = false
           deps.onGrantConfirmed?.()
+          clearTimeout(recheckTimer)
+          recheckTimer = undefined
+          rechecks = 0
         }
         state.rechecking = --gates > 0
       }

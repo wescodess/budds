@@ -79,7 +79,7 @@ function recoverFocus() {
   lent = null
   if (onLent && !lost) return
   if (!lost && now !== heading.value) return
-  ;(usableButton(id) ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
+  ;(usableButton(id) ?? usableButton('baseline-refresh') ?? usableButton('baseline-export') ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
 }
 watch([canRefresh, canExport, rechecking, requesting, exporting, copying, () => !!building.value, refreshOpen, () => view.value.kind, () => session?.outcomeOpen], async () => {
   const active = document.activeElement as HTMLElement | null

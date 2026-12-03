@@ -5508,7 +5508,7 @@ describe('Baseline report: round 38a regressions', { timeout: 20_000 }, () => {
     wrapper.unmount()
   })
 
-  it('regression: moves focus to Try again when a refused download’s recovery read fails', async () => {
+  it('regression: moves focus to the first enabled action when a refused download’s recovery read fails', async () => {
     exportSpies()
     const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
     api.download.mockResolvedValueOnce(failedReceipt() as never)
@@ -5517,7 +5517,8 @@ describe('Baseline report: round 38a regressions', { timeout: 20_000 }, () => {
     await flushPromises()
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
-    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-error-retry"]').element)
+    const refresh = wrapper.get('[data-testid="baseline-refresh"]')
+    expect(document.activeElement).toBe(refresh.attributes('disabled') === undefined ? refresh.element : wrapper.get('[data-testid="baseline-error-retry"]').element)
     wrapper.unmount()
   })
 
@@ -6101,6 +6102,49 @@ describe('Baseline report: round 41a regressions', { timeout: 20_000 }, () => {
     const exactA = orderOf(api.readManifest, marker, args => args[0] === 'run_next' && !!args[1])
     const pagesA = orderOf(api.readCells, pageMarker, args => args[0] === 'run_next')
     if (pagesA.length) expect(exactA.some(order => order < pagesA[0]!)).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 41b regressions', { timeout: 20_000 }, () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('regression: a queued suspension recheck never runs after Try again ended the suspension', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    exportSpies()
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    api.download.mockResolvedValueOnce(unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) as never)
+    discover.mockRejectedValueOnce(new Error('network'))
+    await startExport(wrapper)
+    await flushPromises()
+    expect(session.state.suspended).toBe(true)
+    await session.retryList()
+    await flushPromises()
+    expect(session.state.suspended).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    const calls = discover.mock.calls.length
+    discover.mockRejectedValueOnce(new Error('network'))
+    await vi.advanceTimersByTimeAsync(POLL_MS + 1_000)
+    await flushPromises()
+    expect(discover.mock.calls.length).toBe(calls)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: a successful keyboard Try again moves focus to Refresh when its button goes away', async () => {
+    const { wrapper, api, authority } = await mount(discovery(sealedRun()), sealedRuns())
+    api.readManifest.mockRejectedValueOnce(new Error('network'))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    const retry = wrapper.get('[data-testid="baseline-unconfirmed-retry"]')
+    ;(retry.element as HTMLElement).focus()
+    await retry.trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-refresh"]').element)
     wrapper.unmount()
   })
 })

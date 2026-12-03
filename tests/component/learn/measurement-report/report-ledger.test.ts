@@ -33,7 +33,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry', 'deny_any',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling', 'denial_hides_report', 'own_seal_announces_sealed',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling', 'denial_hides_report', 'own_seal_announces_sealed', 'recheck_in_epoch',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -170,7 +170,7 @@ function createLedger() {
 function createModel(entries: Entry[]) {
   const status = (entry: Entry) => (entry.value as { status?: string }).status
   const refusal = (entry: Entry) => entry.ok && (entry.kind === 'cells' || entry.kind === 'download') && status(entry) === 'failed'
-  const refusedAt = (seal: string) => Math.max(0, ...entries.filter(entry => refusal(entry) && entry.run === seal).map(entry => entry.tick))
+  const refusedAt = (seal: string) => Math.max(0, ...entries.filter(entry => (refusal(entry) || (entry.done && entry.code === 'report_access_denied')) && entry.run === seal).map(entry => entry.tick))
   const verifiedAt = (seal: string) => Math.max(0, ...entries.filter(entry => entry.kind === 'cells' && entry.run === seal && entry.last && entry.ok && !refusal(entry))
     .map(entry => entries.find(first => first.kind === 'cells' && first.attempt === entry.attempt)!.tick))
   const usable = (seal: string) => verifiedAt(seal) > refusedAt(seal)
@@ -316,6 +316,7 @@ describe('Baseline report: model-based ledger', () => {
       && (!entry.ok || (entry.kind === 'cells' && (entry.value as { status?: string }).status === 'failed'))
     const windows = new Map<string, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
     const ends = new Map<string, number>()
+    const staleTimers: number[] = []
     const attemptKey = (at: number) => `${wrapper.session()?.id ?? 0}:${at}`
     let readsChecked = 0
     const cutoffShown = new Map<string, number>()
@@ -329,7 +330,17 @@ describe('Baseline report: model-based ledger', () => {
       const attempt = wrapper.session()?.state.facts.attempt
       if (!attempt) return
       const window = windows.get(attemptKey(attempt.at))
-      if (attempt.ok === null && !window) windows.set(attemptKey(attempt.at), { start: ledger.entries.length })
+      if (attempt.ok === null && !window) {
+        windows.set(attemptKey(attempt.at), { start: ledger.entries.length })
+        const session = wrapper.session()
+        const inEpoch = !!session?.state.suspended
+        const prior = session?.state.event
+        void Promise.resolve().then(() => {
+          if (session?.state.event === prior || session?.state.event?.action !== 'recheck') return
+          if (!inEpoch) staleTimers.push(attempt.at)
+          reached.add('recheck_in_epoch')
+        })
+      }
       else if (attempt.ok !== null && window && window.ok === undefined) {
         const entries = ledger.entries.slice(window.start)
         const discovery = entries.find(entry => entry.kind === 'discover' && entry.done)
@@ -354,6 +365,8 @@ describe('Baseline report: model-based ledger', () => {
 
     async function check() {
       const session = wrapper.session()
+      expect(staleTimers).toEqual([])
+      if (session?.recheckScheduled) expect(session.state.suspended).toBe(true)
       const denial = ledger.entries.filter(entry => entry.done && entry.code === 'report_access_denied').at(-1)
       if (denial && !ledger.entries.some(entry => entry.kind === 'discover' && entry.done && entry.ok && entry.deliveredTick > denial.deliveredTick
         && ((entry.value as LearnV2ReportDiscovery).grants?.length ?? 0) > 0)) {
@@ -372,7 +385,7 @@ describe('Baseline report: model-based ledger', () => {
         if (pendingFrom?.at !== pendingAttempt.at) pendingFrom = { at: pendingAttempt.at, view: lastView }
         const base = pendingFrom.view
         if (viewNow.current) expect(!!base?.current && base.shown === viewNow.shown).toBe(true)
-        if (!base?.shown) expect(viewNow.shown).toBeNull()
+        if (!base?.shown && !session?.state.facts.held?.seal) expect(viewNow.shown).toBeNull()
         if (base && viewNow.shown && base.target !== viewNow.target) {
           expect(find('baseline-banner-latest-unconfirmed').exists()).toBe(true)
           reached.add('changed_target_held_unconfirmed')
