@@ -11,6 +11,7 @@ import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { expectDev } from '../../tests/fixtures/c4-off-parity/expect-dev'
 import { assertOrdinaryParityCost, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
 import { recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects } from '../../tests/support/ordinary-parity-effects'
 import devRequests from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import ordinarySavings from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-savings.json'
 import { isAllowedModel, SERVER_DEFAULT_MODEL } from '../utils/models'
@@ -158,27 +159,39 @@ function expectPilotWorkResult(name: string, value: unknown, devShape = value) {
   else pilotWork.idleResults.set(name, actual)
 }
 
+const requestStates = new WeakMap<Cost, ReturnType<typeof captureOrdinaryState>>()
+
 function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> = s.owner) {
   const cost = { ranges: 0, rows: 0, writes: 0 }
-  query.mockImplementation((reference: FunctionReference<'query'>, args: never) => caller.query(async ctx => {
-    const result = await ctx.runQuery(reference, args)
-    const metrics = await ctx.meta.getTransactionMetrics()
-    cost.ranges += metrics.databaseQueries.used
-    cost.rows += metrics.documentsRead.used
-    return result
-  }))
-  mutation.mockImplementation((reference: FunctionReference<'mutation'>, args: never) => caller.mutation(async ctx => {
-    const result = await ctx.runMutation(reference, args)
-    const metrics = await ctx.meta.getTransactionMetrics()
-    cost.ranges += metrics.databaseQueries.used
-    cost.rows += metrics.documentsRead.used
-    cost.writes += metrics.documentsWritten.used
-    return result
-  }))
+  const before = !pilotWork || pilotWork.registeredIdle ? captureOrdinaryState(s.t) : undefined
+  if (before) requestStates.set(cost, before)
+  query.mockImplementation(async (reference: FunctionReference<'query'>, args: never) => {
+    await before
+    return await caller.query(async ctx => {
+      const result = await ctx.runQuery(reference, args)
+      const metrics = await ctx.meta.getTransactionMetrics()
+      cost.ranges += metrics.databaseQueries.used
+      cost.rows += metrics.documentsRead.used
+      return result
+    })
+  })
+  mutation.mockImplementation(async (reference: FunctionReference<'mutation'>, args: never) => {
+    await before
+    return await caller.mutation(async ctx => {
+      const result = await ctx.runMutation(reference, args)
+      const metrics = await ctx.meta.getTransactionMetrics()
+      cost.ranges += metrics.databaseQueries.used
+      cost.rows += metrics.documentsRead.used
+      cost.writes += metrics.documentsWritten.used
+      return result
+    })
+  })
   return cost
 }
 
-function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges: 0 | 1 = 0, sharedBudget = false) {
+async function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges: 0 | 1 = 0, sharedBudget = false) {
+  const before = requestStates.get(cost)
+  if (before) expectOrdinaryEffects(`${pilotWork?.registeredIdle ? 'http-idle' : 'http'}:${name}`, await before, await captureOrdinaryState(s.t))
   if (recordingOrdinaryParity) {
     if (!pilotWork) recordOrdinaryParityCase(`http:${name}`, { ...cost })
     return
@@ -198,11 +211,11 @@ function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestC
   if (pilotWork?.registeredIdle) recordOrdinaryParityCase(`http:${name}`)
 }
 
-function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>, sharedBudget = false) {
+async function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>, sharedBudget = false) {
   const fixture = `${name}.responsesOn`
   if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioResponsesOnSha256 as Record<string, string>)[fixture])
   expectPilotWorkResult(fixture, result)
-  expectRequestCost(fixture, cost, 1, sharedBudget)
+  await expectRequestCost(fixture, cost, 1, sharedBudget)
 }
 
 async function enableOrdinaryAudioResponses(responses: boolean) {
@@ -229,7 +242,7 @@ test.each([
   const cost = measureRequestCost()
   const response = await handler(event)
   expectDev(`nitro.media.${_path}`, { status: response.status, headers: Object.fromEntries(response.headers), bytes: (await response.arrayBuffer()).byteLength })
-  expectRequestCost(`media.${_path}`, cost, 1)
+  await expectRequestCost(`media.${_path}`, cost, 1)
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
   expect(await s.exposures()).toEqual(before)
@@ -251,7 +264,7 @@ test(`${ORDINARY_PARITY_TEST} off-state section cache keeps the dev payload and 
   vi.mocked(getQuery).mockReturnValue({ sectionId: r.sectionId, courseId: r.courseId, folderId: s.f.folderId })
   const cost = measureRequestCost()
   const payload = await sectionCache(event)
-  expectRequestCost('sectionCache', cost, 1)
+  await expectRequestCost('sectionCache', cost, 1)
   expectDev('nitro.sectionCache', payload)
   expect(query).toHaveBeenCalledOnce()
   expect(mutation).not.toHaveBeenCalled()
@@ -300,7 +313,7 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} responses-on section cache reu
   const scenario = unrelatedCheck ? 'unrelatedCheck' : 'idle'
   const budget = `sectionCache.responsesOn.${scenario}`
   if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(ordinary)).digest('hex')).toBe(devRequests.sectionCacheResponsesOnSha256[scenario])
-  expectRequestCost(budget, scoped)
+  await expectRequestCost(budget, scoped)
   expectPilotWorkResult(budget, payload, ordinary)
 }))
 
@@ -310,7 +323,7 @@ test(`${ORDINARY_PARITY_TEST} off-state interjection deletion accepts an ordinar
   const cost = measureRequestCost()
   await expect(interjectionDelete(event)).resolves.toEqual({ accepted: true, duplicate: false, status: 'deleting' })
   expect(await s.t.run(ctx => ctx.db.get(r.interjectionV2Id))).toHaveProperty('status', 'deleting')
-  expectRequestCost('interjectionDelete', cost, 1)
+  await expectRequestCost('interjectionDelete', cost, 1)
 }))
 
 let ordinaryArchiveEntries: Record<string, string>
@@ -344,7 +357,7 @@ test(`${ORDINARY_PARITY_TEST} off-state personal ZIP keeps dev data, entries and
   } else if (pilotWork.registeredIdle) for (const file of new Set([...Object.keys(entryDigests), ...Object.keys(ordinaryArchiveEntries)]))
     expect.soft(entryDigests[file], file).toBe(ordinaryArchiveEntries[file])
   expectPilotWorkResult('personalZip', Object.keys(entries).sort())
-  expectRequestCost('personalZip', cost, 1)
+  await expectRequestCost('personalZip', cost, 1)
 }))
 
 async function seedExportMessage(responses: boolean) {
@@ -381,7 +394,7 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} message export matches the ord
   expect(result.page).toMatchObject([{ content }])
   const fixture = `messageExport.${responses ? 'responsesOn' : 'responsesOff'}`
   expectPilotWorkResult(fixture, result)
-  expectRequestCost(fixture, cost)
+  await expectRequestCost(fixture, cost)
   const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
   expect(cost.ranges).toBe(baseline.ranges)
   expect(cost.rows).toBe(baseline.rows)
@@ -409,7 +422,7 @@ test(`${ORDINARY_PARITY_TEST} documents export across three folders shares one c
   expect(result.page.map(row => row._id).sort()).toEqual(documentIds.sort())
   const fixture = 'documentExport.threeFolders'
   expectPilotWorkResult(fixture, result)
-  expectRequestCost(fixture, cost, 0, true)
+  await expectRequestCost(fixture, cost, 0, true)
 }))
 
 test(`${ORDINARY_PARITY_TEST} personal ZIP shares one scope lookup across 25 folders and both document passes`, withSameOwnerPilotWork(async () => {
@@ -433,7 +446,35 @@ test(`${ORDINARY_PARITY_TEST} personal ZIP shares one scope lookup across 25 fol
   const documents = JSON.parse(new TextDecoder().decode(archive['documents.json'])) as Array<{ filename: string }>
   expect(documents).toHaveLength(25)
   expect(documents.filter(row => row.filename.startsWith('Archive file'))).toHaveLength(24)
-  expectRequestCost('personalZip.25Folders', cost, 1)
+  await expectRequestCost('personalZip.25Folders', cost, 1)
+}), 30_000)
+
+test(`${ORDINARY_PARITY_TEST} personal ZIP shares archive scope across a course and its paged sections`, withSameOwnerPilotWork(async () => {
+  await s.t.run(async ctx => {
+    const { _id, _creationTime, ...section } = (await ctx.db.get(r.sectionId))!
+    for (let order = 1; order < 9; order++) await ctx.db.insert('courseSections', { ...section, order, title: `Section ${order}` })
+    await ctx.db.insert('folders', { userId: HELP_OWNER.tokenIdentifier, name: 'Newer empty folder', documentCount: 0 })
+  })
+  await addPilotWork()
+  vi.stubEnv('CONVEX_URL', 'https://test.convex.cloud')
+  let bytes: Uint8Array | undefined
+  vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer())
+    return ''
+  })
+  const cost = measureRequestCost()
+  await personalExport(event)
+  const archive = unzipSync(bytes!)
+  const courses = JSON.parse(new TextDecoder().decode(archive['courses.json']))
+  const sections = JSON.parse(new TextDecoder().decode(archive['courseSections.json'])) as Array<{ courseId: string, order: number }>
+  expect(courses).toEqual([expect.objectContaining({ _id: r.courseId })])
+  expect(sections.map(row => row.courseId)).toEqual(Array(9).fill(r.courseId))
+  expect(sections.map(row => row.order).sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8])
+  const calls = query.mock.calls.filter(([ref]) => getFunctionName(ref) === 'dataExport:getUserDataPage')
+  expect(calls.filter(([, args]) => args.collection === 'courses').length).toBeGreaterThanOrEqual(2)
+  expect(calls.filter(([, args]) => args.collection === 'courseSections' && args.paginationOpts.cursor)).not.toHaveLength(0)
+  expectPilotWorkResult('personalZip.pagedCourse', { courses, sections })
+  await expectRequestCost('personalZip.pagedCourse', cost, 1)
 }), 30_000)
 
 test('retiring an unused pilot adds no document reads to the ordinary export page', async () => {
@@ -563,7 +604,7 @@ test.each(['files', 'folders'] as const)(`${ORDINARY_PARITY_TEST} scoped RAG %s 
   const output = { result, searches: vi.mocked(searchDocuments).mock.calls, dispatches: vi.mocked(generateCompletion).mock.calls }
   if (!pilotWork) expectDev(`nitro.rag.scoped.${scopeKind}`, output)
   expectPilotWorkResult(`rag.scoped.${scopeKind}`, output)
-  expectRequestCost(`rag.scoped.${scopeKind}`, cost, scopeKind === 'files' ? 1 : 0)
+  await expectRequestCost(`rag.scoped.${scopeKind}`, cost, scopeKind === 'files' ? 1 : 0)
 }))
 const handlers = [
   ['flashcards', flashcards, () => ({ folderId: s.f.folderId })],
@@ -585,7 +626,7 @@ test.each(handlers)(`${ORDINARY_PARITY_TEST} real %s handler retains dev generat
   expect(result).toHaveProperty('value')
   if (!pilotWork) expectDev(`nitro.${name}.success`, result)
   expectPilotWorkResult(`${name}.success`, result)
-  expectRequestCost(`${name}.success`, cost, name === 'general' ? 0 : 1)
+  await expectRequestCost(`${name}.success`, cost, name === 'general' ? 0 : 1)
   expect(generateCompletion).toHaveBeenCalledTimes(name === 'search' ? 0 : name === 'section' ? 3 : 1)
   expect((await s.exposures()).filter(row => row.purpose === 'teaching')).toEqual([])
 }))
@@ -600,7 +641,7 @@ test(`${ORDINARY_PARITY_TEST} off-state quiz wizard generation checks its folder
   expect(result).toMatchObject({ taskId, quizId: expect.any(String), title: 'Generated teaching', questionCount: 1 })
   expectPilotWorkResult('quizWizard', result)
   expect(generateCompletion).toHaveBeenCalledOnce()
-  expectRequestCost('quizWizard', cost, 1)
+  await expectRequestCost('quizWizard', cost, 1)
   if (!recordingOrdinaryParity) expect(query).toHaveBeenCalledExactlyOnceWith(api.learnV2PilotSpaces.assertRouteTarget, {
     references: [], targets: [{ table: 'folders', id: s.f.folderId }, { table: 'tasks', id: taskId }],
   })
@@ -637,7 +678,7 @@ test(`${ORDINARY_PARITY_TEST} off-state quiz assessment claims and records a pen
   await expect(quizAssess(event)).resolves.toEqual({ status: 'completed' })
   expect(await assessment()).toMatchObject({ status: 'available', label: 'fully_correct', attemptCount: 1 })
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['quizAnswerAssessments:claimBatch', 'quizAnswerAssessments:recordAvailable'])
-  expectRequestCost('quizAssessment', cost, 1)
+  await expectRequestCost('quizAssessment', cost, 1)
 }))
 
 test(`${ORDINARY_PARITY_TEST} off-state advisory assessment queues a deleted attempt as on pinned dev`, withSameOwnerPilotWork(async () => {
@@ -671,7 +712,7 @@ test.each(['outline', 'section'] as const)(`${ORDINARY_PARITY_TEST} real %s hand
   expect(result).toHaveProperty('value')
   if (!pilotWork) expectDev(`nitro.${name}.65sources`, result)
   expectPilotWorkResult(`${name}.65sources`, result)
-  expectRequestCost(`${name}.65sources`, cost, 1)
+  await expectRequestCost(`${name}.65sources`, cost, 1)
 }))
 
 test(`${ORDINARY_PARITY_TEST} off-state course generation completes the section task with one compact range`, withSameOwnerPilotWork(async () => {
@@ -682,7 +723,7 @@ test(`${ORDINARY_PARITY_TEST} off-state course generation completes the section 
   const cost = measureRequestCost()
   await expect(section(event)).resolves.toMatchObject({ sectionId: r.sectionId, status: 'ready', blockCount: 3 })
   expect(await s.t.run(ctx => ctx.db.get(taskId))).toHaveProperty('status', 'completed')
-  expectRequestCost('section.task', cost, 1)
+  await expectRequestCost('section.task', cost, 1)
 }))
 
 test.each(handlers)('real %s handler retains dev missing-field HTTP errors', async (name, handler) => {
@@ -739,7 +780,7 @@ async function runRagWorkflow({ responses, stream, scoped, files }: typeof ragWo
 test.each(ragWorkflows)(`${ORDINARY_PARITY_TEST} real RAG success matches dev (responses=$responses stream=$stream scoped=$scoped)`, withSameOwnerPilotWork(async workflow => {
   const { fixture, cost, result } = await runRagWorkflow(workflow)
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
-  expectRequestCost(fixture, cost, workflow.responses ? 0 : 1)
+  await expectRequestCost(fixture, cost, workflow.responses ? 0 : 1)
 }))
 
 async function provisionIdlePilot() {
@@ -757,7 +798,7 @@ test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (res
 test.each([false, true])(`${ORDINARY_PARITY_TEST} responses-on explicit-file RAG stays within the idle-pilot request budget (stream=%s)`, withSameOwnerPilotWork(async stream => {
   const { fixture, cost, result } = await runRagWorkflow({ responses: true, stream, scoped: true, files: true })
   expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
-  expectRequestCost(fixture, cost, 1, true)
+  await expectRequestCost(fixture, cost, 1, true)
 }))
 
 test.each([false, true])('responses-off RAG reuses file scope across folders with an idle pilot (stream=%s)', async stream => {
@@ -778,7 +819,7 @@ test.each([false, true])('responses-off RAG reuses file scope across folders wit
   const after = await run()
   expect(after.result).toEqual(before.result)
   expect(after.cost).toEqual(before.cost)
-  expectRequestCost('rag.scoped.files', after.cost, 1)
+  await expectRequestCost('rag.scoped.files', after.cost, 1)
 })
 
 test('quiz generation refuses an idle pilot folder when the wizard includes an ordinary task', async () => {
@@ -860,7 +901,7 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real flashcard publication ret
   expect(result).toHaveProperty('value')
   if (!pilotWork) expectDev(`nitro.flashcards.room.task${task}`, result)
   expectPilotWorkResult(`flashcards.room.task${task}`, result)
-  expectRequestCost(`flashcards.room.task${task}`, cost, 1)
+  await expectRequestCost(`flashcards.room.task${task}`, cost, 1)
 }))
 
 test.each(['flashcards', 'quiz'] as const)('real %s handler retains dev output above the requested count', async name => {
@@ -886,10 +927,10 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio generate handler re
   const cost = measureRequestCost()
   const result = await outcome(() => audioGenerate(event))
   expect(result).toHaveProperty('value')
-  if (responses) expectEnabledAudioParity('audio.generate.legacy', result, cost)
+  if (responses) await expectEnabledAudioParity('audio.generate.legacy', result, cost)
   else {
     expectDev('nitro.audio.generate.legacy', result)
-    expectRequestCost('audio.generate.legacy', cost, 1)
+    await expectRequestCost('audio.generate.legacy', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
 }))
@@ -932,7 +973,7 @@ test.each([
   const fixture = responses ? `${mode}.responsesOn` : mode
   if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioLaunchSha256 as Record<string, string>)[fixture])
   expectPilotWorkResult(`audio.generate.${fixture}`, result)
-  expectRequestCost(`audio.generate.${fixture}`, cost, 1, !responses)
+  await expectRequestCost(`audio.generate.${fixture}`, cost, 1, !responses)
   if (!responses) {
     expect(query).not.toHaveBeenCalled()
     expect(mutation).toHaveBeenCalledOnce()
@@ -983,10 +1024,10 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio interject handler r
   const cost = measureRequestCost()
   const result = await outcome(() => audioInterject(event))
   expect(result).toHaveProperty('value')
-  if (responses) expectEnabledAudioParity('audio.interject.ready', result, cost, true)
+  if (responses) await expectEnabledAudioParity('audio.interject.ready', result, cost, true)
   else {
     expectDev('nitro.audio.interject.ready', result)
-    expectRequestCost('audio.interject.ready', cost, 1)
+    await expectRequestCost('audio.interject.ready', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
 }))
@@ -1029,10 +1070,10 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} audio interjection reserves, s
   expect(generateCompletion).toHaveBeenCalledTimes(2)
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference)).filter(name => !name.startsWith('learnV2Assistance:') && !name.endsWith(':getForOwnerDelivery')))
     .toEqual(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish'].map(name => `audioOverviewInterjectionsV2:${name}`))
-  if (responses) expectEnabledAudioParity('audioInterjection', response, cost)
+  if (responses) await expectEnabledAudioParity('audioInterjection', response, cost)
   else {
     expectPilotWorkResult('audioInterjection', response)
-    expectRequestCost('audioInterjection', cost, 1)
+    await expectRequestCost('audioInterjection', cost, 1)
   }
 }))
 
@@ -1052,10 +1093,10 @@ test.each([false, true])(`${ORDINARY_PARITY_TEST} real audio step handler retain
   const cost = measureRequestCost(s.t)
   const result = await outcome(() => audioStep(event))
   expect(result).toHaveProperty('value.ok', true)
-  if (responses) expectEnabledAudioParity('audio.step.existing', result, cost)
+  if (responses) await expectEnabledAudioParity('audio.step.existing', result, cost)
   else {
     expectDev('nitro.audio.step.existing', result)
-    expectRequestCost('audio.step.existing', cost, 1)
+    await expectRequestCost('audio.step.existing', cost, 1)
   }
   expect(generateCompletion).not.toHaveBeenCalled()
 }))
@@ -1115,10 +1156,10 @@ test.each(audioReplayStages.flatMap(stage => [false, true].map(responses => [sta
     const result = await audioStep(event)
     expect(result).toMatchObject({ ok: true, ...expected })
     const combined = stage === 'scene-context' || stage === 'commit-scene'
-    if (responses) expectEnabledAudioParity(`audio.step.${stage}`, result, cost)
+    if (responses) await expectEnabledAudioParity(`audio.step.${stage}`, result, cost)
     else {
       expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioReplaySha256[stage])
-      expectRequestCost(`audio.step.${stage}`, cost, combined ? 0 : 1)
+      await expectRequestCost(`audio.step.${stage}`, cost, combined ? 0 : 1)
       if (combined) expect(query).toHaveBeenCalledTimes(recordingOrdinaryParity ? 2 : 1)
     }
     expect(generateCompletion).not.toHaveBeenCalled()

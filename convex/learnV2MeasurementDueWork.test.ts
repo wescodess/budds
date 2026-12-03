@@ -15,6 +15,7 @@ import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cr
 import { ordinaryDueWorkSweep as devSweep } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
 import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 
 const policy = vi.hoisted(() => ({ protocol: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -61,6 +62,9 @@ test('ordinary scheduling reuses owner work first created by the pilot', async (
 })
 
 test(`${ORDINARY_PARITY_TEST} due-work dispatch for five ordinary owners matches dev`, async () => {
+  vi.spyOn(Math, 'random').mockReturnValue(0.25)
+  vi.spyOn(crypto, 'randomUUID').mockReturnValueOnce('00000000-0000-4000-8000-000000000001')
+    .mockReturnValue('00000000-0000-4000-8000-000000000002')
   const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
   for (let index = 0; index < 5; index++) {
     const subject = `due-parity-${index}`
@@ -77,12 +81,14 @@ test(`${ORDINARY_PARITY_TEST} due-work dispatch for five ordinary owners matches
   expect(workIds).toHaveLength(5)
 
   const cron = learnDueCron()
+  const before = await captureOrdinaryState(t)
   const measured = await t.mutation(async ctx => {
     const result = await ctx.runMutation(cron.reference, cron.args)
     const metrics = await ctx.meta.getTransactionMetrics()
     return { result, ranges: metrics.databaseQueries.used, rows: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
   })
   expectWorkerParity('ordinaryDueWorkSweep', measured, devSweep)
+  expectOrdinaryEffects('worker:ordinaryDueWorkSweep', before, await captureOrdinaryState(t))
   for (const workId of workIds) {
     expect(await t.run(ctx => ctx.db.get(workId))).toMatchObject({ generation: 1, inFlight: true })
   }

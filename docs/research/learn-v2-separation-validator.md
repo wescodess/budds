@@ -36,7 +36,7 @@ Legacy plan previews, source readers and course starts refuse a pilot target. Th
 
 Ordinary and legacy untagged sections replay from the local cache. With responses disabled, an ordinary download uses the existing section payload. With responses enabled, it includes a verified ordinary scope for the requested folder and course. The server refuses pilot downloads. Pilot-tagged cache entries require live server authority for the exact folder, course and section. A pilot ID is allocated at creation and is never assigned to a preexisting folder.
 
-For the first two lessons in an accepted plan, the transaction settling the first generation job schedules the second. The second lease uses the job it already loads. One additional invocation at the five-minute deadline can start the second when the first stalls. A later lesson can still become ready first in that case, so the workspace Start race from `dev` remains possible at the fallback.
+Plan acceptance and reflow retain the concurrent initial dispatch from `dev`. Ordered dispatch and the workspace Start race are follow-up work. [#641](https://github.com/wescodess/budds/issues/641)
 
 ## Retirement
 

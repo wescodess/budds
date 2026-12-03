@@ -1,4 +1,5 @@
 import { relative } from 'node:path'
+import { writeFileSync } from 'node:fs'
 import type { TestProject } from 'vitest/node'
 import { assertExecutedParityCases, ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, type ParityEvidence } from './ordinary-parity-contract'
 import { ordinaryParitySuites, ordinaryRegistrationSuite, pinnedParityObservations, verifyPinnedParityObservations } from './ordinary-parity-inventory'
@@ -14,7 +15,10 @@ export default function setup(project: TestProject) {
     ]))
     try {
       if (process.env[ORDINARY_PARITY_RECORD_MODE] === ORDINARY_PARITY_DEV) {
-        verifyPinnedParityObservations(pinnedParityObservations, Object.assign({}, ...results.values()))
+        const observations = Object.assign({}, ...results.values())
+        const output = process.env.LEARN_V2_ORDINARY_PARITY_OBSERVATIONS
+        if (output) writeFileSync(output, JSON.stringify(observations, null, 2) + '\n', { mode: 0o600 })
+        else verifyPinnedParityObservations(pinnedParityObservations, observations)
         return
       }
       if (project.config.testNamePattern) return

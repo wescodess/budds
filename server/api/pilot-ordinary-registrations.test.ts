@@ -1,9 +1,9 @@
 /// <reference types="vite/client" />
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { convexTest, type TestConvex } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
@@ -12,7 +12,7 @@ import ts from 'typescript'
 import { afterEach, expect, test, vi } from 'vitest'
 import { api, internal } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
-import type { MutationCtx, QueryCtx } from '../../convex/_generated/server'
+import type { MutationCtx } from '../../convex/_generated/server'
 import { query } from '../../convex/_generated/server'
 import schema from '../../convex/schema'
 import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measurement-storage'
@@ -20,8 +20,10 @@ import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { seedTeachingReads } from '../../tests/fixtures/learn-v2-teaching-reads'
 import { seedOrdinaryCanvas } from '../../tests/fixtures/learn-v2-ordinary-canvas'
 import { expectIdlePilotParity, provisionParityPilot, seedParityPilotWork, type OrdinaryPilotCost as Cost } from '../../tests/fixtures/learn-v2-pilot-work'
-import { assertExecutedParityCases, assertOrdinaryParityCost, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
-import { recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
+import { assertExecutedParityCases, assertOrdinaryParityCost, ORDINARY_PARITY_DEV, ORDINARY_PARITY_TEST, type ParitySavings } from '../../tests/support/ordinary-parity-contract'
+import { addOrdinaryTransactionCost, instrumentOrdinaryTransactions, recordingOrdinaryParity, recordOrdinaryParityCase } from '../../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects, ordinaryEffects } from '../../tests/support/ordinary-parity-effects'
+import { assertUnchangedDisposition, ordinaryReachability } from '../../tests/support/ordinary-parity-reachability'
 import { ordinaryParitySuites, verifyPinnedParityObservations, workerParityRegistrations } from '../../tests/support/ordinary-parity-inventory'
 import { interjectionUtteranceVerificationId } from '../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-profile'
@@ -30,10 +32,13 @@ import registrations from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-reg
 import golden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-registrations.json'
 import httpGolden from '../../tests/fixtures/learn-v2-pilot-cost/dev-24532072-requests.json'
 import httpRoutes from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-http-routes.json'
+import mountedRoutes from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-mounted-routes.json'
 import dispositions from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-dispositions.json'
 import fallbacks from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-scope-fallbacks.json'
 import ownerMarkerFallbacks from '../../tests/fixtures/learn-v2-pilot-cost/owner-marker-fallbacks.json'
 import ordinarySavings from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-savings.json'
+import internalGoldens from '../../tests/fixtures/learn-v2-pilot-cost/dev-640baa23-internal.json'
+import lessonReadGoldens from '../../tests/fixtures/learn-v2-pilot-cost/dev-640baa23-lesson-reads.json'
 
 const modules = import.meta.glob('../../convex/**/*.ts')
 const productionModules = import.meta.glob([
@@ -45,13 +50,13 @@ const userId = 'https://parity.example|ordinary-registration'
 const now = 1_800_000_000_001
 const provisionedPilotInserts = 16
 const endpoints = Object.entries(registrations).flatMap(([module, names]) => names.map(name => ({ module, name, endpoint: `${module}:${name}` })))
+const additionalRegistrations = Object.keys(internalGoldens)
 type Owner = ReturnType<TestConvex<typeof schema>['withIdentity']>
 type Test = TestConvex<typeof schema>
 type Setup = 'no pilot' | 'another owner' | 'same owner'
-type Context = MutationCtx | QueryCtx
 type Validator = { type: string, tableName?: string, value?: unknown, keys?: Validator, values?: Validator }
 type Fields = Record<string, { fieldType: Validator, optional: boolean }>
-type Registration = { isPublic: boolean, isQuery?: boolean, isMutation?: boolean, isAction?: boolean, exportArgs: () => string }
+type Registration = { isPublic?: boolean, isInternal?: boolean, isQuery?: boolean, isMutation?: boolean, isAction?: boolean, exportArgs: () => string }
 type ExpectedResult = { sha256: string, status: 'ok' | 'error' } & Cost
 const setups: Setup[] = ['no pilot', 'another owner', 'same owner']
 const pinned = golden.endpoints as Record<string, ExpectedResult>
@@ -59,6 +64,7 @@ const completedPaths = new Set(golden.completedPaths)
 const needsScope = new Set([...fallbacks.indexedSelection, ...fallbacks.capabilityScope, ...fallbacks.legacyParent])
 const earlyRefusals = new Set(fallbacks.earlyRefusal)
 const scopeForPilotOwner = new Set(Object.values(fallbacks.scopeForPilotOwner).flat())
+const internalCompactLookup = new Set(fallbacks.otherCompactScope)
 const audioWorkflow = new Set([
   'audioOverviewJobs:admitTeachingHelp', 'audioOverviewJobs:adoptLegacyRequest', 'audioOverviewJobs:beginScriptGeneration',
   'audioOverviewJobs:claimProviderBudget', 'audioOverviewJobs:fail', 'audioOverviewJobs:getAlignmentContext', 'audioOverviewJobs:getStepContext',
@@ -314,36 +320,6 @@ function argumentsFor(validator: Validator, ids: Record<string, string>, common:
   }
 }
 
-async function addCost(ctx: Context, cost: Cost) {
-  const metrics = await ctx.meta.getTransactionMetrics()
-  cost.ranges += metrics.databaseQueries.used
-  cost.rows += metrics.documentsRead.used
-  cost.writes += metrics.documentsWritten.used
-}
-
-const actionTransaction = new AsyncLocalStorage<boolean>()
-
-function actionModules(cost: Cost) {
-  return Object.fromEntries(Object.entries(modules).map(([path, load]) => [path, async () => {
-    const loaded = await load() as Record<string, unknown>
-    return Object.fromEntries(Object.entries(loaded).map(([name, registration]) => {
-      if (typeof registration !== 'function' || !(('isQuery' in registration && registration.isQuery) || ('isMutation' in registration && registration.isMutation)))
-        return [name, registration]
-      return [name, new Proxy(registration, { get(target, key) {
-        const fn: unknown = Reflect.get(target, key)
-        if (key !== '_handler' || typeof fn !== 'function') return fn
-        return async (ctx: Context, args: Value) => {
-          if (actionTransaction.getStore()) return await Reflect.apply(fn, target, [ctx, args])
-          return await actionTransaction.run(true, async () => {
-            try { return await Reflect.apply(fn, target, [ctx, args]) }
-            finally { await addCost(ctx, cost) }
-          })
-        }
-      } })]
-    }))
-  }]))
-}
-
 async function resultOf(run: () => Promise<Value>) {
   try {
     const value = await run()
@@ -361,12 +337,12 @@ async function invoke(owner: Owner, endpoint: string, registered: Registration, 
   if (registered.isAction) return await resultOf(() => owner.action(makeFunctionReference<'action'>(endpoint), args as never))
   if (registered.isMutation) return await owner.mutation(async ctx => {
     const result = await resultOf(() => ctx.runMutation(makeFunctionReference<'mutation'>(endpoint), args as never))
-    await addCost(ctx, cost)
+    await addOrdinaryTransactionCost(ctx, cost)
     return result
   })
   return await owner.query(async ctx => {
     const result = await resultOf(() => ctx.runQuery(makeFunctionReference<'query'>(endpoint), args as never))
-    await addCost(ctx, cost)
+    await addOrdinaryTransactionCost(ctx, cost)
     return result
   })
 }
@@ -398,15 +374,45 @@ async function registeredConvexFunctions(registry: typeof productionModules) {
   }))).flat()
 }
 
-const convexParityCases = [...endpoints.map(({ endpoint }) => endpoint), ...workerParityRegistrations]
+const convexParityCases = [...endpoints.map(({ endpoint }) => endpoint), ...additionalRegistrations, ...workerParityRegistrations]
 
 test('the pinned results cover the runtime Convex registrations', { timeout: 90_000 }, async () => {
   assertRegistrationCoverage(await registeredConvexFunctions(productionModules), convexParityCases, dispositions.convex)
+  const affected = ordinaryReachability(fileURLToPath(new URL('../..', import.meta.url)))
+  for (const endpoint of Object.values(dispositions.convex).flat() as string[])
+    assertUnchangedDisposition(endpoint, affected(`convex/${endpoint.split(':')[0]}.ts`))
   expect(endpoints.map(({ endpoint }) => endpoint).sort()).toEqual(Object.keys(pinned).sort())
   expect([...needsScope].every(endpoint => pinned[endpoint]?.status === 'ok')).toBe(true)
   expect([...earlyRefusals].every(endpoint => pinned[endpoint]?.status === 'error')).toBe(true)
+  expect([...internalCompactLookup].every(endpoint => additionalRegistrations.includes(endpoint))).toBe(true)
   expect([...completedPaths].every(endpoint => pinned[endpoint]?.status === 'ok')).toBe(true)
   expect([...successfulWorkflows].every(endpoint => completedPaths.has(endpoint))).toBe(true)
+})
+
+test('even an unchanged auth module needs parity when its callback can reach changed code', () => {
+  const affected = ordinaryReachability(fileURLToPath(new URL('../..', import.meta.url)))
+  expect(() => assertUnchangedDisposition('POST /api/auth/delete-user', affected('convex/auth.ts')))
+    .toThrow('convex/auth.ts → convex/accountDeletion.ts')
+})
+
+test('a same-count write or schedule with different fields fails the parity observation', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(now)
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const folderId = await t.run(ctx => ctx.db.insert('folders', { userId, name: 'Example', documentCount: 0 }))
+  const before = await captureOrdinaryState(t)
+  await t.run(async ctx => {
+    await ctx.db.patch(folderId, { documentCount: 1 })
+    await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
+  })
+  const actual = ordinaryEffects(before, await captureOrdinaryState(t))
+  const expected = structuredClone(actual)
+  const document = expected.documents[0] as [string, string, Array<[string, Value[], Value[]]>]
+  document[2][0]![0] = 'updatedAt'
+  expect(() => verifyPinnedParityObservations({ write: expected.documents }, { write: actual.documents })).toThrow('write')
+  const scheduled = expected.scheduled[0] as [string, [string, { args: Array<{ userId: string }> }]]
+  scheduled[1][1].args[0]!.userId = 'different-owner'
+  expect(() => verifyPinnedParityObservations({ schedule: expected.scheduled }, { schedule: actual.scheduled })).toThrow('schedule')
 })
 
 test('an uncovered public registration fails the runtime inventory', { timeout: 90_000 }, async () => {
@@ -452,15 +458,34 @@ test('the idle-pilot comparison accounts for mounted HTTP routes', { timeout: 60
     const nitro = nuxt._nitro
     if (!nitro) throw new Error('Missing Nitro route registry')
     const environments = new Set(['prod', nitro.options.preset])
-    const routes = new Set<string>()
-    for (const { route, method, middleware, env } of [...nitro.scannedHandlers, ...nitro.options.handlers]) {
+    const routes = new Map<string, string>()
+    for (const { route, method, middleware, env, handler } of [...nitro.scannedHandlers, ...nitro.options.handlers]) {
       const targetEnvironments = Array.isArray(env) ? env : env ? [env] : []
       if (route && !middleware && (!targetEnvironments.length || targetEnvironments.some(target => environments.has(target)))) {
-        routes.add(`${method?.toUpperCase() ?? 'ANY'} ${route}`)
+        routes.set(`${method?.toUpperCase() ?? 'ANY'} ${route}`, handler)
       }
     }
-    if (nitro.options.renderer) routes.add('ANY /**')
-    assertRegistrationCoverage([...routes], Object.keys(httpRoutes), dispositions.http)
+    if (nitro.options.renderer) routes.set('ANY /**', nitro.options.renderer)
+    assertRegistrationCoverage([...routes.keys()], [...Object.keys(httpRoutes), ...Object.keys(mountedRoutes.nitro)], dispositions.http)
+    const affected = ordinaryReachability(cwd)
+    const frameworkHandlers: Record<string, string> = {
+      'ANY /**': '@nuxt/nitro-server/dist/runtime/handlers/renderer',
+      'ANY /__nuxt_error': '@nuxt/nitro-server/dist/runtime/handlers/renderer',
+      'ANY /__nuxt_island/**': '#internal/nuxt/island-renderer.mjs',
+      'ANY /api/_mdc/highlight': '@nuxtjs/mdc/dist/runtime/highlighter/event-handler',
+    }
+    for (const route of Object.values(dispositions.http).flat()) {
+      const handler = routes.get(route)!
+      const resolved = handler.split('/node_modules/').at(-1)!
+      if (resolved === frameworkHandlers[route]) {
+        expect(execFileSync('git', ['diff', '--name-only', ORDINARY_PARITY_DEV, '--', 'nuxt.config.ts', 'package.json',
+          'pnpm-lock.yaml', 'server/plugins', 'server/middleware'], { cwd, encoding: 'utf8' }), route).toBe('')
+      } else {
+        const path = relative(cwd, handler)
+        if (!path.startsWith('server/')) throw new Error(`Unresolved mounted handler for ${route}: ${path}`)
+        assertUnchangedDisposition(route, affected(path))
+      }
+    }
   } finally {
     await nuxt.close()
     await rm(buildDir, { recursive: true, force: true })
@@ -469,7 +494,9 @@ test('the idle-pilot comparison accounts for mounted HTTP routes', { timeout: 60
   vi.stubEnv('BETTER_AUTH_SECRET', 'registration-parity-fixture-only')
   const { default: convexHttp } = await import('../../convex/http')
   const convexRoutes = convexHttp.getRoutes().map(([path, method]) => `${method} ${path}`)
-  assertRegistrationCoverage(convexRoutes, [], dispositions.convexHttp)
+  assertRegistrationCoverage(convexRoutes, Object.keys(mountedRoutes.convex), dispositions.convexHttp)
+  const affected = ordinaryReachability(cwd)
+  for (const route of Object.values(dispositions.convexHttp).flat() as string[]) assertUnchangedDisposition(route, affected('convex/http.ts'))
   for (const names of Object.values(httpRoutes)) {
     for (const name of names) expect(Object.hasOwn(httpGolden.requests, name) || Object.hasOwn(httpGolden.requestResults, name), name).toBe(true)
   }
@@ -601,7 +628,7 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
   if (!recordingOrdinaryParity && expected.status === 'ok') for (const pilotWork of [false, true]) scenarios.push({ setup: 'same owner', pilotWork })
   for (const { setup, pilotWork } of scenarios) {
     const cost: Cost = { ranges: 0, rows: 0, writes: 0 }
-    const t = convexTest({ schema, modules: registered.isAction ? actionModules(cost) : modules, transactionLimits: true })
+    const t = convexTest({ schema, modules: registered.isAction ? instrumentOrdinaryTransactions(modules, cost) : modules, transactionLimits: true })
     const owner = t.withIdentity({ tokenIdentifier: userId })
     await owner.mutation(api.users.upsertUser, {})
     await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
@@ -624,7 +651,23 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
     if (canvasWorkflow.has(endpoint)) Object.assign(overrides, await canvasWorkflowArguments(t, owner, name))
     const args = argumentsFor(JSON.parse(registered.exportArgs()) as Validator, ids, common, overrides)
     Object.assign(cost, { ranges: 0, rows: 0, writes: 0 })
+    const before = !registered.isQuery && (setup === 'no pilot' || setup === 'registered idle') ? await captureOrdinaryState(t) : null
     const result = await invoke(owner, endpoint, registered, args, cost)
+    if (lessonReads.has(endpoint) && (setup === 'no pilot' || setup === 'registered idle')) {
+      const offCost: Cost = { ranges: 0, rows: 0, writes: 0 }
+      capabilities.responses = false
+      try {
+        const off = await invoke(owner, endpoint, registered, args, offCost)
+        const sha256 = createHash('sha256').update(JSON.stringify(convexToJson(off))).digest('hex')
+        const value = { status: off.status, sha256, ...offCost }
+        if (!recordingOrdinaryParity) {
+          const dev = (lessonReadGoldens as Record<string, ExpectedResult>)[endpoint]
+          expect(value, `${endpoint} ${setup} capability off`).toEqual(dev)
+        }
+        recordOrdinaryParityCase(`lesson-off:${endpoint}`, recordingOrdinaryParity ? value : true)
+      } finally { capabilities.responses = true }
+    }
+    if (before) expectOrdinaryEffects(`convex:${endpoint}`, before, await captureOrdinaryState(t))
     if (endpoint === 'learnV2SessionContent:getSessionContent') expect(result.value, setup).toHaveProperty('blocks.0.content', 'Gravity attracts masses.')
     if (endpoint === 'learnV2SessionContent:getSessionContentDelivery') expect(result.value, setup).toHaveProperty('value.blocks.0.content', 'Gravity attracts masses.')
     if (completedPaths.has(endpoint)) {
@@ -653,4 +696,67 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
     assertOrdinaryParityCost(`${endpoint} ${setup}`, cost, expected, allowance, (ordinarySavings.convex as Record<string, ParitySavings>)[endpoint])
   }
   if (!recordingOrdinaryParity) recordOrdinaryParityCase(`convex:${endpoint}`)
+})
+
+test.each(additionalRegistrations)(`${ORDINARY_PARITY_TEST} %s executes with capabilities off`, async endpoint => {
+  vi.useFakeTimers()
+  vi.setSystemTime(now)
+  vi.spyOn(Math, 'random').mockReturnValue(0.25)
+  vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000001')
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  vi.stubEnv('SITE_URL', 'https://parity.example')
+  vi.stubEnv('BETTER_AUTH_SECRET', 'registration-parity-fixture-only')
+  vi.stubEnv('BUDDS_E2E_MODE', 'false')
+  vi.stubGlobal('fetch', async () => { throw new Error('Fixture provider is offline') })
+  const [module, name] = endpoint.split(':')
+  const exports = await modules[`../../convex/${module}.ts`]?.() as Record<string, Registration> | undefined
+  const registered = exports?.[name!]
+  if (recordingOrdinaryParity && !registered?.exportArgs) {
+    recordOrdinaryParityCase(`convex-extra:${endpoint}`, null)
+    return
+  }
+  if (!registered?.exportArgs) throw new Error(`Missing registration ${endpoint}`)
+  const expected = (internalGoldens as Record<string, ExpectedResult | null>)[endpoint]
+  let addedEndpointResult: string | undefined
+  const globalFolderMaintenance = endpoint === 'folders:backfillFolderDefaults'
+  const ownerWideChange = module === 'accountDeletion' || endpoint === 'learnAdaptiveAccess:setCohortEntitlement'
+    || endpoint === 'learnV2Access:setCohortEntitlement'
+  for (const setup of recordingOrdinaryParity || globalFolderMaintenance ? ['no pilot'] : ['no pilot', ownerWideChange ? 'another owner' : 'registered idle']) {
+    const cost = { ranges: 0, rows: 0, writes: 0 }
+    const t = convexTest({ schema, modules: registered.isAction ? instrumentOrdinaryTransactions(modules, cost) : modules, transactionLimits: true })
+    const owner = t.withIdentity({ tokenIdentifier: userId })
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    const { ids, common } = await t.run(async ctx => fixture(ctx, await ctx.storage.store(new Blob(['fixture']))))
+    if (setup === 'registered idle')
+      await provisionParityPilot(t, userId, ids.learnAssessmentCatalogs as Id<'learnAssessmentCatalogs'>, capabilities)
+    else await setUpPilot(t, setup as 'no pilot' | 'another owner')
+    const overrides: Record<string, Value> = { 'paginationOpts.cursor': null }
+    if (endpoint === 'learnV2PilotSpaces:assertActionTarget') overrides.targets = [{ table: 'folders', id: ids.folders! }]
+    if (endpoint === 'learnV2PilotSpaces:assertRouteTarget') overrides.references = [{ kind: 'folder', id: ids.folders! }]
+    if (endpoint === 'learnV2PilotSpaces:closeWithdrawnChecks') overrides.proofId = '1learnSeparationProofs'
+    const args = argumentsFor(JSON.parse(registered.exportArgs()) as Validator, ids, common, overrides)
+    Object.assign(cost, { ranges: 0, rows: 0, writes: 0 })
+    const before = !registered.isQuery ? await captureOrdinaryState(t) : null
+    const result = await invoke(owner, endpoint, registered, args, cost)
+    const sha256 = createHash('sha256').update(JSON.stringify(convexToJson(result))).digest('hex')
+    const observation = { status: result.status, sha256, ...cost }
+    if (before) {
+      const after = await captureOrdinaryState(t)
+      if (expected === null) expect(ordinaryEffects(before, after), endpoint).toEqual({ documents: [], scheduled: [] })
+      else expectOrdinaryEffects(`convex-extra:${endpoint}`, before, after)
+    }
+    if (recordingOrdinaryParity) recordOrdinaryParityCase(`convex-extra:${endpoint}`, observation)
+    else if (expected === null) {
+      expect(cost.writes, endpoint).toBe(0)
+      if (addedEndpointResult === undefined) addedEndpointResult = sha256
+      else expect(sha256, endpoint).toBe(addedEndpointResult)
+    } else {
+      expect(result.status, endpoint).toBe(expected?.status)
+      expect(sha256, endpoint).toBe(expected?.sha256)
+      assertOrdinaryParityCost(`${endpoint} ${setup}`, cost, expected!,
+        internalCompactLookup.has(endpoint) ? 1 : 0, (ordinarySavings.convex as Record<string, ParitySavings>)[endpoint])
+    }
+  }
+  if (!recordingOrdinaryParity) recordOrdinaryParityCase(`convex-extra:${endpoint}`)
 })

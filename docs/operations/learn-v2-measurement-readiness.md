@@ -211,9 +211,7 @@ Pilot assessment responses, post-seal practice responses and command receipts re
 
 Projected response pages carry the native split cursor and page status through projection and any budget continuation. Scoped split cursors resume on the index that issued them.
 
-The provisional initial lesson dispatch change addresses a Start race present on `dev`. The transaction settling the first job queues the second, so the first lesson normally becomes ready before generation of the second begins. Each successful generation matches pinned `dev` at 58 document reads, 58 index ranges and 20 writes, including the second lease at 11 reads, 12 ranges and one write. Plan acceptance adds one read and one write to link the initial jobs. When the second job has already started, the five-minute fallback adds one invocation and one transaction. It returns `superseded` after one document read, one index range and zero writes. The complete successful workflow, including acceptance and the fallback, uses 137 document reads, 134 index ranges and 52 writes. Pinned `dev` uses 135, 133 and 51 respectively.
-
-If the first job is still stalled at five minutes, the fallback can make the second lesson ready first. Reflow also queues replacement generation jobs concurrently, so the workspace can select a later ready lesson for Start after reflow. Schedule-order selection with the existing preparing state is tracked separately. [#641](https://github.com/wescodess/budds/issues/641)
+Plan acceptance and reflow dispatch the initial jobs concurrently, as on `dev`. If an earlier lesson stalls, the workspace may select a later ready lesson for Start. Ordered generation and schedule-order selection are follow-up work. [#641](https://github.com/wescodess/budds/issues/641)
 
 ## Pending owner work before collection
 

@@ -9,7 +9,7 @@
   "POST /api/chat/general": ["general.success"],
   "POST /api/course/generate-outline": ["outline.success", "outline.65sources"],
   "POST /api/course/generate-section": ["section.success", "section.65sources", "section.task"],
-  "GET /api/export/me": ["personalZip", "personalZip.25Folders"],
+  "GET /api/export/me": ["personalZip", "personalZip.25Folders", "personalZip.pagedCourse"],
   "POST /api/flashcards/generate": ["flashcards.success", "flashcards.room.tasktrue", "flashcards.room.taskfalse"],
   "GET /api/learn/section-cache-payload": ["sectionCache", "sectionCache.responsesOn.unrelatedCheck", "sectionCache.responsesOn.idle"],
   "POST /api/quiz/assess-attempt": ["quizAssessment", "quizAssessmentAfterDeletion"],

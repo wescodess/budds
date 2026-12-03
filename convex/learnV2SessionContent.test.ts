@@ -9,6 +9,7 @@ import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { sessionContentRecovery as devRecovery } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
 import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS, learnV2SessionCandidateFailureReason, normalizeLearnV2SessionContentProviderOutput, validateLearnV2EntailmentDecisions, validateLearnV2SessionContentCandidate } from '../shared/learn-v2-session-content'
 
 const sourceId = 'source-snapshot-1'
@@ -103,12 +104,14 @@ test(`${ORDINARY_PARITY_TEST} expired generation recovery matches dev for 32 ord
     }
     return ids
   })
+  const before = await captureOrdinaryState(t)
   const measured = await t.mutation(async ctx => {
     const result = await ctx.runMutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
     const metrics = await ctx.meta.getTransactionMetrics()
     return { result, ranges: metrics.databaseQueries.used, documents: metrics.documentsRead.used, writes: metrics.documentsWritten.used }
   })
   expectWorkerParity('sessionContentRecovery', measured, devRecovery)
+  expectOrdinaryEffects('worker:sessionContentRecovery', before, await captureOrdinaryState(t))
   const rows = await t.run(ctx => Promise.all(jobs.map(id => ctx.db.get(id))))
   expect(rows.map(row => row?.status)).toEqual([...Array(24).fill('queued'), ...Array(8).fill('blocked')])
 })

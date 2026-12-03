@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { Value } from 'convex/values'
 import { expect, TestRunner } from 'vitest'
-import { ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, type ParityEvidence } from './ordinary-parity-contract'
+import type { QueryCtx } from '../../convex/_generated/server'
+import { ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, type ParityCost, type ParityEvidence } from './ordinary-parity-contract'
 
 export const recordingOrdinaryParity = process.env[ORDINARY_PARITY_RECORD_MODE] === ORDINARY_PARITY_DEV
 
@@ -14,4 +17,35 @@ export function recordOrdinaryParityCase(id: string, observation: unknown = true
 export function expectWorkerParity(id: string, measured: unknown, golden: unknown, idlePilot = false) {
   if (!recordingOrdinaryParity) expect(measured, id).toEqual(golden)
   recordOrdinaryParityCase(`${idlePilot ? 'worker-idle' : 'worker'}:${id}`, recordingOrdinaryParity ? measured : true)
+}
+
+export async function addOrdinaryTransactionCost(ctx: QueryCtx, cost: ParityCost) {
+  const metrics = await ctx.meta.getTransactionMetrics()
+  cost.ranges += metrics.databaseQueries.used
+  cost.rows += metrics.documentsRead.used
+  cost.writes += metrics.documentsWritten.used
+}
+
+const transaction = new AsyncLocalStorage<boolean>()
+
+export function instrumentOrdinaryTransactions(modules: Record<string, () => Promise<unknown>>, cost: ParityCost) {
+  return Object.fromEntries(Object.entries(modules).map(([path, load]) => [path, async () => {
+    const loaded = await load() as Record<string, unknown>
+    return Object.fromEntries(Object.entries(loaded).map(([name, registered]) => {
+      if (typeof registered !== 'function' || !(('isQuery' in registered && registered.isQuery) || ('isMutation' in registered && registered.isMutation)))
+        return [name, registered]
+      return [name, new Proxy(registered, { get(target, key) {
+        const handler: unknown = Reflect.get(target, key)
+        if (key !== '_handler' || typeof handler !== 'function') return handler
+        return async (ctx: QueryCtx, args: Value) => {
+          const invoke = () => Reflect.apply(handler, target, [ctx, args])
+          if (transaction.getStore()) return await invoke()
+          return await transaction.run(true, async () => {
+            try { return await invoke() }
+            finally { await addOrdinaryTransactionCost(ctx, cost) }
+          })
+        }
+      } })]
+    }))
+  }]))
 }

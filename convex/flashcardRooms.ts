@@ -4,11 +4,11 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { cardCopyOrigins, teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertRoomTeaching, teachingDocuments, publishTeaching, publishCardRoom, publishContainingSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { mutation, query, internalMutation } from './lib/pilotSpaceFunctions'
+import { mutation, query, internalMutation, pilotInternalMutation } from './lib/pilotSpaceFunctions'
 import type { Id, Doc } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots } from './lib/learnV2PilotBoundary'
 
 const sourceInput = v.optional(
   v.object({
@@ -182,7 +182,7 @@ async function archiveCurrentCards(
   return versionId
 }
 
-export const createCourseScopedRoom = internalMutation({
+export const createCourseScopedRoom = pilotInternalMutation({
   args: {
     userId: v.string(),
     folderId: v.id('folders'),
@@ -199,6 +199,8 @@ export const createCourseScopedRoom = internalMutation({
     if (userId !== args.userId) throw new Error('Learn access denied')
     const folder = LEARN_MEASUREMENT_CAPABILITIES.responses ? await ctx.db.get(args.folderId) : null
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && (!folder || folder.userId !== userId)) throw new Error('Folder not found')
+    if (folder) assertStoredOrdinaryScope(folder)
+    else await assertUnloadedPilotRoots(ctx, userId, [{ table: 'folders', id: args.folderId }])
     const title = normalizeTitle(args.title, 'Section Flashcards')
     const now = Date.now()
 

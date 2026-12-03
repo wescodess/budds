@@ -16,7 +16,7 @@ exports[`all registered Convex generators and reads use the shared boundary or a
   recordRetry [shared guard]: id -> pendingCleanup
   removePendingCleanup [shared guard]: id -> pendingCleanup
   resumeStaleDeletionJobs [shared guard]
-  retryPendingCleanupRow [shared guard]: id -> pendingCleanup
+  retryPendingCleanupRow [specific authority]: id -> pendingCleanup
   runDeletionBatch [shared guard]: userId -> identifier or key
   stageUserEpisodesForDeletion [shared guard]: userId -> identifier or key
   sweepPendingCleanup [shared guard]
@@ -170,7 +170,7 @@ calendarEventCleanup
   expedite [shared guard]: cleanupJobId -> calendarEventCleanupJobs
   getStatus [shared guard]: cleanupJobId -> calendarEventCleanupJobs
   isOperationAvailable [shared guard]: courseId -> courses, operationKey -> identifier or key, userId -> identifier or key
-  processOne [shared guard]: cleanupJobId -> calendarEventCleanupJobs
+  processOne [specific authority]: cleanupJobId -> calendarEventCleanupJobs
   purgeTerminal [shared guard]
   recordFailure [shared guard]: cleanupJobId -> calendarEventCleanupJobs
   recordSuccess [shared guard]: cleanupJobId -> calendarEventCleanupJobs
@@ -220,7 +220,7 @@ conversations
 courseDeletion
   claimProviderBatch [shared guard]: jobId -> courseDeletionJobs, leaseToken -> identifier or key
   get [shared guard]: jobId -> courseDeletionJobs
-  process [shared guard]: jobId -> courseDeletionJobs
+  process [specific authority]: jobId -> courseDeletionJobs
   recordProviderBatch [shared guard]: deletedEventIds -> calendarEvents, jobId -> courseDeletionJobs, leaseToken -> identifier or key
   resumeStale [shared guard]
   runLocalBatch [shared guard]: jobId -> courseDeletionJobs
@@ -313,7 +313,7 @@ documents
 
 flashcardRooms
   createCard [shared guard]: metadata.source.documentId -> documents, roomId -> flashcardRooms
-  createCourseScopedRoom [shared guard]: folderId -> folders, userId -> identifier or key
+  createCourseScopedRoom [specific authority]: folderId -> folders, userId -> identifier or key
   createRoom [shared guard]: folderId -> folders
   deleteCard [shared guard]: cardId -> flashcardRoomCards
   deleteRoom [shared guard]: roomId -> flashcardRooms
@@ -473,7 +473,7 @@ learnV2Blueprints
   blockBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   commitBlueprintCandidate [shared guard]: candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
   configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
-  executeBlueprintGeneration [shared guard]: jobId -> learnJobs
+  executeBlueprintGeneration [specific authority]: jobId -> learnJobs
   failBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   getBlueprintGenerationInput [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   getBlueprintGenerationJob [shared guard]: jobId -> learnJobs
@@ -701,7 +701,7 @@ learnV2Search
   replayOrReserve [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
 
 learnV2SearchActions
-  reconcileSearchReservation [shared guard]: idempotencyKey -> identifier or key, reservationId -> searchReservations
+  reconcileSearchReservation [specific authority]: idempotencyKey -> identifier or key, reservationId -> searchReservations
   searchPublicWeb [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
 
 learnV2SessionContent
@@ -774,7 +774,7 @@ quizAnswerAssessments
 quizGrading
   claimBatch [shared guard]: attemptId -> quizAttempts
   commitBatch [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, results.assessmentId -> quizAnswerAssessments
-  dispatchBatch [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
+  dispatchBatch [specific authority]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
   failBatch [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
   gradeAttempt [shared guard]: attemptId -> quizAttempts
   markDispatched [shared guard]: attemptId -> quizAttempts, claimId -> identifier or key, items.assessmentId -> quizAnswerAssessments
@@ -786,7 +786,7 @@ quizzes
   abandonAttempt [shared guard]: attemptId -> quizAttempts
   addQuestion [shared guard]: quizId -> quizzes
   completeAttempt [shared guard]: attemptId -> quizAttempts
-  createCourseScopedQuiz [shared guard]: courseId -> courses, folderId -> folders, questions.sourceDocumentId -> documents, userId -> identifier or key (questions[].sourceDocumentId via teachingDocuments)
+  createCourseScopedQuiz [specific authority]: courseId -> courses, folderId -> folders, questions.sourceDocumentId -> documents, userId -> identifier or key
   createWithQuestions [shared guard]: folderId -> folders, questions.sourceDocumentId -> documents, sourcePins.documentId -> documents (questions[].sourceDocumentId via owned source documents and folder scope)
   deleteQuestion [shared guard]: questionId -> quizQuestions
   deleteQuiz [shared guard]: quizId -> quizzes
@@ -1167,7 +1167,6 @@ learnJobs [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   dispatchSupportingSourceSnapshotIds -> learnSourceSnapshots
   familyId -> learnMeasurementFamilies
-  initialSuccessorJobId -> learnJobs
   itemId -> learnMeasurementItems
   learningVoidId -> learningVoids
   publicationValidationId -> learnMeasurementValidations

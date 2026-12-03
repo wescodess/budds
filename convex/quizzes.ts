@@ -4,7 +4,7 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { assertPilotGenerationAllowed, assertStoredOrdinaryScope } from './lib/learnV2PilotBoundary'
 import { teachingSourcePinsValidator, admitTeachingSourcePins, assertTeachingInputs, assertQuizTeaching, teachingDocuments, publishTeaching, publishContainingSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
-import { mutation, query, internalMutation } from './lib/pilotSpaceFunctions'
+import { mutation, query, internalMutation, pilotInternalMutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
@@ -270,7 +270,7 @@ export const createWithQuestions = mutation({
   },
 })
 
-export const createCourseScopedQuiz = internalMutation({
+export const createCourseScopedQuiz = pilotInternalMutation({
   args: {
     courseId: v.id('courses'),
     userId: v.string(),
@@ -286,6 +286,7 @@ export const createCourseScopedQuiz = internalMutation({
     if (!course || course.userId !== args.userId || course.folderId !== args.folderId || course.status === 'deleting') throw new Error('Course not found')
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && await requireAuth(ctx) !== course.userId) throw new Error('Learn access denied')
     const userId = course.userId
+    assertStoredOrdinaryScope(course)
     await teachingDocuments(ctx, userId, args.questions.flatMap(q => q.sourceDocumentId ? [q.sourceDocumentId] : []))
     const quizId = await ctx.db.insert('quizzes', {
       userId: course.userId,

@@ -1,10 +1,10 @@
 import { v } from 'convex/values'
 import {
-  internalAction,
   internalMutation,
   internalQuery,
   type MutationCtx,
 } from './lib/pilotSpaceFunctions'
+import { internalAction } from './_generated/server'
 import { internal } from './_generated/api'
 import { getCalendarAccessToken } from './lib/calendarTokenRuntime'
 import type { Doc, Id } from './_generated/dataModel'

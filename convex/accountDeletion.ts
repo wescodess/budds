@@ -8,6 +8,7 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
+import { internalAction as nativeInternalAction } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
@@ -219,12 +220,12 @@ async function beginAccountDeletion(ctx: MutationCtx, userId: string) {
     attempts: 0,
   })
 
-  if (!pilotRetirementPending) await scheduleAccountCleanup(ctx, userId)
-  await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
+  if (pilotRetirementPending) await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
+  else await scheduleAccountCleanup(ctx, userId, true)
   return { scheduled: true, existing: false }
 }
 
-async function scheduleAccountCleanup(ctx: MutationCtx, userId: string) {
+async function scheduleAccountCleanup(ctx: MutationCtx, userId: string, includeDeletionBatch = false) {
   await ctx.scheduler.runAfter(0, internal.accountDeletion.stageUserEpisodesForDeletion, {
     userId,
     cursor: null,
@@ -234,6 +235,7 @@ async function scheduleAccountCleanup(ctx: MutationCtx, userId: string) {
     cursor: null,
   })
   await ctx.scheduler.runAfter(0, internal.audioOverviewUploads.cleanupUserClaims, { userId })
+  if (includeDeletionBatch) await ctx.scheduler.runAfter(0, internal.accountDeletion.runDeletionBatch, { userId })
   await ctx.scheduler.runAfter(0, internal.accountDeletion.cancelActiveAudioJobs, { userId })
   await ctx.scheduler.runAfter(0, internal.accountDeletion.drainPendingCleanup, { userId })
 }
@@ -1044,7 +1046,7 @@ async function performCleanupRow(ctx: ActionCtx, row: PendingCleanupRow): Promis
   return outcome
 }
 
-export const retryPendingCleanupRow = internalAction({
+export const retryPendingCleanupRow = nativeInternalAction({
   args: { id: v.id('pendingCleanup') },
   handler: async (ctx, args) => {
     const row = await ctx.runQuery(internal.accountDeletion.getPendingCleanup, args) as PendingCleanupRow | null

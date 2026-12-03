@@ -16,7 +16,6 @@ import { initiateAdaptiveThreadDeletion } from './learnAdaptiveCommands'
 import { retainsSafeAdaptiveRejection } from './lib/learnAdaptiveReceiptPrivacy'
 import { activityResponseTargets, digestLegacyFingerprint, legacySourceIds, privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
-import { settleSessionContentJob } from './lib/learnV2SessionContentJobs'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence } from './lib/learnV2MeasurementFacts'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 
@@ -211,13 +210,12 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
       await ctx.db.patch(session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
     }
   }
-  const redaction = {
+  await ctx.db.patch(job._id, {
     ...(job.requestFingerprint ? { requestFingerprint: await digestLegacyFingerprint(job.requestFingerprint) } : {}),
     ...(scoringContinues ? {} : { checkpoint: undefined }),
     ...(terminal || scoringContinues ? {} : { status: 'blocked' as const, leaseToken: undefined, leaseExpiresAt: undefined, terminalReason: 'evidence_unavailable' }),
-  }
-  if (stopsGeneration) await settleSessionContentJob(ctx, job, { ...redaction, status: 'blocked', revision: job.revision + 1, updatedAt: Date.now() })
-  else await ctx.db.patch(job._id, redaction)
+    ...(stopsGeneration ? { revision: job.revision + 1, updatedAt: Date.now() } : {}),
+  })
 }
 
 export const purgeLegacySourceCopies = internalMutation({

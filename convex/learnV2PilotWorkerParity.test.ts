@@ -10,6 +10,7 @@ import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-s
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
 import { expectWorkerParity, recordingOrdinaryParity } from '../tests/support/ordinary-parity-case'
+import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 import { deriveAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
 import schema from './schema'
 
@@ -82,7 +83,9 @@ async function staleAudioJob(hasPilot: boolean, t = audioWorkerTest(), tokenIden
 
 test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} stale audio reconciliation matches pinned dev with responses off and idle pilot=%s`, async hasPilot => {
   const { t, jobId, taskId } = await staleAudioJob(hasPilot)
+  const before = hasPilot ? null : await captureOrdinaryState(t)
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
+  if (before) expectOrdinaryEffects('worker:ordinaryStaleAudioReconciliation', before, await captureOrdinaryState(t))
   expectWorkerParity('ordinaryStaleAudioReconciliation', measured, devGolden.ordinaryStaleAudioReconciliation, hasPilot)
   expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
   expect(await t.run(ctx => ctx.db.get(taskId))).toMatchObject({ status: 'failed' })
@@ -93,7 +96,9 @@ test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} multiple stale audio jobs match 
   const first = await staleAudioJob(hasPilot, t)
   vi.setSystemTime(start)
   const second = await staleAudioJob(false, t, `${userId}-second`)
+  const before = hasPilot ? null : await captureOrdinaryState(t)
   const measured = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.audioOverviewJobs.reconcileStale, {})))
+  if (before) expectOrdinaryEffects('worker:ordinaryStaleAudioBatch', before, await captureOrdinaryState(t))
   expectWorkerParity('ordinaryStaleAudioBatch', measured, devGolden.ordinaryStaleAudioBatch, hasPilot)
   for (const { jobId, taskId } of [first, second]) {
     expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'failed', stage: 'failed' })
@@ -136,6 +141,7 @@ test('stale audio reconciliation shares one retirement range across legacy rows'
 })
 
 test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} registered ordinary assignment work matches pinned dev cost with pilot=%s`, async hasPilot => {
+  vi.spyOn(Math, 'random').mockReturnValue(0.25)
   const f = await assessmentDeliveryFixture({ transactionLimits: true })
   await publishDeliveryTeaching(f)
   await expect(f.owner.mutation(enroll, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' }))
@@ -147,7 +153,9 @@ test.each(pilotSetups)(`${ORDINARY_PARITY_TEST} registered ordinary assignment w
     await ctx.db.patch(row._id, { generation: 1, inFlight: true })
     return row._id
   })
+  const before = hasPilot ? null : await captureOrdinaryState(f.t)
   const measured = await f.t.mutation(ctx => measure(ctx, () => ctx.runMutation(apply, { userId, workId: work, generation: 1 })))
+  if (before) expectOrdinaryEffects('worker:ordinaryAssignmentWork', before, await captureOrdinaryState(f.t))
   const opportunities = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(8))
   expect(opportunities.map(row => row.horizonDays)).toEqual([undefined, 7, 30])
   expect(await f.t.run(ctx => ctx.db.get(work))).toBeNull()
@@ -175,11 +183,13 @@ test.each(purgeSetups)(`${ORDINARY_PARITY_TEST} registered ordinary purges match
   }
   policy.responses = responses
   const submissionId = fixture.rows.learnResponses
+  const before = hasPilot ? null : await captureOrdinaryState(t)
   const response = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId })))
   expect(await t.run(ctx => ctx.db.get(submissionId))).toMatchObject({ bodyAvailability: 'purged' })
   expect(await t.run(ctx => ctx.db.get(fixture.rows.learnResponseBodies))).toBeNull()
   const source = await t.mutation(ctx => measure(ctx, () => ctx.runMutation(internal.learnV2Retention.purgeSourceEvidence, { userId, sourceIdentityId: fixture.sourceIdentityId })))
   expect(await t.run(ctx => ctx.db.get(fixture.sourceIdentityId))).toMatchObject({ tombstonedAt: start })
   const golden = responses ? 'ordinaryPurgesOn' : 'ordinaryPurgesOff'
+  if (before) expectOrdinaryEffects(`worker:${golden}`, before, await captureOrdinaryState(t))
   expectWorkerParity(golden, { response, source }, devGolden[golden], hasPilot)
 })

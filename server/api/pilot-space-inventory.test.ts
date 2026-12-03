@@ -22,20 +22,25 @@ const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'inter
 const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuery', 'pilotInternalMutation'])
 const unscopedSweeps = new Set(['learnActivityEventRetention.purgeExpiredLearnActivityEvents', 'learnAdaptiveContributionRetention.purgeUnavailableContributions'])
 const alternateAuthority = {
+  accountDeletion: ['retryPendingCleanupRow'],
   audioOverviews: ['deleteFolderOverviews'],
   audioOverviewInterjectionsV2: ['expireStaleAttempt', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish',
     'fail', 'getForOwner', 'getForOwnerDelivery', 'getStatusForOwner'],
   audioOverviewJobs: ['getStepContext', 'request'],
   audioOverviewV2: ['appendAlignmentSegments'],
+  calendarEventCleanup: ['processOne'],
+  courseDeletion: ['process'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
   documentActions: ['performCleanupAttempt', 'performPilotCleanupAttempt'],
+  flashcardRooms: ['createCourseScopedRoom'],
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
   learnV2Assessments: ['getFeatureReadiness', 'grantAssessmentDelivery', 'getAssessment', 'getAssessmentState', 'getPostSealTeaching'],
   learnV2Assistance: ['admitHelp', 'authorizeFileChat', 'deliverHelp', 'authorizePracticeAssistance'],
+  learnV2Blueprints: ['executeBlueprintGeneration'],
   learnV2Calendar: ['projectSession'],
   learnV2Mastery: ['recordAssistanceUse', 'acceptMasterySubmission', 'getMasterySubmissionScoringState', 'scoreMasterySubmission', 'beginSealedMasteryScoring', 'getSealedMasteryScoringInput', 'registerSealedMasteryScoring', 'recordMasteryScoringReceipt', 'failSealedMasteryScoring', 'getSealedMasteryAttemptOutcome', 'commitSealedMasteryAttempt'],
   learnV2Measurement: ['enrollProspect'],
@@ -50,12 +55,14 @@ const alternateAuthority = {
   learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'publishCanvasManifest', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
-  learnV2SearchActions: ['searchPublicWeb'],
+  learnV2SearchActions: ['reconcileSearchReservation', 'searchPublicWeb'],
   learnV2Retention: ['invalidateReportRows', 'deleteVoidReportRows', 'purgeResponseCopies', 'purgeLegacyObjectiveCopies', 'purgeLegacySourceCopies', 'purgeContentCopies', 'purgeScopedActivityCopies', 'purgeAdaptiveCopies', 'purgeExpiredResponseRejections', 'deleteFolderFoundation', 'purgeSourceEvidence', 'purgeFolderDocumentSources', 'purgeFolderDocumentManifestHeaders', 'purgeFolderManifestFolder'],
   learnV2SessionContent: ['commitSessionContentCandidate', 'publishPilotLesson', 'startStudySession', 'recordMeaningfulActivityStarted', 'getSessionContent', 'getSessionContentDelivery', 'executeSessionContentGeneration'],
   learnV2SourceActions: ['fetchSource', 'fetchAndPrepareSourceForReview'],
   quizAnswerAssessments: ['listPendingForAttempt', 'listPendingForShadowAttempt', 'claimBatch', 'recordAvailable', 'recordUnavailable',
     'claimShadowBatch', 'recordShadowAvailable', 'recordShadowUnavailable'],
+  quizGrading: ['dispatchBatch'],
+  quizzes: ['createCourseScopedQuiz'],
 }
 
 const storedBlocks = 'stored section.contentBlocks[].entityId via assertSectionTeaching'
@@ -82,7 +89,6 @@ const indirectAuthority: Record<string, Record<string, string>> = {
   },
   quizzes: {
     createWithQuestions: 'questions[].sourceDocumentId via owned source documents and folder scope',
-    createCourseScopedQuiz: 'questions[].sourceDocumentId via teachingDocuments',
   },
   audioOverviewJobs: {
     adoptLegacyRequest: 'existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
@@ -344,7 +350,6 @@ const secondaryRetirementFixtures = {
     { path: 'pilotDeliverySessionId', target: 'studySessions' },
   ],
   learnJobs: [
-    { path: 'initialSuccessorJobId', target: 'learnJobs' },
   ],
   learnMeasurementAssignments: [
     { path: 'anchorEventId', target: 'learnResponses', values: { anchorKind: 'sealed_cold' } },

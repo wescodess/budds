@@ -7,9 +7,13 @@ import { fileURLToPath } from 'node:url'
 import { ORDINARY_PARITY_DEV, ORDINARY_PARITY_RECORD_MODE, ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract.ts'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+const [option, destination, ...extra] = process.argv.slice(2)
+if (extra.length || option && (option !== '--record' || !destination))
+  throw new Error('Use --record with an output file to capture pinned observations')
 const suites = [
   'server/api/pilot-ordinary-registrations.test.ts',
   'server/api/disclosure-off-parity.test.ts',
+  'server/api/ordinary-mounted-parity.test.ts',
   'convex/courses.test.ts',
   'convex/learnV2PilotWorkerParity.test.ts',
   'convex/learnV2MeasurementDueWork.test.ts',
@@ -20,6 +24,8 @@ const support = [
   'vitest.config.ts',
   'tests/support/ordinary-parity-case.ts',
   'tests/support/ordinary-parity-contract.ts',
+  'tests/support/ordinary-parity-effects.ts',
+  'tests/support/ordinary-parity-reachability.ts',
   'tests/support/ordinary-parity-inventory.ts',
   'tests/support/ordinary-parity-setup.ts',
   'tests/fixtures/learn-v2-ordinary-canvas.ts',
@@ -48,13 +54,16 @@ try {
   await symlink(resolve(root, '.nuxt'), resolve(tree, '.nuxt'), 'dir')
 
   const pattern = ORDINARY_PARITY_TEST.replaceAll('[', '\\[').replaceAll(']', '\\]')
+  const env = { ...process.env, [ORDINARY_PARITY_RECORD_MODE]: ORDINARY_PARITY_DEV }
+  delete env.LEARN_V2_ORDINARY_PARITY_OBSERVATIONS
+  if (destination) env.LEARN_V2_ORDINARY_PARITY_OBSERVATIONS = resolve(destination)
   const run = spawnSync(process.execPath, [resolve(tree, 'node_modules/vitest/vitest.mjs'), 'run',
     '--reporter=dot', '--maxWorkers=1', '--testTimeout=30000', '--silent=true', '-t', pattern, ...suites], {
-    cwd: tree, stdio: 'inherit', env: { ...process.env, [ORDINARY_PARITY_RECORD_MODE]: ORDINARY_PARITY_DEV },
+    cwd: tree, stdio: 'inherit', env,
   })
   if (run.error) throw run.error
   if (run.status !== 0) throw new Error(`Parity replay failed at pinned dev ${ORDINARY_PARITY_DEV}`)
-  console.log(`Verified ordinary parity goldens on dev ${ORDINARY_PARITY_DEV}`)
+  console.log(`${destination ? 'Recorded ordinary parity observations' : 'Verified ordinary parity goldens'} on dev ${ORDINARY_PARITY_DEV}`)
 } finally {
   await rm(tree, { force: true, recursive: true })
 }

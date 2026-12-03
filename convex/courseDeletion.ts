@@ -1,11 +1,11 @@
 import { v } from 'convex/values'
 import {
-  internalAction,
   internalMutation,
   internalQuery,
   type ActionCtx,
   type MutationCtx,
 } from './lib/pilotSpaceFunctions'
+import { internalAction } from './_generated/server'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'

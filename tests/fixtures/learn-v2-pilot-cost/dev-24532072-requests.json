@@ -37,7 +37,8 @@
     "section.success": "074a7b834988d105efb440f5d07a86ae8b877633e9fb9d44bf2e242e76b4dc31",
     "sectionCache.responsesOn.idle": "13415c9121482cd267ec93fe57125621d7200a3b0a3c2f5b73e701796859d414",
     "sectionCache.responsesOn.unrelatedCheck": "8d7e7a1813fffe0ed1b3556880d7fa5c04118ae0d55d2d31b5f8ddd75996db02",
-    "topics.success": "b00a76ebebf8dbf41c05ae913fd02da896f5d1dcca8366d335965cfb15a2ceea"
+    "topics.success": "b00a76ebebf8dbf41c05ae913fd02da896f5d1dcca8366d335965cfb15a2ceea",
+    "personalZip.pagedCourse": "812f84f4d4edcec0183c94a48ac1eff929bb2f25c8ad6fb72f3ac77bf89eadfd"
   },
   "sectionCacheResponsesOnSha256": {
     "idle": "13415c9121482cd267ec93fe57125621d7200a3b0a3c2f5b73e701796859d414",
@@ -358,10 +359,21 @@
       "ranges": 43,
       "rows": 30,
       "writes": 0
+    },
+    "personalZip.pagedCourse": {
+      "ranges": 5992,
+      "rows": 3865,
+      "writes": 3
     }
   },
   "requestResults": {
-    "quizAssessmentAfterDeletion": { "response": { "status": "queued" }, "waitUntilCalls": 1, "queuedError": "Attempt not found" }
+    "quizAssessmentAfterDeletion": {
+      "response": {
+        "status": "queued"
+      },
+      "waitUntilCalls": 1,
+      "queuedError": "Attempt not found"
+    }
   },
   "audioLaunchSha256": {
     "explicit": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
