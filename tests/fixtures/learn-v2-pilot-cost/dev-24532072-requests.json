@@ -312,6 +312,7 @@
       "writes": 0
     }
   },
+  "quizAssessmentAfterDeletion": { "response": { "status": "queued" }, "waitUntilCalls": 1, "queuedError": "Attempt not found" },
   "audioLaunchSha256": {
     "explicit": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
     "explicit.responsesOn": "8365ab0346c8b0a7e17acd3b8b25870342ae195430d90895c7754e6fb15b2a7a",

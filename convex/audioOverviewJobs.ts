@@ -19,7 +19,7 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
-import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, isRetiringPilot, isRetiringPilotTarget, type PilotTarget } from './lib/learnV2PilotBoundary'
+import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, type PilotTarget } from './lib/learnV2PilotBoundary'
 import { readAudioOverviewWorkflow } from './audioOverviewV2'
 
 const voiceValidator = v.union(
@@ -813,7 +813,7 @@ export const reconcileStale = internalMutation({
         .take(JOB_CLEANUP_BATCH_SIZE)
       let advanced = false
       for (const job of jobs) {
-        if (await isRetiringPilotTarget(ctx, job.userId, { table: 'audioOverviewJobs', id: job._id })) continue
+        if (hasStoredPilotScope(job) && await isRetiringPilotTarget(ctx, job.userId, { table: 'audioOverviewJobs', id: job._id })) continue
         advanced = true
         const task = await ctx.db.get(job.taskId)
         const now = Date.now()
@@ -825,7 +825,7 @@ export const reconcileStale = internalMutation({
         const error = 'Audio overview generation expired before completion'
         await ctx.db.patch(job._id, { status: 'failed', stage: 'failed', error, completedAt: now, updatedAt: now })
         if (task && (task.status === 'pending' || task.status === 'running')
-          && !await isRetiringPilotTarget(ctx, task.userId, { table: 'tasks', id: task._id })) {
+          && !(hasStoredPilotScope(task) && await isRetiringPilotTarget(ctx, task.userId, { table: 'tasks', id: task._id }))) {
           await ctx.db.patch(task._id, { status: 'failed', error, completedAt: now, updatedAt: now })
         }
         await ctx.scheduler.runAfter(0, internal.audioOverviewJobs.cleanupStagedMedia, { jobId: job._id })

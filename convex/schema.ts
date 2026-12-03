@@ -606,6 +606,7 @@ export default defineSchema({
 
   audioOverviewJobs: defineTable({
     userId: v.string(),
+    pilotScoped: v.optional(v.literal(true)),
     taskId: v.id('tasks'),
     folderId: v.id('folders'),
     roomId: v.optional(v.id('audioOverviewRooms')),

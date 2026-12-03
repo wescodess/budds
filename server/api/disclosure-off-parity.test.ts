@@ -521,7 +521,7 @@ test('off-state quiz wizard generation checks its folder and task in one compact
   })
 }))
 
-test('off-state quiz assessment claims and records a pending assessment with dev read counts', withSameOwnerPilotWork(async () => {
+async function pendingQuizAssessment() {
   const writeSecret = 'synthetic-quiz-assessment-secret-0000000'
   vi.stubEnv('QUIZ_ASSESSMENT_WRITE_SECRET', writeSecret)
   vi.stubEnv('QUIZ_GRADING_MODE', '')
@@ -537,6 +537,11 @@ test('off-state quiz assessment claims and records a pending assessment with dev
   }] })
   const assessment = () => s.t.run(ctx => ctx.db.query('quizAnswerAssessments').withIndex('by_attemptId', q => q.eq('attemptId', attemptId)).unique())
   expect(await assessment()).toMatchObject({ status: 'pending' })
+  return { quizId, attemptId, assessment }
+}
+
+test('off-state quiz assessment claims and records a pending assessment with dev read counts', withSameOwnerPilotWork(async () => {
+  const { attemptId, assessment } = await pendingQuizAssessment()
   await addPilotWork()
   evaluateTypedDecision.mockReset().mockImplementation(async (_event, { items }) => ({
     status: 'completed', provider: 'laya', modelRevision: 'fixture', decisions: items.map((item: { id: string }) => ({ id: item.id,
@@ -548,6 +553,24 @@ test('off-state quiz assessment claims and records a pending assessment with dev
   expect(await assessment()).toMatchObject({ status: 'available', label: 'fully_correct', attemptCount: 1 })
   expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['quizAnswerAssessments:claimBatch', 'quizAnswerAssessments:recordAvailable'])
   expectRequestCost('quizAssessment', cost, 1)
+}))
+
+test('off-state advisory assessment queues a deleted attempt as on pinned dev', withSameOwnerPilotWork(async () => {
+  const { quizId, attemptId, assessment } = await pendingQuizAssessment()
+  await s.owner.mutation(api.quizzes.deleteQuiz, { quizId })
+  await s.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await s.t.run(ctx => ctx.db.get(attemptId))).toBeNull()
+  expect(await assessment()).toBeNull()
+  await addPilotWork()
+  evaluateTypedDecision.mockReset()
+  vi.mocked(readBody).mockResolvedValue({ attemptId })
+  const waitUntil = vi.fn((task: Promise<unknown>) => { void task.catch(() => undefined) })
+  const expected = devRequests.quizAssessmentAfterDeletion
+  await expect(quizAssess({ context: { ...eventContext, waitUntil } } as never)).resolves.toEqual(expected.response)
+  expect(waitUntil).toHaveBeenCalledTimes(expected.waitUntilCalls)
+  await expect(waitUntil.mock.calls[0]![0]).rejects.toThrow(expected.queuedError)
+  expect(evaluateTypedDecision).not.toHaveBeenCalled()
+  expect(mutation).not.toHaveBeenCalled()
 }))
 
 test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-source course', withSameOwnerPilotWork(async name => {
