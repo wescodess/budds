@@ -1136,17 +1136,18 @@ describe('Baseline report: drawer focus and denial scope', () => {
   it('keeps a denial through a credential drop for the same account and clears it on an account change', async () => {
     const { wrapper, api, authority, discover } = await mount(discovery(sealedRun()), { run_sealed: refused('report_access_denied') })
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    const discoveries = discover.mock.calls.length
     authority.value = null
     await flushPromises()
     authority.value = VIEWER
     await flushPromises()
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
-    expect(discover).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(discoveries)
     api.readManifest.mockResolvedValue(sealedManifest('run_sealed', { populationAdmission: FULL }) as never)
     api.readCells.mockImplementation(async (_id, cursor) => cellPages('run_sealed', SCENARIOS.complete())[cursor ? Number(cursor) / 8 : 0]! as never)
     authority.value = { principal: 'viewer-b', expiresAt: Number.MAX_SAFE_INTEGER }
     await flushPromises()
-    expect(discover).toHaveBeenCalledTimes(2)
+    expect(discover).toHaveBeenCalledTimes(discoveries + 1)
     expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
     wrapper.unmount()
   })
@@ -1878,7 +1879,7 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     wrapper.unmount()
   })
 
-  it('regression: applies an audited denial from a superseded read under the same account and grant', async () => {
+  it('regression: does not turn a denial of a superseded run into an account denial', async () => {
     const gate = deferred()
     const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() } }
     const api = transport(runs)
@@ -1900,10 +1901,10 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     gate.resolve()
     await retry
     await flushPromises()
-    expect(session.alive).toBe(false)
-    expect(status(wrapper)).toBe('denied')
-    expect(useState('learn-report-denied-account').value).toBe('viewer-a')
-    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(session.alive).toBe(true)
+    expect(status(wrapper)).toBe('active')
+    expect(useState('learn-report-denied-account').value).toBeNull()
+    expect(session.target.value).toBe('run_other')
     wrapper.unmount()
   })
 
@@ -3314,7 +3315,7 @@ describe('Baseline report: round 20 regressions', () => {
     wrapper.unmount()
   })
 
-  it('regression: applies an audited denial from a superseded download', async () => {
+  it('regression: does not turn a denial from a superseded download into an account denial', async () => {
     exportSpies()
     const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: ownSeal('run_other'), cells: SCENARIOS.complete() } }
     const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
@@ -3326,8 +3327,8 @@ describe('Baseline report: round 20 regressions', () => {
     await flushPromises()
     page.reject(refused('report_access_denied'))
     await flushPromises()
-    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
-    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    expect(reports().session.value!.target.value).toBe('run_other')
     wrapper.unmount()
   })
 
@@ -3904,6 +3905,99 @@ describe('Baseline report: round 25a regressions', () => {
     expect(document.querySelector('[data-testid="drawer-not-yet-due"]')?.textContent).toContain('4 ')
     expect(document.querySelector('[data-testid="drawer-window-open"]')?.textContent).toContain('3 ')
     expect(document.querySelector('[data-testid="drawer-window-open"]')?.textContent).toContain('check window still open')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 26b regressions', () => {
+  const DISABLED = unavailableManifest('disabled', ['disabled', 'protocol_not_frozen'])
+
+  it('regression: keeps every action suspended until the recheck read settles, then shows the retained seal as unconfirmed when it fails', async () => {
+    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    const held = deferred<Awaited<ReturnType<Api['readManifest']>>>()
+    api.readManifest.mockResolvedValueOnce(DISABLED as never).mockImplementationOnce(() => held.promise)
+    void session.load()
+    await flushPromises()
+    expect(session.state.suspended).toBe(false)
+    expect(session.state.rechecking).toBe(true)
+    expect(await session.copyReference(async () => {})).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    held.reject(new Error('network'))
+    await flushPromises()
+    expect(session.state.rechecking).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The latest report’s status couldn’t be confirmed')
+    wrapper.unmount()
+  })
+
+  it('regression: Try again that settles on a readable fallback announces the unconfirmed status even when the latest run ended', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
+    const { wrapper, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(text(wrapper, 'baseline-live')).toBe('The latest report’s status couldn’t be confirmed')
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 26a regressions', () => {
+  it('regression: settles an export refusal followed by a readable fallback and a failing exact read without a read loop', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    exportSpies()
+    const runs: Record<string, Run> = { ...sealedRuns(), run_0: { manifest: sealedManifest('run_0', { populationAdmission: FULL }), cells: SCENARIOS.complete() } }
+    const api = transport(runs)
+    const { wrapper } = await mount(discovery(sealedRun()), api)
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_sealed' && exactRun) throw new Error('network')
+      if (id === 'run_sealed') return runs.run_0!.manifest as never
+      return manifest(id, exactRun)
+    })
+    api.download.mockResolvedValueOnce(failedReceipt() as never)
+    const before = api.readManifest.mock.calls.length
+    await startExport(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushPromises()
+    expect(api.readManifest.mock.calls.length - before).toBeLessThanOrEqual(4)
+    const view = wrapper.get('[data-testid="baseline-report"]').attributes('data-view')
+    expect(view).not.toBe('loading')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists() || wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    const settled = api.readManifest.mock.calls.length
+    await vi.advanceTimersByTimeAsync(0)
+    await flushPromises()
+    expect(api.readManifest.mock.calls.length).toBe(settled)
+    wrapper.unmount()
+  })
+
+  it('regression: shows the first-report state when discovery returns the same grant with a complete, empty run list, and never stores a denial', async () => {
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    api.readManifest.mockRejectedValue(refused('report_access_denied'))
+    setFound(discovery())
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(reports().session.value!.target.value).toBeNull()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_report')
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    expect(useState('learn-report-denied-account').value).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('regression: a refusal of a stale run triggers discovery instead of an account denial', async () => {
+    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    setFound(discovery())
+    api.readManifest.mockRejectedValueOnce(refused('report_access_denied'))
+    const before = discover.mock.calls.length
+    void reports().session.value!.load()
+    await flushPromises()
+    expect(discover.mock.calls.length).toBe(before + 1)
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    expect(useState('learn-report-denied-account').value).toBeNull()
+    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-placeholder')).toBe('no_report')
     wrapper.unmount()
   })
 })

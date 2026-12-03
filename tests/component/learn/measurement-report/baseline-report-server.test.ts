@@ -343,7 +343,7 @@ describe('Baseline report against the registered report endpoints', () => {
     expect(await discover()).toMatchObject({ grants: [] })
   }, 120_000)
 
-  it('ends the report session on an audited export denial and downloads nothing', async () => {
+  it('ends the report session when an export is refused after the grant was revoked, downloads nothing and reaches not found', async () => {
     const f = await seed({ learners: 5 })
     await f.sealed()
     const page = await mountPage()
@@ -356,8 +356,7 @@ describe('Baseline report against the registered report endpoints', () => {
     await page.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
     await until(() => !!document.querySelector('[data-testid="baseline-export-json"]'))
     ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
-    await until(() => page.find('[data-testid="baseline-banner-denied"]').exists())
-    expect(page.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    await until(() => page.get('[data-testid="baseline-report-page"]').attributes('data-report-status') === 'not_found')
     expect(page.find('[data-testid="baseline-matrix"]').exists()).toBe(false)
     expect(created).toHaveLength(0)
     expect(clicks).not.toHaveBeenCalled()

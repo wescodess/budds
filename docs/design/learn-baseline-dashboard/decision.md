@@ -374,4 +374,20 @@ Resolve these against the real report API before building:
 - When a focused Refresh or Export control becomes disabled, focus moves to the report heading. Copy leaves focus on the enabled Export control. The existing rule for closing the export menu onto a disabled trigger is unchanged.
 - Tiles count only not-yet-due episodes as "not yet due", as in the approved design. The drawer lists open windows on a separate line: "N episodes (or claims) with the check window still open." The approved design has no wording for this, so the line is new provisional copy and appears only in the drawer.
 
+### 2026-12-02: settled rechecks, the generic 404 and seal facts (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No copy change.
+
+**Change:**
+- Every action (Refresh, Export, Copy) stays suspended until a capability recheck has settled, meaning discovery plus every follow-up read. If the follow-up read fails, the retained seal shows in the existing unconfirmed state with "Try again". The model-based harness now includes a capability flicker and checks that no action is enabled while a recheck is unsettled or the session is suspended.
+- When "Try again" or a recheck settles on a readable fallback, it announces "The latest report’s status couldn’t be confirmed", even if the latest run's receipt was terminal. The fallback rule applies before the terminal-run rule.
+- Once a run's own seal has been observed, that fact is kept until a newer terminal status withdraws it, even when a later read returns a fallback after its pages were refused. A known own seal also ends the watch on a replaced Refresh's earlier build.
+- Showing a run's own pages is separate from knowing that the run sealed. Once a seal is refused and a newer manifest names a different readable seal, the own seal's earlier confirmation no longer applies. The page shows that fallback as "The latest report run isn’t available", and the build stays resolved.
+- A read pass that ends with the target still unresolved counts as a failed pass, so the page shows "Try again" instead of reading again at once. An immediate re-read happens only when a refusal arrived during the pass. The harness bounds manifest reads per step. A composite action covers the refused-export-with-fallback sequence, and the old loop hangs the harness.
+- A successful, complete discovery with no run clears the previous target and shows the first-report state.
+- An access refusal for a specific run is never stored as an account denial. It triggers one discovery, and becomes an account denial only if that discovery still targets the refused run. A revoked grant therefore reaches the generic not-found state. This supersedes the earlier rule that applied every denial from a superseded run. Superseded authority refusals are a documented viewer residual.
+- A Refresh request whose exact status was cleared by a recheck settles on a later terminal manifest instead of staying on Building.
+
+**404 outcome:** neither this branch nor `dev` has a custom error page, so an unknown route such as `/app/does-not-exist` renders Nuxt's default 404 page. Its title is "404 - Page not found: <path> | Nuxt", and the body repeats "Page not found: <path>" with "Go back home". The report route's no-grant 404 now raises the same error as Nuxt's router for an unmatched path: status 404, non-fatal, `Page not found: <path>`, with the path as data. Its title and body therefore match an unknown route at the same path. The "Budds" title applies only to the neutral pre-grant shell, never to the 404. A test renders the real error page for both errors and compares title and body. It also pins Nuxt's router source, so an upstream change fails the test.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

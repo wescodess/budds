@@ -1,4 +1,4 @@
-// Limits: one account and one grant; no clock, expiry, credential renewal, disabled receipts or authority refusals, which named regressions in baseline-report.test.ts cover.
+// Limits: one account and one grant; no clock, expiry, credential renewal, discovery-level shutdown or authority refusals, which named regressions in baseline-report.test.ts cover.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { computed, defineComponent, h } from 'vue'
 import { flushPromises } from '@vue/test-utils'
@@ -15,9 +15,10 @@ import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery,
 const SEEDS = 256
 const STEPS = 40
 const SEED_TIMEOUT_MS = 30_000
+const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback',
 ] as const
 const TRANSITIONS = [
   'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh',
@@ -38,6 +39,7 @@ const reached = new Set<typeof TRANSITIONS[number]>()
 const FULL = admission('published', 'not_admitted', 'not_admitted')
 const BUILDING = unavailableManifest('building', ['report_building'])
 const FAILED = failedReceipt()
+const DISABLED = unavailableManifest('disabled', ['disabled', 'protocol_not_frozen'])
 const RETRIES = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry']
 const PAGES = cellPages('run_0', SCENARIOS.partial())
 const seals = new Map<string, Extract<LearnV2Report, { status: 'sealed' }>>()
@@ -70,12 +72,12 @@ function createServer() {
   }
   const receipt = (id: string): LearnV2Report => runs.get(id) === 'building' ? BUILDING : FAILED
   return {
-    runs, refusing, create,
+    runs, refusing, create, flickering: false,
     toggleGap: () => { gap = !gap },
     exact: (id: string): LearnV2Report => runs.get(id) === 'sealed' ? sealOf(id) : receipt(id),
     ordinary(id: string): LearnV2Report {
       const candidates = ids().slice(0, ids().indexOf(id) + 1).reverse()
-      const readable = candidates.find(candidate => runs.get(candidate) === 'sealed')
+      const readable = candidates.find(candidate => runs.get(candidate) === 'sealed' && !refusing.has(candidate))
       return readable ? sealOf(readable) : receipt(id)
     },
     page(id: string, index: number, attempt: number): Page | LearnV2Report {
@@ -178,7 +180,11 @@ async function mountReport(server: ReturnType<typeof createServer>, ledger: Retu
     return { index: index!, attempt: attempt! }
   }
   const transport = {
-    readManifest: (run: string, exactRun?: boolean) => ledger.call(exactRun ? 'exact' : 'ordinary', exactRun ? server.exact(run) : server.ordinary(run), { run }),
+    readManifest(run: string, exactRun?: boolean) {
+      const value = server.flickering ? DISABLED : exactRun ? server.exact(run) : server.ordinary(run)
+      server.flickering = false
+      return ledger.call(exactRun ? 'exact' : 'ordinary', value, { run })
+    },
     readCells(run: string, cursor: string | null) {
       const { index, attempt } = cursorOf(cursor)
       return ledger.call('cells', server.page(run, index, attempt), { run, attempt, last: PAGES[index]!.isDone })
@@ -238,9 +244,18 @@ describe('Baseline report: model-based ledger', () => {
     }
     const picture = () => [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
     let exported: string | null = null
+    const exportedAll = new Set<string>()
     let before: { shown: string | null, building: boolean } = { shown: null, building: false }
 
     async function check() {
+      const session = wrapper.session()
+      if (session?.state.suspended || session?.state.rechecking) {
+        expect(enabled('baseline-export')).toBe(false)
+        expect(enabled('baseline-refresh')).toBe(false)
+        expect(await session.copyReference(async () => {})).toBe(false)
+        before = { shown: onScreen(), building: find('baseline-banner-building').exists() }
+        return
+      }
       const shown = onScreen()
       const target = model.target()
       const status = target ? model.latestStatus(target) : undefined
@@ -280,7 +295,7 @@ describe('Baseline report: model-based ledger', () => {
       if (find('baseline-live').text()) expect(wrapper.findAll('[data-testid^="baseline-banner-"][role]')).toHaveLength(0)
       for (const blob of downloads.splice(0)) {
         const payload = JSON.parse(await blob.text()) as { manifest: { reportRunId: string }, pages: { isDone: boolean }[] }
-        expect(payload.manifest.reportRunId).toBe(exported)
+        expect([...exportedAll]).toContain(payload.manifest.reportRunId)
         expect(model.usable(exported!)).toBe(true)
         expect(payload.pages.at(-1)!.isDone).toBe(true)
         reached.add('export_delivered')
@@ -297,6 +312,13 @@ describe('Baseline report: model-based ledger', () => {
       const issuedBefore = ledger.entries.length
       switch (action) {
         case 'list_gap': server.toggleGap(); effective.add(action); break
+        case 'flicker': {
+          const session = wrapper.session()
+          if (!session || session.state.suspended || session.reading) break
+          server.flickering = true
+          void session.load()
+          break
+        }
         case 'seal_run': case 'fail_run': {
           const id = unfinished()[pick(Math.max(unfinished().length, 1))]
           if (!id) break
@@ -321,9 +343,23 @@ describe('Baseline report: model-based ledger', () => {
         case 'refresh': if (enabled('baseline-refresh')) await find('baseline-refresh').trigger('click'); break
         case 'poll': await vi.advanceTimersByTimeAsync(POLL_MS); break
         case 'retry': await retryButton()?.trigger('click'); break
+        case 'refused_export_fallback': {
+          if (!onScreen() || !enabled('baseline-export')) break
+          await find('baseline-export').trigger('keydown', { key: 'Enter' })
+          await flushPromises()
+          const shown = onScreen()
+          if (!shown || !enabled('baseline-export')) break
+          exported = shown
+          if (exported) exportedAll.add(exported)
+          server.refusing.add(shown)
+          ledger.arm('exact', 'fail')
+          ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+          break
+        }
         case 'export': {
           if (!enabled('baseline-export')) break
           exported = onScreen()
+          if (exported) exportedAll.add(exported)
           await find('baseline-export').trigger('keydown', { key: 'Enter' })
           await flushPromises()
           ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
@@ -366,14 +402,16 @@ describe('Baseline report: model-based ledger', () => {
           if (retry) await retry.trigger('click')
           else void wrapper.session()?.load()
           await flushPromises()
-          if (ledger.quiet() || !enabled('baseline-export')) break
-          exported = shown
-          server.refusing.add(shown)
+          const current = onScreen()
+          if (ledger.quiet() || !current || !enabled('baseline-export')) break
+          exported = current
+          exportedAll.add(current)
+          server.refusing.add(current)
           await find('baseline-export').trigger('keydown', { key: 'Enter' })
           await flushPromises()
           ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
           await flushPromises()
-          server.refusing.delete(shown)
+          server.refusing.delete(current)
           for (const entry of ledger.held.splice(0)) entry.settle(true)
           break
         }
@@ -381,6 +419,7 @@ describe('Baseline report: model-based ledger', () => {
       await flushPromises()
       await check()
       if (picture() !== picturedBefore || ledger.entries.length > issuedBefore) effective.add(action)
+      expect(ledger.entries.slice(issuedBefore).filter(entry => entry.kind === 'ordinary' || entry.kind === 'exact').length).toBeLessThanOrEqual(READS_PER_STEP)
     }
 
     ledger.disarm()

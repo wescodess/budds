@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { ConvexError } from 'convex/values'
 import { defineComponent, h, isRef, nextTick, ref, type Ref } from 'vue'
 import { flushPromises } from '@vue/test-utils'
@@ -167,6 +169,38 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
     await settle()
     expect(document.title).toBe('Baseline report')
+  })
+
+  it('regression: renders the no-grant 404 exactly like the 404 for an unknown route', async () => {
+    server.discover = async () => empty()
+    const user = nextUser()
+    signIn(user)
+    await mountPage()
+    const reported = showError.mock.calls.at(-1)![0] as { statusCode: number, data: { path: string } }
+    expect(reported.statusCode).toBe(404)
+    const router = readFileSync(resolve('node_modules/nuxt/dist/pages/runtime/plugins/router.js'), 'utf8')
+    expect(router).toContain('statusText: `Page not found: ${to.fullPath}`')
+    expect(router).toContain('data: { path: to.fullPath }')
+    const path = '/app/does-not-exist'
+    const unknown = createError({ status: 404, fatal: false, statusText: `Page not found: ${path}`, data: { path } }) as unknown as { statusCode: number, data: { path: string } }
+    const ErrorPage = (await import('#app/components/nuxt-error-page.vue')).default
+    const render = async (error: { data: { path: string } }) => {
+      const wrapper = await mountSuspended(ErrorPage, { props: { error } })
+      await settle()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      await settle()
+      const named = `Page not found: ${error.data.path}`
+      const html = wrapper.html().replaceAll(named, 'Page not found: <path>')
+      const title = document.title.replaceAll(named, 'Page not found: <path>')
+      wrapper.unmount()
+      await settle()
+      return { html, title }
+    }
+    const expected = await render(unknown)
+    const actual = await render(reported)
+    expect(expected.html).toContain('404')
+    expect(expected.title).toBe('404 - Page not found: <path> | Nuxt')
+    expect(actual).toEqual(expected)
   })
 
   it('regression: keeps a learner with no grant on the neutral shell when the first discovery and its retry fail', async () => {

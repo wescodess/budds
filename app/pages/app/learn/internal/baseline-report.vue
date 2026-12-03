@@ -6,8 +6,10 @@ definePageMeta({ navActive: 'baseline-report' })
 const reports = useReportSessions({ full: true })
 const { status } = reports
 useHead({ title: () => status.value === 'active' || status.value === 'denied' ? 'Baseline report' : 'Budds' })
+const route = useRoute()
 watchEffect(() => {
-  if (status.value === 'off' || status.value === 'not_found') showError({ statusCode: 404, statusMessage: 'Page not found' })
+  if (status.value !== 'off' && status.value !== 'not_found') return
+  showError(createError({ status: 404, fatal: false, statusText: `Page not found: ${route.fullPath}`, data: { path: route.fullPath } }))
 })
 </script>
 
