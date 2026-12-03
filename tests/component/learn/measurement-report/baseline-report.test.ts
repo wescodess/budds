@@ -5152,6 +5152,68 @@ describe('Baseline report: round 35b regressions', () => {
   })
 })
 
+describe('Baseline report: round 35a regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('regression: Try again after a stalled build reads nothing before discovery and settles ok when the new seal verifies', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs = buildingRuns()
+    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const session = reports().session.value!
+    const manifest = api.readManifest.getMockImplementation()!
+    const cells = api.readCells.getMockImplementation()!
+    api.readManifest.mockRejectedValue(refused('report_operational_failure'))
+    for (let poll = 0; poll <= STALL_AFTER + 1 && !wrapper.find('[data-testid="baseline-error-retry"]').exists(); poll++) {
+      await vi.advanceTimersByTimeAsync(POLL_MS + READ_DEADLINE_MS)
+      await flushPromises()
+    }
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    runs.run_next = { manifest: own, exact: own, cells: SCENARIOS.complete() }
+    let discovered = false
+    const early: string[] = []
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (!discovered) {
+        early.push(id)
+        throw refused('report_operational_failure')
+      }
+      return manifest(id, exactRun)
+    })
+    api.readCells.mockImplementation(async (id, cursor) => {
+      if (!discovered) {
+        early.push(id)
+        throw refused('report_operational_failure')
+      }
+      return cells(id, cursor)
+    })
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => listing.promise)
+    const retry = session.retryList()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(early).toEqual([])
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
+    discovered = true
+    listing.resolve(BUILDING_FOUND())
+    await retry
+    await flushPromises()
+    observer.disconnect()
+    expect(session.state.facts.attempt?.ok).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(updates).toContain('The new report sealed and is now shown.')
+    wrapper.unmount()
+  })
+})
+
 describe('Baseline report: round 31a regressions', () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })

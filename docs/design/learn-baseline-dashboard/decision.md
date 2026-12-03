@@ -554,4 +554,17 @@ Resolve these against the real report API before building:
 - When the view offers an enabled "Try again" and the action's own control can't come back in that view (for example when a Refresh's polling stalls), the focus wait ends and focus moves to that "Try again".
 - "Try again in a moment." appears in the unconfirmed, error and incomplete-list banners only while their "Try again" is enabled. In the "Refresh didn’t start" notices it appears only while Refresh is enabled. The harness checks every banner and notice sentence that names a control.
 
+### 2026-12-03: an attempt reads its target only after its discovery (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- An attempt runs in a fixed order:
+  1. It captures the rendered view, including any error.
+  2. It resets state such as a stalled build's failure count, which "Try again" does.
+  3. It runs discovery. Until discovery selects the target, no manifest, exact or cell read starts, no poll runs, and a load already running stops before its next read.
+  4. After selection, any load that started before the attempt is dropped, and a fresh read of the selected target begins.
+- Only the attempt's own discovery, and reads issued after it for the selected target (including the exact read of a Refresh that target replaced), decide whether the attempt succeeds. Reads still in flight from before the attempt, and reads for other targets, don't count. Within that scope the 35b rule still holds: any failure is sticky.
+- The model-based harness checks that an attempt issues no manifest, exact or cell read before its own discovery is delivered (unless that discovery timed out), and that every manifest or exact read is for a run that a discovery listed or a Refresh request returned.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

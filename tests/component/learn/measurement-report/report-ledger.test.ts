@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -41,11 +41,16 @@ type Kind = 'discover' | 'ordinary' | 'exact' | 'cells' | 'request' | 'download'
 type Fault = Kind | 'last_page'
 const FAULTY: Fault[] = ['discover', 'ordinary', 'exact', 'exact', 'cells', 'last_page', 'last_page', 'request', 'download']
 type Entry = {
-  tick: number, kind: Kind, run: string, attempt: number, last: boolean, key: string, value: unknown
+  tick: number, at: number, kind: Kind, run: string, attempt: number, last: boolean, key: string, value: unknown
   done: boolean, ok: boolean, deliveredTick: number, settle: (ok: boolean, code?: string) => void
 }
 
 const effective = new Set<Action>()
+let elapsed = 0
+function advance(ms: number) {
+  elapsed += ms
+  return vi.advanceTimersByTimeAsync(ms)
+}
 const reached = new Set<typeof TRANSITIONS[number]>()
 const FULL = admission('published', 'not_admitted', 'not_admitted')
 const BUILDING = unavailableManifest('building', ['report_building'])
@@ -129,7 +134,7 @@ function createLedger() {
     call<T>(kind: Kind, value: T, detail: Partial<Pick<Entry, 'run' | 'attempt' | 'last' | 'key'>> = {}) {
       return new Promise<T>((resolve, reject) => {
         const entry: Entry = {
-          tick: ++tick, kind, run: '', attempt: 0, last: false, key: '', ...detail, value, done: false, ok: false, deliveredTick: 0,
+          tick: ++tick, at: elapsed, kind, run: '', attempt: 0, last: false, key: '', ...detail, value, done: false, ok: false, deliveredTick: 0,
           settle(ok, code = 'report_operational_failure') {
             if (entry.done) return
             Object.assign(entry, { done: true, ok, deliveredTick: ++tick })
@@ -297,7 +302,11 @@ describe('Baseline report: model-based ledger', () => {
     const VERIFYING: Kind[] = ['discover', 'ordinary', 'exact', 'cells']
     const failedRead = (entry: Entry) => VERIFYING.includes(entry.kind) && entry.done
       && (!entry.ok || (entry.kind === 'cells' && (entry.value as { status?: string }).status === 'failed'))
-    const windows = new Map<number, { start: number, failed?: boolean, ok?: boolean }>()
+    const windows = new Map<number, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
+    let readsChecked = 0
+    const picked = (entry: Entry) => entry.done && entry.ok && (entry.kind === 'discover'
+      ? (entry.value as LearnV2ReportDiscovery).grants?.[0]?.latestRun?.reportRunId
+      : entry.kind === 'request' ? (entry.value as { reportRunId?: string }).reportRunId : undefined)
     watch(() => {
       const attempt = wrapper.session()?.state.facts.attempt
       return attempt ? `${attempt.at}:${attempt.ok}` : ''
@@ -307,7 +316,16 @@ describe('Baseline report: model-based ledger', () => {
       const window = windows.get(attempt.at)
       if (attempt.ok === null && !window) windows.set(attempt.at, { start: ledger.entries.length })
       else if (attempt.ok !== null && window && window.ok === undefined) {
-        Object.assign(window, { ok: attempt.ok, failed: ledger.entries.slice(window.start).some(failedRead) })
+        const entries = ledger.entries.slice(window.start)
+        const discovery = entries.find(entry => entry.kind === 'discover' && entry.done)
+        const session = wrapper.session()
+        const related = new Set([session?.target.value, session?.state.request?.id].filter(Boolean))
+        const selected = discovery ? entries.filter(entry => entry.tick > discovery.deliveredTick && (entry.kind === 'cells' || related.has(entry.run))) : []
+        const failed = entries.some(entry => entry.kind === 'discover' && failedRead(entry)) || selected.some(failedRead)
+        const first = entries.find(entry => entry.kind === 'discover')
+        const early = first?.done ? entries.filter(entry => ['ordinary', 'exact', 'cells'].includes(entry.kind) && entry.tick < first.deliveredTick
+          && entry.at - first.at < READ_DEADLINE_MS).length : 0
+        Object.assign(window, { ok: attempt.ok, failed, early })
       }
     }, { flush: 'sync' })
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
@@ -335,8 +353,16 @@ describe('Baseline report: model-based ledger', () => {
         reached.add('pending_kept_restriction')
       }
       else pendingFrom = null
+      for (const entry of ledger.entries.slice(readsChecked)) {
+        if (entry.kind !== 'ordinary' && entry.kind !== 'exact') continue
+        expect(ledger.entries.some(earlier => earlier.deliveredTick < entry.tick && picked(earlier) === entry.run)).toBe(true)
+        reached.add('read_after_pick')
+      }
+      readsChecked = ledger.entries.length
       for (const [at, window] of windows) {
         if (window.ok === undefined) continue
+        expect(window.early).toBe(0)
+        reached.add('reads_after_discovery')
         if (window.failed) {
           expect(window.ok).toBe(false)
           reached.add('failed_read_failed_attempt')
@@ -544,7 +570,7 @@ describe('Baseline report: model-based ledger', () => {
         }
         case 'new_run': server.create(); effective.add(action); break
         case 'refresh': if (enabled('baseline-refresh')) await find('baseline-refresh').trigger('click'); break
-        case 'poll': await vi.advanceTimersByTimeAsync(POLL_MS); break
+        case 'poll': await advance(POLL_MS); break
         case 'retry': await retryButton()?.trigger('click'); break
         case 'refused_export_fallback': {
           if (!onScreen() || !enabled('baseline-export')) break
@@ -571,7 +597,7 @@ describe('Baseline report: model-based ledger', () => {
         case 'release': ledger.held.splice(pick(Math.max(ledger.held.length, 1)), 1)[0]?.settle(pick(4) > 0); break
         case 'release_late': {
           if (!ledger.held.length) break
-          await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS)
+          await advance(READ_DEADLINE_MS)
           const late = picture()
           ledger.held.splice(pick(ledger.held.length), 1)[0]!.settle(true)
           await flushPromises()
@@ -580,17 +606,17 @@ describe('Baseline report: model-based ledger', () => {
         }
         case 'fail_next': ledger.arm(FAULTY[pick(FAULTY.length)]!, 'fail'); break
         case 'hold_next': ledger.arm(FAULTY[pick(FAULTY.length)]!, 'hold'); break
-        case 'deadline': await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS); break
+        case 'deadline': await advance(READ_DEADLINE_MS); break
         case 'overlap_listing': {
           const listings = () => ledger.entries.filter(entry => entry.kind === 'discover').length
           const issued = listings()
           ledger.arm('discover', 'hold')
-          await vi.advanceTimersByTimeAsync(POLL_MS)
+          await advance(POLL_MS)
           await flushPromises()
           const older = ledger.entries.filter(entry => entry.kind === 'discover' && !entry.done).at(-1)
           if (!older || listings() === issued) break
           server.runs.set(server.create(), 'sealed')
-          await vi.advanceTimersByTimeAsync(POLL_MS)
+          await advance(POLL_MS)
           await flushPromises()
           if (listings() < issued + 2) break
           ledger.held.splice(ledger.held.indexOf(older), 1)
@@ -631,7 +657,7 @@ describe('Baseline report: model-based ledger', () => {
     await flushPromises()
     if (find('baseline-banner-building').exists()) {
       const issued = ledger.entries.length
-      await vi.advanceTimersByTimeAsync(POLL_MS)
+      await advance(POLL_MS)
       expect(ledger.entries.length).toBeGreaterThan(issued)
       await flushPromises()
     }
@@ -642,7 +668,7 @@ describe('Baseline report: model-based ledger', () => {
       ledger.step(`seed ${seed}, settle round ${round}`)
       for (const entry of ledger.held.splice(0)) entry.settle(true)
       await flushPromises()
-      await vi.advanceTimersByTimeAsync(POLL_MS)
+      await advance(POLL_MS)
       await flushPromises()
       if (!settled()) await retryButton()?.trigger('click')
       await flushPromises()
