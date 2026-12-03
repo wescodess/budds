@@ -1,16 +1,21 @@
 import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
+import { type FunctionReference, makeFunctionReference } from 'convex/server'
 import { ConvexError, convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/values'
 import { vi } from 'vitest'
 import { backendState, currentTrace, observe, type Backend, type Snapshot } from './convex-test-adapter'
 import { canonicalJson, effects } from './compare'
-import { CLOCK, CONVEX, matchOutboundResponse, SITE, validateOutboundResponders, withPinnedEnvironment } from './environment'
-import type { Case, Input, Observation, Outcome, RegisteredFunction, Registration } from './model'
+import { CLOCK, CONVEX, matchOutboundResponse, serializeOutboundRequest, SITE, validateOutboundResponders, withPinnedEnvironment } from './environment'
+import type { Case, FunctionKind, Input, Observation, Outcome, RegisteredFunction, Registration } from './model'
 import type { discover } from './registry'
-import { reference } from './registry'
 
 type Registry = Awaited<ReturnType<typeof discover>>
 const transportHeaders = new Set(['connection', 'keep-alive', 'transfer-encoding'])
+
+function reference<Kind extends FunctionKind>(registration: RegisteredFunction) {
+  if (!registration.component) return makeFunctionReference<Kind>(registration.path)
+  return `function://${registration.component};${registration.path}` as unknown as FunctionReference<Kind>
+}
 
 async function httpOutcome(response: Response): Promise<Outcome> {
   const headers = [...response.headers.entries()].filter(([key]) => key !== 'set-cookie' && !transportHeaders.has(key))
@@ -46,14 +51,17 @@ function convexHttpEntry(registry: Registry, pathname: string, method: string) {
   return found && `convex-http:${found[1]} ${found[2]}`
 }
 
-function installFetch(registry: Registry, t: Backend, input: Input) {
+export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Backend, input: Input) {
   validateOutboundResponders(input.outbound)
   vi.stubGlobal('fetch', async (incoming: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(incoming, init)
     const uri = new URL(request.url)
     if (uri.origin !== CONVEX) {
       const matched = matchOutboundResponse(request, input.outbound)
-      if (matched) return matched
+      if (matched) {
+        currentTrace()?.outbound.push(await serializeOutboundRequest(request))
+        return matched
+      }
       currentTrace()?.unsupported.push(`unconfigured outbound request to ${uri.origin}`)
       throw new Error('Parity gates use synthetic transports')
     }
@@ -170,6 +178,6 @@ export async function executeFromSnapshot(registry: Registry, definition: Case, 
       const left = canonicalJson(a), right = canonicalJson(b)
       return left < right ? -1 : left > right ? 1 : 0
     })
-    return { outcome, reads, writes: trace.writes, scheduled: trace.scheduled, ...effects(before, after) }
+    return { outcome, reads, outbound: trace.outbound, writes: trace.writes, scheduled: trace.scheduled, ...effects(before, after) }
   })
 }

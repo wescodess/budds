@@ -4,6 +4,7 @@ import { convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/v
 import type { TestConvex } from 'convex-test'
 import type schema from '../../convex/schema'
 import { isLearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import type { OutboundRequest } from './model'
 
 export type Backend = TestConvex<typeof schema>
 type Target = { componentPath: string, udfPath: string }
@@ -23,7 +24,7 @@ type Internals = {
   parityTargets: Map<string, Target>
 }
 export type ReadTrace = { component: string, source: string, range: boolean, documents: number, bytes: number }
-export type Trace = { reads: ReadTrace[], writes: number, scheduled: number, entered: Set<string>, unsupported: string[] }
+export type Trace = { reads: ReadTrace[], outbound: OutboundRequest[], writes: number, scheduled: number, entered: Set<string>, unsupported: string[] }
 const active = new AsyncLocalStorage<Trace>()
 
 export function currentTrace() {
@@ -232,7 +233,7 @@ export function backendState(backend: Backend) {
 }
 
 export async function observe<T>(run: () => Promise<T>) {
-  const trace: Trace = { reads: [], writes: 0, scheduled: 0, entered: new Set(), unsupported: [] }
+  const trace: Trace = { reads: [], outbound: [], writes: 0, scheduled: 0, entered: new Set(), unsupported: [] }
   const result = await active.run(trace, run)
   if (trace.unsupported.length) throw new Error(`Unsupported parity observation: ${trace.unsupported.join(', ')}`)
   return { result, trace }

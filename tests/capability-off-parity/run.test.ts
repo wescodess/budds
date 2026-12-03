@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import nitro, { autoImports, runtime as nitroRuntime } from '#parity-nitro-registry'
 import { assertOrdinaryState, backendState, type Backend } from './convex-test-adapter'
-import { assertCaseInventory, assertCoverage, assertDisabled, canonicalJson, compareObservation, fingerprint } from './compare'
+import { assertCaseInventory, assertCoverage, assertDisabled, canonicalJson, compareObservation, fingerprint, nitroInventoryAffected } from './compare'
 import { CLOCK, environment, withPinnedEnvironment } from './environment'
 import type { Artifact, CapturedCase, Case, Input, Registration } from './model'
 import { createServerUnimport } from './nitro-config'
@@ -34,11 +34,6 @@ function isWriter(entry: Registration, entries: ReadonlyMap<string, Registration
   const fn = 'target' in entry ? entries.get(entry.target) : entry
   return (fn && 'functionKind' in fn && fn.functionKind === 'mutation')
     || evidence.some(item => item.definition.entry === entry.id && (item.base?.fields.length || item.base?.queue.length))
-}
-
-function isNitroInventory(entry: Registration) {
-  return entry.kind === 'nitro' || entry.kind === 'middleware'
-    || entry.kind === 'nitro-plugin' || entry.kind === 'nitro-module' || entry.kind === 'nitro-error-handler'
 }
 
 test('capture or replay registered capability-off cases', async () => {
@@ -97,12 +92,10 @@ test('capture or replay registered capability-off cases', async () => {
     schemaChanges: describeSchemaChanges(artifact.schema, registry.schemas),
     baseRegistrations: before,
   })
-  const httpInventoryChanged = fingerprint(artifact.registrations.filter(isNitroInventory))
-    !== fingerprint(ids.filter(isNitroInventory))
+  const nitroAffected = nitroInventoryAffected(before, registry.entries)
   function affected(entry: Registration) {
     if (fingerprint(entry) !== fingerprint(before.get(entry.id))) return 'registration metadata changed'
-    if (httpInventoryChanged && isNitroInventory(entry)) return 'Nitro dispatch registry changed'
-    return resolver.affected(entry)
+    return nitroAffected(entry) ?? resolver.affected(entry)
   }
   assertCoverage(before, registry.entries, evidence, affected,
     entry => isWriter(entry, registry.entries, evidence) || (!!affected(entry) && resolver.mayWrite(entry)))

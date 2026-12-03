@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -67,8 +68,12 @@ export default defineConfig(async (): Promise<ViteUserConfig> => {
     '#server': resolve(root, 'server'),
     ...(nitro ? { '#parity-nitro-app': nitro.runtime } : {}),
   }
+  const fallbackTsconfig = !existsSync(resolve(root, '.nuxt/tsconfig.json'))
+    ? resolve(folder, 'tsconfig.parity.json')
+    : undefined
   return {
     root,
+    ...(fallbackTsconfig ? { tsconfig: fallbackTsconfig } : {}),
     plugins: [fsPlugin],
     envDir: false,
     envPrefix: 'PARITY_UNUSED_PREFIX_',

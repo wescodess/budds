@@ -1,5 +1,5 @@
 {
-  "base": "0d071e2ab308d8dc9a4ff21a2c22314978765647",
+  "base": "fc4405dc0666df26f7adf4153b68216e61dfb883",
   "cases": [
     {
       "base": {
@@ -22,6 +22,7 @@
             ]
           }
         ],
+        "outbound": [],
         "outcome": {
           "kind": "return",
           "value": {
@@ -141,6 +142,7 @@
     {
       "base": {
         "fields": [],
+        "outbound": [],
         "outcome": {
           "kind": "error",
           "name": "Error",
@@ -204,6 +206,7 @@
             }
           }
         ],
+        "outbound": [],
         "outcome": {
           "kind": "return",
           "value": {
@@ -291,6 +294,7 @@
             }
           }
         ],
+        "outbound": [],
         "outcome": {
           "kind": "return",
           "value": {
@@ -377,6 +381,7 @@
             ]
           }
         ],
+        "outbound": [],
         "outcome": {
           "kind": "return",
           "value": {
@@ -464,6 +469,7 @@
     {
       "base": {
         "fields": [],
+        "outbound": [],
         "outcome": {
           "body": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PG1ldGEgaHR0cC1lcXVpdj0icmVmcmVzaCIgY29udGVudD0iMDsgdXJsPS9hcHAvbGVhcm4vdm9pZC9wYXJpdHk/c291cmNlPWZpeHR1cmUiPjwvaGVhZD48L2h0bWw+",
           "headers": [
@@ -522,6 +528,7 @@
     {
       "base": {
         "fields": [],
+        "outbound": [],
         "outcome": {
           "body": "bnVsbA==",
           "headers": [
@@ -584,6 +591,7 @@
     {
       "base": {
         "fields": [],
+        "outbound": [],
         "outcome": {
           "body": "ewogICJlcnJvciI6IHRydWUsCiAgInVybCI6ICJodHRwOi8vYnVkZHMucGFyaXR5LmludmFsaWQvYXBpL2xlYXJuL3NlY3Rpb24tY2FjaGUtcGF5bG9hZCIsCiAgInN0YXR1c0NvZGUiOiA0MDAsCiAgInN0YXR1c01lc3NhZ2UiOiAic2VjdGlvbklkIGlzIHJlcXVpcmVkIiwKICAibWVzc2FnZSI6ICJzZWN0aW9uSWQgaXMgcmVxdWlyZWQiCn0=",
           "headers": [
@@ -672,6 +680,7 @@
             ]
           }
         ],
+        "outbound": [],
         "outcome": {
           "body": "",
           "headers": [],
@@ -852,6 +861,7 @@
     {
       "base": {
         "fields": [],
+        "outbound": [],
         "outcome": {
           "body": "",
           "headers": [],
@@ -6488,7 +6498,7 @@
       "id": "convex:learnV2MeasurementReports:discoverReports",
       "kind": "convex",
       "path": "learnV2MeasurementReports:discoverReports",
-      "returnsDigest": "69f2e492e15447d0aeead3d040a34f6eb8f64d03e29f56c2f3008b3f89bc19db",
+      "returnsDigest": "83824a5b0f6d3ac6b62fd36301816e14a04e46aee3d2c48741a6bf9ea677ab60",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },

@@ -54,15 +54,24 @@ function assertExact(label: string, actual: unknown, expected: unknown) {
   if (!isDeepStrictEqual(actual, expected)) throw new Error(`${label} differs from the pinned evidence`)
 }
 
+const MAX_COMPACT_RANGE_ENTRIES = 16
+
 function normalizeCompactRanges(compactRange: Case['compactRange']): Array<Required<CompactRangeAllowance>> {
   if (!compactRange) return []
   const list = Array.isArray(compactRange) ? compactRange : [compactRange]
+  if (list.length > MAX_COMPACT_RANGE_ENTRIES) {
+    throw new Error(`compactRange exceeds maximum of ${MAX_COMPACT_RANGE_ENTRIES} entries`)
+  }
+  const seen = new Set<string>()
   return list.map((item) => {
     const maxExtra = item.maxExtra ?? 1
     if (!item.source || /\.(?:by_id|by_creation_time|read_for_write)$/u.test(item.source)
       || !Number.isSafeInteger(maxExtra) || maxExtra < 1 || maxExtra > 16) {
       throw new Error(`Invalid compactRange allowance for ${item.source || '(empty)'}`)
     }
+    const key = `${item.component}\u0000${item.source}`
+    if (seen.has(key)) throw new Error(`Duplicate compactRange allowance for ${item.component || 'root'}:${item.source}`)
+    seen.add(key)
     return { component: item.component, source: item.source, maxExtra }
   })
 }
@@ -123,7 +132,7 @@ function isNonIncreasingSubset(actual: ReadTrace[], baseline: ReadTrace[]): bool
 export function compareObservation(definition: Case, actual: Observation, expected: Observation) {
   const { reads, ...sample } = actual
   const { reads: baseline, ...pinned } = expected
-  for (const key of ['outcome', 'fields', 'queue', 'writes', 'scheduled'] as const) {
+  for (const key of ['outcome', 'outbound', 'fields', 'queue', 'writes', 'scheduled'] as const) {
     if (!isDeepStrictEqual(sample[key], pinned[key])) {
       const mismatch = key === 'fields' || key === 'queue'
         ? (sample[key].find((value, index) => !isDeepStrictEqual(value, pinned[key][index])) ?? pinned[key][sample[key].length])
@@ -188,7 +197,7 @@ export function assertDisabled(definition: Case, actual: Observation) {
     || definition.disabled.reads.reduce((count, read) => count + read.bytes, 0) > 65_536) {
     throw new Error(`${definition.id} exceeds the disabled read bound`)
   }
-  compareObservation(definition, actual, { ...definition.disabled, writes: 0, scheduled: 0, fields: [], queue: [] })
+  compareObservation(definition, actual, { ...definition.disabled, outbound: [], writes: 0, scheduled: 0, fields: [], queue: [] })
 }
 
 export function goldenFromCapture({ schema, ...artifact }: Artifact): Golden {
@@ -225,6 +234,88 @@ function successful(observation: Observation) {
   return outcome.kind === 'return' || (outcome.kind === 'http' && outcome.status >= 200 && outcome.status < 400)
 }
 
+export function isNitroLifecycleHook(entry: Registration) {
+  return entry.kind === 'nitro-plugin' || entry.kind === 'nitro-module' || entry.kind === 'nitro-error-handler'
+}
+
+export function isLockedNuxtRenderer(entry: Registration) {
+  return entry.kind === 'nitro' && (
+    entry.source === 'npm:@nuxt/nitro-server/dist/runtime/handlers/renderer'
+    || entry.source === 'virtual:#internal/nuxt/island-renderer.mjs'
+  )
+}
+
+export function isNitroInventory(entry: Registration) {
+  return entry.kind === 'nitro' || entry.kind === 'middleware' || isNitroLifecycleHook(entry)
+}
+
+function parseRouteSegments(route: string) {
+  return route.split('/').filter(Boolean).map((segment) => {
+    if (segment === '**' || segment.startsWith('**:')) return { kind: 'catchall' as const, raw: segment }
+    if (segment === '*' || segment.startsWith(':') || segment.includes('*')) return { kind: 'param' as const, raw: segment }
+    return { kind: 'static' as const, raw: segment }
+  })
+}
+
+export function nitroRoutesCanOverlap(
+  left: Pick<Extract<Registration, { kind: 'nitro' }>, 'method' | 'route'>,
+  right: Pick<Extract<Registration, { kind: 'nitro' }>, 'method' | 'route'>,
+): boolean {
+  if (left.method !== 'ANY' && right.method !== 'ANY' && left.method !== right.method) return false
+  const a = parseRouteSegments(left.route)
+  const b = parseRouteSegments(right.route)
+  const memo = new Map<string, boolean>()
+  function match(i: number, j: number): boolean {
+    if (i === a.length && j === b.length) return true
+    const key = `${i}:${j}`
+    const cached = memo.get(key)
+    if (cached !== undefined) return cached
+    let result = false
+    const sa = a[i]
+    const sb = b[j]
+    if (sa?.kind === 'catchall') {
+      result = match(i + 1, j) || (j < b.length && match(i, j + 1))
+    } else if (sb?.kind === 'catchall') {
+      result = match(i, j + 1) || (i < a.length && match(i + 1, j))
+    } else if (sa && sb) {
+      if (sa.kind === 'param' || sb.kind === 'param' || sa.raw === sb.raw) {
+        result = match(i + 1, j + 1)
+      }
+    }
+    memo.set(key, result)
+    return result
+  }
+  return match(0, 0)
+}
+
+export function nitroInventoryAffected(
+  base: ReadonlyMap<string, Registration>,
+  head: ReadonlyMap<string, Registration>,
+): (entry: Registration) => string | undefined {
+  const isMiddlewareOrLifecycle = (entry: Registration) => entry.kind === 'middleware' || isNitroLifecycleHook(entry)
+  const baseLifecycle = [...base.values()].filter(isMiddlewareOrLifecycle).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const headLifecycle = [...head.values()].filter(isMiddlewareOrLifecycle).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const lifecycleChanged = fingerprint(baseLifecycle) !== fingerprint(headLifecycle)
+  if (lifecycleChanged) {
+    return (entry: Registration) => isNitroInventory(entry) ? 'Nitro middleware or lifecycle registry changed' : undefined
+  }
+  const changedNitroRoutes: Array<Extract<Registration, { kind: 'nitro' }>> = []
+  for (const entry of head.values()) {
+    if (entry.kind !== 'nitro') continue
+    const prior = base.get(entry.id)
+    if (!prior || fingerprint(entry) !== fingerprint(prior)) changedNitroRoutes.push(entry)
+  }
+  for (const entry of base.values()) {
+    if (entry.kind === 'nitro' && !head.has(entry.id)) changedNitroRoutes.push(entry)
+  }
+  if (!changedNitroRoutes.length) return () => undefined
+  return (entry: Registration) => {
+    if (entry.kind !== 'nitro' || isLockedNuxtRenderer(entry)) return undefined
+    const overlapping = changedNitroRoutes.find(other => other.id !== entry.id && nitroRoutesCanOverlap(entry, other))
+    return overlapping ? `Nitro route precedence overlap with ${overlapping.id}` : undefined
+  }
+}
+
 export function assertCoverage(
   base: ReadonlyMap<string, Registration>,
   head: ReadonlyMap<string, Registration>,
@@ -236,6 +327,7 @@ export function assertCoverage(
   for (const entry of base.values()) {
     if (!head.has(entry.id)) throw new Error(`Removed registration ${entry.id}`)
   }
+  let hasExecutedNitro = false
   for (const item of executed) {
     const { definition, base: observed } = item
     const entry = head.get(definition.entry)
@@ -243,6 +335,9 @@ export function assertCoverage(
     const cases = covered.get(entry.id) ?? []
     cases.push(item)
     covered.set(entry.id, cases)
+    if (entry.kind === 'middleware' || (entry.kind === 'nitro' && !isLockedNuxtRenderer(entry))) {
+      hasExecutedNitro = true
+    }
     if (definition.mode === 'success' && (!observed || !successful(observed))) {
       throw new Error(`Base success case ${definition.id} did not succeed`)
     }
@@ -255,6 +350,15 @@ export function assertCoverage(
     if (previous && 'schedule' in previous &&
       (!('schedule' in entry) || !isDeepStrictEqual([previous.schedule, previous.target, previous.args], [entry.schedule, entry.target, entry.args]))) {
       throw new Error(`Cron registration changed: ${entry.id}`)
+    }
+    if (isLockedNuxtRenderer(entry)) {
+      if (!previous) uncovered.push(`${entry.id} (PR-only renderer registration)`)
+      else if (fingerprint(entry) !== fingerprint(previous)) uncovered.push(`${entry.id} (renderer metadata changed)`)
+      continue
+    }
+    if (isNitroLifecycleHook(entry)) {
+      if ((!previous || reason) && !hasExecutedNitro) uncovered.push(`${entry.id} (${reason})`)
+      continue
     }
     if ((!previous || reason) && !cases.length) uncovered.push(`${entry.id} (${reason})`)
     if (previous && cases.length && writer(entry) &&

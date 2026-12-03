@@ -43,6 +43,12 @@ export type OutboundResponder = {
   body?: string
   bodyBase64?: string
 }
+export type OutboundRequest = {
+  method: string
+  url: string
+  headers: [string, string][]
+  body: string
+}
 export type Input = {
   args?: Record<string, JSONValue>
   identity?: Partial<UserIdentity>
@@ -56,6 +62,7 @@ export type Outcome =
 export type Observation = {
   outcome: Outcome
   reads: ReadTrace[]
+  outbound: OutboundRequest[]
   writes: number
   scheduled: number
   fields: FieldChange[]

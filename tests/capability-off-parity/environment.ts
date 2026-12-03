@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
-import type { OutboundResponder } from './model'
+import type { OutboundRequest, OutboundResponder } from './model'
 
 export const SITE = 'https://budds.parity.invalid'
 export const CONVEX = 'https://backend.parity.invalid'
@@ -184,7 +184,7 @@ export async function withPinnedEnvironment<T>(run: () => Promise<T>, pins = env
   return result.value
 }
 
-const nullBodyStatuses = new Set([101, 103, 204, 205, 304])
+const nullBodyStatuses = new Set([204, 205, 304])
 
 export function validateOutboundResponders(responders: OutboundResponder[] | undefined) {
   if (!responders) return
@@ -197,7 +197,7 @@ export function validateOutboundResponders(responders: OutboundResponder[] | und
     const parsed = new URL(target)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`Unsupported outbound URL protocol: ${target}`)
     if (parsed.origin === CONVEX) throw new Error('Outbound responders cannot intercept Convex backend requests')
-    if (!Number.isInteger(responder.status) || responder.status < 100 || responder.status > 599) {
+    if (!Number.isInteger(responder.status) || responder.status < 200 || responder.status > 599) {
       throw new Error(`Invalid outbound HTTP status: ${responder.status}`)
     }
     if (responder.body !== undefined && responder.bodyBase64 !== undefined) {
@@ -206,14 +206,29 @@ export function validateOutboundResponders(responders: OutboundResponder[] | und
   }
 }
 
+export async function serializeOutboundRequest(request: Request): Promise<OutboundRequest> {
+  const headers = [...request.headers.entries()]
+    .map(([key, value]) => [key.toLowerCase(), value] as [string, string])
+    .sort(([leftKey, leftVal], [rightKey, rightVal]) =>
+      leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : leftVal < rightVal ? -1 : leftVal > rightVal ? 1 : 0)
+  const body = Buffer.from(await request.arrayBuffer()).toString('base64')
+  return {
+    method: request.method.toUpperCase(),
+    url: request.url,
+    headers,
+    body,
+  }
+}
+
 export function matchOutboundResponse(request: Request, responders: OutboundResponder[] | undefined): Response | undefined {
   if (!responders?.length) return
   const method = request.method.toUpperCase()
+  const requestOrigin = new URL(request.url).origin
   for (const responder of responders) {
     if (responder.method && responder.method.toUpperCase() !== method) continue
     const matches = responder.url !== undefined
       ? request.url === responder.url
-      : request.url.startsWith(responder.urlPrefix!)
+      : requestOrigin === new URL(responder.urlPrefix!).origin && request.url.startsWith(responder.urlPrefix!)
     if (!matches) continue
     const body = nullBodyStatuses.has(responder.status)
       ? null

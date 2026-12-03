@@ -9,6 +9,7 @@ type Schema = { schemaValidation: boolean, tables: Table[] }
 export type SchemaChanges = {
   additive: boolean
   tables: ReadonlySet<string>
+  modifiedTables?: ReadonlySet<string>
   indexes: ReadonlySet<string>
   components: ReadonlySet<string>
 }
@@ -79,11 +80,12 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
   try {
     assertAdditiveSchema(before, after)
   } catch {
-    return { additive: false, tables: new Set(), indexes: new Set(), components: new Set() }
+    return { additive: false, tables: new Set(), modifiedTables: new Set(), indexes: new Set(), components: new Set() }
   }
   const previousSchemas = before as Record<string, Schema>
   const currentSchemas = after as Record<string, Schema>
   const tables = new Set<string>()
+  const modifiedTables = new Set<string>()
   const indexes = new Set<string>()
   const components = new Set<string>()
   for (const [component, current] of Object.entries(currentSchemas)) {
@@ -95,11 +97,14 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
     const previousTables = new Map((previous?.tables ?? []).map(table => [table.tableName, table]))
     for (const next of current.tables) {
       const prior = previousTables.get(next.tableName)
-      if (!prior || !isDeepStrictEqual(prior, next)) {
+      if (!prior) {
         tables.add(next.tableName)
+      } else if (!isDeepStrictEqual(prior, next)) {
+        tables.add(next.tableName)
+        modifiedTables.add(next.tableName)
         for (const key of indexKeys) {
           const nextList = Array.isArray(next[key]) ? next[key] : []
-          const priorList = Array.isArray(prior?.[key]) ? prior[key] : []
+          const priorList = Array.isArray(prior[key]) ? prior[key] : []
           for (const item of nextList) {
             const descriptor = object(item)?.indexDescriptor
             if (typeof descriptor === 'string' && !priorList.some(existing => isDeepStrictEqual(existing, item))) {
@@ -110,5 +115,5 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
       }
     }
   }
-  return { additive: true, tables, indexes, components }
+  return { additive: true, tables, modifiedTables, indexes, components }
 }
