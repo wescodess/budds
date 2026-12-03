@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { FOLDER_COLORS } from '~~/convex/folderPalette'
 import { folderThemeVars } from '~/utils/folder-theme'
@@ -10,6 +10,10 @@ const TEXT_MINIMUM = 4.5
 const SURFACES = ['background', 'card', 'popover', 'muted', 'secondary', 'sidebar'] as const
 const FIELD_SURFACES = ['background', 'card', 'popover'] as const
 const DARK_FILL_PERCENTS = [8, 12]
+const NON_FIELD_FILLS: Record<string, string[]> = {
+  'components/ui/switch/Switch.vue': ['data-[state=unchecked]:bg-input', 'dark:data-[state=unchecked]:bg-input/32'],
+  'components/ui/button-group/ButtonGroupSeparator.vue': ['bg-input'],
+}
 
 function layered(value: string) {
   const translucent = value.match(/^(rgb|oklch)\((.+?)\s*\/\s*([\d.]+)(%?)\)$/)
@@ -35,6 +39,18 @@ function sourceFiles(dir: string): string[] {
     entry.isDirectory() ? sourceFiles(join(dir, entry.name)) : /\.(vue|ts)$/.test(entry.name) ? [join(dir, entry.name)] : [])
 }
 
+function darkFieldFillPercent(token: string) {
+  const variants = token.split(':')
+  const utility = variants.pop()!.match(/^bg-input\/(8|12)$/)
+  return utility && variants.includes('dark') ? Number(utility[1]) : null
+}
+
+function inputFillTokens() {
+  const appDir = resolve(process.cwd(), 'app')
+  return sourceFiles(appDir).flatMap(file => [...readFileSync(file, 'utf8').matchAll(/[^\s"'`]*bg-input[^\s"'`]*/g)]
+    .map(match => ({ file: relative(appDir, file), token: match[0] })))
+}
+
 describe('input border token contrast', () => {
   it('uses the shipped values', () => {
     expect(appToken(':root', 'input')).toBe('oklch(0.61 0.008 73.6)')
@@ -57,10 +73,23 @@ describe('input border token contrast', () => {
     expect(worst.ratio, `${worst.color} on --${worst.surface}`).toBeGreaterThanOrEqual(NON_TEXT_MINIMUM)
   })
 
-  it('limits dark field fills to the opacities checked below', () => {
-    const used = new Set(sourceFiles(resolve(process.cwd(), 'app')).flatMap(file =>
-      [...readFileSync(file, 'utf8').matchAll(/dark:(?:hover:|data-\[state=active\]:)?bg-input\/(\d+)/g)].map(match => Number(match[1]))))
-    expect([...used].sort((a, b) => a - b)).toEqual(DARK_FILL_PERCENTS)
+  it('accepts only dark-only fills at the checked opacities', () => {
+    for (const token of ['dark:bg-input/8', 'dark:hover:bg-input/12', 'hover:dark:bg-input/12', 'dark:data-[state=open]:bg-input/8']) {
+      expect(darkFieldFillPercent(token), token).not.toBeNull()
+    }
+    for (const token of ['dark:bg-input/12.5', 'dark:bg-input/[0.3]', 'dark:bg-input', 'bg-input/8', 'hover:bg-input/12', 'dark:bg-input/30', 'dark:bg-input/8/50']) {
+      expect(darkFieldFillPercent(token), token).toBeNull()
+    }
+  })
+
+  it('limits every bg-input fill in app/ to dark field fills at the checked opacities', () => {
+    const tokens = inputFillTokens()
+    const nonField = tokens.filter(({ file, token }) => NON_FIELD_FILLS[file]?.includes(token))
+    expect(nonField.map(({ file, token }) => `${file} ${token}`).sort()).toEqual(
+      Object.entries(NON_FIELD_FILLS).flatMap(([file, list]) => list.map(token => `${file} ${token}`)).sort())
+    const fields = tokens.filter(entry => !nonField.includes(entry))
+    expect(fields.filter(({ token }) => darkFieldFillPercent(token) === null)).toEqual([])
+    expect([...new Set(fields.map(({ token }) => darkFieldFillPercent(token)))].sort((a, b) => a! - b!)).toEqual(DARK_FILL_PERCENTS)
   })
 
   it.each(DARK_FILL_PERCENTS)('keeps placeholder text at AA on global dark fields at fill opacity /%i', (percent) => {
