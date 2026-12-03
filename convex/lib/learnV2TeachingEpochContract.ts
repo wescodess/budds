@@ -13,7 +13,8 @@ const epochRefFields = {
   digest: learnDigestSchema,
 }
 
-export type LearnTeachingEpochRef = Readonly<{ epochId: string, digest: string }>
+export const learnTeachingEpochRefSchema = z.strictObject(epochRefFields).readonly()
+export type LearnTeachingEpochRef = z.infer<typeof learnTeachingEpochRefSchema>
 
 // A missing execution reference represents the frozen baseline.
 export const learnTeachingExecutionRefSchema = z.strictObject({
@@ -49,6 +50,11 @@ const ownerPolicySchema = z.strictObject({
 }).readonly().prefault({})
 
 const teachingPoliciesSchema = z.strictObject({
+  prerequisite: learnVersionSchema,
+  calibration: learnVersionSchema,
+  learnerBrief: learnVersionSchema,
+  practiceExposure: learnVersionSchema,
+  candidateCoverage: learnVersionSchema,
   generator: learnVersionSchema,
   verifier: learnVersionSchema,
   content: learnVersionSchema,

@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
-import base from '../../../vitest.config'
-import pinned from '../../../scripts/c4-record-dev.config'
+import base from '../../../vitest.config.ts'
+import { D1_COMPARISON_MARKER, d1GoldenCoverageReporter } from './d1-coverage.ts'
 
 const parent = 'ccb229351e00f5d15605f494d46cf18abb1df1a1'
 const recording = process.env.C4_PARITY_IMPLEMENTATION_PIN === parent
-type GoldenGroup = { fixture: string, sha256: string, keys: string[] }
-type GoldenManifest = { parent: string, C4: GoldenGroup, C5: GoldenGroup }
+const config = recording ? (await import('../../../scripts/c4-record-dev.config.ts')).default : base
+type GoldenGroup = { fixture: string, sha256: string, comparisonsByKey: Record<string, number> }
+type GoldenManifest = { parent: string, comparisonCount: number, C4: GoldenGroup, C5: GoldenGroup }
 const manifest: GoldenManifest | null = recording
   ? null
   : JSON.parse(readFileSync(new URL('./d1-dev-ccb22935.json', import.meta.url), 'utf8'))
@@ -27,11 +29,19 @@ const helpers = [
   { file: '/tests/fixtures/c4-off-parity/expect-dev.ts', group: 'C4' },
   { file: '/convex/learnV2C5OffParity.test.ts', group: 'C5' },
 ] as const
+const expected = new Map<string, number>()
+if (manifest) {
+  for (const group of ['C4', 'C5'] as const) {
+    for (const [key, count] of Object.entries(manifest[group].comparisonsByKey)) {
+      expected.set(`${group}.${key}`, count)
+    }
+  }
+}
 
 export default defineConfig({
-  ...(recording ? pinned : base),
+  ...config,
   plugins: [
-    ...(recording ? pinned.plugins ?? [] : []),
+    ...(config.plugins ?? []),
     {
       name: 'd1-parent-goldens',
       enforce: 'pre',
@@ -39,22 +49,39 @@ export default defineConfig({
         const helper = helpers.find(({ file }) => id.endsWith(file))
         if (!helper) return
 
-        const comparison = manifest
-          ? `expect(${JSON.stringify(manifest[helper.group].keys)}).toContain(key)`
-          : `console.log('D1_DEV_FIXTURE ' + JSON.stringify({ key: '${helper.group}.' + key, value: serialized }))`
         const serialization = /^( +const serialized[^\n]*)$/m
         if (!serialization.test(source)) throw new Error(`Missing parity serialization in ${helper.file}`)
+
+        if (manifest) {
+          const fixture = manifest[helper.group].fixture
+          const path = fileURLToPath(new URL(fixture, import.meta.url))
+          const header = `import d1ExpectedValues from ${JSON.stringify(path)}\n`
+          const namespacedKey = `'${helper.group}.' + key`
+          const comparison = [
+            'expect(Object.hasOwn(d1ExpectedValues, key)).toBe(true)',
+            'expect(serialized).toEqual(d1ExpectedValues[key])',
+            `console.log(${JSON.stringify(D1_COMPARISON_MARKER)} + ${namespacedKey})`,
+          ].join('\n  ')
+          return header + source.replace(serialization, (_line, declaration) => `${declaration}\n  ${comparison}`)
+        }
+
+        const comparison = `console.log('D1_DEV_FIXTURE ' + JSON.stringify({ key: '${helper.group}.' + key, value: serialized }))`
         return source.replace(serialization, (_line, declaration) => `${declaration}\n  ${comparison}`)
       },
     },
   ],
   test: {
-    ...pinned.test,
+    ...config.test,
+    disableConsoleIntercept: recording,
+    silent: !recording,
+    maxWorkers: 1,
+    reporters: manifest ? ['default', d1GoldenCoverageReporter(expected, manifest.comparisonCount)] : ['default'],
     env: { C4_RECORD_DEV: '', C5_RECORD_DEV: '' },
     include: [
       'convex/learnV2DisclosureOffParity.test.ts',
       'server/api/disclosure-off-parity.test.ts',
       'convex/learnV2C5OffParity.test.ts',
+      ...(recording ? [] : ['tests/fixtures/c4-off-parity/d1-coverage.test.ts']),
     ],
     testTimeout: 30_000,
   },

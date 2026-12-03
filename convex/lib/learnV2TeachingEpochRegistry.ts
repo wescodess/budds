@@ -1,4 +1,4 @@
-import type { LearnTeachingEpoch } from './learnV2TeachingEpochContract'
+import { learnTeachingEpochSchema, type LearnTeachingEpoch } from './learnV2TeachingEpochContract'
 
 type LearnTeachingAdmissionControls = Readonly<{
   phaseDAdmission?: boolean
@@ -10,9 +10,23 @@ export const LEARN_TEACHING_ADMISSION_CONTROLS: LearnTeachingAdmissionControls =
   phaseDCanvasAdmission: false,
 })
 
-// Owner-approved epochs may be added only through a code release.
-const approvedEpochs: readonly LearnTeachingEpoch[] = Object.freeze([])
+export function buildLearnTeachingEpochRegistry(approvedEpochs: readonly LearnTeachingEpoch[]) {
+  const epochsById = new Map<string, LearnTeachingEpoch>()
+  for (const approvedEpoch of approvedEpochs) {
+    const epoch = learnTeachingEpochSchema.parse(approvedEpoch)
+    if (epochsById.has(epoch.epochId)) throw new Error(`Duplicate teaching epoch ID: ${epoch.epochId}`)
+    epochsById.set(epoch.epochId, epoch)
+  }
 
-export function getFrozenLearnTeachingEpoch(epochId: string, digest: string): LearnTeachingEpoch | null {
-  return approvedEpochs.find(epoch => epoch.epochId === epochId && epoch.digest === digest) ?? null
+  return Object.freeze({
+    size: epochsById.size,
+    lookup(epochId: string, digest: string): LearnTeachingEpoch | null {
+      const epoch = epochsById.get(epochId)
+      return epoch && epoch.digest === digest ? epoch : null
+    },
+  })
 }
+
+// Owner-approved epochs may be added only through a code release.
+export const FROZEN_LEARN_TEACHING_EPOCH_REGISTRY = buildLearnTeachingEpochRegistry([])
+export const getFrozenLearnTeachingEpoch = FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.lookup

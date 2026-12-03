@@ -1,11 +1,12 @@
 import { z } from 'zod'
+import { learnVersionSchema } from '../../shared/learn-v2-responses'
 import {
+  LEARN_TEACHING_CONTRACTS,
   learnTeachingContractSchema,
+  learnTeachingEpochRefSchema,
   learnTeachingEpochSchema,
   learnTeachingExecutionRefSchema,
-  type LearnTeachingContract,
   type LearnTeachingEpoch,
-  type LearnTeachingEpochRef,
   type LearnTeachingExecutionRef,
 } from './learnV2TeachingEpochContract'
 import {
@@ -13,13 +14,15 @@ import {
   LEARN_TEACHING_ADMISSION_CONTROLS,
 } from './learnV2TeachingEpochRegistry'
 
-type ObservedMembership =
-  | { readonly arm: 'baseline' }
-  | { readonly arm: 'treatment', readonly ref?: LearnTeachingExecutionRef }
+const observedMembershipSchema = z.discriminatedUnion('arm', [
+  z.strictObject({ arm: z.literal('baseline') }),
+  z.strictObject({ arm: z.literal('treatment'), ref: learnTeachingExecutionRefSchema }),
+])
 
-type RootAccountObservation =
-  | { readonly kind: 'unobserved' }
-  | { readonly kind: 'observed', readonly membership?: ObservedMembership }
+const rootAccountObservationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('unobserved') }),
+  z.strictObject({ kind: z.literal('observed'), membership: observedMembershipSchema.optional() }),
+])
 
 const newRootOperationSchema = z.enum([
   'create_void',
@@ -30,41 +33,58 @@ const newRootOperationSchema = z.enum([
 ])
 const existingOperationSchema = z.enum(['continue', 'reserve', 'enroll_measurement'])
 
-type TeachingTarget =
-  | {
-    readonly kind: 'new_root'
-    readonly operation: z.infer<typeof newRootOperationSchema>
-    readonly account: RootAccountObservation
-  }
-  | {
-    readonly kind: 'existing'
-    readonly operation: z.infer<typeof existingOperationSchema>
-    readonly surface: 'canvas' | 'other'
-    readonly ref?: LearnTeachingExecutionRef
-  }
+const rootSurfaces = {
+  create_void: 'other',
+  fork_void: 'other',
+  upgrade_legacy_course: 'other',
+  start_blueprint: 'other',
+  start_canvas_thread: 'canvas',
+} satisfies Record<z.infer<typeof newRootOperationSchema>, 'canvas' | 'other'>
 
-type TeachingAdapter = Readonly<{
-  adapterVersion: string
+const existingIntents = {
+  continue: 'continuation',
+  reserve: 'admission',
+  enroll_measurement: 'measurement_admission',
+} as const satisfies Record<z.infer<typeof existingOperationSchema>, 'continuation' | 'admission' | 'measurement_admission'>
+
+const teachingTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('new_root'),
+    operation: newRootOperationSchema,
+    account: rootAccountObservationSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('existing'),
+    operation: existingOperationSchema,
+    surface: z.enum(['canvas', 'other']),
+    ref: learnTeachingExecutionRefSchema.optional(),
+  }),
+])
+
+const adapterFields = {
+  adapterVersion: learnVersionSchema,
   // The compiled adapter lists exact epoch references with approved repair parity.
-  parityApprovedRepairEpochs?: readonly LearnTeachingEpochRef[]
-}>
+  parityApprovedRepairEpochs: z.array(learnTeachingEpochRefSchema).readonly().optional(),
+}
+const teachingRegistrationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('legacy') }),
+  z.strictObject({ kind: z.literal('internal'), ...adapterFields }),
+  z.strictObject({
+    kind: z.literal('versioned'),
+    ...adapterFields,
+    supportedContracts: z.array(learnTeachingContractSchema).max(LEARN_TEACHING_CONTRACTS.length).readonly(),
+    contract: learnTeachingContractSchema,
+  }),
+])
 
-type TeachingRegistration =
-  | { readonly kind: 'legacy' }
-  | (TeachingAdapter & { readonly kind: 'internal' })
-  | (TeachingAdapter & {
-    readonly kind: 'versioned'
-    readonly supportedContracts: readonly LearnTeachingContract[]
-    readonly contract: LearnTeachingContract
-  })
-
-type DispatchInput = Readonly<{
-  target: TeachingTarget
-  registration: TeachingRegistration
+const dispatchInputSchema = z.strictObject({
+  target: teachingTargetSchema,
+  registration: teachingRegistrationSchema,
   // Authoritative results supplied by the caller after existing guards run.
-  pilotAllows: boolean
-  storedWorkAllows: boolean
-}>
+  pilotAllows: z.boolean(),
+  storedWorkAllows: z.boolean(),
+})
+type DispatchInput = z.infer<typeof dispatchInputSchema>
 
 type DispatchDecision =
   | { readonly kind: 'dev' }
@@ -80,18 +100,20 @@ function resolveEpoch(ref: LearnTeachingExecutionRef): LearnTeachingEpoch | null
   return epoch.arm === 'treatment' && epoch.epochId === epochId && epoch.digest === digest ? epoch : null
 }
 
-function supportsEpoch(registration: TeachingRegistration, epoch: LearnTeachingEpoch): boolean {
+function supportsEpoch(
+  registration: DispatchInput['registration'],
+  epoch: LearnTeachingEpoch,
+  continuing: boolean,
+): boolean {
   if (registration.kind === 'legacy') return false
   const supportsOriginal = registration.adapterVersion === epoch.convexAdapterVersion
-  const supportsRepair = epoch.ownerPolicy.sameEpochRepair === 'allow'
+  const supportsRepair = continuing && epoch.ownerPolicy.sameEpochRepair === 'allow'
     && registration.parityApprovedRepairEpochs?.some(ref => ref.epochId === epoch.epochId && ref.digest === epoch.digest)
   if (!supportsOriginal && !supportsRepair) return false
-  if (registration.kind !== 'versioned') return registration.kind === 'internal'
+  if (registration.kind === 'internal') return true
 
-  const contract = learnTeachingContractSchema.safeParse(registration.contract)
-  return contract.success
-    && registration.supportedContracts.includes(contract.data)
-    && epoch.supportedContracts.includes(contract.data)
+  return registration.supportedContracts.includes(registration.contract)
+    && epoch.supportedContracts.includes(registration.contract)
 }
 
 /**
@@ -100,42 +122,38 @@ function supportsEpoch(registration: TeachingRegistration, epoch: LearnTeachingE
  * Registration metadata and target evidence come from the server. A replay or
  * successor always supplies its existing target, even for a root-capable command.
  */
-export function resolveLearnTeachingDispatch({
-  target, registration, pilotAllows, storedWorkAllows,
-}: DispatchInput): DispatchDecision {
+export function resolveLearnTeachingDispatch(input: DispatchInput): DispatchDecision {
   const { phaseDAdmission, phaseDCanvasAdmission } = LEARN_TEACHING_ADMISSION_CONTROLS
+  const parsed = dispatchInputSchema.safeParse(input)
+  if (!parsed.success) return { kind: 'unavailable' }
+
+  const { target, registration, pilotAllows, storedWorkAllows } = parsed.data
   const newRoot = target.kind === 'new_root'
-  const account = newRoot ? target.account : undefined
   // Root admission requires the account row from the existing access read.
-  if (newRoot && account?.kind !== 'observed') return { kind: 'unavailable' }
-  const membership = account?.kind === 'observed' ? account.membership : undefined
-  const treatmentMember = membership?.arm === 'treatment'
-  const membershipRef = treatmentMember ? membership.ref : undefined
-  const observedRef = newRoot ? membershipRef : target.ref
+  if (newRoot && target.account.kind === 'unobserved') return { kind: 'unavailable' }
+  const membership = newRoot && target.account.kind === 'observed' ? target.account.membership : undefined
+  const membershipRef = membership?.arm === 'treatment' ? membership.ref : undefined
+  const ref = newRoot ? membershipRef : target.ref
+  if (!ref) return { kind: 'dev' }
+  if (!pilotAllows || !storedWorkAllows) return { kind: 'unavailable' }
 
-  if (!treatmentMember && observedRef === undefined) return { kind: 'dev' }
-  if (pilotAllows !== true || storedWorkAllows !== true) return { kind: 'unavailable' }
-  const operationSchema = newRoot ? newRootOperationSchema : existingOperationSchema
-  if (!operationSchema.safeParse(target.operation).success) return { kind: 'unavailable' }
-
-  const reference = learnTeachingExecutionRefSchema.safeParse(observedRef)
-  if (!reference.success) return { kind: 'unavailable' }
-  const ref = reference.data
+  const intent = newRoot ? 'admission' : existingIntents[target.operation]
+  const continuing = intent === 'continuation'
   const epoch = resolveEpoch(ref)
-  if (!epoch || !supportsEpoch(registration, epoch)) return { kind: 'unavailable' }
+  if (!epoch || !supportsEpoch(registration, epoch, continuing)) return { kind: 'unavailable' }
 
   // Reserved work keeps its epoch through rollback, including commit and callbacks.
   // Callers still verify the reservation, lease, revision and live gates.
-  if (!newRoot && target.operation === 'continue') return { kind: 'treatment', ref, epoch }
+  if (continuing) return { kind: 'treatment', ref, epoch }
 
-  const canvas = newRoot ? target.operation === 'start_canvas_thread' : target.surface === 'canvas'
-  if (phaseDAdmission !== true || (canvas && phaseDCanvasAdmission !== true)) {
+  const surface = newRoot ? rootSurfaces[target.operation] : target.surface
+  if (phaseDAdmission !== true || (surface === 'canvas' && phaseDCanvasAdmission !== true)) {
     return newRoot && epoch.ownerPolicy.treatmentBaselineFallback === 'allow'
       ? { kind: 'dev' }
       : { kind: 'unavailable' }
   }
 
-  if (!newRoot && target.operation === 'enroll_measurement'
+  if (intent === 'measurement_admission'
     && epoch.ownerPolicy.treatmentMeasurementEnrollment !== 'allow') return { kind: 'unavailable' }
 
   return { kind: 'treatment', ref, epoch }
