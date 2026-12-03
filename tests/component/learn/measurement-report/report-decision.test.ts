@@ -125,6 +125,7 @@ const ROWS: Row[] = [
 ]
 
 const STALLED = 'a stalled build stops polling and shows the retry state'
+const INCOMPLETE = 'an incomplete listing shows a known build as unconfirmed with Try again and keeps polling'
 const UNVERIFIED = 'after a failed verification a known build shows the unconfirmed state with Try again and keeps polling'
 function expected(input: DecisionInput): Decision & { row: string } {
   const row = ROWS.find(candidate => candidate.when(input))!
@@ -134,6 +135,9 @@ function expected(input: DecisionInput): Decision & { row: string } {
   if (checking) result = { ...result, settle: false, announcement: null }
   if (input.verification === 'failed' && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
     result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'error', row: UNVERIFIED }
+  }
+  if (input.discovery === 'incomplete' && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
+    result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'incomplete_list', settle: false, exportable: false, announcement: null, row: INCOMPLETE }
   }
   if (!input.stalled || !result.poll) return result
   return { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null, row: STALLED }
@@ -151,7 +155,7 @@ describe('resolveReportView decision table', () => {
 
   it('uses every rule row', () => {
     const used = new Set(combinations.map(input => expected(input).row))
-    expect([...used].sort()).toEqual([...ROWS.map(row => row.name), STALLED, UNVERIFIED].sort())
+    expect([...used].sort()).toEqual([...ROWS.map(row => row.name), STALLED, UNVERIFIED, INCOMPLETE].sort())
   })
 })
 
@@ -295,7 +299,11 @@ describe('resolveReportView properties', () => {
   it('polls exactly while a building view is shown and settles only a pending request', () => {
     for (const { input, decision } of results) {
       const built = decision.view === 'building_over_seal' || decision.view === 'building_placeholder'
-      expect(decision.poll).toBe(built || (input.verification === 'failed' && resolveReportView({ ...input, verification: 'ok' }).poll))
+      if (built) expect(decision.poll).toBe(true)
+      else if (decision.poll) {
+        expect(input.verification === 'failed' || input.discovery === 'incomplete').toBe(true)
+        expect(['report_unconfirmed', 'incomplete_list', 'error']).toContain(decision.view)
+      }
       if (decision.settle) expect(input.requested).not.toBe('none')
     }
   })

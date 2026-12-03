@@ -7,7 +7,7 @@ import {
 } from './model'
 import { ANNOUNCEMENTS, resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
 import {
-  EMPTY_FACTS, NO_READ, attemptFailed, pendingRead, usableSeal, buildKnown, buildUnresolved, heldRecheckFailed, heldSuspended, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
+  EMPTY_FACTS, NO_READ, attemptFailed, pendingRead, usableSeal, withdrawalPending, buildKnown, buildUnresolved, heldRecheckFailed, heldSuspended, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
   type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type NoticeScope, type ReportAction, type ReportFacts, type RequestRecord, type TargetRead,
 } from './reportFacts'
 import { REPORT_PAGE_LIMIT } from './reportPages'
@@ -204,6 +204,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const discoveryState = computed<DecisionDiscovery>(() => {
       const current = deciding.value
       const replaced = request.value?.replacedBy
+      if (unresolvedListing.value) return 'incomplete'
       if (replaced && (current || latestRun.value?.reportRunId === replaced)) return 'run_other'
       if (state.discoveryErrored || (current && !current.discovered)) return 'errored'
       if (latestRun.value) return unresolvedListing.value ? 'incomplete' : 'run'
@@ -349,8 +350,18 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (outcome(decision.value.announcement) && request && settledRefreshes.value.has(request)) return null
       return decision.value.announcement
     })
-    const announcement = computed(() => visibleEvent.value?.text ?? decisionText.value ?? '')
+    const openOutcome = computed(() => {
+      const current = request.value
+      if (!current || settledRefreshes.value.has(current.id) || building.value || inFlight(current.exact) || state.rechecking) return null
+      if (outcome(decision.value.announcement)) return null
+      const shown = reportView.value
+      if (shown.kind !== 'sealed' || shown.latestUnconfirmed || shown.latestUnavailable) return null
+      return shown.manifest.reportRunId === current.id ? ANNOUNCEMENTS.sealed : ANNOUNCEMENTS.displaced
+    })
+    const announcement = computed(() => visibleEvent.value?.text ?? decisionText.value ?? openOutcome.value ?? '')
     watch(announcement, (text) => {
+      const request = state.facts.request?.id
+      if (text && request && outcome(text) && !settledRefreshes.value.has(request)) settledRefreshes.value = new Set([...settledRefreshes.value, request])
       const key = decisionKey.value
       if (!text || !key || text !== decision.value.announcement) {
         showing.value = null
@@ -358,10 +369,9 @@ export function createReportSession(deps: ReportSessionDeps) {
       }
       showing.value = key
       if (!heard.value.has(key)) heard.value = new Set([...heard.value, key])
-      const request = state.facts.request?.id
-      if (request && outcome(text) && !settledRefreshes.value.has(request)) settledRefreshes.value = new Set([...settledRefreshes.value, request])
     }, { flush: 'sync', immediate: true })
-    const gated = computed(() => building.value !== null || state.requesting || buildUnresolved(state.facts, target.value))
+    const refreshOutcomeOpen = computed(() => !!request.value && !settledRefreshes.value.has(request.value.id))
+    const gated = computed(() => building.value !== null || state.requesting || refreshOutcomeOpen.value || buildUnresolved(state.facts, target.value))
     const displayedRange = computed(() => {
       const current = reportView.value
       if (current.kind === 'sealed') return { start: current.manifest.query.enrollmentStartAt, end: current.manifest.query.enrollmentEndAt }
@@ -388,9 +398,9 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
-    const canRefresh = computed(() => !attemptFailed(state.facts) && !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !heldSuspended(state.facts) && !state.rechecking
+    const canRefresh = computed(() => !attemptFailed(state.facts) && !withdrawalPending(state.facts, target.value) && !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !heldSuspended(state.facts) && !state.rechecking
       && !unresolvedListing.value)
-    const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking && !attemptFailed(state.facts))
+    const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking && !attemptFailed(state.facts) && !withdrawalPending(state.facts, target.value))
     const canExport = computed(() => settledSeal.value && !state.exporting)
     const opensAt = computed(() => {
       if (!grant.value) return null
@@ -408,12 +418,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     }, { flush: 'sync' })
     return {
       grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
-      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision,
+      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome,
     }
   })!
   const {
     grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
-    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision,
+    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome,
   } = derived
 
   const skewed = () => Math.abs((now() - anchor.wall) - (monotonic() - anchor.mono)) > MAX_CLOCK_SKEW_MS
@@ -540,10 +550,11 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function settledOutcome(): Outcome {
     const current = reportView.value
-    const pendingOutcome = freshDecision.value
+    const pendingOutcome = freshDecision.value ?? openOutcome.value
     if (pendingOutcome === ANNOUNCEMENTS.sealed || pendingOutcome === ANNOUNCEMENTS.ended || pendingOutcome === ANNOUNCEMENTS.displaced) return { text: pendingOutcome }
     if (current.kind === 'error') return { text: BANNER_TITLES.error }
     if (current.kind === 'sealed' && current.latestUnconfirmed) return { text: BANNER_TITLES.latestUnconfirmed }
+    if (current.kind === 'placeholder' && current.placeholder === 'list_incomplete') return { text: BANNER_TITLES.listIncomplete }
     if (building.value) return { text: BANNER_TITLES.building }
     if (current.kind === 'sealed') {
       if (current.latestUnavailable) return { text: BANNER_TITLES.latestUnavailable }
@@ -876,19 +887,23 @@ export function createReportSession(deps: ReportSessionDeps) {
       const ownExact = pending && reportRunId === current.id
       let exact = ownExact ? await readExact(reportRunId, at) : null
       if (exact?.status === 'building') confirmed = true
-      if (exact?.seal && await readCells(exact.seal, at) !== 'refused') return finish(true)
+      if (exact?.seal) {
+        if (await readCells(exact.seal, at) !== 'refused') return finish(true)
+        exact = null
+      }
       let manifest = await readManifest(reportRunId, at)
       if (manifest.status === 'building') confirmed = true
       for (let attempt = 0; manifest.status === 'sealed'; attempt++) {
         if (attempt === 3) throw new Error('Report page unavailable')
-        if (!exact || attempt > 0) exact = await readExact(reportRunId, at)
+        if (!exact || (manifest.reportRunId === reportRunId && !exact.seal)) exact = await readExact(reportRunId, at)
         if (exact.status === 'building') confirmed = true
         let page: SealedManifest = manifest
         if (manifest.reportRunId === reportRunId) {
           if (!exact.seal) {
+            if (exact.status === 'building') break
             manifest = await readManifest(reportRunId, at)
             if (manifest.status === 'building') confirmed = true
-            if (manifest.status === 'sealed' && manifest.reportRunId === reportRunId) throw new Error('Report page unavailable')
+            if (manifest.status === 'sealed' && manifest.reportRunId === reportRunId) break
             continue
           }
           page = exact.seal
@@ -896,6 +911,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         else if (exact.seal && !sealRefused(state.facts, reportRunId)) page = exact.seal
         else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
         if (await readCells(page, at) !== 'refused') break
+        exact = null
         manifest = await readManifest(reportRunId, at)
         if (manifest.status === 'building') confirmed = true
         if (manifest.status === 'sealed' && manifest.reportRunId === page.reportRunId) throw new Error('Report page unavailable')

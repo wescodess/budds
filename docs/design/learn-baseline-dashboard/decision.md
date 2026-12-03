@@ -630,4 +630,26 @@ Resolve these against the real report API before building:
 - "An earlier sealed report for this range is shown instead." appears only when the shown seal is a fallback and both its enrollment boundaries match the target's. Otherwise the unconfirmed banner keeps its title and says only "Try again in a moment.", which is existing wording.
 - The model-based harness checks that whenever the error view shows, the live region says the error title (or "Checked for the latest report.") or is empty with the error banner announcing itself, and that the same-range sentence appears only when both range boundaries match.
 
+### 2026-12-03: exact confirmation per cycle, open Refresh outcomes, incomplete-listing precedence and withdrawal as a fact (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording: the replacement announcement reuses "A newer report replaced this refresh."
+
+**Change:**
+- If the ordinary read names the requested run's own seal but this cycle has no exact "sealed" result, the cycle issues a fresh exact read. If that read still says "building", the build continues; that state never produces an error.
+- Every refused page clears the cycle's exact confirmation, so paging the run's own seal again needs a new exact "sealed" read after the most recent refusal.
+- A Refresh outcome stays open until it is announced, and Refresh stays off while it is open. If a newer verified run is shown as current before the outcome was announced, the page (or "Try again") announces "A newer report replaced this refresh." once.
+- An incomplete listing takes precedence in the decision table:
+  - A known build shows the unconfirmed state, or the incomplete-list placeholder, with "Try again". The build banner moves below it, and polling continues.
+  - An incomplete listing also takes precedence over a replacement it names, so that replacement's outcome stays open until a complete listing confirms it.
+  - "Try again" over the incomplete-list placeholder announces that state, not the build.
+- Withdrawal is a reducer fact. When the target's own verified seal is withdrawn (a newer ordinary read selects another seal, or a newer ordinary or exact read reports the run ended), the fallback shows as unconfirmed with "Try again", and Export and Refresh stay off. This lasts until a later exact read confirms the withdrawal, meaning two exact reads after the seal's verification agree.
+- The 15-second credential wait restarts when the signed-in account changes.
+- The model-based harness checks that:
+  - pages of the run's own seal follow an exact "sealed" read issued after its most recent refused page;
+  - an incomplete listing offers "Try again" and keeps Refresh off;
+  - a pending withdrawal keeps Export and Refresh off;
+  - Refresh stays off while a Refresh outcome is unannounced.
+
+  Its own model of withdrawal now also covers a newer ordinary selection.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

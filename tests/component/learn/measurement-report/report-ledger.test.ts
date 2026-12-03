@@ -7,6 +7,7 @@ import { mountSuspended } from '@nuxt/test-utils/runtime'
 import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue'
 import { formatDateTime, type ReportTransport } from '~/components/learn/measurement-report/model'
 import { POLL_MS, READ_DEADLINE_MS } from '~/components/learn/measurement-report/reportSession'
+import { withdrawalPending } from '~/components/learn/measurement-report/reportFacts'
 import type { ReportSession } from '~/components/learn/measurement-report/reportSession'
 import { useReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import type { LearnV2Report, LearnV2ReportCells, LearnV2ReportDiscovery } from '~~/convex/lib/learnV2PublicContract'
@@ -32,7 +33,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -176,7 +177,12 @@ function createModel(entries: Entry[]) {
   const known = (entry: Entry) => entry.ok && status(entry) !== 'disabled'
   const newest = (run: string, kind: Kind) => entries.filter(entry => known(entry) && entry.kind === kind && entry.run === run).at(-1)
   const terminal = (entry: Entry | undefined) => !!entry && status(entry) === 'failed'
-  const withdrawn = (run: string) => [newest(run, 'ordinary'), newest(run, 'exact')].some(entry => terminal(entry) && entry!.tick > verifiedAt(run))
+  const sealedExactAt = (run: string) => Math.max(0, ...entries.filter(entry => known(entry) && entry.kind === 'exact' && entry.run === run && status(entry) === 'sealed').map(entry => entry.tick))
+  const selectedElsewhere = (run: string) => {
+    const ordinary = newest(run, 'ordinary')
+    return !!ordinary && status(ordinary) === 'sealed' && (ordinary.value as { reportRunId?: string }).reportRunId !== run && ordinary.tick > Math.max(verifiedAt(run), sealedExactAt(run))
+  }
+  const withdrawn = (run: string) => selectedElsewhere(run) || [newest(run, 'ordinary'), newest(run, 'exact')].some(entry => terminal(entry) && entry!.tick > verifiedAt(run))
   function latestStatus(run: string) {
     const ownSeal = (entry: Entry) => status(entry) !== 'sealed' || (entry.value as { reportRunId?: string }).reportRunId === run
     return entries.filter(entry => known(entry) && entry.run === run && (entry.kind === 'exact' || (entry.kind === 'ordinary' && ownSeal(entry)))).at(-1)
@@ -387,7 +393,10 @@ describe('Baseline report: model-based ledger', () => {
           const cycle = ledger.entries.filter(other => (other.kind === 'ordinary' || other.kind === 'exact') && other.tick < entry.tick).at(-1)
           if (cycle?.run === entry.run) {
             const exact = ledger.entries.filter(other => other.kind === 'exact' && other.run === entry.run && other.tick < entry.tick).at(-1)
+            const refusal = ledger.entries.filter(other => other.kind === 'cells' && other.run === entry.run && other.done && other.ok
+              && (other.value as { status?: string }).status === 'failed' && other.deliveredTick < entry.tick).at(-1)
             expect(!!exact && exact.done && exact.ok && exact.deliveredTick < entry.tick && (exact.value as { status?: string }).status === 'sealed').toBe(true)
+            if (refusal) expect(exact!.tick).toBeGreaterThan(refusal.deliveredTick)
             reached.add('own_pages_after_exact')
           }
         }
@@ -459,7 +468,19 @@ describe('Baseline report: model-based ledger', () => {
       }
       const listings = ledger.entries.filter(entry => entry.kind === 'discover' && entry.ok)
       const newest = listings.sort((a, b) => a.tick - b.tick).at(-1)
-      if (newest && (newest.value as LearnV2ReportDiscovery).isComplete === false && !request) expect(enabled('baseline-refresh')).toBe(false)
+      if (newest && (newest.value as LearnV2ReportDiscovery).isComplete === false && session?.state.discovery?.isComplete === false) {
+        expect(enabled('baseline-refresh')).toBe(false)
+        if (ledger.quiet() && !session.state.rechecking && find('baseline-report').attributes('data-view') !== 'loading') {
+          expect(RETRIES.some(id => find(id).exists())).toBe(true)
+          reached.add('incomplete_offers_retry')
+        }
+      }
+      if (session && withdrawalPending?.(session.state.facts, session.target.value)) {
+        expect(enabled('baseline-export')).toBe(false)
+        expect(enabled('baseline-refresh')).toBe(false)
+        reached.add('withdrawal_gates_actions')
+      }
+      if (request && ![...outcomes.keys()].some(key => key.startsWith(`${request.id}|`))) expect(enabled('baseline-refresh')).toBe(false)
       previousLive = live
       const attempt = session?.state.facts.attempt
       if (renewal && attempt?.at === renewal.at && attempt.ok !== null && ledger.quiet()) {

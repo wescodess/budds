@@ -130,7 +130,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const credentialLate = ref(false)
   let credentialTimer: ReturnType<typeof setTimeout> | undefined
   if (viewer) {
-    watch(waitingForCredential, (waiting) => {
+    watch(() => [waitingForCredential.value, viewer.account.value] as const, ([waiting]) => {
       clearTimeout(credentialTimer)
       credentialLate.value = false
       if (!waiting) return

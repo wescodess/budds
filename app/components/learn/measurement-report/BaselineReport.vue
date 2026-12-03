@@ -122,7 +122,7 @@ const recovery = computed(() => recoveryFor({
   canRefresh: canRefresh.value,
 }))
 const showsRefreshNote = computed(() => !!sealed.value || ['failed', 'no_report', 'list_incomplete'].includes(placeholderView.value?.placeholder ?? ''))
-const listIncomplete = computed(() => placeholderView.value?.placeholder === 'list_incomplete' && !building.value)
+const listIncomplete = computed(() => placeholderView.value?.placeholder === 'list_incomplete')
 
 type Banner = { tone: Tone, icon: Component, title: string, body: string, testid: string }
 const banners = computed<Banner[]>(() => {
@@ -132,7 +132,7 @@ const banners = computed<Banner[]>(() => {
     ? { tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: BANNER_TITLES.building,
         body: `Started with cutoff ${formatDateTime(building.value.cutoff)}. ${sealed.value ? 'The sealed report below stays unchanged until the new one seals.' : 'Results appear here when it seals.'}` }
     : null
-  const secondary = current.kind === 'error' || (current.kind === 'sealed' && current.latestUnconfirmed)
+  const secondary = current.kind === 'error' || (current.kind === 'sealed' && current.latestUnconfirmed) || (current.kind === 'placeholder' && current.placeholder === 'list_incomplete')
   if (build && !secondary) list.push(build)
   if (current.kind === 'sealed' && current.latestUnconfirmed) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: BANNER_TITLES.latestUnconfirmed,

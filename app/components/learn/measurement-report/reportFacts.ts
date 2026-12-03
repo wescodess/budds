@@ -19,7 +19,7 @@ export type ReportEvent = { text: string, after: string | null } & NoticeScope
 
 type ExactFact = { status: DecisionRequested, receipt: UnavailableManifest | null, at: number }
 type OrdinaryFact = { kind: 'seal', seal: string, at: number } | { kind: 'building' | 'unavailable' | 'protocol', receipt: UnavailableManifest, at: number }
-type RunFacts = { exact: ExactFact | null, exactFailed: number, ordinary: OrdinaryFact | null, buildSeen: number, sealedAt: number, endedAt: number, resolvedAt: number, failed: number, settled: number }
+type RunFacts = { exact: ExactFact | null, exactPrevAt: number, exactFailed: number, ordinary: OrdinaryFact | null, buildSeen: number, sealedAt: number, endedAt: number, resolvedAt: number, failed: number, settled: number }
 type SealFacts = { manifest: SealedManifest, cells: ReportCell[] | null, verified: number }
 export type Carry = { read: TargetRead, build: BuildingRun | null }
 
@@ -77,7 +77,7 @@ export const EMPTY_FACTS: ReportFacts = {
   runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, attempt: null, unverifiedAt: 0, held: null, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
   phase: 'discovering', discovery: null, discoveryErrored: false, requesting: 0, exporting: 0, notice: null, event: null,
 }
-const NO_RUN: RunFacts = { exact: null, exactFailed: 0, ordinary: null, buildSeen: 0, sealedAt: 0, endedAt: 0, resolvedAt: 0, failed: 0, settled: 0 }
+const NO_RUN: RunFacts = { exact: null, exactPrevAt: 0, exactFailed: 0, ordinary: null, buildSeen: 0, sealedAt: 0, endedAt: 0, resolvedAt: 0, failed: 0, settled: 0 }
 const earliest = (current: number, at: number) => current ? Math.min(current, at) : at
 export const inFlight = (status: DecisionRequested) => status === 'building' || status === 'unknown'
 
@@ -122,6 +122,7 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       const next = withRun(facts, event.run, current => ({
         ...current,
         exact: current.exact && current.exact.at > event.at ? current.exact : { status, receipt, at: event.at },
+        exactPrevAt: Math.max(current.exactPrevAt, Math.min(current.exact?.at ?? 0, event.at)),
         buildSeen: status === 'building' ? Math.max(current.buildSeen, event.at) : current.buildSeen,
         sealedAt: status === 'sealed' ? Math.max(current.sealedAt, event.at) : current.sealedAt,
         endedAt: status === 'unavailable' ? Math.max(current.endedAt, event.at) : current.endedAt,
@@ -325,8 +326,7 @@ export function deriveRead(facts: ReportFacts, target: string | null, context: D
   return value
 }
 
-function settledRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
-  if (!target || facts.expired || facts.tokenUnconfirmed || heldSuspended(facts)) return NO_READ
+function withdrawalOf(facts: ReportFacts, target: string) {
   const run = facts.runs[target]
   const exact = exactOf(run)
   const ordinary = run?.ordinary ?? null
@@ -334,6 +334,18 @@ function settledRead(facts: ReportFacts, target: string | null, context: DeriveC
   const selectedElsewhere = ordinary?.kind === 'seal' && ordinary.seal !== target && ordinary.at > Math.max(run?.sealedAt ?? 0, candidate?.verified ?? 0)
   const withdrawn = !!candidate && (selectedElsewhere || (!!ordinary && ordinary.kind !== 'seal' && ordinary.kind !== 'building' && ordinary.at > candidate.verified)
     || (exact?.status === 'unavailable' && exact.at > candidate.verified))
+  const pending = withdrawn && (run?.exactPrevAt ?? 0) <= candidate!.verified
+  return { candidate, selectedElsewhere, withdrawn, pending }
+}
+export const withdrawalPending = (facts: ReportFacts, target: string | null) => !!target && withdrawalOf(facts, target).pending
+
+function settledRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
+  if (!target || facts.expired || facts.tokenUnconfirmed || heldSuspended(facts)) return NO_READ
+  const run = facts.runs[target]
+  const exact = exactOf(run)
+  const ordinary = run?.ordinary ?? null
+  const { candidate, selectedElsewhere, withdrawn, pending } = withdrawalOf(facts, target)
+  const ended = (state: DecisionManifest) => pending && state === 'fallback_ended' ? 'fallback_unknown' : state
   const own = withdrawn ? null : candidate
   if (own) return sealed(target, 'seal', own)
   const named = ordinary?.kind === 'seal' ? usableSeal(facts, ordinary.seal) : null
@@ -347,7 +359,7 @@ function settledRead(facts: ReportFacts, target: string | null, context: DeriveC
     return placeholder(target, ordinary.kind, ordinary.receipt)
   }
   if (exact?.status === 'unavailable' && !ownSealed && !(ordinaryBuilding && ordinary!.at > exact.at)) {
-    if (fallback) return sealed(target, 'fallback_ended', fallback)
+    if (fallback) return sealed(target, ended('fallback_ended'), fallback)
     return unverified ? { ...NO_READ, target, state: 'reading' } : placeholder(target, 'unavailable', exact.receipt)
   }
   if (ownSealed) return { ...NO_READ, target, state: 'reading' }
@@ -359,9 +371,9 @@ function settledRead(facts: ReportFacts, target: string | null, context: DeriveC
     if (fallback) return sealed(target, 'fallback_building', fallback)
     return carriedSeal ? sealed(target, 'fallback_building', carriedSeal) : placeholder(target, 'building', ordinary?.kind === 'building' ? ordinary.receipt : null)
   }
-  const ended = !!run && run.endedAt > run.buildSeen && run.endedAt > run.sealedAt
-  if (fallback && (sealResolved(facts, target) || ended)) return sealed(target, 'fallback_ended', fallback)
-  if (fallback) return exact ? sealed(target, exact.status === 'unknown' ? 'fallback_unknown' : 'fallback_ended', fallback) : { ...NO_READ, target, state: 'reading' }
+  const runEnded = !!run && run.endedAt > run.buildSeen && run.endedAt > run.sealedAt
+  if (fallback && (sealResolved(facts, target) || runEnded)) return sealed(target, ended('fallback_ended'), fallback)
+  if (fallback) return exact ? sealed(target, ended(exact.status === 'unknown' ? 'fallback_unknown' : 'fallback_ended'), fallback) : { ...NO_READ, target, state: 'reading' }
   if (carried && carried.target !== target) {
     if (carriedSeal && (context.pending || (carried.state === 'fallback_building' && !ordinary && !run?.exact))) return sealed(target, 'fallback_building', carriedSeal)
     if (!ordinary && !run?.exact && (carried.state === 'building' || carried.state === 'fallback_building')) return placeholder(target, 'building', null)
