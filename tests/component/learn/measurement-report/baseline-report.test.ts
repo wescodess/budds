@@ -4967,6 +4967,74 @@ describe('Baseline report: round 34b regressions', () => {
   })
 })
 
+describe('Baseline report: round 34a regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('regression: a renewal that finds a newer run keeps the open drawer and its focus until the replacement settles', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.partial() } }
+    const { wrapper, api, setFound, authority, reports } = await mount(discovery(sealedRun()), runs)
+    const session = reports().session.value!
+    await wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').trigger('click')
+    await flushPromises()
+    const drawer = () => document.querySelector('[data-testid="baseline-drawer"]')
+    expect(drawer()?.contains(document.activeElement)).toBe(true)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    const manifest = api.readManifest.getMockImplementation()!
+    const held = deferred()
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (id === 'run_other') await held.promise
+      return manifest(id, exactRun)
+    })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBeNull()
+    expect(session.state.selected).not.toBeNull()
+    expect(drawer()).not.toBeNull()
+    expect(drawer()?.contains(document.activeElement)).toBe(true)
+    held.resolve()
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBe(true)
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(drawer()).not.toBeNull()
+    expect(drawer()?.contains(document.activeElement)).toBe(true)
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps Refresh as the focus target while its build runs, and returns focus there when the build completes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs = buildingRuns()
+    const { wrapper, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    const refresh = () => wrapper.get('[data-testid="baseline-refresh"]')
+    ;(refresh().element as HTMLElement).focus()
+    await refresh().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(refresh().attributes('disabled')).toBeDefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
+    const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    runs.run_next = { manifest: own, exact: own, cells: SCENARIOS.complete() }
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(refresh().attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(refresh().element)
+    wrapper.unmount()
+  })
+
+  it('regression: returns focus to Export after a successful download', async () => {
+    exportSpies()
+    const { wrapper } = await mount(discovery(sealedRun()), sealedRuns())
+    await startExport(wrapper)
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-export"]').element)
+    wrapper.unmount()
+  })
+})
+
 describe('Baseline report: round 31a regressions', () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })

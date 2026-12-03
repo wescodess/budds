@@ -534,4 +534,13 @@ Resolve these against the real report API before building:
 - Choosing Download or Copy in the Export menu uses the same focus path as the other actions, with the Export trigger as the origin. Focus moves to the heading while the action runs, including while the clipboard write is pending, and returns to Export when it settles. This replaces the earlier rule that sent focus to Refresh when a download disabled Export.
 - An Export refusal's notice picks its recovery sentence from the control that is enabled: "Refresh this report before exporting." when Refresh is enabled, "Try again in a moment." when an enabled "Try again" is on screen, and otherwise none. The harness rule that banner text never points at a disabled control now covers notices. A new harness check confirms that a pending attempt keeps the seal it started with.
 
+### 2026-12-03: focus follows Refresh through its build, and the drawer survives renewal (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- When Refresh started an accepted build, it stays the focus target while the build runs and the new report loads. Focus waits on the heading and returns to Refresh once it's enabled again, provided focus is still on the heading or the page body.
+- A download chosen from the Export menu returns focus to the Export trigger when it settles, whether it succeeds or fails.
+- A renewal that finds a newer run keeps the open measure drawer, its selection and its focus while the held report is shown. They're also kept after the replacement settles when it has the same measure.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

@@ -46,6 +46,7 @@ const root = useTemplateRef<HTMLElement>('root')
 const RETRY_BUTTONS = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry', 'baseline-recover-retry']
 const ACTION_BUTTONS = ['baseline-refresh', 'baseline-export', ...RETRY_BUTTONS]
 const copying = ref(false)
+const refreshOpen = computed(() => ['building', 'unknown'].includes(session?.state.request?.exact ?? ''))
 const settled = computed(() => !rechecking.value && !requesting.value && !exporting.value && !copying.value)
 const usableButton = (id: string) => {
   const button = root.value?.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)
@@ -56,7 +57,8 @@ function recoverFocus() {
   if (!stranded) return
   const now = document.activeElement as HTMLButtonElement | null
   const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
-  if (!settled.value) {
+  const waiting = !settled.value || (stranded === 'baseline-refresh' && !usableButton(stranded) && (!!building.value || refreshOpen.value || view.value.kind === 'loading'))
+  if (waiting) {
     if (lost && !usableButton(stranded)) heading.value?.focus()
     return
   }
@@ -65,7 +67,7 @@ function recoverFocus() {
   if (!lost && now !== heading.value) return
   ;(usableButton(id) ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
 }
-watch([canRefresh, canExport, rechecking, requesting, exporting, copying], async () => {
+watch([canRefresh, canExport, rechecking, requesting, exporting, copying, () => !!building.value, refreshOpen, () => view.value.kind], async () => {
   const active = document.activeElement as HTMLElement | null
   if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active)) stranded = active.dataset.testid
   await nextTick()
