@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { SIGN_IN_REDIRECT_QUERY, validateLearnSignInDestination } from '#shared/learn-sign-in-destination'
+
 definePageMeta({ layout: false })
 
+const route = useRoute()
 const socialSignIn = useSignIn('social')
 const { springGentle } = useMotionPresets()
 const loginPending = computed(() => socialSignIn.status.value === 'pending')
@@ -12,7 +15,10 @@ type GoogleSocialSignIn = (options: {
 }) => Promise<void>
 
 async function loginWithGoogle() {
-  await (socialSignIn.execute as GoogleSocialSignIn)({ provider: 'google', callbackURL: '/app' })
+  const hashStart = route.fullPath.indexOf('#')
+  const inheritedHash = hashStart === -1 ? '' : route.fullPath.slice(hashStart)
+  const callbackURL = validateLearnSignInDestination(route.query[SIGN_IN_REDIRECT_QUERY], inheritedHash) ?? '/app'
+  await (socialSignIn.execute as GoogleSocialSignIn)({ provider: 'google', callbackURL })
 }
 </script>
 
