@@ -252,7 +252,7 @@ describe('teaching epoch contracts', () => {
     }
   })
 
-  test('ship both controls off and no approved epoch without refusing ordinary traffic', async () => {
+  test('ship both controls off and no approved epoch while routing observed ordinary traffic to dev', async () => {
     const registry = await vi.importActual<typeof import('./lib/learnV2TeachingEpochRegistry')>(
       './lib/learnV2TeachingEpochRegistry',
     )
@@ -269,12 +269,12 @@ describe('teaching epoch contracts', () => {
     for (const operation of ['create_void', 'upgrade_legacy_course', 'start_canvas_thread'] as const) {
       expect(dispatch({ ...root, operation, account: { kind: 'observed' } }, offPathCaller)).toEqual({ kind: 'dev' })
       expect(dispatch({ ...root, operation, account: { kind: 'observed', membership: { arm: 'baseline' } } }, offPathCaller)).toEqual({ kind: 'dev' })
-      expect(dispatch({ ...root, operation, account: { kind: 'unobserved' } }, offPathCaller)).toEqual({ kind: 'dev' })
+      expect(dispatch({ ...root, operation, account: { kind: 'unobserved' } }, offPathCaller)).toEqual({ kind: 'unavailable' })
     }
     for (const operation of ['start_blueprint', 'fork_blueprint'] as const) {
       expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'observed' } }, offPathCaller)).toEqual({ kind: 'dev' })
       expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'observed', membership: { arm: 'baseline' } } }, offPathCaller)).toEqual({ kind: 'dev' })
-      expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'unobserved' } }, offPathCaller)).toEqual({ kind: 'dev' })
+      expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'unobserved' } }, offPathCaller)).toEqual({ kind: 'unavailable' })
     }
     // A hypothetical stamp or malformed input under the empty registry cannot be downgraded into baseline work.
     expect(dispatch(root)).toEqual({ kind: 'unavailable' })
@@ -340,7 +340,7 @@ describe('pure teaching dispatch', () => {
       expect(config.lookup).toHaveBeenCalledWith(ref.epochId, ref.digest)
       config.lookup.mockClear()
 
-      // Unstamped parent with unobserved account refuses while controls are on.
+      // Unstamped parent with unobserved account refuses without a lookup.
       expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
       expect(config.lookup).not.toHaveBeenCalled()
 
@@ -366,25 +366,25 @@ describe('pure teaching dispatch', () => {
   test.each([
     {},
     { phaseDAdmission: false, phaseDCanvasAdmission: false },
-  ])('never refuse ordinary baseline traffic while both D controls are off (%j)', (controls) => {
+  ])('route positively observed non-treatment roots to dev while keeping unobserved roots closed during controls-off rollback (%j)', (controls) => {
     config.controls = controls
     const offPath = { registration: { kind: 'legacy' } as const, pilotAllows: false, storedWorkAllows: false }
     for (const operation of ['create_void', 'upgrade_legacy_course', 'start_canvas_thread'] as const) {
-      expect(dispatch({ ...root, operation, account: { kind: 'unobserved' } }, offPath)).toEqual({ kind: 'dev' })
       expect(dispatch({ ...root, operation, account: { kind: 'observed' } }, offPath)).toEqual({ kind: 'dev' })
       expect(dispatch({ ...root, operation, account: { kind: 'observed', membership: { arm: 'baseline' } } }, offPath)).toEqual({ kind: 'dev' })
+      expect(dispatch({ ...root, operation, account: { kind: 'unobserved' } }, offPath)).toEqual({ kind: 'unavailable' })
     }
     for (const operation of ['start_blueprint', 'fork_blueprint'] as const) {
-      expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'unobserved' } }, offPath)).toEqual({ kind: 'dev' })
       expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'observed' } }, offPath)).toEqual({ kind: 'dev' })
       expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'observed', membership: { arm: 'baseline' } } }, offPath)).toEqual({ kind: 'dev' })
+      expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'unobserved' } }, offPath)).toEqual({ kind: 'unavailable' })
     }
     for (const operation of ['continue', 'reserve', 'enroll_measurement'] as const) {
       expect(dispatch({ ...existing, operation, ref: undefined }, offPath)).toEqual({ kind: 'dev' })
     }
     expect(config.lookup).not.toHaveBeenCalled()
 
-    // Stamped targets and observed treatment memberships still never downgrade to baseline.
+    // Stamped targets and observed treatment memberships still never downgrade to baseline during rollback.
     expect(dispatch(root)).toEqual({ kind: 'unavailable' })
     expect(dispatch(childRoot)).toEqual({ kind: 'unavailable' })
     expect(dispatch({ ...childRoot, parent: {} })).toEqual({ kind: 'unavailable' })
@@ -394,15 +394,22 @@ describe('pure teaching dispatch', () => {
   })
 
   test.each([
+    {},
+    { phaseDAdmission: false, phaseDCanvasAdmission: false },
     { phaseDAdmission: true, phaseDCanvasAdmission: false },
     { phaseDAdmission: false, phaseDCanvasAdmission: true },
+    { phaseDAdmission: true, phaseDCanvasAdmission: true },
     { phaseDAdmission: 'true' as unknown as boolean, phaseDCanvasAdmission: false },
     { phaseDAdmission: false, phaseDCanvasAdmission: 1 as unknown as boolean },
-  ])('refuse unobserved roots whenever either control is active or non-boolean (%j)', (controls) => {
+  ])('always refuse unobserved roots before a registry lookup regardless of control state (%j)', (controls) => {
     config.controls = controls
-    expect(dispatch({ ...root, account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
-    expect(dispatch({ ...root, operation: 'start_canvas_thread', account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
-    expect(dispatch({ ...childRoot, parent: {}, account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
+    for (const operation of ['create_void', 'upgrade_legacy_course', 'start_canvas_thread'] as const) {
+      expect(dispatch({ ...root, operation, account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
+    }
+    for (const operation of ['start_blueprint', 'fork_blueprint'] as const) {
+      expect(dispatch({ ...childRoot, operation, parent: {}, account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
+      expect(dispatch({ ...childRoot, operation, account: { kind: 'unobserved' } })).toEqual({ kind: 'unavailable' })
+    }
     expect(config.lookup).not.toHaveBeenCalled()
   })
 

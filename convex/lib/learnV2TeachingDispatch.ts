@@ -136,12 +136,8 @@ function sameExecutionRef(a: LearnTeachingExecutionRef, b: LearnTeachingExecutio
   return a.version === b.version && a.kind === b.kind && a.epochId === b.epochId && a.digest === b.digest
 }
 
-function isControlExplicitlyOff(control: unknown): boolean {
-  return control === false || control === undefined
-}
-
 function isControlValid(control: unknown): boolean {
-  return control === true || isControlExplicitlyOff(control)
+  return control === true || control === false || control === undefined
 }
 
 function isAdmissionOpen(
@@ -174,8 +170,6 @@ export function resolveLearnTeachingDispatch(input: DispatchInput): DispatchDeci
     phaseDAdmission: LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission,
     phaseDCanvasAdmission: LEARN_TEACHING_ADMISSION_CONTROLS.phaseDCanvasAdmission,
   }
-  const controlsOff = isControlExplicitlyOff(controls.phaseDAdmission)
-    && isControlExplicitlyOff(controls.phaseDCanvasAdmission)
   const parsed = dispatchInputSchema.safeParse(input)
   if (!parsed.success) return { kind: 'unavailable' }
 
@@ -217,11 +211,9 @@ export function resolveLearnTeachingDispatch(input: DispatchInput): DispatchDeci
     return { kind: 'treatment', ref: parentRef, epoch }
   }
 
-  // Root admission requires the account row from the existing access read once D controls are enabled.
-  // Ordinary traffic with unobserved membership must never be refused while both D controls are off.
-  if (target.account.kind === 'unobserved') {
-    return controlsOff ? { kind: 'dev' } : { kind: 'unavailable' }
-  }
+  // Root admission always requires the account row from the existing access read,
+  // including during post-activation rollback when controls are off (#450, #644 item 32).
+  if (target.account.kind === 'unobserved') return { kind: 'unavailable' }
   const membership = target.account.membership
   if (membership?.arm !== 'treatment') return { kind: 'dev' }
   if (!pilotAllows || !storedWorkAllows) return { kind: 'unavailable' }
