@@ -147,6 +147,14 @@
     { "ranges": 54, "rows": 12 },
     { "ranges": 46, "rows": 5 }
   ],
+  "ordinaryArchivePages": {
+    "resultDigest": "sha256:82f02152dcb08afa71a52e0c7b7cdbd1f8658f9b5c87b7f771ae927b854c4be3",
+    "default": { "ranges": 43, "rows": 2 },
+    "exceptions": [
+      { "ranges": 42, "rows": 2, "collections": ["learnMeasurementReportCells", "learnMeasurementReportRows", "learnMeasurementReportRuns"] },
+      { "ranges": 43, "rows": 3, "collections": ["learnAssessmentExposures", "folders"] }
+    ]
+  },
   "reportPages": {
     "watermarks": {
       "documents": 12,

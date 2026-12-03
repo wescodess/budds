@@ -7,6 +7,7 @@ import type { Doc, Id, TableNames } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { contributionSourceReference, isPilotScopedTable, pilotScopeFields, referenceTargets, retirementReferences, type PilotTarget } from './learnV2PilotReferences'
 import { recordPilotSurfaceMutation } from './learnV2PilotSurfaceFacts'
+import { hasPilotExportTag } from './learnV2PersonalExportCollections'
 
 export { isPilotScopedTable, pilotTargets, type PilotTarget } from './learnV2PilotReferences'
 
@@ -172,6 +173,11 @@ export async function registerPilotMember(ctx: MutationCtx, pilot: OwnedPilot, t
     if (prior.table !== table || prior.deleted) throw new Error('Pilot membership conflicts')
     return
   }
+  if (hasPilotExportTag(table)) {
+    const target = ctx.db.normalizeId(table, id)
+    if (!target) throw new Error('Pilot membership conflicts')
+    await ctx.db.patch(target, { pilotScoped: true })
+  }
   await insertPilotMember(ctx, pilot, table, id)
 }
 
@@ -191,12 +197,12 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): Mutation
   const db = new Proxy(ctx.db, {
     get(target, key) {
       if (key === 'insert') return async (table: TableNames, row: never) => {
+        const scoped = table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
+          && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))
         const partition = pilotPartitionTables.has(table) || table === 'learnResponses' && 'assessmentOpportunityId' in row
+          || scoped && hasPilotExportTag(table)
         const insert = () => target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
-        if (table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
-          && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))) {
-          return await insertPilotMember(ctx, pilot, table, insert)
-        }
+        if (scoped) return await insertPilotMember(ctx, pilot, table, insert)
         return await insert()
       }
       if (key === 'patch' || key === 'replace' || key === 'delete') return async (...args: unknown[]) => {

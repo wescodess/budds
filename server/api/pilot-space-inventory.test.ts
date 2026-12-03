@@ -406,10 +406,10 @@ async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, 
   const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot Void', pilotScoped: true, status: 'draft', revision: 1, createdAt: now, updatedAt: now })
   await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
   const ownerId = await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true, hasPilotContentIds: true })
-  const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
-  const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
+  const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, pilotScoped: true, revision: 1, createdAt: now })
+  const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId, pilotScoped: true,
     revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
-  const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Equal Groups', depth: 'working' })
+  const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, pilotScoped: true, order: 0, title: 'Equal Groups', depth: 'working' })
   const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: 'activation-inventory' })
   const rootMembers = []
   for (const [table, rowId] of [['folders', folderId], ['learningVoids', learningVoidId], ['learnBlueprints', blueprintId],
@@ -427,7 +427,7 @@ test('activation validates the active revision against every pilot root and its 
     const now = Date.now()
     const roots = await seedInventoryRoots(ctx, userId, now)
     const other = await seedInventoryRoots(ctx, 'https://inventory.example|foreign-revision', now)
-    const fields = { userId, learningVoidId: roots.learningVoidId, blueprintId: roots.blueprintId,
+    const fields = { userId, learningVoidId: roots.learningVoidId, blueprintId: roots.blueprintId, pilotScoped: true as const,
       revision: 2, recordRevision: 1, status: 'active' as const, createdAt: now, updatedAt: now }
     const revisionId = await ctx.db.insert('learnBlueprintRevisions', fields)
     await ctx.db.patch(roots.learningVoidId, { activeBlueprintRevisionId: revisionId })
@@ -1002,19 +1002,20 @@ test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as 
   'activation requires live stored targets on verified %s members', async (table) => {
     const [path, target] = retirementFixtures[table]
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
-    const { markerId, targetId, targetMembershipId } = await t.run(async ctx => {
+    const { markerId, targetId, targetMembershipId, memberId } = await t.run(async ctx => {
       const userId = 'https://inventory.example|dangling-reference'
       const now = Date.now()
       const { learningVoidId, objectiveId, markerId } = await seedInventoryRoots(ctx, userId, now)
-      const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId, revision: 1, createdAt: now })
-      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, learningVoidId, studyPlanId, revision: 1, status: 'active', createdAt: now })
-      const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
+      const tagged = { userId, pilotScoped: true as const }
+      const studyPlanId = await ctx.db.insert('studyPlans', { ...tagged, learningVoidId, revision: 1, createdAt: now })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { ...tagged, learningVoidId, studyPlanId, revision: 1, status: 'active', createdAt: now })
+      const studySessionId = await ctx.db.insert('studySessions', { ...tagged, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
       const sessionContentId = await ctx.db.insert('sessionContent', { userId, studySessionId, revision: 1, status: 'published', createdAt: now, pilotSpaceId: learningVoidId })
-      const blockId = await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId, order: 0, kind: 'explanation' })
-      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: 'inventory-source' })
-      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId, sourceIdentityId, revision: 1,
+      const blockId = await ctx.db.insert('sessionContentBlocks', { ...tagged, sessionContentId, order: 0, kind: 'explanation' })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { ...tagged, learningVoidId, origin: 'user_url', externalKey: 'inventory-source' })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { ...tagged, learningVoidId, sourceIdentityId, revision: 1,
         status: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
-      const objectiveSourceId = await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: 'strong' })
+      const objectiveSourceId = await ctx.db.insert('learnObjectiveSources', { ...tagged, objectiveId, sourceSnapshotId, coverage: 'strong' })
       const members = { studyPlans: studyPlanId, studyPlanRevisions: studyPlanRevisionId, studySessions: studySessionId, sessionContent: sessionContentId,
         sessionContentBlocks: blockId, learnSourceIdentities: sourceIdentityId, learnSourceSnapshots: sourceSnapshotId, learnObjectiveSources: objectiveSourceId }
       const row = (await ctx.db.get(members[table]))!
@@ -1025,11 +1026,14 @@ test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as 
         memberships.set(table, await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
         await ctx.db.insert('learnPilotContentIds', { userId, rowId })
       }
-      return { markerId, targetId, targetMembershipId: memberships.get(target)! }
+      return { markerId, targetId, targetMembershipId: memberships.get(target)!, memberId: members[table] }
     })
     const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
     const read = () => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null })
     expect(await read()).toMatchObject({ table, rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0, extraObjectives: 0 } })
+    await t.run(ctx => ctx.db.patch(memberId, { pilotScoped: undefined }))
+    expect(await read()).toMatchObject({ rowsChecked: 0, unresolvedRows: 1 })
+    await t.run(ctx => ctx.db.patch(memberId, { pilotScoped: true }))
     await t.run(ctx => ctx.db.delete(target, targetId))
     const unresolved = { rowsChecked: 0, unresolvedRows: 1, matches: { classicOrForeignRows: 0, extraObjectives: 0 }, next: { tableIndex: tableIndex + 1 } }
     expect(await read()).toMatchObject(unresolved)
@@ -1083,9 +1087,10 @@ test('activation inventory covers every table and detects stored links across ow
     const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, blueprintId, learningVoidId: ordinaryVoidId,
       revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
     const primaryObjectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Other objective', depth: 'working' })
-    const studyPlanId = await ctx.db.insert('studyPlans', { userId, learningVoidId: learningVoidId!, revision: 1, createdAt: now })
-    const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId, studyPlanId, learningVoidId: learningVoidId!, revision: 1, status: 'active', createdAt: now })
-    const session = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
+    const pilotScope = { userId, pilotScoped: true as const }
+    const studyPlanId = await ctx.db.insert('studyPlans', { ...pilotScope, learningVoidId: learningVoidId!, revision: 1, createdAt: now })
+    const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { ...pilotScope, studyPlanId, learningVoidId: learningVoidId!, revision: 1, status: 'active', createdAt: now })
+    const session = await ctx.db.insert('studySessions', { ...pilotScope, studyPlanRevisionId, primaryObjectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
     await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studyPlans', rowId: studyPlanId, deleted: false })
     await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studyPlanRevisions', rowId: studyPlanRevisionId, deleted: false })
     const membership = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studySessions', rowId: session, deleted: false })

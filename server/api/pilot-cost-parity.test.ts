@@ -604,7 +604,6 @@ const cases: Case[] = [
     endpoint: 'first ordinary check grant',
     responses: true,
     enrollment: true,
-    ownPilotReads: { ranges: 1, rows: 1 },
     setup: async (t, owner) => {
       policy.protocol = syntheticDeliveryProtocol(now)
       vi.spyOn(Math, 'random').mockReturnValue(0)
@@ -717,7 +716,7 @@ test.each(cases)('$endpoint preserves ordinary results and read budgets across p
       if (user) await ctx.db.patch(user._id, { hasPilotAuthority: true })
       for (const [table, rowId] of pilot.members) {
         await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
-        if (table === 'studySessions') await ctx.db.patch(rowId, { pilotScoped: true })
+        if (table !== 'folders') await ctx.db.patch(rowId, { pilotScoped: true })
       }
       if (openPilotWork !== undefined) {
         const template = await seedMeasurementStorage(ctx, 'https://parity.example|pilot-work-template')

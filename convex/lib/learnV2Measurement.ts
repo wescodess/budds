@@ -264,8 +264,8 @@ function sameOpportunityFact(previous: Record<string, unknown>, next: Record<str
 
 export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignment: Pick<AdmittedAssignment, 'userId' | 'epoch' | 'learningVoidId'>, row: Doc<'learnAssessmentOpportunities'>) {
   ctx = pilotMarkerReadContext(ctx)
-  if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
   const pilot = hasStoredPilotScope(row)
+  if (pilot && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
   const pilotDisposition = pilot ? pilotCheckDisposition(row.reasonCode, row.purpose.kind) : null
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
   if (!pilot && faulted && row.purpose.kind === 'measurement_delayed' && isCheckFailurePhase(row.phase) && Date.now() >= row.closeAt

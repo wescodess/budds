@@ -8,6 +8,7 @@ import { activityResponseAvailable, legacyResponseAvailable, privacyDigest, priv
 import { PERSONAL_EXPORT_COLLECTION_POLICY, PERSONAL_EXPORT_CONTENT_COLLECTIONS, type PersonalExportContentCollection } from './learnV2PersonalExportCollections'
 import { assertStoredOrdinaryScope, observePilotAuthority } from './learnV2PilotBoundary'
 import { isInvalidPaginationCursor } from './ownerCursor'
+import { ordinaryExportRange } from './learnV2PersonalExportPage'
 
 export const PERSONAL_EXPORT_POLICY = 'learn-v2.personal-export.v1'
 const PENDING = 'learn-v2.personal-export-pending.v1'
@@ -35,6 +36,10 @@ async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, t
   if (table === 'folders') {
     return await latestFolder(ctx, userId, includeScope)
   }
+  if (table === 'learnAssessmentOpportunities') return await ctx.db.query(table).withIndex('by_userId_and_pilotScoped', q =>
+    q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc').first()
+  const ordinary = ordinaryExportRange(ctx, userId, table)
+  if (ordinary) return await ordinary.order('desc').first()
   if (table === 'quizAnswerAssessments') return await ctx.db.query(table).withIndex('by_userId_and_attemptId', q => q.eq('userId', userId)).order('desc').first()
   if (table === 'audioOverviewEpisodes' || table === 'audioOverviewAlignments') return await ctx.db.query(table).withIndex('by_userId_and_status', q => q.eq('userId', userId)).order('desc').first()
   return await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).order('desc').first()
@@ -89,7 +94,7 @@ export async function authorizePersonalExportPage(ctx: MutationCtx, userId: stri
   // support unless a later purpose-specific authority establishes relevance.
   const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
   const responses = await Promise.all(bodies.map(body => ctx.db.get(body.submissionId)))
-  const legacy = await ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
+  const legacy = await ctx.db.query('masteryAttempts').withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined)).take(2)
   for (const opportunity of page.page) {
     if (opportunity.pilotScoped || opportunity.submissionId || ['submitted_sealed', 'scoring_pending', 'scored_pass', 'scored_fail', 'cancelled', 'abandoned', 'invalid'].includes(opportunity.phase)) continue
     const mayHelp = !!args.documentId || inventory.mayHelp

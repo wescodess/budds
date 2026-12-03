@@ -1,14 +1,14 @@
 import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
+import { exportMeasurementPage, exportResponseReceiptPage, withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
-import { personalResponsePage } from './lib/learnV2PersonalExportPage'
+import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
@@ -95,10 +95,12 @@ export const getUserDataPage = pilotQuery({
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
-    const boundary = ctx
+    const partitioned = usesOrdinaryExportPartition(args.collection, args.paginationOpts.cursor)
+    const boundary = partitioned ? null : ctx
     ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
-    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: isPilotScopedTable(args.collection)
+    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: !partitioned
+      && !withholdsMeasurementExport(args.collection) && isPilotScopedTable(args.collection)
       && !['folders', 'learningVoids', 'messages', 'tasks'].includes(args.collection) })
 
     if (args.collection === 'masteryAttempts') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row)))
@@ -113,27 +115,26 @@ export const getUserDataPage = pilotQuery({
       return result
     }
     if (args.collection === 'messages') {
-      const page = await ctx.db.query('messages').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      const page = await personalOwnerPage(ctx, userId, 'messages', paginationOpts)
       return { ...page, page: await Promise.all(page.page.map(row => exportRetainedMessage(ctx, userId, row))) }
     }
     if (args.collection === 'tasks') {
-      const result = await exportOutsidePilot(boundary, 'tasks', await ctx.db.query('tasks')
-        .withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      const result = await exportOutsidePilot(boundary, 'tasks', await personalOwnerPage(ctx, userId, 'tasks', paginationOpts))
       return LEARN_MEASUREMENT_CAPABILITIES.responses
         ? { ...result, page: result.page.map(row => ({ ...publicTask(ctx, row), evidenceStatus: 'evidence_unavailable' as const })) }
         : result
     }
     if (args.collection === 'learningThreads') {
-      const result = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('learningThreads').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      const result = await exportOutsidePilot(boundary, args.collection, await personalOwnerPage(ctx, userId, 'learningThreads', paginationOpts))
       return { ...result, page: result.page.map(exportThread) }
     }
     if (args.collection === 'learnActivityDecisions') {
-      const result = await exportOutsidePilot(boundary, args.collection, await ctx.db.query('learnActivityDecisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      const result = await exportOutsidePilot(boundary, args.collection, await personalOwnerPage(ctx, userId, 'learnActivityDecisions', paginationOpts))
       return { ...result, page: result.page.map(exportDecision) }
     }
     if (args.collection in PERSONAL_METADATA) {
       const collection = args.collection as keyof typeof PERSONAL_METADATA
-      const result = await exportOutsidePilot(boundary, collection, await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts))
+      const result = await exportOutsidePilot(boundary, collection, await personalOwnerPage(ctx, userId, collection, paginationOpts))
       return { ...result, page: result.page.map(row => ({ ...privateFields(row, PERSONAL_METADATA[collection]),
         ...(collection === 'learningThreadArtifacts' && 'status' in row && row.status === 'deleted' ? { title: '[deleted]', summary: '' } : {}) })) }
     }
@@ -141,172 +142,172 @@ export const getUserDataPage = pilotQuery({
     const result = await (async () => {
     switch (args.collection) {
       case 'folders':
-        return await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'folders', paginationOpts)
       case 'documents':
-        return await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'documents', paginationOpts)
       case 'conversations':
-        return await ctx.db.query('conversations').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'conversations', paginationOpts)
       case 'quizzes':
-        return await ctx.db.query('quizzes').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'quizzes', paginationOpts)
       case 'quizQuestions':
-        return await ctx.db.query('quizQuestions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'quizQuestions', paginationOpts)
       case 'quizAttempts':
-        return await ctx.db.query('quizAttempts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'quizAttempts', paginationOpts)
       case 'quizAnswerAssessments':
         return await ctx.db.query('quizAnswerAssessments').withIndex('by_userId_and_attemptId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'flashcardSets':
-        return await ctx.db.query('flashcardSets').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'flashcardSets', paginationOpts)
       case 'flashcards':
-        return await ctx.db.query('flashcards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'flashcards', paginationOpts)
       case 'flashcardRooms':
-        return await ctx.db.query('flashcardRooms').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'flashcardRooms', paginationOpts)
       case 'flashcardRoomCards':
-        return await ctx.db.query('flashcardRoomCards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'flashcardRoomCards', paginationOpts)
       case 'flashcardRoomVersions':
-        return await ctx.db.query('flashcardRoomVersions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'flashcardRoomVersions', paginationOpts)
       case 'flashcardVersionCards':
-        return await ctx.db.query('flashcardVersionCards').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'flashcardVersionCards', paginationOpts)
       case 'courses':
-        return await ctx.db.query('courses').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'courses', paginationOpts)
       case 'courseSections':
-        return await ctx.db.query('courseSections').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'courseSections', paginationOpts)
       case 'learnProfile':
-        return await ctx.db.query('learnProfile').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'learnProfile', paginationOpts)
       case 'reviewItems':
-        return await ctx.db.query('reviewItems').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'reviewItems', paginationOpts)
       case 'reviewSessions':
-        return await ctx.db.query('reviewSessions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'reviewSessions', paginationOpts)
       case 'calendarConnections': {
-        const result = await ctx.db.query('calendarConnections').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'calendarConnections', paginationOpts)
         return {
           ...result,
           page: result.page.map(connection => ({ _id: connection._id, _creationTime: connection._creationTime, userId: connection.userId, provider: connection.provider, timezone: connection.timezone, status: connection.status, connectedAt: connection.connectedAt, preferences: connection.preferences, learnV2ConsentVersion: connection.learnV2ConsentVersion, ...(connection.learnV2AttentionReason ? { calendarAttention: connection.learnV2AttentionReason } : {}) })),
         }
       }
       case 'calendarEvents':
-        return await ctx.db.query('calendarEvents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'calendarEvents', paginationOpts)
       case 'audioOverviewJobs':
-        return await ctx.db.query('audioOverviewJobs').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewJobs', paginationOpts)
       case 'audioOverviewSourceManifests':
-        return await ctx.db.query('audioOverviewSourceManifests').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewSourceManifests', paginationOpts)
       case 'audioOverviewSourceManifestEntries':
-        return await ctx.db.query('audioOverviewSourceManifestEntries').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewSourceManifestEntries', paginationOpts)
       case 'audioOverviewOutlines':
-        return await ctx.db.query('audioOverviewOutlines').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewOutlines', paginationOpts)
       case 'audioOverviewLearningObjectives':
-        return await ctx.db.query('audioOverviewLearningObjectives').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewLearningObjectives', paginationOpts)
       case 'audioOverviewOutlineSources':
-        return await ctx.db.query('audioOverviewOutlineSources').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewOutlineSources', paginationOpts)
       case 'audioOverviewClaimLedgers':
-        return await ctx.db.query('audioOverviewClaimLedgers').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewClaimLedgers', paginationOpts)
       case 'audioOverviewClaims':
-        return await ctx.db.query('audioOverviewClaims').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewClaims', paginationOpts)
       case 'audioOverviewClaimSources':
-        return await ctx.db.query('audioOverviewClaimSources').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewClaimSources', paginationOpts)
       case 'audioOverviewEpisodes':
         return await ctx.db.query('audioOverviewEpisodes').withIndex('by_userId_and_status', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'audioOverviewScenes':
-        return await ctx.db.query('audioOverviewScenes').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewScenes', paginationOpts)
       case 'audioOverviewUtterances':
-        return await ctx.db.query('audioOverviewUtterances').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewUtterances', paginationOpts)
       case 'audioOverviewUtteranceSources':
-        return await ctx.db.query('audioOverviewUtteranceSources').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewUtteranceSources', paginationOpts)
       case 'audioOverviewUtteranceClaims':
-        return await ctx.db.query('audioOverviewUtteranceClaims').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewUtteranceClaims', paginationOpts)
       case 'audioOverviewAudioArtifacts':
-        return await ctx.db.query('audioOverviewAudioArtifacts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewAudioArtifacts', paginationOpts)
       case 'audioOverviewSceneQualityGates':
-        return await ctx.db.query('audioOverviewSceneQualityGates').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewSceneQualityGates', paginationOpts)
       case 'audioOverviewAlignments':
         return await ctx.db.query('audioOverviewAlignments').withIndex('by_userId_and_status', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'audioOverviewAlignmentSegments':
-        return await ctx.db.query('audioOverviewAlignmentSegments').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewAlignmentSegments', paginationOpts)
       case 'audioOverviewJobTurns':
-        return await ctx.db.query('audioOverviewJobTurns').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewJobTurns', paginationOpts)
       case 'audioOverviews': {
-        const result = await ctx.db.query('audioOverviews').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'audioOverviews', paginationOpts)
         return {
           ...result,
           page: result.page.map(({ shareToken: _shareToken, ...overview }) => overview),
         }
       }
       case 'audioOverviewInterjections':
-        return await ctx.db.query('audioOverviewInterjections').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjections', paginationOpts)
       case 'audioOverviewInterjectionsV2':
-        return await ctx.db.query('audioOverviewInterjectionsV2').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjectionsV2', paginationOpts)
       case 'audioOverviewInterjectionUtterances':
-        return await ctx.db.query('audioOverviewInterjectionUtterances').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjectionUtterances', paginationOpts)
       case 'audioOverviewInterjectionSources':
-        return await ctx.db.query('audioOverviewInterjectionSources').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'audioOverviewInterjectionSources', paginationOpts)
       case 'learningThreadArtifacts': {
-        const result = await ctx.db.query('learningThreadArtifacts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learningThreadArtifacts', paginationOpts)
         return { ...result, page: result.page.map(({ r2ObjectKey: _r2ObjectKey, ...artifact }) => artifact.status === 'deleted'
           ? { ...artifact, title: '[deleted]', summary: '' }
           : artifact) }
       }
       case 'learningThreadContributions': {
-        const result = await ctx.db.query('learningThreadContributions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learningThreadContributions', paginationOpts)
         return { ...result, page: result.page.map(({ provenanceKey: _key, evidenceSnapshotId: _snapshot, idempotencyKeyHash: _idempotency, requestFingerprint: _fingerprint, ...row }) => row) }
       }
       case 'learnActivityEvidenceLinks': {
-        const result = await ctx.db.query('learnActivityEvidenceLinks').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learnActivityEvidenceLinks', paginationOpts)
         return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, ...link }) => link) }
       }
       case 'learnActivityOverrides': {
-        const result = await ctx.db.query('learnActivityOverrides').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learnActivityOverrides', paginationOpts)
         return { ...result, page: result.page.map(({ consumedDecisionId: _decisionId, ...row }) => row) }
       }
       case 'learningThreadPreferences':
-        return await ctx.db.query('learningThreadPreferences').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'learningThreadPreferences', paginationOpts)
       case 'learningThreadPromotionProposals':
-        return await ctx.db.query('learningThreadPromotionProposals').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'learningThreadPromotionProposals', paginationOpts)
       case 'learnActivityEvents': {
-        const result = await ctx.db.query('learnActivityEvents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learnActivityEvents', paginationOpts)
         return { ...result, page: result.page.map(({ dedupeKeyHash: _dedupeKeyHash, ...event }) => event) }
       }
       case 'learnAdaptiveExperimentAssignments': {
-        const result = await ctx.db.query('learnAdaptiveExperimentAssignments').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learnAdaptiveExperimentAssignments', paginationOpts)
         return { ...result, page: result.page.map(({ planId: _planId, ...assignment }) => assignment) }
       }
       case 'learnActivityCommandReceipts': {
-        const result = await ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'learnActivityCommandReceipts', paginationOpts)
         return {
           ...result,
           page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, resultReference: _result, errorReference: _error, ...row }) => row),
         }
       }
       case 'learnAdaptiveThreadDeletionJobs':
-        return await ctx.db.query('learnAdaptiveThreadDeletionJobs').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        return await personalOwnerPage(ctx, userId, 'learnAdaptiveThreadDeletionJobs', paginationOpts)
       // Retention-class redaction deliberately keeps protected evidence,
       // provider identifiers, quota details, and job internals out of export.
-      case 'learningVoids': return await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnBlueprints': return await ctx.db.query('learnBlueprints').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnBlueprintRevisions': { const result = await ctx.db.query('learnBlueprintRevisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }
-      case 'learnMilestones': return await ctx.db.query('learnMilestones').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnObjectives': return await ctx.db.query('learnObjectives').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnObjectivePrerequisites': return await ctx.db.query('learnObjectivePrerequisites').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnSourceIdentities': { const result = await ctx.db.query('learnSourceIdentities').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceSnapshots': { const result = await ctx.db.query('learnSourceSnapshots').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceFetchLeases': { const result = await ctx.db.query('learnSourceFetchLeases').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, ...row }) => row) } }
-      case 'learnSourceFetchRateEvents': return await ctx.db.query('learnSourceFetchRateEvents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnMasteryScoringRateEvents': return await ctx.db.query('learnMasteryScoringRateEvents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnSourceCommandReceipts': { const result = await ctx.db.query('learnSourceCommandReceipts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, response: _response, ...row }) => row) } }
-      case 'learnFolderSourceManifests': { const result = await ctx.db.query('learnFolderSourceManifests').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, explicitDocumentIds: _explicitDocumentIds, rootFolderId: _rootFolderId, ...row }) => row) } }
-      case 'learnFolderSourceManifestFolders': { const result = await ctx.db.query('learnFolderSourceManifestFolders').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ folderId: _folderId, parentFolderId: _parentFolderId, name: _name, childCursor: _childCursor, documentCursor: _documentCursor, ...row }) => row) } }
-      case 'learnFolderSourceManifestEntries': { const result = await ctx.db.query('learnFolderSourceManifestEntries').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ documentId: _documentId, folderId: _folderId, sourceIdentityId: _sourceIdentityId, sourceSnapshotId: _sourceSnapshotId, ...row }) => row) } }
-      case 'learnSourceExcerpts': { const result = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
-      case 'learnObjectiveSources': return await ctx.db.query('learnObjectiveSources').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'learnClaimSupports': { const result = await ctx.db.query('learnClaimSupports').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
-      case 'masteryRecords': return await ctx.db.query('masteryRecords').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'studyPlans': return await ctx.db.query('studyPlans').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'studyPlanRevisions': return await ctx.db.query('studyPlanRevisions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'studySessions': return await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'studySessionRetrievalObjectives': return await ctx.db.query('studySessionRetrievalObjectives').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'sessionContent': return await ctx.db.query('sessionContent').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'sessionContentBlocks': return await ctx.db.query('sessionContentBlocks').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
-      case 'sessionContentClaims': return await ctx.db.query('sessionContentClaims').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      case 'learningVoids': return await personalOwnerPage(ctx, userId, 'learningVoids', paginationOpts)
+      case 'learnBlueprints': return await personalOwnerPage(ctx, userId, 'learnBlueprints', paginationOpts)
+      case 'learnBlueprintRevisions': { const result = await personalOwnerPage(ctx, userId, 'learnBlueprintRevisions', paginationOpts); return { ...result, page: result.page.map(({ generationInputDigest: _generationInputDigest, generationRequestId: _generationRequestId, ...row }) => row) } }
+      case 'learnMilestones': return await personalOwnerPage(ctx, userId, 'learnMilestones', paginationOpts)
+      case 'learnObjectives': return await personalOwnerPage(ctx, userId, 'learnObjectives', paginationOpts)
+      case 'learnObjectivePrerequisites': return await personalOwnerPage(ctx, userId, 'learnObjectivePrerequisites', paginationOpts)
+      case 'learnSourceIdentities': { const result = await personalOwnerPage(ctx, userId, 'learnSourceIdentities', paginationOpts); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
+      case 'learnSourceSnapshots': { const result = await personalOwnerPage(ctx, userId, 'learnSourceSnapshots', paginationOpts); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
+      case 'learnSourceFetchLeases': { const result = await personalOwnerPage(ctx, userId, 'learnSourceFetchLeases', paginationOpts); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, ...row }) => row) } }
+      case 'learnSourceFetchRateEvents': return await personalOwnerPage(ctx, userId, 'learnSourceFetchRateEvents', paginationOpts)
+      case 'learnMasteryScoringRateEvents': return await personalOwnerPage(ctx, userId, 'learnMasteryScoringRateEvents', paginationOpts)
+      case 'learnSourceCommandReceipts': { const result = await personalOwnerPage(ctx, userId, 'learnSourceCommandReceipts', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, response: _response, ...row }) => row) } }
+      case 'learnFolderSourceManifests': { const result = await personalOwnerPage(ctx, userId, 'learnFolderSourceManifests', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, explicitDocumentIds: _explicitDocumentIds, rootFolderId: _rootFolderId, ...row }) => row) } }
+      case 'learnFolderSourceManifestFolders': { const result = await personalOwnerPage(ctx, userId, 'learnFolderSourceManifestFolders', paginationOpts); return { ...result, page: result.page.map(({ folderId: _folderId, parentFolderId: _parentFolderId, name: _name, childCursor: _childCursor, documentCursor: _documentCursor, ...row }) => row) } }
+      case 'learnFolderSourceManifestEntries': { const result = await personalOwnerPage(ctx, userId, 'learnFolderSourceManifestEntries', paginationOpts); return { ...result, page: result.page.map(({ documentId: _documentId, folderId: _folderId, sourceIdentityId: _sourceIdentityId, sourceSnapshotId: _sourceSnapshotId, ...row }) => row) } }
+      case 'learnSourceExcerpts': { const result = await personalOwnerPage(ctx, userId, 'learnSourceExcerpts', paginationOpts); return { ...result, page: result.page.map(({ sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator, excerpt: _excerpt, ...row }) => row) } }
+      case 'learnObjectiveSources': return await personalOwnerPage(ctx, userId, 'learnObjectiveSources', paginationOpts)
+      case 'learnClaimSupports': { const result = await personalOwnerPage(ctx, userId, 'learnClaimSupports', paginationOpts); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
+      case 'masteryRecords': return await personalOwnerPage(ctx, userId, 'masteryRecords', paginationOpts)
+      case 'studyPlans': return await personalOwnerPage(ctx, userId, 'studyPlans', paginationOpts)
+      case 'studyPlanRevisions': return await personalOwnerPage(ctx, userId, 'studyPlanRevisions', paginationOpts)
+      case 'studySessions': return await personalOwnerPage(ctx, userId, 'studySessions', paginationOpts)
+      case 'studySessionRetrievalObjectives': return await personalOwnerPage(ctx, userId, 'studySessionRetrievalObjectives', paginationOpts)
+      case 'sessionContent': return await personalOwnerPage(ctx, userId, 'sessionContent', paginationOpts)
+      case 'sessionContentBlocks': return await personalOwnerPage(ctx, userId, 'sessionContentBlocks', paginationOpts)
+      case 'sessionContentClaims': return await personalOwnerPage(ctx, userId, 'sessionContentClaims', paginationOpts)
       case 'calendarProjections': {
-        const result = await ctx.db.query('calendarProjections').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'calendarProjections', paginationOpts)
         return {
           ...result,
           page: result.page.map(({
@@ -323,20 +324,20 @@ export const getUserDataPage = pilotQuery({
         }
       }
       case 'calendarReconciliationProposals': {
-        const result = await ctx.db.query('calendarReconciliationProposals').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'calendarReconciliationProposals', paginationOpts)
         return { ...result, page: result.page.map(({ calendarConnectionId: _connection, projectionId: _projection, providerUpdatedAt: _providerUpdated, ...row }) => row) }
       }
       case 'calendarWebhookReceipts': {
-        const result = await ctx.db.query('calendarWebhookReceipts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'calendarWebhookReceipts', paginationOpts)
         return { ...result, page: result.page.map(row => ({ _id: row._id, _creationTime: row._creationTime, userId: row.userId, receivedAt: row.receivedAt })) }
       }
       case 'calendarWatchChannels': {
-        const result = await ctx.db.query('calendarWatchChannels').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'calendarWatchChannels', paginationOpts)
         return { ...result, page: result.page.map(row => ({ _id: row._id, _creationTime: row._creationTime, userId: row.userId, status: row.status, expiresAt: row.expiresAt, createdAt: row.createdAt, updatedAt: row.updatedAt })) }
       }
-      case 'reminderPolicies': return await ctx.db.query('reminderPolicies').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      case 'reminderPolicies': return await personalOwnerPage(ctx, userId, 'reminderPolicies', paginationOpts)
       case 'searchQuotaBuckets': {
-        const result = await ctx.db.query('searchQuotaBuckets').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'searchQuotaBuckets', paginationOpts)
         return {
           ...result,
           page: result.page.map(row => ({
@@ -357,7 +358,7 @@ export const getUserDataPage = pilotQuery({
         }
       }
       case 'searchReservations': {
-        const result = await ctx.db.query('searchReservations').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const result = await personalOwnerPage(ctx, userId, 'searchReservations', paginationOpts)
         return {
           ...result,
           page: result.page.map(row => ({
@@ -380,10 +381,10 @@ export const getUserDataPage = pilotQuery({
           })),
         }
       }
-      case 'learnJobs': { const result = await ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, ...row }) => row) } }
-      case 'learnLifecycleReceipts': { const result = await ctx.db.query('learnLifecycleReceipts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, ...row }) => row) } }
-      case 'learnPlanCommandReceipts': { const result = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, ...row }) => row) } }
-      case 'learnPlanAuditEvents': return await ctx.db.query('learnPlanAuditEvents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+      case 'learnJobs': { const result = await personalOwnerPage(ctx, userId, 'learnJobs', paginationOpts); return { ...result, page: result.page.map(({ scoringBinding: _scoringBinding, idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, inputDigest: _inputDigest, candidateDigest: _candidateDigest, providerRequestDigest: _providerRequestDigest, expectedVoidRevision: _expectedVoidRevision, expectedBlueprintRecordRevision: _expectedBlueprintRecordRevision, providerResponseId: _providerResponseId, providerAdmissionCountedAttempt: _providerAdmissionCountedAttempt, providerBudgetDeniedAttempt: _providerBudgetDeniedAttempt, adaptiveThreadId: _adaptiveThreadId, adaptiveActivityId: _adaptiveActivityId, leaseToken: _leaseToken, leaseExpiresAt: _leaseExpiresAt, checkpoint: _checkpoint, terminalReason: _terminalReason, ...row }) => row) } }
+      case 'learnLifecycleReceipts': { const result = await personalOwnerPage(ctx, userId, 'learnLifecycleReceipts', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, ...row }) => row) } }
+      case 'learnPlanCommandReceipts': { const result = await personalOwnerPage(ctx, userId, 'learnPlanCommandReceipts', paginationOpts); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, response: _response, ...row }) => row) } }
+      case 'learnPlanAuditEvents': return await personalOwnerPage(ctx, userId, 'learnPlanAuditEvents', paginationOpts)
     }
     })()
     if (!result) throw new Error('Export unavailable')

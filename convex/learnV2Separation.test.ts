@@ -36,6 +36,10 @@ import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
 import { buildLearningMeasurementReport, fingerprintLearnReportInput, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, type LearnReportInputSnapshot } from '../shared/learn-v2-measurement-report'
 import { pilotMutation } from './lib/pilotSpaceFunctions'
+import { PERSONAL_EXPORT_COLLECTIONS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import schema from './schema'
 
 const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
@@ -473,7 +477,7 @@ test('registered check writers reject direct terminal fields', async () => {
 type NoveltyCase = {
   check: 'cold' | 'delayed' | 'first_check'
   timing: 'before_readiness' | 'before_grant' | 'after_grant' | 'after_close'
-  action: 'never_opened' | 'denied' | 'granted'
+  action: 'never_opened' | 'denied' | 'granted' | 'cancel_then_exposure' | 'exposure_then_cancel'
   closeVia?: 'response' | 'plan'
   reasonCode: 'novel_item_unavailable' | 'missing_cold' | 'missed_window'
   episode: 'invalid_item_novelty' | 'missing_cold' | 'abandoned'
@@ -506,6 +510,12 @@ const noveltyCases: Record<string, NoveltyCase> = {
     reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: 'invalid_item_novelty' },
   'ordinary exposure after first-check grant': { check: 'first_check', timing: 'after_grant', action: 'granted',
     reasonCode: 'missed_window', episode: 'abandoned', firstCheck: 'abandoned' },
+}
+for (const check of ['cold', 'delayed', 'first_check'] as const) {
+  for (const action of ['cancel_then_exposure', 'exposure_then_cancel'] as const) {
+    noveltyCases[`${check} ${action}`] = { check, timing: 'before_grant', action, reasonCode: 'novel_item_unavailable',
+      episode: 'invalid_item_novelty', firstCheck: check === 'first_check' ? 'invalid_item_novelty' : null }
+  }
 }
 
 test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot validation and publication',
@@ -601,6 +611,19 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
   const latestFact = (id: Id<'learnAssessmentOpportunities'>) => f.t.run(async ctx =>
     (await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
       q.eq('userId', userId).eq('fact.assessmentOpportunityId', id)).order('desc').first())?.fact)
+  const cancel = async (assessmentOpportunityId: Id<'learnAssessmentOpportunities'>) => {
+    const row = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+    const before = await latestFact(assessmentOpportunityId)
+    await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
+      target: { assessmentOpportunityId }, expectedRevision: row.revision, idempotencyKey: 'cancel_shared_stimulus_check', reason: 'cancelled' }))
+      .resolves.toMatchObject({ status: 'terminal', reason: 'cancelled' })
+    expect(await latestFact(assessmentOpportunityId)).toEqual(before)
+    vi.setSystemTime(Date.now() + 1)
+  }
+  const assertNoveltyLoss = async (assessmentOpportunityId: Id<'learnAssessmentOpportunities'>) => {
+    await expect(f.owner.query(api.learnV2Assessments.getAssessmentState, { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId }))
+      .resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['novel_item_unavailable'] })
+  }
   const assertDisposition = async (row: Doc<'learnAssessmentOpportunities'>) => {
     const { reasonCode, episode: disposition, firstCheck: firstDisposition } = scenario!
     const phase = reasonCode === 'novel_item_unavailable' ? 'cancelled' : 'abandoned'
@@ -638,8 +661,14 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       expectedSessionRevision: 2, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: 'cold_shared_stimulus_start' })
     if (scenario.action === 'granted') await expect(start()).resolves.toMatchObject({ status: 'assessment', deliveryGrant: { status: 'granted' } })
     if (scenario.timing === 'after_close') vi.setSystemTime(cold.closeAt + 1)
+    if (scenario.action === 'cancel_then_exposure') await cancel(cold._id)
     await openTodayCold({ ...ordinary, begun }, ordinary.graph.studySessionId, false)
     allocation.mockRestore()
+    if (scenario.action === 'exposure_then_cancel') {
+      await assertNoveltyLoss(cold._id)
+      vi.setSystemTime(Date.now() + 1)
+      await cancel(cold._id)
+    }
     if (scenario.action === 'denied') {
       await expect(start()).resolves.toMatchObject({ status: 'assessment', assessment: { kind: 'blocked', reasonCode: 'novel_item_unavailable' }, deliveryGrant: null })
       await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
@@ -694,8 +723,18 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
         assessmentPins: { kind: 'measurement', itemPins: { formLabel: 'B' } }, phase: 'ready', operationalEligibility: 'eligible',
       })
       if (scenario.action === 'granted') await expect(grant(whenOpened, 'pilot_delayed_shared_stimulus')).resolves.toMatchObject({ status: 'granted' })
+      if (scenario.action === 'cancel_then_exposure') await cancel(whenOpened._id)
       const exposed = await grant(ordinaryDelay, 'ordinary_delayed_shared_stimulus')
       if (exposed.status !== 'granted') throw new Error(JSON.stringify(exposed))
+      if (scenario.action === 'exposure_then_cancel') {
+        await assertNoveltyLoss(whenOpened._id)
+        if (scenario.check === 'first_check') {
+          await expect(grant(whenOpened, 'novelty_deny_before_cancellation')).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['novel_item_unavailable'] })
+          expect(await latestFact(whenOpened._id)).toMatchObject({ status: 'blocked', reasonCode: 'novel_item_unavailable' })
+        }
+        vi.setSystemTime(Date.now() + 1)
+        await cancel(whenOpened._id)
+      }
       if (scenario.action === 'denied') {
         await expect(grant(whenOpened, 'pilot_delayed_shared_stimulus')).resolves.toMatchObject({
           status: 'unavailable', reasonCodes: ['novel_item_unavailable'],
@@ -1890,6 +1929,116 @@ test('legacy previews, course starts and offline copies are refused at the pilot
   expect(proofPage.page).toMatchObject([{ decision: 'pass', coverage: 'complete' }])
   expect(proofPage.page[0]).not.toHaveProperty('teaching')
   expect(fetch).not.toHaveBeenCalled()
+})
+
+test('owner export pages preserve ordinary data and read costs with a published pilot lesson and an open check', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  await owner.mutation(api.users.upsertUser, {})
+  await owner.mutation(api.folders.createFolder, { name: 'Ordinary export folder' })
+  const read = async (tables: readonly PersonalExportCollection[]) => {
+    const authorizationId = await authorizeExport(owner)
+    const paginationOpts = { cursor: null, numItems: 8 }
+    const pages = await Promise.all(tables.map(collection => collection === 'learnResponseCommandReceipts'
+      ? owner.mutation(async ctx => {
+          const result = await ctx.runMutation(api.dataExport.getResponseReceiptPage, { authorizationId, paginationOpts })
+          const cost = await ctx.meta.getTransactionMetrics()
+          return { collection, result, ranges: cost.databaseQueries.used, rows: cost.documentsRead.used }
+        })
+      : owner.query(async ctx => {
+          const result = await ctx.runQuery(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts })
+          const cost = await ctx.meta.getTransactionMetrics()
+          return { collection, result, ranges: cost.databaseQueries.used, rows: cost.documentsRead.used }
+        })))
+    return new Map(pages.map(page => [page.collection, page]))
+  }
+  const baseline = await read(PERSONAL_EXPORT_COLLECTIONS)
+  const pinned = devGolden.ordinaryArchivePages
+  const ordinaryBaseline = [...baseline.values()].filter(({ collection }) => collection !== 'learnSeparationProofs' && collection !== 'learnPilotStimulusExposures')
+  expect(await privacyDigest(ordinaryBaseline.map(({ collection, result: { page, isDone } }) => ({ collection, page, isDone })))).toBe(pinned.resultDigest)
+  for (const { collection, ranges, rows } of ordinaryBaseline) {
+    const budget = pinned.exceptions.find(entry => entry.collections.includes(collection)) ?? pinned.default
+    expect(ranges, collection).toBeLessThanOrEqual(budget.ranges)
+    expect(rows, collection).toBeLessThanOrEqual(budget.rows)
+  }
+  expect(baseline.get('sessionContentBlocks')?.result).toMatchObject({ page: [], isDone: true })
+  const f = await pilot(false, 'ABC', false, { test: t })
+  await f.reserve()
+  await f.publish()
+  const idle = await read(PERSONAL_EXPORT_COLLECTIONS)
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  const check = await openTodayCold(f, f.graph.studySessionId, false)
+  const open = await read(PERSONAL_EXPORT_COLLECTIONS)
+  const members = await t.run(async ctx => {
+    const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique())!
+    const rows = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).take(512)
+    expect(rows.length).toBeLessThan(512)
+    return rows
+  })
+  const participantMetadata = new Set<string>(LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.export !== 'withheld').map(entry => entry.table))
+  for (const table of PERSONAL_EXPORT_COLLECTIONS) {
+    const active = open.get(table)!
+    const inactive = idle.get(table)!
+    if (participantMetadata.has(table)) {
+      expect(active.ranges, table).toBeLessThanOrEqual(inactive.ranges + 1)
+      expect(active.rows, table).toBeLessThanOrEqual(inactive.rows + active.result.page.length + 1)
+    }
+    if (table === 'learnPilotStimulusExposures') {
+      expect(active.result.page).toMatchObject([{ stimulusHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u) }])
+      continue
+    }
+    if (table === 'learnMeasurementSourceWatermarks') {
+      expect(active.result.page).toEqual([{ _id: expect.any(String), sequence: expect.any(Number), historyCoverage: 'unknown', sourceVersion: expect.any(String) }])
+      continue
+    }
+    if (participantMetadata.has(table)) {
+      const rows = active.result.page.filter(row => !members.some(member => member.table === table && member.rowId === row._id))
+      expect(rows, table).toEqual(inactive.result.page.filter(row => !members.some(member => member.table === table && member.rowId === row._id)))
+    } else {
+      expect(active, table).toEqual(inactive)
+      expect(active.result, table).toEqual(baseline.get(table)!.result)
+      if (members.some(member => member.table === table)) expect(active, table).toEqual(baseline.get(table))
+    }
+  }
+  expect(open.get('learnAssessmentOpportunities')?.result.page).toEqual(expect.arrayContaining([
+    expect.objectContaining({ _id: check.assessmentOpportunityId, phase: 'test_open' }),
+  ]))
+}, 60_000)
+
+test('an open Canvas pilot leaves its thread, activity, and command receipts outside ordinary export pages', async () => {
+  const { f } = await attachPilotCanvas()
+  const authorizationId = await authorizeExport(f.owner)
+  for (const collection of ['learningThreads', 'learningThreadActivities', 'learnActivityCommandReceipts'] as const) {
+    expect(await f.t.run(ctx => ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).first())).not.toBeNull()
+    await f.owner.query(async ctx => {
+      const result = await ctx.runQuery(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts: { cursor: null, numItems: 8 } })
+      expect(result, collection).toMatchObject({ page: [], isDone: true })
+      const cost = await ctx.meta.getTransactionMetrics()
+      expect(cost.databaseQueries.used, collection).toBeLessThanOrEqual(devGolden.ordinaryArchivePages.default.ranges)
+      expect(cost.documentsRead.used, collection).toBeLessThanOrEqual(devGolden.ordinaryArchivePages.default.rows)
+    })
+  }
+})
+
+test('lesson-block export resumes both rollout and scoped cursors', async () => {
+  const f = await pilot()
+  const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'export-cursor', adapters: false })
+  const contentId = await publishDeliveryTeaching(ordinary)
+  await f.reserve()
+  await f.publish()
+  const fromDev = await f.t.run(ctx => ctx.db.query('sessionContentBlocks').withIndex('by_userId', q => q.eq('userId', userId))
+    .paginate({ cursor: null, numItems: 1 }))
+  const authorizationId = await authorizeExport(f.owner)
+  const read = (cursor: string | null) => f.owner.query(api.dataExport.getUserDataPage, {
+    collection: 'sessionContentBlocks', authorizationId, paginationOpts: { cursor, numItems: 1 },
+  })
+  const first = await read(null)
+  expect(first.page.map(row => row._id)).toEqual(fromDev.page.map(row => row._id))
+  expect(first.continueCursor).toMatch(/^pilot-ordinary-v1:/u)
+  const next = await read(first.continueCursor)
+  const legacy = await read(fromDev.continueCursor)
+  expect(legacy.page).toEqual(next.page)
+  expect(legacy.page).toMatchObject([{ sessionContentId: contentId }])
 })
 
 test('folder deletion keeps legacy course content private through bounded cleanup', async () => {

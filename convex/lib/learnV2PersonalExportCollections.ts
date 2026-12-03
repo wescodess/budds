@@ -160,6 +160,24 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY
+const PILOT_TAGGED_EXPORT_TABLES = [
+  'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives', 'learnSourceIdentities',
+  'learnSourceSnapshots', 'learnSourceExcerpts', 'learnObjectiveSources', 'learnClaimSupports', 'studyPlans',
+  'studyPlanRevisions', 'studySessions', 'studySessionRetrievalObjectives', 'sessionContentBlocks', 'sessionContentClaims',
+  'learnJobs', 'learnLifecycleReceipts', 'learnPlanCommandReceipts', 'learnPlanAuditEvents', 'masteryAttempts', 'masteryRecords',
+  'learningThreads', 'learningThreadActivities', 'learningThreadArtifacts', 'learnActivityEvidenceLinks', 'learnActivityDecisions',
+  'learnActivityEvents', 'learnActivityCommandReceipts', 'learnAdaptiveThreadDeletionJobs',
+] as const satisfies readonly PersonalExportCollection[]
+
+const taggedExportTables = new Set<string>(PILOT_TAGGED_EXPORT_TABLES)
+export function hasPilotExportTag(table: string): table is typeof PILOT_TAGGED_EXPORT_TABLES[number] {
+  return taggedExportTables.has(table)
+}
+
+export function partitionsPilotExport(table: string) {
+  return table === 'folders' || table === 'sessionContent' || hasPilotExportTag(table)
+}
+
 export type PersonalExportContentCollection = {
   [Table in PersonalExportCollection]: typeof PERSONAL_EXPORT_COLLECTION_POLICY[Table] extends 'metadata' ? never : Table
 }[PersonalExportCollection]

@@ -1,12 +1,18 @@
 import { outsidePilotSpace } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_MANIFEST, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { isExpiredLearnRejectionReceipt } from '../../shared/learn-v2-responses'
 
 type ExportRow = Record<string, unknown> & { _id: Id<LearnMeasurementCollection> }
 type MeasurementQueryCollection = Exclude<LearnMeasurementCollection, 'learnResponseCommandReceipts'>
 type ReportSnapshotCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number], { retention: 'report_snapshot' }>['table']
+type WithheldCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFEST[number], { export: 'withheld' }>['table']
+const withheldCollections = new Set<string>(LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.export === 'withheld').map(entry => entry.table))
+
+export function withholdsMeasurementExport(collection: string): collection is WithheldCollection {
+  return withheldCollections.has(collection)
+}
 
 const metadataFields = {
   learnMeasurementDueWork: [],
@@ -119,8 +125,7 @@ export async function exportMeasurementPage(
     const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
     return { ...result, page: result.page.map(({ _id, _creationTime, stimulusHash }) => ({ _id, _creationTime, stimulusHash })) as ExportRow[] }
   }
-  if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
-    || collection === 'learnMeasurementReportRuns') {
+  if (withholdsMeasurementExport(collection)) {
     return { page: [], isDone: true, continueCursor: '' }
   }
   const result = await ctx.db.query(collection)
@@ -130,8 +135,6 @@ export async function exportMeasurementPage(
   const rows = await outsidePilotSpace(ctx, collection, result.page, true)
   for (const row of rows) {
     if ('fact' in row && row.fact.kind === 'scope_retired') continue
-    // Grant provisioning is operational access data, not a personal report.
-    if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork') continue
     const projected: ExportRow = collection === 'learnMeasurementSourceWatermarks'
       ? { _id: row._id } : { _id: row._id, _creationTime: row._creationTime, createdAt: row.createdAt }
     const record = row as unknown as Record<string, unknown>

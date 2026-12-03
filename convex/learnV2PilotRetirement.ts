@@ -15,6 +15,7 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
 import { retireLearnReportFact } from './lib/learnV2MeasurementFacts'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { hasPilotExportTag } from './lib/learnV2PersonalExportCollections'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
@@ -509,6 +510,8 @@ export const readActivationInventoryPage = internalMutation({
       if (state.native !== native || state.offset > references.length) throw new Error('Pilot inventory continuation scope changed')
       const startPosition = saved?.traversal ? JSON.stringify(state) : null
       if (native && !root && (await pilotContentId(ctx, row._id))?.userId !== marker.userId) state.unresolved = true
+      if (native && (hasPilotExportTag(table) && (!('pilotScoped' in row) || row.pilotScoped !== true)
+        || table === 'sessionContent' && (row as Doc<'sessionContent'>).pilotSpaceId !== marker.learningVoidId)) state.unresolved = true
       try {
         await follow(state, references)
         if (native && !await enrollmentAnchorsMatch(table, row)) state.unresolved = true

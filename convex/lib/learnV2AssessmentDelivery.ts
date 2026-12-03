@@ -227,7 +227,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const now = Date.now()
   const scenarioFingerprint = authority.studyCase?.scenarioFingerprint ?? await normalizedInstructionalCaseFingerprint(projection.prompt)
   const stimulusHash = await stimulusExposureHash(userId, scenarioFingerprint)
-  ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+  if (hasStoredPilotScope(row)) ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,

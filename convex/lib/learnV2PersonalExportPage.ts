@@ -1,6 +1,9 @@
 import { z } from 'zod'
+import type { PaginationResult } from 'convex/server'
 import type { Doc } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
+import { pilotPartitionPage } from './learnV2PilotBoundary'
+import { hasPilotExportTag, partitionsPilotExport, type PersonalExportCollection } from './learnV2PersonalExportCollections'
 import { privacyReadBudgetExhausted } from './learnV2PrivacyReadContext'
 
 export const PERSONAL_RESPONSE_COLLECTIONS = ['masteryAttempts', 'learningThreadActivities', 'learnResponses', 'learnResponseBodies'] as const
@@ -10,6 +13,28 @@ const continuation = z.object({
   owner: z.string(), collection: z.enum(PERSONAL_RESPONSE_COLLECTIONS),
   pending: z.array(z.string()).min(1).max(8), cursor: z.string(), done: z.boolean(),
 }).strict()
+
+type OwnerCollection = Exclude<PersonalExportCollection, 'quizAnswerAssessments' | 'audioOverviewEpisodes' | 'audioOverviewAlignments'>
+type PageOptions = { cursor: string | null, numItems: number }
+
+export function usesOrdinaryExportPartition(collection: PersonalExportCollection, cursor: string | null) {
+  return partitionsPilotExport(collection) && pilotPartitionPage(cursor, true).partitioned
+}
+
+export function ordinaryExportRange(ctx: QueryCtx, userId: string, collection: PersonalExportCollection) {
+  if (collection === 'folders' || collection === 'sessionContent') return ctx.db.query(collection)
+    .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId).eq('pilotSpaceId', undefined))
+  if (hasPilotExportTag(collection)) return ctx.db.query(collection).withIndex('by_owner_pilot', q => q.eq('userId', userId).eq('pilotScoped', undefined))
+  return null
+}
+
+export async function personalOwnerPage<C extends OwnerCollection>(ctx: QueryCtx, userId: string, collection: C, options: PageOptions): Promise<PaginationResult<Doc<C>>> {
+  const position = pilotPartitionPage(options.cursor, true)
+  const ordinary = position.partitioned ? ordinaryExportRange(ctx, userId, collection) : null
+  if (!ordinary) return await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId as never)).paginate(options)
+  const result = await ordinary.paginate({ ...options, cursor: position.cursor })
+  return { ...result, page: result.page as unknown as Doc<C>[], continueCursor: result.isDone ? result.continueCursor : position.continuation(result.continueCursor) }
+}
 
 // A native page is read once. If its projections exhaust the shared budget,
 // resume the remaining IDs before advancing to that page's native cursor.
@@ -34,7 +59,7 @@ export async function personalResponsePage<C extends Collection, R>(ctx: QueryCt
     done = parsed.done
   }
   else {
-    const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId as never)).paginate(options)
+    const result = await personalOwnerPage(ctx, userId, collection, options)
     rows = result.page
     cursor = result.continueCursor
     done = result.isDone
