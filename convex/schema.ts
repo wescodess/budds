@@ -1602,6 +1602,10 @@ export default defineSchema({
     hasCanvasContinuations: v.optional(v.literal(true)),
     hasCarriedApplications: v.optional(v.boolean()),
     hasWorkPlanPins: v.optional(v.literal(true)),
+    legacyCarriesConverted: v.optional(v.literal(true)),
+    legacyCarryConversion: v.optional(v.object({
+      headRevisionId: v.id('studyPlanRevisions'), cursor: v.union(v.string(), v.null()), pending: v.array(v.id('learnAssessmentOpportunities')),
+    })),
     reflowAuthority: v.optional(v.object({
       headRevisionId: v.id('studyPlanRevisions'), blueprintRevisionId: v.id('learnBlueprintRevisions'), blueprintRecordRevision: v.number(),
       ancestors: v.array(v.object({ id: v.id('studyPlanRevisions'), revision: v.number(), acceptedRecordRevision: v.number() })),
@@ -1616,6 +1620,9 @@ export default defineSchema({
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), studySessionId: v.optional(v.id('studySessions')),
     threadId: v.optional(v.id('learningThreads')), fixed: v.optional(v.boolean()), releasedAt: v.optional(v.number()), releaseDeadline: v.optional(v.number()),
     sourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
+    legacyCarry: v.optional(v.object({
+      coldPlan: v.optional(v.object({ id: v.id('studyPlanRevisions'), revision: v.number(), acceptedRecordRevision: v.number() })),
+    })),
   }).index('by_userId_and_studyPlanRevisionId_and_releasedAt', ['userId', 'studyPlanRevisionId', 'releasedAt'])
     .index('by_userId_and_learningVoidId_and_releasedAt', ['userId', 'learningVoidId', 'releasedAt'])
     .index('by_userId_and_studyPlanId_and_releasedAt_and_fixed', ['userId', 'studyPlanId', 'releasedAt', 'fixed'])
@@ -1927,6 +1934,7 @@ export default defineSchema({
     .index('by_userId_and_threadId', ['userId', 'threadId'])
     .index('by_userId_and_slotKey', ['userId', 'slotKey']),
   learnAssessmentOpportunities: defineTable(measurementStorage.assessmentOpportunityFields)
+    .index('byUserIdLearningVoidIdStudyPlanIdKindWorkPlanPinIdPlanRevision', ['userId', 'learningVoidId', 'contextPins.studyPlanId', 'purpose.kind', 'workPlanPinId', 'contextPins.planRevision'])
     .index('byUserIdTodayAdmissionPlanVersionKindPhaseCloseAtDelayedCheckId', ['userId', 'todayAdmission', 'contextPins.canvas.planVersion', 'purpose.kind', 'phase', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', ['userId', 'todayAdmission', 'closeAt', 'delayedCheckId'])
     .index('by_userId_and_todayAdmission_and_openAt', ['userId', 'todayAdmission', 'openAt'])

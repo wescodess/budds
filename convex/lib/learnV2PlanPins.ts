@@ -10,7 +10,8 @@ type Pin = Doc<'learnPlanWorkPins'>
 type PlanReference = Pick<Pin, 'studyPlanId' | 'studyPlanRevisionId' | 'planRevision' | 'planRecordRevision'>
 type AssessmentReference = Pick<Assessment, '_id' | 'userId' | 'learningVoidId' | 'contextPins' | 'workPlanPinId'>
 type Catalog = Doc<'learnAssessmentCatalogs'>
-type AssessmentPinOptions = { plan?: Plan, boundSession?: boolean, sourceSnapshotIds?: Id<'learnSourceSnapshots'>[], catalog?: Catalog | null }
+type AssessmentPinOptions = { plan?: Plan, boundSession?: boolean, sourceSnapshotIds?: Id<'learnSourceSnapshots'>[], catalog?: Catalog | null,
+  legacyCarry?: NonNullable<Pin['legacyCarry']> }
 type DueWork = Doc<'learnMeasurementDueWork'>
 
 const MAX_WINDOW_END = 8_640_000_000_000_000
@@ -114,9 +115,11 @@ async function insertLearnPlanPin(ctx: MutationCtx, fields: Omit<Pin, '_id' | '_
 }
 
 export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: AssessmentReference & Pick<Assessment, 'purpose' | 'phase' | 'openAt' | 'closeAt' | 'submissionId'>,
-  { plan, boundSession = true, sourceSnapshotIds, catalog }: AssessmentPinOptions = {}) {
+  { plan, boundSession = true, sourceSnapshotIds, catalog, legacyCarry }: AssessmentPinOptions = {}) {
   if (row.purpose.kind === 'calibration' || row.contextPins.kind === 'calibration' || ['invalid', 'cancelled', 'abandoned'].includes(row.phase)) return undefined
-  if (!await readLearnPlanPinCatalog(ctx, row.userId, catalog)) return undefined
+  if (legacyCarry) {
+    if (row.purpose.kind !== 'independent_application' || row.contextPins.kind !== 'session' || !boundSession || !plan) return undefined
+  } else if (!await readLearnPlanPinCatalog(ctx, row.userId, catalog)) return undefined
   const ref = row.contextPins
   const now = Date.now()
   const waiting = row.purpose.kind === 'measurement_delayed' && (!boundSession || now < row.openAt || now >= row.closeAt)
@@ -153,14 +156,23 @@ export async function retainLearnAssessmentPlanPin(ctx: MutationCtx, row: Assess
     userId: row.userId, learningVoidId: row.learningVoidId, studyPlanId: ref.studyPlanId, studyPlanRevisionId: ref.studyPlanRevisionId,
     planRevision: ref.planRevision, planRecordRevision: ref.planRecordRevision, assessmentOpportunityId: row._id, releaseDeadline: releaseDeadline(row), ...session,
     ...(sourceSnapshotIds?.length ? { sourceSnapshotIds } : {}),
+    ...(legacyCarry ? { legacyCarry } : {}),
     ...(waiting ? { releasedAt: now } : {}),
   })
   if (id) await ctx.db.patch(row._id, { workPlanPinId: id })
   return id
 }
 
+export async function hasPublishedLearnAssessmentFeedback(ctx: ReadCtx, row: Assessment) {
+  const { submissionId, authoritativeAttemptId } = row
+  if (!submissionId || !authoritativeAttemptId) return false
+  const feedback = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
+    q.eq('userId', row.userId).eq('submissionId', submissionId)).first()
+  return feedback?.assessmentOpportunityId === row._id && feedback.attemptId === authoritativeAttemptId && feedback.content.status !== 'pending'
+}
+
 export async function insertLearnPinnedAssessment(ctx: MutationCtx, fields: Omit<Assessment, '_id' | '_creationTime' | 'workPlanPinId'>,
-  { boundSession = fields.purpose.kind !== 'measurement_delayed', ...options }: AssessmentPinOptions = {}) {
+  { boundSession = fields.purpose.kind !== 'measurement_delayed', ...options }: Omit<AssessmentPinOptions, 'legacyCarry'> = {}) {
   const id = await ctx.db.insert('learnAssessmentOpportunities', fields)
   await retainLearnAssessmentPlanPin(ctx, { ...fields, _id: id }, { ...options, boundSession })
   return id

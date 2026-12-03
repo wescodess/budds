@@ -4,11 +4,10 @@ import { getDocumentSize } from 'convex/values'
 import { replayAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { CANVAS_ASSESSMENT_ACTIVITY_BYTES, storedPlan } from './learnAdaptiveActivityPlan'
-import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
+import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
 import { acceptedPlanRecordRevision, activeLearnPinnedSessions, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
-import { readPreservedReflowSessionIds } from './learnV2SchedulingProjection'
 import { hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
   requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { getLearnSession, hasCompactOrdinarySessions, hasLegacyFixedSessionInventory, legacyLearnSessionReads, LEARN_DELAYED_DELIVERY_VERSION, projectLearnSessionState,
@@ -318,7 +317,7 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
       || !learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived'
       || learningVoid.activeBlueprintRevisionId !== blueprint?._id || blueprint?.userId !== userId || blueprint.status !== 'accepted'
       || blueprint.learningVoidId !== learningVoid._id || blueprint.recordRevision !== lineage.blueprintRecordRevision) return null
-    let coldPlanRevisionId: Id<'studyPlanRevisions'> | undefined
+    let coldPlan: NonNullable<Doc<'learnPlanWorkPins'>['legacyCarry']>['coldPlan']
     if (session.canvasColdCheckId) {
       if (!pins.canvas) return null
       const { thread, activity } = await readPinnedCanvasRows(ctx, pins.canvas)
@@ -339,9 +338,12 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
         || cold.contextPins.kind !== 'session' || !cold.contextPins.canvas || cold.contextPins.studySessionId === session._id
         || cold.contextPins.planRevision > pins.planRevision) return null
       if (cold.workPlanPinId) {
-        const coldPlan = await readLearnAuthorityDocument(ctx, cold.contextPins.studyPlanRevisionId)
-        if (!coldPlan || !await readLearnAssessmentPlanPin(ctx, cold, coldPlan, true)) return null
-      } else if (!currentPlanPins(lineage, cold.contextPins)) return null
+        const historical = await readLearnAuthorityDocument(ctx, cold.contextPins.studyPlanRevisionId)
+        if (!historical || !await readLearnAssessmentPlanPin(ctx, cold, historical, true)) return null
+      } else {
+        if (!currentPlanPins(lineage, cold.contextPins)) return null
+        coldPlan = lineage.revisions.get(cold.contextPins.studyPlanRevisionId)
+      }
       const assignment = await readLearnAuthorityDocument(ctx, cold.assignmentId)
       const check = await getLearnSession(ctx, cold.contextPins.studySessionId, legacy)
       if (assignment?.userId !== userId || assignment.status !== 'admitted' || assignment.flow !== 'v2_canvas'
@@ -350,7 +352,6 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
         || check.assessmentOpportunityId !== cold._id || check.studyPlanRevisionId !== cold.contextPins.studyPlanRevisionId
         || check.primaryObjectiveId !== cold.objectiveId || check.startedSessionContentId !== cold.contextPins.sessionContentId
         || check.startedSessionContentRevision !== cold.contextPins.contentRevision) return null
-      coldPlanRevisionId = cold.contextPins.studyPlanRevisionId
     }
     if (opportunity.assessmentPins.kind !== 'session_application' || !content.assessmentRubricSnapshot) return null
     let rubric: unknown
@@ -361,8 +362,9 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
       q.eq('userId', userId).eq('sessionContentId', content._id)), 16, 256 * 1024)
     if (!blocks) return null
     const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
-    if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== opportunity.assessmentPins.promptDigest
-      || !await isLearnV2ContentEvidenceReady(ctx, userId, content, lineage.learningVoidId, opportunity.assessmentPins.supportManifestDigest)) return null
+    if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== opportunity.assessmentPins.promptDigest) return null
+    const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, lineage.learningVoidId, opportunity.assessmentPins.supportManifestDigest)
+    if (!sources) return null
     if (!source && plans && !plans.has(session.studyPlanRevisionId))
       plans.set(session.studyPlanRevisionId, await readLearnAuthorityDocument(ctx, session.studyPlanRevisionId))
     const plan = source ?? (plans ? plans.get(session.studyPlanRevisionId) : await readLearnAuthorityDocument(ctx, session.studyPlanRevisionId))
@@ -370,7 +372,7 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
       || plan.studyPlanId !== lineage.studyPlanId || plan.blueprintRevisionId !== lineage.blueprintRevisionId
       || plan.blueprintRecordRevision !== lineage.blueprintRecordRevision || plan.revision !== pins.planRevision
       || acceptedPlanRecordRevision(plan) !== pins.planRecordRevision) return null
-    return { coldPlanRevisionId, closeAt: opportunity.closeAt, submitted: opportunity.submissionId !== undefined }
+    return { coldPlan, sourceSnapshotIds: [...sources] }
   })
 }
 
@@ -401,10 +403,17 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
       if (!isStoredLearnApplication(session)) return true
       const legacy = legacyLearnSessionReads(ctx)
       const incomplete = legacy.incomplete
+      const coldPlan = pinned.legacyCarry?.coldPlan
+      if (coldPlan && coldPlan.id !== plan._id) {
+        const historical = await readLearnAuthorityDocument(ctx, coldPlan.id)
+        if (!historical || !samePlanScope(historical, plan, userId) || historical.revision !== coldPlan.revision
+          || acceptedPlanRecordRevision(historical) !== coldPlan.acceptedRecordRevision) return false
+      }
       const binding = await readLearnStartedSessionBinding(ctx, userId, session, {
         studyPlanId: plan.studyPlanId, learningVoidId: plan.learningVoidId,
         blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision,
-        revisions: new Map([[plan._id, { id: plan._id, revision: plan.revision, acceptedRecordRevision: pinned.planRecordRevision }]]),
+        revisions: new Map([...(coldPlan ? [[coldPlan.id, coldPlan] as const] : []),
+          [plan._id, { id: plan._id, revision: plan.revision, acceptedRecordRevision: pinned.planRecordRevision }]]),
       }, plan, legacy)
       if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
       return !!binding
@@ -426,54 +435,6 @@ async function* carriedSessionRows(ctx: ReadCtx, userId: string, activeId: Plan[
     q.eq('userId', userId).eq('carriedPlanRevisionId', activeId)))
   yield* readLegacyLearnSessionRange(ctx, ctx.db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_carriedPlanRevisionId', q =>
     q.eq('userId', userId).eq('hasCompactState', undefined).eq('carriedPlanRevisionId', activeId)), legacy)
-}
-
-export async function hasLiveLegacyCarry(ctx: ReadCtx, userId: string, plan: Plan) {
-  ctx = learnReadContext(ctx)
-  const legacy = legacyLearnSessionReads(ctx)
-  const incomplete = legacy.incomplete
-  for await (const session of carriedSessionRows(ctx, userId, plan._id, legacy)) {
-    if (session.status !== 'in_progress' || !isStoredLearnApplication(session)) continue
-    const row = await ctx.db.get(session.assessmentOpportunityId!)
-    if (row?.userId === userId && row.learningVoidId === plan.learningVoidId && !row.workPlanPinId
-      && !['invalid', 'cancelled', 'abandoned'].includes(row.phase) && row.contextPins.kind === 'session'
-      && row.contextPins.studySessionId === session._id && row.contextPins.studyPlanRevisionId === session.studyPlanRevisionId
-      && row.contextPins.studyPlanId === plan.studyPlanId) return true
-  }
-  if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
-  return false
-}
-
-export async function hasLivePreUpgradeCanvasCarry(ctx: ReadCtx, root: PlanRoot, plan: Plan, now: number) {
-  ctx = learnReadContext(ctx)
-  const legacy = legacyLearnSessionReads(ctx)
-  const incomplete = legacy.incomplete
-  const candidates = ctx.db.query('studySessions').withIndex('by_userId_status_assessmentPurpose_carriedPlanRevisionId', q =>
-    q.eq('userId', root.userId).eq('status', 'in_progress').eq('assessmentPurpose', 'independent_application').gt('carriedPlanRevisionId', undefined))
-  for await (const original of readLegacyLearnSessionRange(ctx, candidates, legacy)) {
-    if (!original.canvasColdCheckId) continue
-    const session = await readLearnSessionFromOriginal(ctx, original)
-    if (!session?.canvasColdCheckId || session.status !== 'in_progress' || !isStoredLearnApplication(session)
-      || !session.carriedPlanRevisionId || session.studyPlanRevisionId === session.carriedPlanRevisionId) continue
-    const lineage = await readLearnPlanLineage(ctx, root, plan)
-    if (!lineage) continue
-    const origin = lineage.revisions.get(session.studyPlanRevisionId)
-    const destination = lineage.revisions.get(session.carriedPlanRevisionId)
-    if (!origin || !destination) {
-      if (lineage.legacyParentRevisionId) throwLearnReadBudgetExceeded()
-      continue
-    }
-    if (destination.revision <= origin.revision) continue
-    const target = destination.id === plan._id ? plan : await readLearnAuthorityDocument(ctx, destination.id)
-    if (!target || !samePlanScope(target, plan, root.userId) || target.revision !== destination.revision
-      || acceptedPlanRecordRevision(target) !== destination.acceptedRecordRevision
-      || !readPreservedReflowSessionIds(target.resultSnapshot)?.includes(session._id)) continue
-    const binding = await readLearnStartedSessionBinding(ctx, root.userId, session, lineage, undefined, legacy)
-    if (binding && (binding.submitted || now < binding.closeAt)) return true
-    if (!binding && lineage.legacyParentRevisionId) throwLearnReadBudgetExceeded()
-  }
-  if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
-  return false
 }
 
 async function* pinnedSessionRows(ctx: ReadCtx, userId: string, fixed: boolean, legacy: ReturnType<typeof legacyLearnSessionReads>, planId?: Plan['studyPlanId']) {

@@ -1372,6 +1372,7 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
   if (mode === 'marked legacy rollback') {
     planId = await f.t.run(async ctx => {
       const head = await seedPreDeferralReflow(ctx, planId, Date.now())
+      await ctx.db.patch(head, { resultSnapshot: legacyCarrySnapshot(started._id) })
       await ctx.db.patch(f.graph.studyPlanId, { hasCarriedApplications: true, reflowAuthority: undefined })
       await patchLearnSession(ctx, started._id, { carriedPlanRevisionId: head })
       await ctx.db.patch(application._id, { workPlanPinId: undefined })
@@ -1380,6 +1381,7 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
     })
   }
   const rollback = mode !== 'enabled'
+  let workPlanPinId = mode === 'marked legacy rollback' ? undefined : application.workPlanPinId
   for (let index = 0; index < count; index++) {
     if (rollback) await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: false })
     policy.responses = !rollback
@@ -1391,7 +1393,12 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
     policy.responses = true
     if (rollback) expect(await f.t.mutation(internal.learnV2Access.setTodayDeliveryAvailability, { enabled: true })).toEqual({ enabled: true })
     expect(reflow.result).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
-    expect(reflow.metrics.documentsWritten.used).toBe(0)
+    const storedApplication = (await f.t.run(ctx => ctx.db.get(application._id)))!
+    if (mode === 'marked legacy rollback' && index === 0) {
+      workPlanPinId = storedApplication.workPlanPinId
+      expect(workPlanPinId).toBeDefined()
+      expect(reflow.metrics.documentsWritten.used).toBeGreaterThan(0)
+    } else expect(reflow.metrics.documentsWritten.used).toBe(0)
     expect(reflow.metrics.functionsScheduled.used).toBe(0)
     expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: planId })
     const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))!
@@ -1401,8 +1408,7 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: f.graph.studySessionId })
     const carriedPlanRevisionId = mode === 'marked legacy rollback' ? planId : undefined
     expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toEqual({ ...started, carriedPlanRevisionId })
-    const workPlanPinId = mode === 'marked legacy rollback' ? undefined : application.workPlanPinId
-    expect(await f.t.run(ctx => ctx.db.get(application._id))).toEqual({ ...application, workPlanPinId })
+    expect(storedApplication).toEqual({ ...application, workPlanPinId })
     expect(await f.t.run(ctx => ctx.db.get(application.deliveryGrantId!))).toEqual(grant)
     expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId,
       studySessionId: f.graph.studySessionId })).toMatchObject({ studySessionId: f.graph.studySessionId, status: 'in_progress', content: { revision: 1 } })
@@ -2267,6 +2273,21 @@ async function restoreCapturedDevCanvasCarry() {
   return { t, owner, studyPlanId, studyPlanRevisionId, studySessionId, read, answer }
 }
 
+function legacyCarrySnapshot(...preservedSessionIds: Id<'studySessions'>[]) {
+  return JSON.stringify({ version: 'learn-v2.session-reflow.v1', preservedSessionIds, replacedSessionIds: [], replacements: [] })
+}
+
+async function readCapturedCarryPin(f: Awaited<ReturnType<typeof restoreCapturedDevCanvasCarry>>) {
+  return await f.t.run(async ctx => {
+    const session = (await ctx.db.get(f.studySessionId))!
+    const row = (await ctx.db.get(session.assessmentOpportunityId!))!
+    const pin = row.workPlanPinId ? await ctx.db.get(row.workPlanPinId) : null
+    const work = pin && await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+      q.eq('userId', pin.userId).eq('key', `plan-pin-release:${pin._id}`)).unique()
+    return { row, pin, work }
+  })
+}
+
 test.each([true, false])('reflow defers a live Canvas carry captured on dev with responses enabled=%s', async responses => {
   const f = await restoreCapturedDevCanvasCarry()
   const snapshot = () => f.t.run(async ctx => ({ root: await ctx.db.get(f.studyPlanId), plan: await ctx.db.get(f.studyPlanRevisionId),
@@ -2284,9 +2305,14 @@ test.each([true, false])('reflow defers a live Canvas carry captured on dev with
     metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(result).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
-  expect(metrics.documentsWritten.used).toBe(0)
   expect(metrics.functionsScheduled.used).toBe(0)
-  expect(await snapshot()).toEqual(initial)
+  const converted = await snapshot()
+  expect(converted.root).toMatchObject({ activeRevisionId: f.studyPlanRevisionId, legacyCarriesConverted: true, hasWorkPlanPins: true })
+  expect({ plan: converted.plan, session: converted.session }).toEqual({ plan: initial.plan, session: initial.session })
+  const { row, pin, work } = await readCapturedCarryPin(f)
+  expect(pin).toMatchObject({ studySessionId: f.studySessionId, studyPlanRevisionId: initial.session!.studyPlanRevisionId,
+    releaseDeadline: row.closeAt + 24 * 60 * 60_000, legacyCarry: expect.any(Object) })
+  expect(work).toMatchObject({ workPlanPinId: pin?._id, dueAt: pin?.releaseDeadline, kind: 'plan_pin_release' })
   policy.responses = true
   expect(await f.read()).toEqual(prompt)
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
@@ -2307,6 +2333,19 @@ test.each([true, false])('35 rollback reflow attempts preserve the playable Canv
   expect(before.session?.carriedPlanRevisionId).toBe(f.studyPlanRevisionId)
   policy.responses = false
   if (!canvasEntitled) await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  const command = { studyPlanRevisionId: head, expectedPlanRecordRevision: 1, idempotencyKey: 'captured_ancestor_legacy_conversion_12345' }
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  const converted = await snapshot()
+  expect(converted.root).toMatchObject({ activeRevisionId: head, legacyCarriesConverted: true })
+  expect({ plan: converted.plan, session: converted.session }).toEqual({ plan: before.plan, session: before.session })
+  const firstPin = (await readCapturedCarryPin(f)).pin!
+  expect(firstPin).toMatchObject({ studyPlanRevisionId: before.session!.studyPlanRevisionId, studySessionId: f.studySessionId })
+  if (!canvasEntitled) {
+    await runLearnDueCron(f.t)
+    expect((await readCapturedCarryPin(f)).pin).toEqual(firstPin)
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    policy.responses = true
+  }
   for (let attempt = 0; attempt < 35; attempt++) {
     const { result, metrics } = await f.owner.mutation(async ctx => ({
       result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
@@ -2316,13 +2355,101 @@ test.each([true, false])('35 rollback reflow attempts preserve the playable Canv
     expect(result).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
     expect([metrics.documentsWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0])
   }
-  expect(await snapshot()).toEqual(before)
+  expect(await snapshot()).toEqual(converted)
+  expect((await readCapturedCarryPin(f)).pin).toEqual(firstPin)
   policy.responses = true
-  if (!canvasEntitled) await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
   const restored = await f.read()
   expect(restored?.status).toBe('started')
   expect(restored?.responsePrompt).toEqual(prompt?.responsePrompt)
   expect(await f.answer()).toMatchObject({ kind: 'accepted' })
+}, 30_000)
+
+test('a budget-bound legacy carry conversion resumes its persisted candidate', async () => {
+  const f = await restoreCapturedDevCanvasCarry()
+  const { row } = await readCapturedCarryPin(f)
+  const root = () => f.t.run(ctx => ctx.db.get(f.studyPlanId))
+  const command = { studyPlanRevisionId: f.studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'resume_legacy_carry_conversion_12345' }
+  policy.responses = false
+  const limited = await f.owner.mutation(ctx => ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, command, {
+    transactionLimits: { databaseQueries: 18 },
+  }))
+  expect(limited).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await root()).toMatchObject({ activeRevisionId: f.studyPlanRevisionId,
+    legacyCarryConversion: { headRevisionId: f.studyPlanRevisionId, cursor: null, pending: [row._id] } })
+  expect((await root())?.legacyCarriesConverted).toBeUndefined()
+  expect((await readCapturedCarryPin(f)).pin).toBeNull()
+
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  expect(await root()).toMatchObject({ activeRevisionId: f.studyPlanRevisionId, legacyCarriesConverted: true })
+  expect((await root())?.legacyCarryConversion).toBeUndefined()
+  expect((await readCapturedCarryPin(f)).pin).toMatchObject({ studySessionId: f.studySessionId })
+  policy.responses = true
+  expect(await f.answer()).toMatchObject({ kind: 'accepted' })
+}, 30_000)
+
+test('legacy carry conversion checkpoints wide pre-upgrade ancestors before retrying', async () => {
+  const f = await restoreCapturedDevCanvasCarry()
+  const padding = JSON.stringify({ padding: 'x'.repeat(990 * 1024) })
+  let head = f.studyPlanRevisionId
+  for (let pass = 0; pass < 18; pass++) {
+    head = await f.t.run(async ctx => {
+      const successor = await seedPreDeferralReflow(ctx, head, Date.now())
+      await ctx.db.patch(head, { status: 'superseded', recordRevision: 2, ...(pass ? { resultSnapshot: padding } : {}) })
+      return successor
+    })
+  }
+  await f.t.run(ctx => ctx.db.patch(f.studyPlanId, { reflowAuthority: undefined }))
+  policy.responses = false
+  const command = { studyPlanRevisionId: head, expectedPlanRecordRevision: 1, idempotencyKey: 'checkpoint_wide_legacy_carry_12345' }
+  const first = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, command), metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(first.result).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(first.metrics.bytesRead.remaining).toBeGreaterThan(0)
+  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ activeRevisionId: head,
+    reflowAuthority: { legacyParentRevisionId: expect.any(String) }, legacyCarryConversion: { pending: [expect.any(String)] } })
+
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ activeRevisionId: head, legacyCarriesConverted: true })
+  policy.responses = true
+  expect(await f.answer()).toMatchObject({ kind: 'accepted' })
+}, 120_000)
+
+test('legacy carry conversion finishes later pages after the first page creates a pin', async () => {
+  const f = await restoreCapturedDevCanvasCarry()
+  const { row } = await readCapturedCarryPin(f)
+  const { _id, _creationTime, ...fields } = row
+  vi.setSystemTime(Math.max(Date.now(), _creationTime + 1))
+  await f.t.run(async ctx => {
+    for (let i = 0; i < 6; i++) await ctx.db.insert('learnAssessmentOpportunities', {
+      ...fields, phase: 'cancelled', delayedCheckId: `closed-legacy-application-${i}`,
+    })
+  })
+  policy.responses = false
+  const command = { studyPlanRevisionId: f.studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'page_legacy_carry_conversion_12345' }
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ legacyCarryConversion: { cursor: expect.any(String), pending: [] } })
+  const firstPin = (await readCapturedCarryPin(f)).pin!
+  expect(firstPin.studySessionId).toBe(f.studySessionId)
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ activeRevisionId: f.studyPlanRevisionId, legacyCarriesConverted: true })
+  expect((await readCapturedCarryPin(f)).pin).toEqual(firstPin)
+}, 30_000)
+
+test('a converted legacy carry releases its pin at the deadline during Canvas revocation', async () => {
+  const f = await restoreCapturedDevCanvasCarry()
+  policy.responses = false
+  await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  const command = { studyPlanRevisionId: f.studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'expiry_converted_legacy_carry_12345' }
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  const { pin } = await readCapturedCarryPin(f)
+  vi.setSystemTime(pin!.releaseDeadline! + 1)
+  await runLearnDueCron(f.t)
+  const closed = await readCapturedCarryPin(f)
+  expect(closed.row).toMatchObject({ phase: 'cancelled', reasonCode: 'system_due_work_late' })
+  expect(closed.pin?.releasedAt).toBeDefined()
+  expect(closed.work).toBeNull()
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toMatchObject({ successorPlanRevisionId: expect.any(String) })
 }, 30_000)
 
 test('addressed and bulk expiry leave a withdrawn pre-upgrade Canvas carry unchanged', async () => {
@@ -2501,7 +2628,7 @@ test('an overlapping availability snapshot returns recoverable without changing 
   expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ activeRevisionId: f.planId })
 })
 
-test('Dev’s parent-linked carry remains available while its stored carry defers reflow', async () => {
+test('a preserved parent-linked carry converts even without a stored Canvas entitlement', async () => {
   const f = await startedCarry()
   await f.t.run(async ctx => {
     const state = (await ctx.db.query('learnSessionStates').withIndex('by_sessionId', q => q.eq('sessionId', f.session._id)).unique())!
@@ -2511,16 +2638,23 @@ test('Dev’s parent-linked carry remains available while its stored carry defer
     await ctx.db.patch(f.application._id, { workPlanPinId: undefined })
     await ctx.db.delete(f.application.workPlanPinId!)
     await ctx.db.patch(f.session.studyPlanRevisionId, { status: 'superseded', recordRevision: 2 })
+    await ctx.db.patch(f.planId, { resultSnapshot: legacyCarrySnapshot(f.session._id) })
     await ctx.db.patch(f.graph.studyPlanId, { reflowAuthority: undefined, hasCarriedApplications: true })
   })
   expect(await f.owner.query(api.learnV2Journey.listHub, {})).toMatchObject({ items: [expect.objectContaining({ nextAction: 'mastery' })] })
   expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: f.session._id }))
     .toMatchObject({ status: 'in_progress' })
+  await f.t.run(async ctx => {
+    const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', deliveryIdentity.tokenIdentifier)).unique())!
+    await ctx.db.patch(owner._id, { learnAdaptiveExperienceEntitlement: undefined })
+  })
+  policy.responses = false
   const result = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'upgrade_parent_linked_carry_12345' })
   expect(result).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   expect(await f.t.run(ctx => getLearnSession(ctx, f.session._id))).toMatchObject({ carriedPlanRevisionId: f.planId })
-  expect(await f.t.run(ctx => ctx.db.get(f.application._id))).not.toHaveProperty('workPlanPinId')
+  expect(await f.t.run(ctx => ctx.db.get(f.application._id))).toMatchObject({ workPlanPinId: expect.any(String) })
+  expect(await f.t.run(ctx => ctx.db.get(f.graph.studyPlanId))).toMatchObject({ legacyCarriesConverted: true })
 })
 
 test('reflow defers without reading the carried session’s wide parent-linked history', async () => {

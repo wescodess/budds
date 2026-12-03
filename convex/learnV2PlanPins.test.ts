@@ -23,6 +23,7 @@ test('all plan pin creation and activation routes use the shared writer', () => 
   expect(callers).toEqual({
     'lib/learnV2Measurement.ts': 1,
     'lib/learnV2MeasurementDueWork.ts': 2,
+    'lib/learnV2LegacyCarries.ts': 1,
     'lib/learnV2SessionApplication.ts': 1,
     'lib/learnV2DelayedDelivery.ts': 2,
     'lib/learnV2AssessmentDelivery.ts': 1,

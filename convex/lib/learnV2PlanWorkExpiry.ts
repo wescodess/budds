@@ -2,7 +2,7 @@ import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_SYSTEM_DUE_WORK_LATE } from '../../shared/learn-v2-delayed-check'
 import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck } from './learnV2MeasurementDueWork'
-import { matchesLearnAssessmentPlanPin, patchLearnAssessment, releaseLearnPlanPinRecord } from './learnV2PlanPins'
+import { hasPublishedLearnAssessmentFeedback, matchesLearnAssessmentPlanPin, patchLearnAssessment, releaseLearnPlanPinRecord } from './learnV2PlanPins'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 
 const activePhases = new Set(['preparing', 'ready', 'test_open'])
@@ -20,7 +20,7 @@ async function isCanvasPlanWork(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>,
 async function planWorkScopeLoss(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>, unanswered?: { row: Doc<'learnAssessmentOpportunities'> | null }) {
   const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', pin.userId)).unique()
   if (owner?.learnV2Entitlement?.enabled !== true) return LEARN_SYSTEM_DUE_WORK_LATE
-  if (unanswered && owner.learnAdaptiveExperienceEntitlement?.enabled !== true && await isCanvasPlanWork(ctx, pin, unanswered.row))
+  if (unanswered && !pin.legacyCarry && owner.learnAdaptiveExperienceEntitlement?.enabled !== true && await isCanvasPlanWork(ctx, pin, unanswered.row))
     return 'canvas_not_admitted'
   const learningVoid = await ctx.db.get(pin.learningVoidId)
   if (learningVoid?.userId !== pin.userId || learningVoid.status === 'archived') return LEARN_SYSTEM_DUE_WORK_LATE
@@ -72,11 +72,7 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
     if (!options.sweep) return null
     if (expired || !['submitted_sealed', 'scoring_pending', 'scored_pass', 'scored_fail', 'retryable_failure', 'reconciliation_required'].includes(row.phase))
       return await release()
-    const feedback = row.authoritativeAttemptId && await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId_and_submissionId', q =>
-      q.eq('userId', pin.userId).eq('submissionId', row.submissionId!)).first()
-    const published = feedback && feedback.assessmentOpportunityId === row._id && feedback.attemptId === row.authoritativeAttemptId
-      && feedback.content.status !== 'pending'
-    return published || await closedWorkThread(ctx, pin, true) || await planWorkScopeLoss(ctx, pin) || await lostAssessmentAuthority(ctx, row, pin)
+    return await hasPublishedLearnAssessmentFeedback(ctx, row) || await closedWorkThread(ctx, pin, true) || await planWorkScopeLoss(ctx, pin) || await lostAssessmentAuthority(ctx, row, pin)
       ? await release() : null
   }
 

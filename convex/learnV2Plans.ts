@@ -4,13 +4,14 @@ import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, hasLiveLegacyCarry, hasLivePreUpgradeCanvasCarry, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
+import { convertLegacyCarries, shouldConvertLegacyCarries } from './lib/learnV2LegacyCarries'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
-import { readPreservedReflowSessionIds, readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
+import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
 import { v, type Infer } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
@@ -541,20 +542,29 @@ const reflow = {
     if (!planRoot || planRoot.userId !== userId || planRoot.learningVoidId !== learningVoid._id
       || planRoot.activeRevisionId !== plan._id) throw new Error('Study-plan revision is not current')
     const hasPins = learningVoid.hasWorkPlanPins === true || planRoot.hasWorkPlanPins === true
+    const resumingConversion = !planRoot.legacyCarriesConverted && planRoot.legacyCarryConversion?.headRevisionId === plan._id
     if (learningVoid.status === 'archived' && (LEARN_MEASUREMENT_CAPABILITIES.responses || hasPins || learningVoid.hasTodayAuthorities))
       throw new Error('Learning Void is archived')
-    if (hasPins && await activeLearnVoidPlanPins(learnReadContext(ctx), userId, learningVoid._id).first()) return reflowDeferred
+    if (!resumingConversion && hasPins && await activeLearnVoidPlanPins(learnReadContext(ctx), userId, learningVoid._id).first()) return reflowDeferred
     if (learningVoid.hasTodayAuthorities) {
       const ledger = await readTodayAdmissionLedger(learnReadContext(ctx), userId)
       if (ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id)) return reflowDeferred
     }
-    if (planRoot.hasCarriedApplications && await hasLiveLegacyCarry(ctx, userId, plan)) return reflowDeferred
-    const preUpgradeReflow = planRoot.hasCarriedApplications === undefined && !planRoot.reflowAuthority
-      && plan.changeReason === 'future_incomplete_reflow' && plan.parentRevisionId !== undefined
-    if (preUpgradeReflow && hasStoredCanvasEntitlement && (plan.revision > 2 || readPreservedReflowSessionIds(plan.resultSnapshot)?.length)
-      && await hasLivePreUpgradeCanvasCarry(ctx, planRoot, plan, now)) return reflowDeferred
+    const converted = shouldConvertLegacyCarries(planRoot, plan, hasStoredCanvasEntitlement)
+      ? { legacyCarriesConverted: true as const, legacyCarryConversion: undefined } : undefined
+    if (converted) {
+      const conversion = await convertLegacyCarries(ctx, planRoot, plan, now)
+      if (conversion === 'incomplete') return schedulingUnavailable
+      if (conversion === 'pinned' || resumingConversion && hasPins && await activeLearnVoidPlanPins(learnReadContext(ctx), userId, learningVoid._id).first()) {
+        await ctx.db.patch(planRoot._id, converted)
+        return reflowDeferred
+      }
+    }
     const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
-    if (!storedInput) return schedulingUnavailable
+    if (!storedInput) {
+      if (converted) await ctx.db.patch(planRoot._id, converted)
+      return schedulingUnavailable
+    }
     const measurementPlan = hasPins || planRoot.hasCanvasContinuations === true || planRoot.hasCarriedApplications === true
     if (measurementPlan) ctx = learnReadContext(ctx)
     await requireLearnActiveWorkPlan(ctx, userId, plan)
@@ -611,7 +621,7 @@ const reflow = {
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,
-      hasCarriedApplications: planRoot.hasCarriedApplications ?? (!preUpgradeReflow || hasStoredCanvasEntitlement ? false : undefined),
+      ...converted,
       reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
       updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
