@@ -1,0 +1,2383 @@
+{
+  "states": {
+    "preview": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "table": "studyPlans",
+          "value": {
+            "createdAt": 1800000000001,
+            "learningVoidId": "0000000000000010002learningVoids",
+            "revision": 1,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000000010013studyPlans"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1800000000001,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"availability\":[{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":1},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":2},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":3},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":4},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":5}],\"blackoutDates\":[],\"minRestMinutes\":0,\"reviewIntervalsDays\":[1],\"sessionMinutes\":30,\"startLocalDate\":\"2030-09-16\",\"targetLocalDate\":\"2030-09-20\",\"timezone\":\"America/Toronto\",\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1800000000001,\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":30,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.scheduler.v1\",\"status\":\"feasible\",\"timezone\":\"America/Toronto\",\"placements\":[{\"id\":\"learning:00000000000010005learnObjectives:1\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1915794000000,\"endUtcMs\":1915795800000,\"localDate\":\"2030-09-16\",\"offsetMinutes\":-240,\"priority\":\"new_learning\"},{\"id\":\"review:00000000000010005learnObjectives:1\",\"kind\":\"review\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1915880400000,\"endUtcMs\":1915881300000,\"localDate\":\"2030-09-17\",\"offsetMinutes\":-240,\"priority\":\"due_review\"}],\"bufferBlocks\":[{\"localDate\":\"2030-09-16\",\"startUtcMs\":1915806240000,\"endUtcMs\":1915808400000,\"offsetMinutes\":-240},{\"localDate\":\"2030-09-17\",\"startUtcMs\":1915892640000,\"endUtcMs\":1915894800000,\"offsetMinutes\":-240},{\"localDate\":\"2030-09-18\",\"startUtcMs\":1915979040000,\"endUtcMs\":1915981200000,\"offsetMinutes\":-240},{\"localDate\":\"2030-09-19\",\"startUtcMs\":1916065440000,\"endUtcMs\":1916067600000,\"offsetMinutes\":-240},{\"localDate\":\"2030-09-20\",\"startUtcMs\":1916151840000,\"endUtcMs\":1916154000000,\"offsetMinutes\":-240}],\"earliestCompletionLocalDate\":\"2030-09-17\",\"capacity\":{\"requiredMinutes\":45,\"totalAvailableMinutes\":1200,\"usableMinutesAfterBuffer\":1020,\"reservedBufferMinutes\":180,\"unallocatedMinutes\":1155},\"reasonCodes\":[\"capacity_available\",\"prerequisites_ordered\",\"reviews_spaced\",\"buffer_reserved\"],\"alternatives\":[]}",
+            "revision": 1,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "draft",
+            "studyPlanId": "0000000000000000010013studyPlans",
+            "timezone": "America/Toronto",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010014studyPlanRevisions"
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800000000001,
+            "details": "{\"schedulerVersion\":\"learn-v2.scheduler.v1\",\"timezone\":\"America/Toronto\",\"offsetPolicy\":\"placement_pinned\",\"reasonCodes\":[\"capacity_available\",\"prerequisites_ordered\",\"reviews_spaced\",\"buffer_reserved\"]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "preview_feasible",
+            "studyPlanRevisionId": "00000000010014studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010015learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "createPlanPreview",
+            "createdAt": 1800000000001,
+            "idempotencyKey": "parity_ordinary_preview_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"createPlanPreview\",\"blueprintRevisionId\":\"000010004learnBlueprintRevisions\",\"expectedBlueprintRecordRevision\":1,\"expectedVoidRevision\":1,\"idempotencyKey\":\"parity_ordinary_preview_12345\",\"learningVoidId\":\"0000000000000010002learningVoids\",\"schedulingInput\":{\"availability\":[{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":1},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":2},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":3},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":4},{\"end\":\"13:00\",\"start\":\"09:00\",\"weekday\":5}],\"blackoutDates\":[],\"minRestMinutes\":0,\"reviewIntervalsDays\":[1],\"sessionMinutes\":30,\"startLocalDate\":\"2030-09-16\",\"targetLocalDate\":\"2030-09-20\",\"timezone\":\"America/Toronto\",\"version\":\"learn-v2.schedule-input.v1\"}}",
+            "response": "{\"_id\":\"00000000010014studyPlanRevisions\",\"status\":\"draft\",\"revision\":1,\"recordRevision\":1,\"feasibility\":\"feasible\",\"schedulerVersion\":\"learn-v2.scheduler.v1\",\"reasonCodes\":[\"capacity_available\",\"prerequisites_ordered\",\"reviews_spaced\",\"buffer_reserved\"]}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010016learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "account.false": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "table": "accountDeletionJobs",
+          "value": {
+            "phase": "documents",
+            "startedAt": 1800000000001,
+            "status": "active",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000010014accountDeletionJobs"
+        },
+        {
+          "table": "pendingCleanup",
+          "value": {
+            "attempts": 0,
+            "documentId": "__user_bulk__",
+            "kind": "ai-search",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000000000010015pendingCleanup"
+        },
+        {
+          "schedule": "accountDeletion:stageUserEpisodesForDeletion",
+          "at": 1800000000001,
+          "args": {
+            "cursor": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010016_scheduled_functions"
+        },
+        {
+          "schedule": "audioOverviews:deleteUserOverviews",
+          "at": 1800000000001,
+          "args": {
+            "cursor": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010017_scheduled_functions"
+        },
+        {
+          "schedule": "audioOverviewUploads:cleanupUserClaims",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010018_scheduled_functions"
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010019_scheduled_functions"
+        },
+        {
+          "schedule": "accountDeletion:cancelActiveAudioJobs",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010020_scheduled_functions"
+        },
+        {
+          "schedule": "accountDeletion:drainPendingCleanup",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010021_scheduled_functions"
+        }
+      ]
+    },
+    "help.learning.first": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "0000000000000010008studySessions",
+          "value": {
+            "assistanceRevision": 1,
+            "revision": 2,
+            "substantiveHintUsedAt": 1800000000001
+          }
+        }
+      ]
+    },
+    "help.retained_review.first": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "0000000000000010008studySessions",
+          "value": {
+            "assistanceRevision": 1,
+            "revision": 2,
+            "substantiveHintUsedAt": 1800000000001
+          }
+        }
+      ]
+    },
+    "canvas.attach": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "table": "learningThreads",
+          "value": {
+            "authorityKind": "v2_mission",
+            "availableTime": "60",
+            "createdAt": 1800000000001,
+            "evidenceState": "ready",
+            "intent": "understand",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "lifecycle": "ready",
+            "originalNeed": "Apply a rule",
+            "outcome": "Apply a rule",
+            "outcomeProvenance": "explicit",
+            "revision": 2,
+            "sourceScope": {
+              "kind": "folder",
+              "sourceId": "0000000000000000000010001folders"
+            },
+            "unresolvedPoint": "Apply a rule",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000010021learningThreads"
+        },
+        {
+          "table": "learningThreadActivities",
+          "value": {
+            "accessibilityMetadata": {
+              "focusTargetTestId": "learn-primitive-cited-explanation",
+              "heading": "Apply a rule",
+              "instructions": "Read the explanation, then continue to the independent response.",
+              "liveRegionMode": "polite"
+            },
+            "activityClass": "factual",
+            "activityId": "ready-session:0000000000000010008studySessions",
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "boundaryOrdinal": 1,
+            "canonicalInputSnapshot": "{\"accessibilityMetadata\":{\"focusTargetTestId\":\"learn-primitive-cited-explanation\",\"heading\":\"Apply a rule\",\"instructions\":\"Read the explanation, then continue to the independent response.\",\"liveRegionMode\":\"polite\"},\"activityClass\":\"factual\",\"activityId\":\"ready-session:0000000000000010008studySessions\",\"boundaryOrdinal\":1,\"contractVersion\":\"learn-adaptive.activity-contract.v1\",\"decisionInputs\":{\"assistance\":\"none\",\"availableTime\":\"60\",\"confidence\":null,\"intentRevision\":1,\"priorActivityId\":null,\"priorAttemptId\":null,\"priorOutcome\":null,\"routerVersion\":\"learn-adaptive.router.v1\",\"sourceInputs\":[{\"effectiveStatus\":\"user_accepted\",\"recordRevision\":1,\"sourceSnapshotId\":\"000000010014learnSourceSnapshots\"}],\"sourceState\":\"ready\"},\"evaluationContract\":{\"kind\":\"server_scored\",\"passingScorePercent\":80,\"responseFormat\":\"short_text\",\"version\":\"learn-adaptive.evaluation.v1\"},\"evidenceReferences\":[{\"claimId\":\"000000010017sessionContentClaims\",\"integrityState\":\"accepted\",\"sourceEffectiveStatus\":\"user_accepted\",\"sourceRecordRevision\":1,\"sourceSnapshotId\":\"000000010014learnSourceSnapshots\",\"sourceSnapshotRevision\":1,\"supportId\":\"00000000010018learnClaimSupports\",\"verifierVersion\":\"verifier.v1\"}],\"fallback\":{\"body\":\"This activity could not be replayed safely.\",\"kind\":\"text_card\",\"primaryAction\":{\"label\":\"Continue safely\",\"type\":\"continue_safe\"},\"testId\":\"learn-activity-fallback\",\"title\":\"Activity unavailable\",\"version\":\"learn-adaptive.text-card-fallback.v1\"},\"fallbackVersion\":\"learn-adaptive.text-card-fallback.v1\",\"generationInputs\":{\"generatorVersion\":\"learn-v2.session-content.v1\",\"sessionContentInputDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sessionContentRevision\":1},\"intent\":\"understand\",\"objectiveId\":\"00000000000010005learnObjectives\",\"pins\":{\"blueprintRevisionId\":\"000010004learnBlueprintRevisions\",\"learningVoidId\":\"0000000000000010002learningVoids\",\"objectiveId\":\"00000000000010005learnObjectives\",\"sessionContentId\":\"000000000000010009sessionContent\"},\"planRevision\":1,\"planVersion\":\"learn-adaptive.activity-plan.v1\",\"primitivePlan\":[{\"action\":\"continue\",\"contractVersion\":\"learn-adaptive.activity-contract.v1\",\"props\":{\"explanation\":\"Study the supported explanation.\",\"heading\":\"Apply a rule\",\"sourceRefs\":[\"000000010014learnSourceSnapshots\"]},\"rendererVersion\":\"learn-adaptive.renderer.v1\",\"testId\":\"learn-primitive-cited-explanation\",\"type\":\"cited_explanation\"}],\"purpose\":\"Study the supported explanation, then apply it independently.\",\"reasonCode\":\"ready_v2_session\",\"rendererVersion\":\"learn-adaptive.renderer.v1\",\"replacesActivityId\":null,\"replayVersion\":\"learn-adaptive.activity-replay.v1\",\"requiredAction\":{\"kind\":\"continue\",\"label\":\"Continue\"},\"sequenceValidationVersion\":\"learn-adaptive.primitive-sequence-validation.v1\",\"threadId\":\"00000000000010021learningThreads\",\"validationVersion\":\"learn-adaptive.primitive-validation.v1\"}",
+            "contractVersion": "learn-adaptive.activity-contract.v1",
+            "createdAt": 1800000000001,
+            "decisionInputs": {
+              "assistance": "none",
+              "availableTime": "60",
+              "confidence": null,
+              "intentRevision": 1,
+              "priorActivityId": null,
+              "priorAttemptId": null,
+              "priorOutcome": null,
+              "routerVersion": "learn-adaptive.router.v1",
+              "sourceInputs": [
+                {
+                  "effectiveStatus": "user_accepted",
+                  "recordRevision": 1,
+                  "sourceSnapshotId": "000000010014learnSourceSnapshots"
+                }
+              ],
+              "sourceState": "ready"
+            },
+            "evaluationContract": {
+              "kind": "server_scored",
+              "passingScorePercent": 80,
+              "responseFormat": "short_text",
+              "version": "learn-adaptive.evaluation.v1"
+            },
+            "evidenceReferences": [
+              {
+                "claimId": "000000010017sessionContentClaims",
+                "integrityState": "accepted",
+                "sourceEffectiveStatus": "user_accepted",
+                "sourceRecordRevision": 1,
+                "sourceSnapshotId": "000000010014learnSourceSnapshots",
+                "sourceSnapshotRevision": 1,
+                "supportId": "00000000010018learnClaimSupports",
+                "verifierVersion": "verifier.v1"
+              }
+            ],
+            "fallback": {
+              "body": "This activity could not be replayed safely.",
+              "kind": "text_card",
+              "primaryAction": {
+                "label": "Continue safely",
+                "type": "continue_safe"
+              },
+              "testId": "learn-activity-fallback",
+              "title": "Activity unavailable",
+              "version": "learn-adaptive.text-card-fallback.v1"
+            },
+            "fallbackVersion": "learn-adaptive.text-card-fallback.v1",
+            "generationInputs": {
+              "generatorVersion": "learn-v2.session-content.v1",
+              "sessionContentInputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "sessionContentRevision": 1
+            },
+            "inputDigest": "sha256:2f3461b0c8bca37a75cd448f24463fa49e8cfb93488ce85c4408cf06965c4b00",
+            "intent": "understand",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "planRevision": 1,
+            "planVersion": "learn-adaptive.activity-plan.v1",
+            "primitivePlan": [
+              {
+                "action": "continue",
+                "contractVersion": "learn-adaptive.activity-contract.v1",
+                "props": {
+                  "explanation": "Study the supported explanation.",
+                  "heading": "Apply a rule",
+                  "sourceRefs": [
+                    "000000010014learnSourceSnapshots"
+                  ]
+                },
+                "rendererVersion": "learn-adaptive.renderer.v1",
+                "testId": "learn-primitive-cited-explanation",
+                "type": "cited_explanation"
+              }
+            ],
+            "purpose": "Study the supported explanation, then apply it independently.",
+            "reasonCode": "ready_v2_session",
+            "reasonText": {
+              "purpose": "Study the supported explanation, then apply it independently.",
+              "text": "This activity uses accepted sources for the current learning objective.",
+              "version": "learn-adaptive.reason-text.v1"
+            },
+            "rendererVersion": "learn-adaptive.renderer.v1",
+            "replacesActivityId": null,
+            "replayVersion": "learn-adaptive.activity-replay.v1",
+            "requiredAction": {
+              "kind": "continue",
+              "label": "Continue"
+            },
+            "sequenceValidationVersion": "learn-adaptive.primitive-sequence-validation.v1",
+            "sessionContentId": "000000000000010009sessionContent",
+            "status": "eligible",
+            "threadId": "00000000000010021learningThreads",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity",
+            "validationVersion": "learn-adaptive.primitive-validation.v1"
+          },
+          "id": "00010022learningThreadActivities"
+        },
+        {
+          "patch": "00000000000010021learningThreads",
+          "value": {
+            "currentActivityId": "00010022learningThreadActivities"
+          }
+        },
+        {
+          "table": "learnActivityEvidenceLinks",
+          "value": {
+            "activityId": "00010022learningThreadActivities",
+            "boundaryOrdinal": 1,
+            "createdAt": 1800000000001,
+            "sourceSnapshotId": "000000010014learnSourceSnapshots",
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "010023learnActivityEvidenceLinks"
+        },
+        {
+          "table": "learnActivityEvents",
+          "value": {
+            "activityId": "00010022learningThreadActivities",
+            "contractVersion": "learn-adaptive.activity-contract.v1",
+            "dedupeKeyHash": "sha256:452c495cab7b3169fec2edd07fcbec9d157178d5ae949eb8ff9b049a5ee2fed1",
+            "eventType": "activity_eligible",
+            "eventVersion": "activity_eligible.v1",
+            "metadata": {
+              "activityClass": "factual",
+              "boundaryOrdinal": 1,
+              "planRevision": 1
+            },
+            "occurredAt": 1800000000001,
+            "outcomeCode": "eligible",
+            "reasonCode": "ready_session_attached",
+            "sourceVersion": "learn-adaptive.activity-plan.v1",
+            "taxonomyVersion": "learn-adaptive.activity-events.v6",
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000010024learnActivityEvents"
+        },
+        {
+          "table": "learnActivityCommandReceipts",
+          "value": {
+            "commandName": "attachReadySession",
+            "createdAt": 1800000000001,
+            "errorReference": null,
+            "idempotencyKeyHash": "sha256:07c3992729f4321d8f4145b08a455016b4bf21dc0297d318ab0eb7d6aeb1b336",
+            "redactionStatus": "pending",
+            "requestFingerprint": "sha256:f557935cf8658b55bff5095a194ac7852f7266171cd1103e76583f52e86c2c22",
+            "resultExpiresAt": 1802592000001,
+            "resultKind": "ok",
+            "resultReference": "{\"threadId\":\"00000000000010021learningThreads\",\"activityId\":\"ready-session:0000000000000010008studySessions\"}",
+            "targetRevision": 1,
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "10025learnActivityCommandReceipts"
+        }
+      ]
+    },
+    "canvas.start": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "0000000000000010008studySessions",
+          "value": {
+            "revision": 2,
+            "startedSessionContentId": "000000000000010009sessionContent",
+            "startedSessionContentRevision": 1,
+            "status": "in_progress"
+          }
+        },
+        {
+          "table": "learnActivityEvents",
+          "value": {
+            "activityId": "00010022learningThreadActivities",
+            "contractVersion": "learn-adaptive.activity-contract.v1",
+            "dedupeKeyHash": "sha256:9dbbebde16ef81c67c71fe57a54f3f62c38780c335342bf4a2a0a95ecf423558",
+            "eventType": "thread_command_committed",
+            "eventVersion": "thread_command_committed.v1",
+            "metadata": {
+              "activityClass": "factual",
+              "boundaryOrdinal": 1,
+              "cohort": "adaptive_experience_entitled",
+              "firstValueEligibility": "ready_factual_content",
+              "opportunityOrdinal": 1,
+              "planRevision": 1
+            },
+            "metricDefinitionVersion": "first_value.v1",
+            "occurredAt": 1800000000001,
+            "outcomeCode": "ready_content",
+            "reasonCode": "learner_started_ready_session",
+            "sourceVersion": "learn-adaptive.activity-plan.v1",
+            "taxonomyVersion": "learn-adaptive.activity-events.v6",
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000010026learnActivityEvents"
+        },
+        {
+          "patch": "00010022learningThreadActivities",
+          "value": {
+            "status": "started",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "table": "learnActivityEvents",
+          "value": {
+            "activityId": "00010022learningThreadActivities",
+            "contractVersion": "learn-adaptive.activity-contract.v1",
+            "dedupeKeyHash": "sha256:44884302dd10a7cd052f1515055ea1a933ef365cb0573bd7b35b71ef0d6f56e5",
+            "eventType": "activity_started",
+            "eventVersion": "activity_started.v1",
+            "metadata": {
+              "activityClass": "factual",
+              "boundaryOrdinal": 1,
+              "planRevision": 1
+            },
+            "occurredAt": 1800000000001,
+            "outcomeCode": "started",
+            "reasonCode": "study_session_started",
+            "sourceVersion": "learn-adaptive.activity-plan.v1",
+            "taxonomyVersion": "learn-adaptive.activity-events.v6",
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000010027learnActivityEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "startStudySession",
+            "createdAt": 1800000000001,
+            "idempotencyKey": "canvas_start_1234567890",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"startStudySession\",\"studySessionId\":\"0000000000000010008studySessions\",\"expectedSessionRevision\":1,\"expectedContentRevision\":1}",
+            "response": "{\"status\":\"in_progress\",\"sessionContentId\":\"000000000000010009sessionContent\",\"sessionContentRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010028learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "canvas.stage": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "00010022learningThreadActivities",
+          "value": {
+            "status": "submitted",
+            "submittedConfidence": 3,
+            "submittedResponse": "My committed response.",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "patch": "00000000000010021learningThreads",
+          "value": {
+            "lifecycle": "active",
+            "revision": 3,
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "table": "learnActivityCommandReceipts",
+          "value": {
+            "commandName": "submitCanvasResponse",
+            "createdAt": 1800000000001,
+            "errorReference": null,
+            "idempotencyKeyHash": "sha256:f3ca97f63df552af93ac4590d37c08d39cd2547d67443b50bfb7fa9c12783193",
+            "redactionStatus": "pending",
+            "requestFingerprint": "sha256:580d1fcce8c1db2e3d30c1e4a264467457e7d0a048345a2233fd950e74dce1d7",
+            "resultExpiresAt": 1802592000001,
+            "resultKind": "ok",
+            "resultReference": null,
+            "targetRevision": 2,
+            "threadId": "00000000000010021learningThreads",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "10029learnActivityCommandReceipts"
+        },
+        {
+          "patch": "10029learnActivityCommandReceipts",
+          "value": {
+            "resultReference": "{\"kind\":\"ok\",\"value\":{\"status\":\"submitted\",\"activityId\":\"ready-session:0000000000000010008studySessions\"},\"revision\":3,\"receiptId\":\"10029learnActivityCommandReceipts\"}"
+          }
+        }
+      ]
+    },
+    "today.start": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "0000000000000010008studySessions",
+          "value": {
+            "revision": 2,
+            "startedSessionContentId": "000000000000010009sessionContent",
+            "startedSessionContentRevision": 1,
+            "status": "in_progress"
+          }
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "startStudySession",
+            "createdAt": 1800000000001,
+            "idempotencyKey": "off_today_start",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"startStudySession\",\"studySessionId\":\"0000000000000010008studySessions\",\"expectedSessionRevision\":1,\"expectedContentRevision\":1}",
+            "response": "{\"status\":\"in_progress\",\"sessionContentId\":\"000000000000010009sessionContent\",\"sessionContentRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010013learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.elapsed.0": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800000000001,
+            "details": "{\"priorStatus\":\"missed\",\"scheduledStartAt\":1800000000001}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "missed_session_replacement",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010008studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010014learnPlanAuditEvents"
+        },
+        {
+          "patch": "0000000000000010013studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800000000001,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800172800001}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010013studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010015learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1800000000001,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1800000000001,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1800000000001,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-01-15\",\"targetLocalDate\":\"2027-01-29\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010007studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-past\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800000000001,\"endUtcMs\":1800001800001,\"localDate\":\"2027-01-15\",\"offsetMinutes\":0,\"priority\":\"new_learning\"},{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800172800001,\"endUtcMs\":1800174600001,\"localDate\":\"2027-01-17\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010008studySessions\",\"0000000000000010013studySessions\"],\"preservedSessionIds\":[]}",
+            "revision": 2,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010016studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-past",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800001800001,
+            "scheduledStartAt": 1800000000001,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010017studySessions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800174600001,
+            "scheduledStartAt": 1800172800001,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010018studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1800000000001,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010016studyPlanRevisions:0000000000000010017studySessions",
+            "inputDigest": "sha256:fb43d0251781fd4c0fca5398c66fa9c6fe243112ac8fa5ede512f9ce02b1d7fc",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:fb43d0251781fd4c0fca5398c66fa9c6fe243112ac8fa5ede512f9ce02b1d7fc",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010017studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010019learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1800000000001,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010019learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010020_scheduled_functions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1800000000001,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010016studyPlanRevisions:0000000000000010018studySessions",
+            "inputDigest": "sha256:5d9b7e8e769be098f383937afb6b57e4dec449bb1d9a2454d9948512c6af0b46",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:5d9b7e8e769be098f383937afb6b57e4dec449bb1d9a2454d9948512c6af0b46",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010018studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1800000000001,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010021learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1800000000001,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010021learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010022_scheduled_functions"
+        },
+        {
+          "patch": "00000000010007studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010016studyPlanRevisions",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800000000001,
+            "details": "{\"successorPlanRevisionId\":\"00000000010016studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010008studySessions\",\"0000000000000010013studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1,\"parentRevisionId\":\"00000000010007studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010023learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1800000000001,
+            "idempotencyKey": "off_ordinary_reflow_0_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"off_ordinary_reflow_0_12345\",\"studyPlanRevisionId\":\"00000000010007studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010016studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010008studySessions\",\"0000000000000010013studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010024learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.elapsed.expiry.0": {
+      "now": 1800001800002,
+      "actions": [
+        {
+          "patch": "0000000000000010017studySessions",
+          "value": {
+            "auditReasonCode": "session_expired",
+            "missedAt": 1800001800002,
+            "revision": 2,
+            "status": "missed"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800001800002,
+            "details": "{\"scheduledEndAt\":1800001800001}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "session_expired",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010017studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010025learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "markStudySessionMissed",
+            "createdAt": 1800001800002,
+            "idempotencyKey": "off_ordinary_expiry_0_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"markStudySessionMissed\",\"expectedSessionRevision\":1,\"idempotencyKey\":\"off_ordinary_expiry_0_12345\",\"studySessionId\":\"0000000000000010017studySessions\"}",
+            "response": "{\"_id\":\"0000000000000010017studySessions\",\"status\":\"missed\",\"revision\":2}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010026learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.elapsed.1": {
+      "now": 1800001800002,
+      "actions": [
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800001800002,
+            "details": "{\"priorStatus\":\"missed\",\"scheduledStartAt\":1800000000001}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "missed_session_replacement",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010017studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010027learnPlanAuditEvents"
+        },
+        {
+          "patch": "0000000000000010018studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800001800002,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800172800001}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010018studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010028learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1800001800002,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1800001800002,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1800001800002,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-01-15\",\"targetLocalDate\":\"2027-01-29\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010016studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-past\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800001800002,\"endUtcMs\":1800003600002,\"localDate\":\"2027-01-15\",\"offsetMinutes\":0,\"priority\":\"new_learning\"},{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800172800001,\"endUtcMs\":1800174600001,\"localDate\":\"2027-01-17\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010017studySessions\",\"0000000000000010018studySessions\"],\"preservedSessionIds\":[]}",
+            "revision": 3,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1800001800002,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010029studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-past",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800003600002,
+            "scheduledStartAt": 1800001800002,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010029studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010030studySessions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800174600001,
+            "scheduledStartAt": 1800172800001,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010029studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010031studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1800001800002,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010029studyPlanRevisions:0000000000000010030studySessions",
+            "inputDigest": "sha256:63410b06a29c0f83005f608b799dc012f0f25bde3d675156eb49d318a8a0241b",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:63410b06a29c0f83005f608b799dc012f0f25bde3d675156eb49d318a8a0241b",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010029studyPlanRevisions",
+            "studySessionId": "0000000000000010030studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1800001800002,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010032learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1800001800002,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010032learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010033_scheduled_functions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1800001800002,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010029studyPlanRevisions:0000000000000010031studySessions",
+            "inputDigest": "sha256:c7c8127ea8e9d5ac0c3fa32a31b26e2acbb96fa1c6ef66e1e04be7e2d6a52f4f",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:c7c8127ea8e9d5ac0c3fa32a31b26e2acbb96fa1c6ef66e1e04be7e2d6a52f4f",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010029studyPlanRevisions",
+            "studySessionId": "0000000000000010031studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1800001800002,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010034learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1800001800002,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010034learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010035_scheduled_functions"
+        },
+        {
+          "patch": "00000000010016studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1800001800002
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010029studyPlanRevisions",
+            "updatedAt": 1800001800002
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800001800002,
+            "details": "{\"successorPlanRevisionId\":\"00000000010029studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010017studySessions\",\"0000000000000010018studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1,\"parentRevisionId\":\"00000000010016studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010029studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010036learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1800001800002,
+            "idempotencyKey": "off_ordinary_reflow_1_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"off_ordinary_reflow_1_12345\",\"studyPlanRevisionId\":\"00000000010016studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010029studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010017studySessions\",\"0000000000000010018studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010037learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.elapsed.expiry.1": {
+      "now": 1800003600003,
+      "actions": [
+        {
+          "patch": "0000000000000010030studySessions",
+          "value": {
+            "auditReasonCode": "session_expired",
+            "missedAt": 1800003600003,
+            "revision": 2,
+            "status": "missed"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1800003600003,
+            "details": "{\"scheduledEndAt\":1800003600002}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "session_expired",
+            "studyPlanRevisionId": "00000000010029studyPlanRevisions",
+            "studySessionId": "0000000000000010030studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010038learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "markStudySessionMissed",
+            "createdAt": 1800003600003,
+            "idempotencyKey": "off_ordinary_expiry_1_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"markStudySessionMissed\",\"expectedSessionRevision\":1,\"idempotencyKey\":\"off_ordinary_expiry_1_12345\",\"studySessionId\":\"0000000000000010030studySessions\"}",
+            "response": "{\"_id\":\"0000000000000010030studySessions\",\"status\":\"missed\",\"revision\":2}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010039learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.future.0": {
+      "now": 1799996400000,
+      "actions": [
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"priorStatus\":\"missed\",\"scheduledStartAt\":1800000000001}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "missed_session_replacement",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010008studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010014learnPlanAuditEvents"
+        },
+        {
+          "patch": "0000000000000010013studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800169200000}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010013studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010015learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1799996400000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1799996400000,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1799996400000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-01-15\",\"targetLocalDate\":\"2027-01-29\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010007studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-past\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800000000000,\"endUtcMs\":1800001800000,\"localDate\":\"2027-01-15\",\"offsetMinutes\":0,\"priority\":\"new_learning\"},{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800172800000,\"endUtcMs\":1800174600000,\"localDate\":\"2027-01-17\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010008studySessions\",\"0000000000000010013studySessions\"],\"preservedSessionIds\":[]}",
+            "revision": 2,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010016studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-past",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800001800000,
+            "scheduledStartAt": 1800000000000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010017studySessions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800174600000,
+            "scheduledStartAt": 1800172800000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010018studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1799996400000,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010016studyPlanRevisions:0000000000000010017studySessions",
+            "inputDigest": "sha256:fb43d0251781fd4c0fca5398c66fa9c6fe243112ac8fa5ede512f9ce02b1d7fc",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:fb43d0251781fd4c0fca5398c66fa9c6fe243112ac8fa5ede512f9ce02b1d7fc",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010017studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010019learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1799996400000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010019learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010020_scheduled_functions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1799996400000,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010016studyPlanRevisions:0000000000000010018studySessions",
+            "inputDigest": "sha256:5d9b7e8e769be098f383937afb6b57e4dec449bb1d9a2454d9948512c6af0b46",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:5d9b7e8e769be098f383937afb6b57e4dec449bb1d9a2454d9948512c6af0b46",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010018studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010021learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1799996400000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010021learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010022_scheduled_functions"
+        },
+        {
+          "patch": "00000000010007studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010016studyPlanRevisions",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"successorPlanRevisionId\":\"00000000010016studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010008studySessions\",\"0000000000000010013studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1,\"parentRevisionId\":\"00000000010007studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010023learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1799996400000,
+            "idempotencyKey": "off_ordinary_reflow_0_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"off_ordinary_reflow_0_12345\",\"studyPlanRevisionId\":\"00000000010007studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010016studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010008studySessions\",\"0000000000000010013studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010024learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.future.1": {
+      "now": 1799996400000,
+      "actions": [
+        {
+          "patch": "0000000000000010017studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800000000000}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010017studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010025learnPlanAuditEvents"
+        },
+        {
+          "patch": "0000000000000010018studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800172800000}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010016studyPlanRevisions",
+            "studySessionId": "0000000000000010018studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010026learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1799996400000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1799996400000,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1799996400000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-01-15\",\"targetLocalDate\":\"2027-01-29\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010016studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-past\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800000000000,\"endUtcMs\":1800001800000,\"localDate\":\"2027-01-15\",\"offsetMinutes\":0,\"priority\":\"new_learning\"},{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800172800000,\"endUtcMs\":1800174600000,\"localDate\":\"2027-01-17\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010017studySessions\",\"0000000000000010018studySessions\"],\"preservedSessionIds\":[]}",
+            "revision": 3,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010027studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-past",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800001800000,
+            "scheduledStartAt": 1800000000000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010027studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010028studySessions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800174600000,
+            "scheduledStartAt": 1800172800000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010027studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010029studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1799996400000,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010027studyPlanRevisions:0000000000000010028studySessions",
+            "inputDigest": "sha256:35e9694a96476b4830e0ab6563469460e28e9579dad0199ac7c93f36d585b037",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:35e9694a96476b4830e0ab6563469460e28e9579dad0199ac7c93f36d585b037",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010027studyPlanRevisions",
+            "studySessionId": "0000000000000010028studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010030learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1799996400000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010030learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010031_scheduled_functions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1799996400000,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010027studyPlanRevisions:0000000000000010029studySessions",
+            "inputDigest": "sha256:d29c06c98bdf6bab3330e24690eeeff2fd6903585d47535e0e8915069d74a7c1",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:d29c06c98bdf6bab3330e24690eeeff2fd6903585d47535e0e8915069d74a7c1",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010027studyPlanRevisions",
+            "studySessionId": "0000000000000010029studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010032learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1799996400000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010032learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010033_scheduled_functions"
+        },
+        {
+          "patch": "00000000010016studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010027studyPlanRevisions",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"successorPlanRevisionId\":\"00000000010027studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010017studySessions\",\"0000000000000010018studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1,\"parentRevisionId\":\"00000000010016studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010027studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010034learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1799996400000,
+            "idempotencyKey": "off_ordinary_reflow_1_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"off_ordinary_reflow_1_12345\",\"studyPlanRevisionId\":\"00000000010016studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010027studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010017studySessions\",\"0000000000000010018studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010035learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.preserved.0": {
+      "now": 1799996400000,
+      "actions": [
+        {
+          "patch": "0000000000000010013studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800169200000}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010013studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010014learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1799996400000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1799996400000,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1799996400000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-01-15\",\"targetLocalDate\":\"2027-01-29\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010007studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800172800000,\"endUtcMs\":1800174600000,\"localDate\":\"2027-01-17\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010013studySessions\"],\"preservedSessionIds\":[\"0000000000000010008studySessions\"]}",
+            "revision": 2,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010015studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800174600000,
+            "scheduledStartAt": 1800172800000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010015studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010016studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1799996400000,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010015studyPlanRevisions:0000000000000010016studySessions",
+            "inputDigest": "sha256:2c24de4be5d7dba67389fd8a44eef7bf27559a3c0f9054a97380c3bd832aa9bd",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:2c24de4be5d7dba67389fd8a44eef7bf27559a3c0f9054a97380c3bd832aa9bd",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010015studyPlanRevisions",
+            "studySessionId": "0000000000000010016studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010017learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1799996400000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010017learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010018_scheduled_functions"
+        },
+        {
+          "patch": "00000000010007studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010015studyPlanRevisions",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"successorPlanRevisionId\":\"00000000010015studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010013studySessions\"],\"preservedSessionIds\":[\"0000000000000010008studySessions\"],\"recordRevision\":1,\"parentRevisionId\":\"00000000010007studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010015studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010019learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1799996400000,
+            "idempotencyKey": "off_ordinary_reflow_0_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"off_ordinary_reflow_0_12345\",\"studyPlanRevisionId\":\"00000000010007studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010015studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010013studySessions\"],\"preservedSessionIds\":[\"0000000000000010008studySessions\"],\"recordRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010020learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "reflow.preserved.1": {
+      "now": 1799996400000,
+      "actions": [
+        {
+          "patch": "0000000000000010016studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1800172800000}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010015studyPlanRevisions",
+            "studySessionId": "0000000000000010016studySessions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010021learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1799996400000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1799996400000,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1799996400000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-01-15\",\"targetLocalDate\":\"2027-01-29\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010015studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1800172800000,\"endUtcMs\":1800174600000,\"localDate\":\"2027-01-17\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010016studySessions\"],\"preservedSessionIds\":[]}",
+            "revision": 3,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000010022studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1800174600000,
+            "scheduledStartAt": 1800172800000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010022studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "0000000000000010023studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1799996400000,
+            "dispatchSupportingSourceSnapshotIds": [],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 1,
+            "idempotencyKey": "session-content:00000000010022studyPlanRevisions:0000000000000010023studySessions",
+            "inputDigest": "sha256:222efb7faabc3857e85843186406a5452dde5a8dcbd0b6be2a5652f2c60ea4e9",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:222efb7faabc3857e85843186406a5452dde5a8dcbd0b6be2a5652f2c60ea4e9",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010022studyPlanRevisions",
+            "studySessionId": "0000000000000010023studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1799996400000,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00000000000000000010024learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1799996400000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010024learnJobs",
+            "tokenIdentifier": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010025_scheduled_functions"
+        },
+        {
+          "patch": "00000000010015studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010022studyPlanRevisions",
+            "updatedAt": 1799996400000
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1799996400000,
+            "details": "{\"successorPlanRevisionId\":\"00000000010022studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010016studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1,\"parentRevisionId\":\"00000000010015studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010022studyPlanRevisions",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010026learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1799996400000,
+            "idempotencyKey": "off_ordinary_reflow_1_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"off_ordinary_reflow_1_12345\",\"studyPlanRevisionId\":\"00000000010015studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010022studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010016studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1}",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "00010027learnPlanCommandReceipts"
+        }
+      ]
+    },
+    "purge.false.false": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "00000010013learnSourceIdentities",
+          "value": {
+            "canonicalUrl": {
+              "$undefined": null
+            },
+            "privateLocator": {
+              "$undefined": null
+            },
+            "publicLocator": {
+              "$undefined": null
+            },
+            "title": {
+              "$undefined": null
+            },
+            "tombstonedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "learnV2Retention:purgeLegacySourceCopies",
+          "at": 1800000000001,
+          "args": {
+            "sourceSnapshotId": "000000010014learnSourceSnapshots",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010016_scheduled_functions"
+        },
+        {
+          "patch": "0000000010015learnSourceExcerpts",
+          "value": {
+            "evidencePurgedAt": 1800000000001,
+            "excerpt": {
+              "$undefined": null
+            },
+            "locator": "source",
+            "privateLocator": {
+              "$undefined": null
+            }
+          }
+        },
+        {
+          "patch": "000000010014learnSourceSnapshots",
+          "value": {
+            "effectiveStatus": "unavailable",
+            "evidencePurgedAt": 1800000000001,
+            "filename": {
+              "$undefined": null
+            },
+            "folderId": {
+              "$undefined": null
+            },
+            "objectKey": {
+              "$undefined": null
+            },
+            "privateLocator": {
+              "$undefined": null
+            },
+            "publicLocator": {
+              "$undefined": null
+            },
+            "recordRevision": 2,
+            "status": "user_accepted",
+            "unavailableReason": "source_deleted",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "learnV2Retention:purgeSourceEvidence",
+          "at": 1800000000001,
+          "args": {
+            "reportRevokedAt": null,
+            "sourceIdentityId": "00000010013learnSourceIdentities",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010017_scheduled_functions"
+        }
+      ]
+    },
+    "purge.true.false": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "patch": "00000010013learnSourceIdentities",
+          "value": {
+            "canonicalUrl": {
+              "$undefined": null
+            },
+            "privateLocator": {
+              "$undefined": null
+            },
+            "publicLocator": {
+              "$undefined": null
+            },
+            "title": {
+              "$undefined": null
+            },
+            "tombstonedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "learnV2Retention:purgeLegacySourceCopies",
+          "at": 1800000000001,
+          "args": {
+            "sourceSnapshotId": "000000010014learnSourceSnapshots",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010016_scheduled_functions"
+        },
+        {
+          "patch": "0000000010015learnSourceExcerpts",
+          "value": {
+            "evidencePurgedAt": 1800000000001,
+            "excerpt": {
+              "$undefined": null
+            },
+            "locator": "source",
+            "privateLocator": {
+              "$undefined": null
+            }
+          }
+        },
+        {
+          "patch": "000000010014learnSourceSnapshots",
+          "value": {
+            "effectiveStatus": "unavailable",
+            "evidencePurgedAt": 1800000000001,
+            "filename": {
+              "$undefined": null
+            },
+            "folderId": {
+              "$undefined": null
+            },
+            "objectKey": {
+              "$undefined": null
+            },
+            "privateLocator": {
+              "$undefined": null
+            },
+            "publicLocator": {
+              "$undefined": null
+            },
+            "recordRevision": 2,
+            "status": "user_accepted",
+            "unavailableReason": "source_deleted",
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "learnV2Retention:purgeSourceEvidence",
+          "at": 1800000000001,
+          "args": {
+            "reportRevokedAt": null,
+            "sourceIdentityId": "00000010013learnSourceIdentities",
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010017_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.0": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "000000010010sessionContentBlocks"
+        },
+        {
+          "remove": "000000010011sessionContentBlocks"
+        },
+        {
+          "remove": "000000010012sessionContentBlocks"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010014_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.1": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "000000000000010009sessionContent"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010015_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.2": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "0000000000000010008studySessions"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010016_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.3": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "00000000010007studyPlanRevisions"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010017_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.4": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "0000000000000000010006studyPlans"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010018_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.5": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "00000000000010005learnObjectives"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010019_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.6": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "000010004learnBlueprintRevisions"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010020_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.7": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "00000000000010003learnBlueprints"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010021_scheduled_functions"
+        }
+      ]
+    },
+    "void.batch.8": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "0000000000000010002learningVoids"
+        },
+        {
+          "schedule": "learnV2Retention:deleteFolderFoundation",
+          "at": 1800000000001,
+          "args": {
+            "folderId": "0000000000000000000010001folders",
+            "reportRevokedAt": null,
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010022_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.0": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "000000010010sessionContentBlocks"
+        },
+        {
+          "remove": "000000010011sessionContentBlocks"
+        },
+        {
+          "remove": "000000010012sessionContentBlocks"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010022_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.1": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "000000000000010009sessionContent"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010023_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.2": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "0000000000000010008studySessions"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010024_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.3": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "00000000010007studyPlanRevisions"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010025_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.4": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "0000000000000000010006studyPlans"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010026_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.5": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "00000000000010005learnObjectives"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010027_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.6": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "000010004learnBlueprintRevisions"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010028_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.7": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "00000000000010003learnBlueprints"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010029_scheduled_functions"
+        }
+      ]
+    },
+    "account.batch.8": {
+      "now": 1800000000001,
+      "actions": [
+        {
+          "remove": "0000000000000010002learningVoids"
+        },
+        {
+          "patch": "0000000010014accountDeletionJobs",
+          "value": {
+            "updatedAt": 1800000000001
+          }
+        },
+        {
+          "schedule": "accountDeletion:runDeletionBatch",
+          "at": 1800000000001,
+          "args": {
+            "userId": "https://auth.example|c5-off-parity"
+          },
+          "id": "000000010030_scheduled_functions"
+        }
+      ]
+    }
+  },
+  "reflows": {
+    "reflow.elapsed.0": {
+      "changedSessionIds": [
+        "0000000000000010008studySessions",
+        "0000000000000010013studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010016studyPlanRevisions"
+    },
+    "reflow.elapsed.1": {
+      "changedSessionIds": [
+        "0000000000000010017studySessions",
+        "0000000000000010018studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010029studyPlanRevisions"
+    },
+    "reflow.elapsed.2": {
+      "changedSessionIds": [
+        "0000000000000010030studySessions",
+        "0000000000000010031studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010042studyPlanRevisions"
+    },
+    "reflow.future.0": {
+      "changedSessionIds": [
+        "0000000000000010008studySessions",
+        "0000000000000010013studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010016studyPlanRevisions"
+    },
+    "reflow.future.1": {
+      "changedSessionIds": [
+        "0000000000000010017studySessions",
+        "0000000000000010018studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010027studyPlanRevisions"
+    },
+    "reflow.future.2": {
+      "changedSessionIds": [
+        "0000000000000010028studySessions",
+        "0000000000000010029studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010038studyPlanRevisions"
+    },
+    "reflow.preserved.0": {
+      "changedSessionIds": [
+        "0000000000000010013studySessions"
+      ],
+      "preservedSessionIds": [
+        "0000000000000010008studySessions"
+      ],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010015studyPlanRevisions"
+    },
+    "reflow.preserved.1": {
+      "changedSessionIds": [
+        "0000000000000010016studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010022studyPlanRevisions"
+    },
+    "reflow.preserved.2": {
+      "changedSessionIds": [
+        "0000000000000010023studySessions"
+      ],
+      "preservedSessionIds": [],
+      "recordRevision": 1,
+      "successorPlanRevisionId": "00000000010029studyPlanRevisions"
+    }
+  }
+}

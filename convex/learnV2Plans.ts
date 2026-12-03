@@ -3,7 +3,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-s
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { retainTodayPlanPins, invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, hasLegacyLearnCarry, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, hasLegacyLearnCarry, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck, nextLearnReflowAncestors,
   readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { acceptedPlanRecordRevision, activeLearnPlanPins, matchesLearnPlanReference, patchLearnAssessment, readLearnSessionPlanPin, retainLearnAssessmentPlanPin } from './lib/learnV2PlanPins'
@@ -520,7 +520,10 @@ const reflow = {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)
     assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
-    const userId = await requireLearnV2MutationAccess(ctx); const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
+    let hasLegacyCanvasEntitlement = false
+    const userId = await requireLearnV2MutationAccess(ctx, LEARN_MEASUREMENT_CAPABILITIES.responses ? undefined
+      : owner => { hasLegacyCanvasEntitlement = owner?.learnAdaptiveExperienceEntitlement !== undefined })
+    const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
     ctx = measurementReadContext(ctx, userId)
     const plan = await ctx.db.get(args.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
     const prior = await replay(ctx, userId, args.idempotencyKey, requestFingerprint); if (prior) return prior
@@ -534,7 +537,7 @@ const reflow = {
     const ledger = learningVoid.hasTodayAuthorities ? await readTodayAdmissionLedger(learnReadContext(ctx), userId) : null
     const hasStoredAdmissions = ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id) ?? false
     const knownLineage = hasStoredAdmissions || !!planRoot.hasWorkPlanPins || !!planRoot.hasCanvasContinuations || !!planRoot.hasCarriedApplications
-      || !LEARN_MEASUREMENT_CAPABILITIES.responses && planRoot.hasCarriedApplications === undefined && await hasLegacyLearnCarry(ctx, plan)
+      || !LEARN_MEASUREMENT_CAPABILITIES.responses && hasLegacyCanvasEntitlement && await hasLegacyLearnCarry(ctx, plan)
     if (knownLineage) ctx = learnReadContext(ctx)
     await requireLearnActiveWorkPlan(ctx, userId, plan)
     const legacy = legacyLearnSessionReads(ctx)
@@ -551,9 +554,12 @@ const reflow = {
       ctx = learnReadContext(ctx)
       lineage = await readLearnPlanLineage(ctx, planRoot, plan)
     }
+    const admissionPins = ledger && hasStoredAdmissions && lineage
+      ? await retainTodayPlanPins(ctx, ledger, plan, now, nextLearnReflowAncestors(lineage)) : undefined
+    if (admissionPins === null) return unavailable
     const pinnedSessions = new Set<Id<'studySessions'>>()
     const legacyWork: Array<{ row: Doc<'learnAssessmentOpportunities'>, source: Doc<'studyPlanRevisions'> }> = []
-    let pinnedRevision = !!(planRoot.hasWorkPlanPins && await activeLearnPlanPins(ctx, userId, plan._id).first())
+    let pinnedRevision = admissionPins?.pinsPrevious || !!(planRoot.hasWorkPlanPins && await activeLearnPlanPins(ctx, userId, plan._id).first())
     const sessions: Doc<'studySessions'>[] = []
     let skippedCurrent = false
     try {
@@ -592,7 +598,6 @@ const reflow = {
       if (lineage) await promoteReadLearnLegacySessions(ctx, userId, lineage.revisions)
       return unavailable
     }
-    if (ledger && hasStoredAdmissions) await retainTodayPlanPins(ctx, ledger, plan, now, lineage?.revisions)
     const sources = new Map([[plan._id, plan]])
     for (const session of [...(carried?.sessions ?? []), ...fixed.checks]) {
       if (!session.assessmentOpportunityId || ['missed', 'cancelled'].includes(session.status)) continue
@@ -663,8 +668,7 @@ const reflow = {
     }
     if (!pinnedRevision) await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
     await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId, lineage),
-      hasCarriedApplications: pinnedSessions.size || carried?.sessions.length || planRoot.hasCarriedApplications
-        ? true : reflow.preservedSessionIds.length ? false : undefined,
+      hasCarriedApplications: pinnedSessions.size || carried?.sessions.length || planRoot.hasCarriedApplications ? true : undefined,
       updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: [...new Set([...reflow.preservedSessionIds, ...pinnedSessions, ...(carried?.sessions ?? []).map(row => row._id),

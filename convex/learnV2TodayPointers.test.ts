@@ -4467,6 +4467,63 @@ test.each(['grant', 'start'] as const)('a native delayed check can resume and su
   } })).toMatchObject({ kind: 'accepted' })
 }, 30_000)
 
+test.each(['responses', 'delivery', 'enrollment'] as const)(
+  'the 33rd reflow keeps the started Today origin pinned during %s rollback', async gate => {
+    const { f, check } = await presentedTodayCheck('today', 4)
+    await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+    const row = await startNativeAdmission(f, check)
+    const reference = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: row._id }
+    const delivery = await f.owner.query(api.learnV2Assessments.getAssessment, reference)
+    expect(delivery).toMatchObject({ status: 'delivered' })
+    const admission = await readTodayDomainState(f, check)
+    const origin = await f.t.run(ctx => ctx.db.get(f.graph.studyPlanRevisionId))
+    expect(row.workPlanPinId).toBeDefined()
+    const pin = await f.t.run(ctx => ctx.db.get(row.workPlanPinId!))
+    expect(pin).toMatchObject({ studyPlanRevisionId: origin!._id, assessmentOpportunityId: check._id })
+
+    const reflow = (studyPlanRevisionId: Id<'studyPlanRevisions'>, index: number) => f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, {
+      studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: `today_origin_pin_rollback_${index}_12345`,
+    })
+    const head = await duringTodayGateOutage(gate, async () => {
+      let head = origin!._id
+      for (let index = 1; index <= 32; index++) {
+        const result = await reflow(head, index)
+        expect(result.successorPlanRevisionId, `reflow ${index}`).toBeDefined()
+        head = result.successorPlanRevisionId!
+      }
+      const state = () => f.t.run(async ctx => ({ root: await ctx.db.get(f.graph.studyPlanId), head: await ctx.db.get(head),
+        origin: await ctx.db.get(origin!._id), pin: await ctx.db.get(row.workPlanPinId!),
+        revisions: await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q =>
+          q.eq('userId', userId).eq('studyPlanId', f.graph.studyPlanId)).take(35),
+      }))
+      const before = await state()
+      expect(before.root?.reflowAuthority?.ancestors).toHaveLength(32)
+      expect(before.root?.reflowAuthority?.ancestors[0]?.id).toBe(origin!._id)
+      expect(before.origin).toEqual(origin)
+      expect(before.pin).toEqual(pin)
+      const blocked = await f.owner.mutation(async ctx => ({
+        result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, {
+          studyPlanRevisionId: head, expectedPlanRecordRevision: 1, idempotencyKey: 'today_origin_pin_rollback_33_12345',
+        }),
+        metrics: await ctx.meta.getTransactionMetrics(),
+      }))
+      expect(blocked.result).toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+      expect(blocked.metrics.documentsWritten.used).toBe(0)
+      expect(blocked.metrics.functionsScheduled.used).toBe(0)
+      expect(await state()).toEqual(before)
+      expect(await readTodayDomainState(f, check)).toEqual(admission)
+      return head
+    })
+
+    expect(await f.owner.query(api.learnV2Assessments.getAssessment, reference)).toEqual(delivery)
+    expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'submit_today_origin_after_32_reflows',
+      response: { target: { assessmentOpportunityId: row._id }, expectedRevision: row.revision,
+        payload: { kind: 'text', text: 'A saved learner answer after reflow.' } },
+    } })).toMatchObject({ kind: 'accepted' })
+    expect(await reflow(head, 33)).toMatchObject({ successorPlanRevisionId: expect.any(String) })
+  }, 60_000)
+
 const nativeSubmissionGates = ['responses', 'delivery', 'enrollment', 'protocol', 'LEARN_V2_ENABLED', 'OPENROUTER_API_KEY',
   'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID'] as const
 test.each([

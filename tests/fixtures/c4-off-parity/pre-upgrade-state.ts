@@ -1,0 +1,32 @@
+import { makeFunctionReference, type GenericDatabaseWriter, type GenericDataModel } from 'convex/server'
+import { jsonToConvex, type GenericId, type JSONValue, type Value } from 'convex/values'
+import { expect, vi } from 'vitest'
+import type { MutationCtx } from '../../../convex/_generated/server'
+import { states } from './c5-state-dev-24532072.json'
+
+type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
+  | { patch: string, value: Record<string, JSONValue> }
+  | { remove: string }
+  | { schedule: string, at: number, args: Record<string, JSONValue>, id: string }
+
+export async function restoreDevState(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: keyof typeof states) {
+  const { now, actions } = states[key] as unknown as { now: number, actions: DevAction[] }
+  vi.setSystemTime(now)
+  await run(async ctx => {
+    const db = ctx.db as GenericDatabaseWriter<GenericDataModel>
+    for (const action of actions) {
+      if ('schedule' in action) {
+        expect(await ctx.scheduler.runAt(action.at, makeFunctionReference<'mutation'>(action.schedule),
+          jsonToConvex(action.args) as Record<string, Value>)).toBe(action.id)
+      } else if ('table' in action) {
+        expect(await db.insert(action.table, jsonToConvex(action.value) as Record<string, Value>)).toBe(action.id)
+      } else if ('remove' in action) {
+        await db.delete(action.remove as GenericId<string>)
+      } else {
+        const patch = Object.fromEntries(Object.entries(action.value).map(([field, value]) => [field,
+          value && typeof value === 'object' && '$undefined' in value ? undefined : jsonToConvex(value)]))
+        await db.patch(action.patch as GenericId<string>, patch)
+      }
+    }
+  })
+}

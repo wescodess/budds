@@ -406,7 +406,7 @@ The response window and its journal use the same exclusive cutoff at `closeAt`. 
 
 Journal appends are idempotent per event key. A delivery interruption and its first pending work record are created in one transaction. A retry keeps the original effective time and leaves that entry intact. Coverage samples, availability ends and dependency observations are pruned in bounded batches during rollback.
 
-Rollback reflow returns `unavailable` before superseding a plan with a live started session or grant. Learners resume the original content after restoration. This applies to retained transfer and existing carries as well as native and Canvas applications. Reflow uses stored admission or carry evidence before reading lineage during rollback. Legacy preserved-session snapshots use scoped carry lookups to verify that evidence. An ordinary successor with no carried work keeps the dev reflow path on later revisions.
+Rollback reflow preserves the original content of live started work, including retained transfer, existing carries, and native and Canvas applications. Stored admissions and work pins identify measurement lineage during rollback. For pre-upgrade Canvas histories, a persisted Canvas entitlement and a reflow snapshot with preserved sessions allow a scoped lookup for the legacy carry. A reflow snapshot alone leaves the ordinary `dev` path in place.
 
 The rollback regression matrix derives its assessment purposes and session placements from the schema validators. Every plan-bound case starts, attempts reflow during rollback, restores delivery and submits through registered functions. The calibration case verifies its separate planless scope.
 
@@ -414,6 +414,10 @@ The rollback regression matrix derives its assessment purposes and session place
 
 Bound sessions and assessments retain their original Study Plan revision through rollback reflow. The compact owner-bound work pin records the accepted plan revision and record revision plus the associated session, opportunity or Canvas thread. Reflow advances the head. An indexed lookup protects a referenced revision independently of the rolling 32-revision legacy discovery cache. Existing owned carries can acquire a pin when their original binding is verified. Unmeasured legacy sessions use their saved session and content revision references.
 
+A live Today admission also reserves its origin in the 32-revision lineage. Reflow returns `unavailable` before changing the head or session state if the next revision would evict that origin. The same rule applies during responses, delivery or enrollment rollback. The learner can still submit on the original admission and retry reflow after the slot is released.
+
 An assessment retains its pin while a sealed response awaits scoring or feedback publication. Feedback resolves the original assessment and instructional publication, with current ownership and source authorization. Closing, expiring, terminalizing or ending work releases its active pin. A released reference can still establish the provenance of authorized historical feedback. Void and account deletion remove the pin with its owning record.
 
 Opening work only counts as processed if it finished before the check's exclusive deadline. The close reason is the same when opening work dispatched in the window runs at the deadline before or after close.
+
+The off-state parity corpus replays registered mutations captured at `dev` head `24532072`, including plan previews, successive reflow and expiry, Today starts, Canvas attachment and submission, assistance, account deletion and source purge. Each measured continuation starts from the captured pre-upgrade state. The second ordinary reflow with preserved work matches `dev` at nine index ranges, nine documents and one scheduled job.

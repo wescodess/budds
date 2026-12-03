@@ -146,10 +146,14 @@ function currentReflowAuthority(root: PlanRoot, active?: Plan) {
 export function advanceLearnReflowAuthority(root: PlanRoot, previous: Plan, successorId: Plan['_id'], lineage?: LearnPlanLineage | null): PlanRoot['reflowAuthority'] {
   if ((!LEARN_MEASUREMENT_CAPABILITIES.responses && !lineage) || !previous.blueprintRevisionId || previous.blueprintRecordRevision === undefined
     || previous.recordRevision === undefined || previous.acceptedAt === undefined) return undefined
-  const ancestors = lineage ? [...lineage.revisions.values()].filter(pin => pin.id !== previous._id) : currentReflowAuthority(root, previous)?.ancestors ?? []
+  const ancestors = lineage ? nextLearnReflowAncestors(lineage) : [...(currentReflowAuthority(root, previous)?.ancestors ?? []),
+    { id: previous._id, revision: previous.revision, acceptedRecordRevision: previous.recordRevision }].slice(-MAX_REFLOWS)
   return { headRevisionId: successorId, blueprintRevisionId: previous.blueprintRevisionId, blueprintRecordRevision: previous.blueprintRecordRevision,
-    ancestors: [...ancestors.slice(1 - MAX_REFLOWS),
-      { id: previous._id, revision: previous.revision, acceptedRecordRevision: previous.recordRevision }] }
+    ancestors }
+}
+
+export function nextLearnReflowAncestors(lineage: LearnPlanLineage) {
+  return [...lineage.revisions.values()].slice(-MAX_REFLOWS)
 }
 
 async function readReflowPlanAuthority(ctx: ReadCtx, userId: string, plan: Plan, pinnedRecordRevision?: number, dependencies?: Set<string>) {
@@ -207,11 +211,8 @@ export async function hasLegacyLearnCarry(ctx: ReadCtx, plan: Plan) {
   catch (error) { if (!(error instanceof SyntaxError)) throw error; return false }
   if (!snapshot || typeof snapshot !== 'object' || !('preservedSessionIds' in snapshot)
     || !Array.isArray(snapshot.preservedSessionIds) || !snapshot.preservedSessionIds.length) return false
-  const db = learnReadContext(ctx).db
-  const compact = await db.query('learnSessionStates').withIndex('by_userId_and_carriedPlanRevisionId', q =>
-    q.eq('userId', plan.userId).eq('carriedPlanRevisionId', plan._id)).first()
-  return !!compact || !!await db.query('studySessions').withIndex('by_userId_and_hasCompactState_and_carriedPlanRevisionId', q =>
-    q.eq('userId', plan.userId).eq('hasCompactState', undefined).eq('carriedPlanRevisionId', plan._id)).first()
+  return !!await learnReadContext(ctx).db.query('studySessions').withIndex('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', q =>
+    q.eq('userId', plan.userId).eq('carriedPlanRevisionId', plan._id).gt('canvasColdCheckId', undefined)).first()
 }
 
 type Assessment = Doc<'learnAssessmentOpportunities'>

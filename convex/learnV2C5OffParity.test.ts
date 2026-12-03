@@ -7,10 +7,12 @@ import schema from './schema'
 import crons from './crons'
 import baseline from '../tests/fixtures/c4-off-parity/c5-dev-427bd0fa.json'
 import wideDev from '../tests/fixtures/c4-off-parity/c5-wide-dev-fd9e49f9.json'
+import { reflows as devReflows } from '../tests/fixtures/c4-off-parity/c5-state-dev-24532072.json'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
+import { restoreDevState } from '../tests/fixtures/c4-off-parity/pre-upgrade-state'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 
 const rollout = vi.hoisted(() => ({ responses: false }))
@@ -203,14 +205,9 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
         await ctx.db.delete(f.ids.studyPlanRevisionId)
         await ctx.db.delete(f.ids.studySessionId)
       })
-      const preview = route === 'acceptance' ? await f.owner.mutation(api.learnV2Plans.createPlanPreview, {
-        learningVoidId: f.ids.learningVoidId, blueprintRevisionId: f.ids.blueprintRevisionId, expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1,
-        idempotencyKey: 'parity_ordinary_preview_12345', schedulingInput: {
-          version: 'learn-v2.schedule-input.v1', timezone: 'America/Toronto', startLocalDate: '2030-09-16', targetLocalDate: '2030-09-20',
-          sessionMinutes: 30, minRestMinutes: 0, availability: [1, 2, 3, 4, 5].map(weekday => ({ weekday, start: '09:00', end: '13:00' })),
-          blackoutDates: [], reviewIntervalsDays: [1],
-        },
-      }) : null
+      if (route === 'acceptance') await restoreDevState(f.t.run, 'preview')
+      const preview = route === 'acceptance' ? await f.t.run(ctx => ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_learningVoidId_and_status', q =>
+        q.eq('userId', userId).eq('learningVoidId', f.ids.learningVoidId).eq('status', 'draft')).unique()) : null
       const document = route.startsWith('document') ? await f.t.run(async ctx => {
         const folderId = (await ctx.db.get(f.ids.learningVoidId))!.folderId
         const destinationFolderId = await ctx.db.insert('folders', { userId, name: 'Moved sources', documentCount: 0 })
@@ -222,7 +219,7 @@ test.each(['preparation', 'acceptance', 'terminalization', 'grant', 'document mo
         const value = route === 'preparation' ? await ctx.runMutation(api.learnAdaptiveCanvas.prepareCanvasSession, {
           studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, idempotencyKey: 'parity_ordinary_preparation_12345',
         }) : route === 'acceptance' ? await ctx.runMutation(api.learnV2Plans.acceptPlanPreview, {
-          studyPlanRevisionId: preview!._id as typeof f.ids.studyPlanRevisionId, expectedVoidRevision: 1, expectedPlanRecordRevision: 1,
+          studyPlanRevisionId: preview!._id, expectedVoidRevision: 1, expectedPlanRecordRevision: 1,
           idempotencyKey: 'parity_ordinary_acceptance_12345',
         }) : route === 'document move' ? await ctx.runMutation(api.documents.moveDocument, document!)
           : route === 'document indexing' ? await ctx.runMutation(internal.documents.updateDocumentStatus, {
@@ -294,9 +291,26 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
     void: { documents: 41, ranges: 376, scheduled: 10 }, account: { documents: 42, ranges: 781, scheduled: 16 },
   }
   for (const scope of ['document', 'folder', 'void', 'account'] as const) {
-    const f = await fixture('learning', false, true)
-    const folderId = (await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId)))!.folderId
-    const documentId = await f.t.run(ctx => ctx.db.insert('documents', { folderId, userId, filename: 'Source.txt', status: 'processing', fileSize: 1 }))
+    const deletionFixture = async () => {
+      const f = await fixture('learning', false, true)
+      const folderId = (await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId)))!.folderId
+      const documentId = await f.t.run(ctx => ctx.db.insert('documents', { folderId, userId, filename: 'Source.txt', status: 'processing', fileSize: 1 }))
+      return { ...f, folderId, documentId }
+    }
+    const priorBatches = [0, 1, 2, 3, 4, 5, 6, 7, 8] as const
+    const deletionBatchFixture = async (table: 'void' | 'account', batch: number) => {
+      const f = await deletionFixture()
+      if (table === 'account') {
+        await restoreDevState(f.t.run, 'account.false')
+        await f.t.run(async ctx => {
+          const job = (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+          await ctx.db.patch(job._id, { phase: 'learnV2' })
+        })
+      }
+      for (const prior of priorBatches.slice(0, batch)) await restoreDevState(f.t.run, `${table}.batch.${prior}`)
+      return f
+    }
+    const f = await deletionFixture()
     const totals = { documents: 0, ranges: 0, scheduled: 0 }
     const add = (metrics: Awaited<ReturnType<import('./_generated/server').MutationCtx['meta']['getTransactionMetrics']>>) => {
       totals.documents += metrics.documentsRead.used
@@ -304,38 +318,36 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
       totals.scheduled += metrics.functionsScheduled.used
     }
     if (scope === 'document' || scope === 'folder') add(await f.owner.mutation(async ctx => {
-      if (scope === 'document') await ctx.runMutation(api.documents.deleteDocument, { id: documentId })
-      else await ctx.runMutation(api.folders.deleteFolder, { id: folderId })
+      if (scope === 'document') await ctx.runMutation(api.documents.deleteDocument, { id: f.documentId })
+      else await ctx.runMutation(api.folders.deleteFolder, { id: f.folderId })
       return await ctx.meta.getTransactionMetrics()
     }))
     if (scope === 'void') {
-      for (let batch = 0; batch < 32; batch++) {
-        const { result, metrics } = await f.t.mutation(async ctx => ({
-          result: await ctx.runMutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId }),
+      for (let batch = 0; batch <= priorBatches.length; batch++) {
+        const preUpgrade = await deletionBatchFixture(scope, batch)
+        const { result, metrics } = await preUpgrade.t.mutation(async ctx => ({
+          result: await ctx.runMutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId: preUpgrade.folderId }),
           metrics: await ctx.meta.getTransactionMetrics(),
         }))
         add(metrics)
-        if (!result.hasMore) break
+        expect(result.hasMore).toBe(batch < priorBatches.length)
+        if (!result.hasMore) expect(await preUpgrade.t.run(ctx => ctx.db.get(preUpgrade.ids.learningVoidId))).toBeNull()
       }
-      expect(await f.t.run(ctx => ctx.db.get(f.ids.learningVoidId))).toBeNull()
     }
     if (scope === 'account') {
       add(await f.owner.mutation(async ctx => {
         await ctx.runMutation(internal.accountDeletion.deleteCurrentUser, {})
         return await ctx.meta.getTransactionMetrics()
       }))
-      await f.t.run(async ctx => {
-        const job = (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
-        await ctx.db.patch(job._id, { phase: 'learnV2' })
-      })
-      for (let batch = 0; batch < 32; batch++) {
-        add(await f.t.mutation(async ctx => {
+      for (let batch = 0; batch <= priorBatches.length; batch++) {
+        const preUpgrade = await deletionBatchFixture(scope, batch)
+        add(await preUpgrade.t.mutation(async ctx => {
           await ctx.runMutation(internal.accountDeletion.runDeletionBatch, { userId })
           return await ctx.meta.getTransactionMetrics()
         }))
-        if ((await f.t.query(internal.accountDeletion.getDeletionTombstone, { userId }))?.phase === 'audioMetadata') break
+        const job = await preUpgrade.t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+        expect(job?.phase).toBe(batch < priorBatches.length ? 'learnV2' : 'audioMetadata')
       }
-      expect(await f.t.query(internal.accountDeletion.getDeletionTombstone, { userId })).toMatchObject({ phase: 'audioMetadata' })
     }
     expect(totals, scope).toEqual(dev[scope])
   }
@@ -467,18 +479,19 @@ test('off-state retained generation retry matches pinned dev', async () => {
 })
 
 test.each(['learning', 'retained_review'] as const)('off-state %s help delivery and replay match pinned dev', async kind => {
-  const f = await fixture(kind, true, true)
-  const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' as const }
   const bytes = kind === 'learning' ? { first: 4_827, replay: 4_118 } : { first: 4_841, replay: 4_125 }
   for (const attempt of ['first', 'replay'] as const) {
+    const f = await fixture(kind, true, true)
+    if (attempt === 'replay') await restoreDevState(f.t.run, `help.${kind}.first`)
+    const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, kind: 'substantive_hint' as const }
     const { value, metrics } = await f.owner.mutation(async ctx => ({
       value: await ctx.runMutation(api.learnV2Mastery.recordAssistanceUse, request), metrics: await ctx.meta.getTransactionMetrics(),
     }))
     expectPinned(`help.${kind}.${attempt}`, value)
     expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
       .toEqual([bytes[attempt], ...(attempt === 'first' ? [16, 15, 0] : [13, 12, 0])])
+    expect(await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(1))).toEqual([])
   }
-  expect(await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').take(1))).toEqual([])
 })
 
 test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery feedback replay matches pinned dev', async kind => {
@@ -496,7 +509,7 @@ test.each(['legacy', 'persisted', 'invalid'] as const)('off-state %s mastery fee
   }
 })
 
-test('off-state Canvas attach, read, stage, replay and scoring match pinned dev with Phase A keys', async () => {
+test.each(['attach', 'attached', 'started', 'submitted'] as const)('off-state Canvas %s matches pinned dev with Phase A keys', async phase => {
   const f = await fixture('learning', false)
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
@@ -519,24 +532,38 @@ test('off-state Canvas attach, read, stage, replay and scoring match pinned dev 
   })
   const attach = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1,
     idempotencyKey: 'adaptive-ready-12345678-1234-1234-1234-123456789012' }
-  const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, attach)
-  if (attached.kind !== 'attached') throw new Error('Expected Canvas attachment')
-  expectPinned('canvas.attach', attached)
-  expectPinned('canvas.attach.replay', await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, attach))
-  expectPinned('canvas.ready', await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
-  expectPinned('canvas.ready.delivery', await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { threadId: attached.threadId, idempotencyKey: 'canvas_off_delivery_1234567890' }))
-  await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1,
-    expectedContentRevision: 1, idempotencyKey: 'canvas_start_1234567890' })
-  const stage = { threadId: attached.threadId, activityId: attached.activityId, studySessionId: f.ids.studySessionId,
+  if (phase === 'attach') {
+    expectPinned('canvas.attach', await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, attach))
+    return
+  }
+  await restoreDevState(f.t.run, 'canvas.attach')
+  const { threadId, activityId } = await f.t.run(async ctx => {
+    const thread = await ctx.db.query('learningThreads').withIndex('by_userId', q => q.eq('userId', userId)).unique()
+    const activity = thread?.currentActivityId && await ctx.db.get(thread.currentActivityId)
+    if (!thread || !activity) throw new Error('Expected Canvas attachment')
+    return { threadId: thread._id, activityId: activity.activityId }
+  })
+  if (phase === 'attached') {
+    expectPinned('canvas.attach.replay', await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, attach))
+    expectPinned('canvas.ready', await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId }))
+    expectPinned('canvas.ready.delivery', await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { threadId, idempotencyKey: 'canvas_off_delivery_1234567890' }))
+    return
+  }
+  await restoreDevState(f.t.run, 'canvas.start')
+  const stage = { threadId, activityId, studySessionId: f.ids.studySessionId,
     expectedSessionRevision: 2, expectedRevision: 2, response: 'My committed response.', confidence: 3,
     idempotencyKey: 'adaptive-canvas-submit-12345678-1234-1234-1234-123456789012' }
-  expectPinned('canvas.stage', await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage))
+  if (phase === 'started') {
+    expectPinned('canvas.stage', await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage))
+    return
+  }
+  await restoreDevState(f.t.run, 'canvas.stage')
   expectPinned('canvas.stage.replay', await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage))
-  expectPinned('canvas.submitted', await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
-  expectPinned('canvas.score.denied', await f.owner.action(api.learnAdaptive.submitResponse, { threadId: attached.threadId, activityId: attached.activityId,
+  expectPinned('canvas.submitted', await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId }))
+  expectPinned('canvas.score.denied', await f.owner.action(api.learnAdaptive.submitResponse, { threadId, activityId,
     studySessionId: f.ids.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1, expectedPlanRecordRevision: 1,
     expectedBlueprintRecordRevision: 1, response: stage.response, confidence: stage.confidence, idempotencyKey: 'canvas_score_1234567890' }))
-})
+}, 30_000)
 
 test.each([false, true])('off-state Today learning list and content match pinned dev when started=%s', async started => {
   const f = await fixture('learning', started)
@@ -546,60 +573,53 @@ test.each([false, true])('off-state Today learning list and content match pinned
 })
 
 test('off-state Today learning start and replay match pinned dev', async () => {
-  const f = await fixture('learning', false, true)
-  const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'off_today_start' }
   const dev = { 'today.start': [3_741, 12, 14, 0], 'today.start.replay': [2_616, 8, 9, 0] }
   for (const key of ['today.start', 'today.start.replay'] as const) {
+    const f = await fixture('learning', false, true)
+    if (key === 'today.start.replay') await restoreDevState(f.t.run, 'today.start')
+    const request = { studySessionId: f.ids.studySessionId, expectedSessionRevision: 1, expectedContentRevision: 1, idempotencyKey: 'off_today_start' }
     const { value, metrics } = await f.owner.mutation(async ctx => ({ value: await ctx.runMutation(api.learnV2SessionContent.startStudySession, request),
       metrics: await ctx.meta.getTransactionMetrics() }))
     expectPinned(key, value)
     const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
     if (captureRound19Dev) console.info('C5_R19_DEV', key, JSON.stringify(reads))
     else expect(reads).toEqual(dev[key])
+    expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').take(1))).toEqual([])
   }
-  expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').take(1))).toEqual([])
 }, 30_000)
 
 test.each(['elapsed', 'future', 'preserved'] as const)('three off-state ordinary reflows match dev reads and scheduling for %s sessions', async mode => {
-  const f = await fixture('learning', false, true)
-  if (mode !== 'elapsed') vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
-  const { futureId } = await f.t.run(async ctx => {
-    const plan = await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
-    if (mode === 'preserved') await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
-    return plan
-  })
   const later = mode === 'elapsed' ? [6_477, 10, 10, 2] : [6_969, 11, 10, 2]
   const dev = mode === 'preserved' ? [[9_482, 10, 9, 1], [5_545, 9, 9, 1], [5_477, 9, 9, 1]] : [[9_497, 10, 10, 2], later, later]
-  let head = f.ids.studyPlanRevisionId
-  let future = futureId
-  for (const [index, expectedReads] of dev.entries()) {
+  for (const index of [0, 1, 2] as const) {
+    vi.setSystemTime(1_800_000_000_001)
+    const f = await fixture('learning', false, true)
+    if (mode !== 'elapsed') vi.setSystemTime(new Date(Date.now()).setUTCHours(7, 0, 0, 0))
+    await f.t.run(async ctx => {
+      await seedFixedCheckPlan(ctx, userId, f.ids, Date.now())
+      if (mode === 'preserved') await ctx.db.patch(f.ids.studySessionId, { status: 'completed', missedAt: undefined })
+    })
+    for (const previous of [0, 1] as const) {
+      if (previous >= index) break
+      await restoreDevState(f.t.run, `reflow.${mode}.${previous}`)
+      if (mode === 'elapsed') await restoreDevState(f.t.run, `reflow.elapsed.expiry.${previous}`)
+    }
+    const { head, future } = await f.t.run(async ctx => {
+      const root = (await ctx.db.get(f.ids.studyPlanId))!
+      expect(root.hasCarriedApplications).toBeUndefined()
+      const head = root.activeRevisionId!
+      const sessions = await ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+        q.eq('userId', userId).eq('studyPlanRevisionId', head)).take(2)
+      const future = sessions.find(session => session.placementId === 'ordinary-future')!._id
+      return { head, future }
+    })
     const { value, metrics } = await f.owner.mutation(async ctx => ({
       value: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: head,
         expectedPlanRecordRevision: 1, idempotencyKey: `off_ordinary_reflow_${index}_12345` }), metrics: await ctx.meta.getTransactionMetrics(),
     }))
-    const preservedSessionIds = mode === 'preserved' && index === 0 ? [f.ids.studySessionId] : []
-    expect(value).toMatchObject({ changedSessionIds: expect.arrayContaining([future]), preservedSessionIds, recordRevision: 1 })
+    expect(value).toEqual(devReflows[`reflow.${mode}.${index}`])
     expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
-    expect(value.successorPlanRevisionId).toBeDefined()
-    const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
-    if (mode === 'preserved' && index === 1) {
-      expect(reads.slice(1)).toEqual(expectedReads.slice(1))
-      expect(reads[0]! - expectedReads[0]!).toBeLessThan(64)
-    } else expect(reads).toEqual(expectedReads)
-    if (index + 1 === dev.length) break
-    head = value.successorPlanRevisionId!
-    const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
-      q.eq('userId', userId).eq('studyPlanRevisionId', head)).take(2))
-    const next = sessions.at(-1)
-    if (!next) throw new Error('Expected successor sessions')
-    if (mode === 'elapsed') {
-      const [first] = sessions
-      if (first?.scheduledEndAt === undefined || sessions.length < 2) throw new Error('Expected two successor sessions')
-      vi.setSystemTime(first.scheduledEndAt + 1)
-      await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: first._id, expectedSessionRevision: first.revision,
-        idempotencyKey: `off_ordinary_expiry_${index}_12345` })
-    }
-    future = next._id
+    expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual(dev[index])
   }
 }, 30_000)
 
@@ -618,16 +638,17 @@ test('off-state ingestion failure verifies document status once and matches dev 
 }, 30_000)
 
 test.each([false, true])('off-state source purge and continuation match dev reads when reports were already revoked=%s', async reportsRevoked => {
-  const f = await fixture('learning', false, true)
-  const source = await f.t.run(async ctx => {
-    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.ids.learningVoidId,
-      origin: 'folder_document', externalKey: 'upload-source' })
-    const snapshot = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId: f.ids.learningVoidId, sourceIdentityId,
-      revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: Date.now() })
-    const excerpt = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: snapshot, locator: 'source', excerpt: 'Protected text.', rightsStatus: 'permitted' })
-    return { sourceIdentityId, snapshot, excerpt }
-  })
   for (const continuation of [false, true]) {
+    const f = await fixture('learning', false, true)
+    const source = await f.t.run(async ctx => {
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.ids.learningVoidId,
+        origin: 'folder_document', externalKey: 'upload-source' })
+      const snapshot = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId: f.ids.learningVoidId, sourceIdentityId,
+        revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', createdAt: Date.now() })
+      const excerpt = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: snapshot, locator: 'source', excerpt: 'Protected text.', rightsStatus: 'permitted' })
+      return { sourceIdentityId, snapshot, excerpt }
+    })
+    if (continuation) await restoreDevState(f.t.run, `purge.${reportsRevoked}.false`)
     const { value, metrics } = await f.t.mutation(async ctx => ({
       value: await ctx.runMutation(internal.learnV2Retention.purgeSourceEvidence,
         { userId, sourceIdentityId: source.sourceIdentityId, ...(reportsRevoked || continuation ? { reportRevokedAt: null } : {}) }),
@@ -637,9 +658,9 @@ test.each([false, true])('off-state source purge and continuation match dev read
     const reads = [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]
     if (captureRound19Dev) console.info('C5_R19_DEV', `source purge ${reportsRevoked}/${continuation}`, JSON.stringify(reads))
     else expect(reads).toEqual(continuation ? [456, 2, 3, 0] : [1_544, 6, reportsRevoked ? 23 : 24, 2])
+    expect(await f.t.run(ctx => ctx.db.get(source.snapshot))).toMatchObject({ evidencePurgedAt: expect.any(Number), effectiveStatus: 'unavailable' })
+    expect((await f.t.run(ctx => ctx.db.get(source.excerpt)))?.excerpt).toBeUndefined()
   }
-  expect(await f.t.run(ctx => ctx.db.get(source.snapshot))).toMatchObject({ evidencePurgedAt: expect.any(Number), effectiveStatus: 'unavailable' })
-  expect((await f.t.run(ctx => ctx.db.get(source.excerpt)))?.excerpt).toBeUndefined()
 }, 30_000)
 
 test('off-state Today learning generation retry matches pinned dev', async () => {
