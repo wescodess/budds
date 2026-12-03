@@ -1,5 +1,5 @@
 import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates'
-import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
+import { isLearnCanvasAssessmentPaused, matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
 import { ConvexError, getDocumentSize } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -13,7 +13,7 @@ import type { AdaptiveAssessmentReference } from '../../shared/learn-adaptive-ac
 import { readVerifiedCanvasAssessmentReference } from './learnAdaptiveActivityPlan'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
-import { hasLearnV2Access, mayHaveTodayAdmissions } from './learnV2Access'
+import { hasLearnV2Access, observedTodayAdmission } from './learnV2Access'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy, measurementWindowPolicyDigest, todayPresentationPolicy, type LearnMeasurementProtocol } from './learnV2MeasurementAssignment'
@@ -193,14 +193,24 @@ export async function usesTodayAdmission(ctx: ReadCtx, row: Opportunity, assignm
   return await usesTodayAdmissionClose(ctx, row, assignment)
 }
 
-export async function usesTodayAdmissionClose(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
-  if (row.purpose.kind !== 'measurement_delayed') return false
-  if (row.todayAdmission !== undefined) return true
-  if (!todayAdmissionEnabled()) return false
-  if (row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface?.measurementFlow === 'v2_today') return true
+export async function readTodayCloseKind(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
+  if (row.purpose.kind !== 'measurement_delayed') return null
+  if (row.todayAdmission !== undefined) return 'ledger'
+  const pin = row.phase !== 'preparing' && row.contextPins.kind === 'session' && row.workPlanPinId
+    ? await readLearnAssessmentPlanPin(ctx, row, undefined, true) : null
+  const bound = pin?.fixed && row.contextPins.kind === 'session' && pin.studySessionId === row.contextPins.studySessionId
+  if (bound && pin.legacyCarry?.todayClose) return 'pinned'
+  const enabled = todayAdmissionEnabled()
+  if (!enabled && !bound) return null
+  if (enabled && !bound && row.contextPins.kind !== 'calibration' && row.contextPins.checkSurface?.measurementFlow === 'v2_today') return 'prospective'
   assignment ??= row.assignmentId ? await ctx.db.get(row.assignmentId) : null
-  if (assignment && (assignment.userId !== row.userId || assignment._id !== row.assignmentId)) return false
-  return !assignment || assignment.status !== 'admitted' || isTodayDelayedAssignment(assignment, row)
+  if (assignment && (assignment.userId !== row.userId || assignment._id !== row.assignmentId)) return null
+  if (bound && assignment?.status === 'admitted' && isTodayDelayedAssignment(assignment, row) && learnAssessmentBoundSurface(assignment, row.contextPins)) return 'pinned'
+  return enabled && (!assignment || assignment.status !== 'admitted' || isTodayDelayedAssignment(assignment, row)) ? 'prospective' : null
+}
+
+export async function usesTodayAdmissionClose(ctx: ReadCtx, row: Opportunity, assignment?: Doc<'learnMeasurementAssignments'> | null) {
+  return await readTodayCloseKind(ctx, row, assignment) !== null
 }
 
 export async function readTodayAdmissionLedger(ctx: ReadCtx, userId: string) {
@@ -331,6 +341,7 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
     if (row.deliveryGrantId !== undefined || entry.grantId !== undefined || session.status !== 'ready') return 'disclosure_unknown'
   } else if (!entry.grantId || !matchingGrant(entry, row, await readLearnAuthorityDocument(ctx, entry.grantId), now)) return 'disclosure_unknown'
   let canvasReference: AdaptiveAssessmentReference | undefined
+  let paused = false
   if (entry.surface === 'canvas') {
     const canvas = pins.canvas
     if (!canvas || learnTodayCheckRoute(canvas.threadId, row.delayedCheckId).length > 512) return 'canvas_not_admitted'
@@ -353,13 +364,14 @@ async function checkBinding(ctx: ReadCtx, row: Opportunity, entry: Entry, author
       || reference.item.itemId !== itemPins.itemId || reference.item.itemRevision !== itemPins.itemRevision || reference.item.promptDigest !== itemPins.promptDigest)
       return 'disclosure_unknown'
     canvasReference = reference
+    paused = isLearnCanvasAssessmentPaused(thread, row)
   }
   await requireLearnAuthorityReadRoom(ctx, 6)
   return await measurementScopeReason(ctx, row.userId, row, new Set(), true)
     ?? await measurementItemReason(ctx, row.userId, itemPins, row, row.scoringBinding, {
       checkContents: true, canvasReference, checkDeliverySettings: false, availableSince: entry.admittedAt,
     })
-    ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : null)
+    ?? (await todayMeasurementCaseExposed(ctx, row.userId, itemPins.caseId, row._id, true) ? 'novel_item_unavailable' : { paused })
 }
 
 async function todayDeliveryGateReason(ctx: ReadCtx, row: Opportunity, entry: Entry, now: number, control: Availability | null = null) {
@@ -385,8 +397,8 @@ export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Oppo
       if (!sameAuthority(row, entry, authority) || authority.revision !== entry.authorityRevision
         || await authorityInvalidatedAt(ctx, authority, entry) !== undefined
         || now >= entry.playableUntil || !await todayAvailabilityCovers(ctx, entry, now + 1)) return { reason: 'assessment_unavailable', entry: null }
-      const reason = await todayDeliveryGateReason(ctx, row, entry, now) ?? await checkBinding(ctx, row, entry, authority, now)
-      return reason ? { reason, entry: null } : { reason: null, entry }
+      const binding = await todayDeliveryGateReason(ctx, row, entry, now) ?? await checkBinding(ctx, row, entry, authority, now)
+      return typeof binding === 'string' ? { reason: binding, entry: null } : { ...binding, reason: null, entry }
     })
     if (decision.reason === TODAY_PLAYABILITY_READ_LIMIT) throwLearnReadBudgetExceeded()
     return decision
@@ -399,7 +411,7 @@ export async function readTodayAdmission(ctx: ReadCtx, userId: string, row: Oppo
 export async function readTodayAdmissionInventory(ctx: ReadCtx, userId: string,
   { afterRevision = 0, throughRevision = Infinity, at }: { afterRevision?: number, throughRevision?: number, at?: number } = {}) {
   ctx = learnReadContext(ctx)
-  const live: Array<{ entry: Entry, row: Opportunity }> = []
+  const live: Array<{ entry: Entry, row: Opportunity, paused: boolean }> = []
   let lastRevision = afterRevision
   let inventoryRevision: number | undefined
   let limited = false
@@ -414,7 +426,7 @@ export async function readTodayAdmissionInventory(ctx: ReadCtx, userId: string,
         const row = await readLearnAuthorityDocument(ctx, entry.opportunityId)
         if (row) {
           const decision = await readTodayAdmission(ctx, userId, row, entry, at)
-          if (decision.entry) live.push({ entry: decision.entry, row })
+          if (decision.entry) live.push({ entry: decision.entry, row, paused: decision.paused })
         }
       }
       lastRevision = entry.revision
@@ -446,6 +458,9 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     await ctx.db.patch(ledger._id, { capacityVerification: transition.verification })
     return true
   }
+  const changesTargets = transition.kind === 'open' || transition.kind === 'release' && entries.some(entry => entry.opportunityId === transition.id)
+  const owner = changesTargets ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique() : null
+  if (!owner && transition.kind === 'open') throw new Error('Learn Today measurement owner is unavailable')
   let revision = ledger?.revision ?? 0
   let next: Entry[]
   if (transition.kind === 'open') {
@@ -482,11 +497,6 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
     }
     const family = await readLearnAuthorityDocument(ctx, row.assessmentPins.itemPins.familyId)
     if (family?.userId === userId && !family.hasTodayAuthorities) await ctx.db.patch(family._id, { hasTodayAuthorities: true })
-    if (!ledger) {
-      const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-      if (!owner) throw new Error('Learn Today measurement owner is unavailable')
-      if (!owner.hasTodayAdmissions) await ctx.db.patch(owner._id, { hasTodayAdmissions: true })
-    }
     const indexingDocumentIds: Id<'documents'>[] = []
     for (const dependency of dependencies) {
       const id = ctx.db.normalizeId('documents', dependency)
@@ -541,6 +551,9 @@ export async function transitionTodayAdmission(ctx: MutationCtx, userId: string,
   }
   const snapshot = { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: ledger?.createdAt ?? Date.now(), entries: next, revision }
   if (getDocumentSize(snapshot, { customIdLength: 64 }) > TODAY_ADMISSION_BYTES.ledger) throw new Error('Learn Today admission ledger exceeds capacity')
+  if (owner) await ctx.db.patch(owner._id, { hasTodayAdmissions: true,
+    activeTodayAdmissions: next.length ? next.map(({ opportunityId, studySessionId, canvasThreadId, openAt, closeAt }) =>
+      ({ opportunityId, studySessionId, canvasThreadId, openAt, closeAt })) : undefined })
   if (ledger) await ctx.db.patch(ledger._id, { entries: next, revision, capacityVerification: undefined })
   else {
     const todayLedgerId = await ctx.db.insert('learnMeasurementTodayLedgers', snapshot)
@@ -576,7 +589,7 @@ export async function recordTodayResponseRefusal(ctx: MutationCtx, userId: strin
 
 type DeliveryAttempt =
   | { surface: Surface, sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number, idempotencyKey: string }
-  | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number }
+  | { sessionId: Entry['studySessionId'], sessionRevision: number, contentRevision?: number, opportunityId?: Entry['opportunityId'] }
   | { surface: Surface, opportunityId: Entry['opportunityId'], opportunityRevision: number, idempotencyKey: string }
   | { surface: 'today', sessionId: Entry['studySessionId'] }
   | { surface: 'canvas', threadId: Id<'learningThreads'>, reference?: string,
@@ -613,7 +626,10 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
   const identity = await ctx.auth.getUserIdentity()
   if (!identity) return null
   const userId = identity.tokenIdentifier
-  if (!mayHaveTodayAdmissions(ctx, userId)) return null
+  const addressed = 'opportunityId' in target ? target.opportunityId : undefined
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !addressed && ('sessionId' in target
+    ? observedTodayAdmission(ctx, userId, { studySessionId: target.sessionId })
+    : 'threadId' in target ? observedTodayAdmission(ctx, userId, { canvasThreadId: target.threadId }) : undefined) === null) return null
   if (await hasAccountDeletionTombstone(ctx, userId)) return null
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   const delivery = !('presentationRevision' in target) && !('idempotencyKey' in target) && !('sessionRevision' in target)
@@ -623,7 +639,7 @@ async function readPresentedDeliveryAttempt(ctx: ReadCtx, target: DeliveryAttemp
       || now < entry.openAt || now >= entry.closeAt
       || 'presentationRevision' in target && entry.revision !== target.presentationRevision
       || 'sessionId' in target && entry.studySessionId !== target.sessionId
-      || 'opportunityId' in target && entry.opportunityId !== target.opportunityId
+      || addressed !== undefined && entry.opportunityId !== addressed
       || 'threadId' in target && entry.canvasThreadId !== undefined && entry.canvasThreadId !== target.threadId) continue
     const row = await ctx.db.get(entry.opportunityId)
     if (!matchesLiveAdmission(row, entry, userId, now) || row.contextPins.kind !== 'session'

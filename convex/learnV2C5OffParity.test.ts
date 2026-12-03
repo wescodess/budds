@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
 import { getFunctionName, makeFunctionReference } from 'convex/server'
+import { getDocumentSize } from 'convex/values'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
@@ -554,10 +555,11 @@ function traceCanvasDenialReads(reads: number[][]) {
       const original: unknown = Reflect.get(target, key)
       if (key !== '_handler' || typeof original !== 'function') return original
       return async (ctx: MutationCtx | QueryCtx, args: unknown) => {
-        const result: unknown = await Reflect.apply(original, target, [ctx, args])
-        const { bytesRead, documentsRead, databaseQueries, documentsWritten, functionsScheduled } = await ctx.meta.getTransactionMetrics()
-        reads.push([bytesRead.used, documentsRead.used, databaseQueries.used, documentsWritten.used, functionsScheduled.used])
-        return result
+        try { return await Reflect.apply(original, target, [ctx, args]) as unknown }
+        finally {
+          const { bytesRead, documentsRead, databaseQueries, documentsWritten, functionsScheduled } = await ctx.meta.getTransactionMetrics()
+          reads.push([bytesRead.used, documentsRead.used, databaseQueries.used, documentsWritten.used, functionsScheduled.used])
+        }
       }
     },
   })
@@ -817,6 +819,64 @@ test('off-state denials for an addressed legacy assessment match dev reads', asy
     const result = await f.owner.mutation(ctx => measureDeniedMutation(ctx, run))
     expect(result, route).toEqual({ outcome: { error: 'Learn access denied' }, usage: [3_555, 5, 8, 0, 0] })
   }
+}, 30_000)
+
+test.each(['ordinary', 'historical Today marker', 'released pin'] as const)('off-state denials match dev after access loss with %s', async history => {
+  const scoringReads: number[][] = []
+  const f = await fixture('learning', false, true, traceCanvasDenialReads(scoringReads))
+  await restoreDevState(f.t.run, 'today.start')
+  const { studySessionId, studyPlanId, learningVoidId, studyPlanRevisionId, objectiveId } = f.ids
+  const { threadId, markerBytes } = await f.t.run(async ctx => {
+    const owner = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())!
+    let markerBytes = 0
+    if (history === 'historical Today marker') {
+      await ctx.db.patch(owner._id, { hasTodayAdmissions: true })
+      await ctx.db.insert('learnMeasurementTodayLedgers', { userId, createdAt: Date.now(), storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, entries: [], revision: 1 })
+      markerBytes = getDocumentSize({ ...owner, hasTodayAdmissions: true }) - getDocumentSize(owner)
+    }
+    if (history === 'released pin') {
+      const sibling = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId,
+        status: 'completed', revision: 2, scheduledStartAt: Date.now() - 1000 })
+      const pin = await ctx.db.insert('learnPlanWorkPins', { userId, studyPlanId, studyPlanRevisionId, learningVoidId, studySessionId: sibling,
+        planRevision: 1, planRecordRevision: 1, releasedAt: Date.now() - 1, releaseDeadline: Date.now() })
+      await ctx.db.patch(sibling, { workPlanPinId: pin })
+      await ctx.db.patch(studyPlanId, { hasWorkPlanPins: true })
+      await ctx.db.patch(learningVoidId, { hasWorkPlanPins: true })
+    }
+    const threadId = await ctx.db.insert('learningThreads', { userId, authorityKind: 'v2_mission', intent: 'master', originalNeed: 'Apply the rule',
+      availableTime: '15', learningVoidId, sourceScope: { kind: 'none' }, lifecycle: 'active', evidenceState: 'ready', revision: 1,
+      createdAt: Date.now(), updatedAt: Date.now() })
+    return { threadId, markerBytes }
+  })
+  const session = (await f.t.run(ctx => ctx.db.get(studySessionId)))!
+  const study = { studySessionId, expectedSessionRevision: session.revision }
+  const scoring = { ...study, expectedContentRevision: 1, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
+    response: 'My ordinary answer.', confidence: 3, idempotencyKey: 'ordinary_scoring_access_lost_12345' }
+  const canvas = { ...study, threadId, activityId: 'ordinary-application', expectedRevision: 1,
+    response: scoring.response, confidence: scoring.confidence, idempotencyKey: 'ordinary_submission_access_lost_12345' }
+  const error = JSON.stringify({ code: 'adaptive_access_denied', message: 'Adaptive Learn access denied',
+    fallbackRoute: { name: 'index', href: '/', label: 'Open your folders for classic Voids' } })
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+  for (const gate of ['revoked', 'runtime off'] as const) {
+    if (gate === 'runtime off') vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const single = gate === 'revoked' ? [178 + markerBytes, 1, 2, 0, 0] : [0, 0, 0, 0, 0]
+    const twice = single.map(value => value * 2)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await f.owner.mutation(ctx => measureDeniedMutation(ctx, inner =>
+        inner.runMutation(api.learnV2Mastery.recordAssistanceUse, { ...study, kind: 'substantive_hint' }))), gate)
+        .toEqual({ outcome: { error: 'Learn V2 access denied' }, usage: single })
+      expect(await f.owner.mutation(ctx => measureDeniedMutation(ctx, inner => inner.runMutation(api.learnAdaptiveCanvas.submitCanvasResponse, canvas))), gate)
+        .toEqual({ outcome: { error }, usage: twice })
+      scoringReads.length = 0
+      await expect(f.owner.action(api.learnV2Mastery.submitMasteryAttempt, scoring), gate).rejects.toThrow('Learn V2 access denied')
+      expect(scoringReads, gate).toEqual([single])
+      scoringReads.length = 0
+      expect(await f.owner.action(api.learnAdaptive.submitResponse, { ...scoring, threadId, activityId: canvas.activityId }), gate)
+        .toMatchObject({ kind: 'denied', code: 'adaptive_gate_unavailable' })
+      expect(scoringReads, gate).toEqual([single, twice])
+    }
+  }
+  expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(session)
 }, 30_000)
 
 test('off-state content and delivery match dev for an ordinary started session on a superseded plan', async () => {

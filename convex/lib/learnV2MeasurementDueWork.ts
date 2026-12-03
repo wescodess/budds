@@ -26,7 +26,7 @@ import { captureTodayTeachingScope, collectNonLedgerOpenChecks } from './learnV2
 import { LEARN_HELP_LIMITS } from './learnV2HelpContract'
 import { TODAY_WRITE_HEADROOM, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { hasTodayReadRoom, isTodayDelayedAssignment, MAX_TODAY_ADMISSIONS, readTodayAdmissionInventory, readTodayAdmission, readTodayAdmissionLedger,
-  isFrozenTodayMiss, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose,
+  isFrozenTodayMiss, readTodayCloseKind, setTodayAvailability, todayAdmissionEnabled, todayAdmissionOrder, todayCapacityAuthorityDigest, transitionTodayAdmission, usesTodayAdmission, usesTodayAdmissionClose,
   wakeTodayAdmission, TODAY_PLAYABILITY_READ_LIMIT, TODAY_QUEUE_PAGE_SIZE } from './learnV2TodayAdmission'
 import { readTodayFamilyBlocker, readTodayOffSample, readTodayWindowOutcome, todayCanvasSubjectHash } from './learnV2TodayWindow'
 import { insertLearnPinnedAssessment, patchLearnAssessment } from './learnV2PlanPins'
@@ -68,14 +68,16 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
 }
 
 export async function finalizeExpiredTodayAdmission(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
-  if (row.userId !== userId || !await usesTodayAdmissionClose(ctx, row) || Date.now() < row.closeAt) return false
+  if (row.userId !== userId || Date.now() < row.closeAt) return false
   if (row.phase === 'abandoned' && row.todayAdmission === 'closed') return isFrozenTodayMiss(row)
   if (row.submissionId || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return false
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted') return false
+  const closeKind = await readTodayCloseKind(ctx, row, assignment)
+  if (!closeKind) return false
   let reasonCode = row.todayWindowOutcome?.closedAt === row.closeAt ? row.todayWindowOutcome.reasonCode : undefined
   if (!reasonCode && verificationExhausted) reasonCode = LEARN_TODAY_SYSTEM_MISSING.unavailable
-  if (!reasonCode && row.todayAdmission === 'open') reasonCode = await readTodayWindowOutcome(ctx, row)
+  if (!reasonCode && (row.todayAdmission === 'open' || closeKind === 'pinned')) reasonCode = await readTodayWindowOutcome(ctx, row)
   if (!reasonCode) {
     const faulted = !row.todayCapacityWaited && row.todayAdmission !== 'waiting' && await learnOpportunityFaultedInWindow(ctx, row, false)
     const blocker = faulted ? null : todaySystemMissingForBlocker(row.reasonCode) ?? todaySystemMissingForBlocker(await readTodayFamilyBlocker(ctx, row))

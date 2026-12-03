@@ -3,7 +3,7 @@ import { LearnBlueprintAuthorityError } from '../shared/learn-v2-errors'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { readLearnSessionPlanAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
+import { isStoredDedicatedLearnCheck, readLearnSessionPlanAuthority, readLearnOrdinaryPlanSessionPage, readLearnCarriedSessions, readLearnFixedPlanChecks, readLearnPlanLineage, resolveLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { v, type Infer } from 'convex/values'
 import { internalMutation, query, mutation } from './_generated/server'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, withLearnReadBudget } from './lib/learnV2AuthorityReads'
@@ -369,6 +369,7 @@ export const getSessionCandidate = query({
     if (!owned) return null
     const session = await getLearnSession(ctx, args.studySessionId)
     if (!session || session.userId !== userId) return null
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)) return null
     const plan = await ctx.db.get(session.studyPlanRevisionId)
     if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id) return null
     const stablePlan = await ctx.db.get(plan.studyPlanId)

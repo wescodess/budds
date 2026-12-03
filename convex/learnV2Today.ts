@@ -503,7 +503,7 @@ export const getCheckPointers = query({
 
 type LiveTodayAdmissions = Awaited<ReturnType<typeof readTodayAdmissionInventory>>['live']
 async function readTodayCanvasAdmissions(ctx: QueryCtx, userId: string, admissions: LiveTodayAdmissions, pointerVersion?: typeof LEARN_TODAY_CHECK_POINTER_VERSION) {
-  return await Promise.all(admissions.filter(({ entry }) => entry.surface === 'canvas').map(({ row }) =>
+  return await Promise.all(admissions.filter(({ entry, paused }) => entry.surface === 'canvas' && !paused).map(({ row }) =>
     projectVerifiedTodayCanvasCheckPointer(ctx, userId, row, pointerVersion)))
 }
 
@@ -526,7 +526,7 @@ const checkPresentation = budgetLearnMutation('learnV2Today:recordPresentationWi
     ctx = measurementReadContext(ctx, userId)
     const { live, limited } = await readTodayAdmissionInventory(ctx, userId, { afterRevision, throughRevision: args.ledgerRevision })
     if (limited) throwLearnReadBudgetExceeded()
-    if (!live.some(({ row, entry }) => row._id === args.assessmentOpportunityId && entry.revision === args.ledgerRevision))
+    if (!live.some(({ row, entry, paused }) => !paused && row._id === args.assessmentOpportunityId && entry.revision === args.ledgerRevision))
       return { status: 'unavailable' as const }
     return { status: await transitionTodayAdmission(ctx, userId, { kind: 'present', id: args.assessmentOpportunityId, revision: args.ledgerRevision, afterRevision })
       ? 'recorded' as const : 'unavailable' as const }
@@ -720,7 +720,7 @@ export const getToday = query({
       const inventory = await readTodayAdmissionInventory(ctx, userId, { afterRevision })
       const { live, limited, lastRevision } = inventory
       const canvas = await readTodayCanvasAdmissions(ctx, userId, live, args.pointerVersion)
-      const admittedChecks = live.map((admission, index) => projectAdmission(admission, afterRevision === 0 && index === 0))
+      const admittedChecks = live.filter(({ paused }) => !paused).map((admission, index) => projectAdmission(admission, afterRevision === 0 && index === 0))
       const today = limited ? todayReadLimit : await projectToday(ctx, userId, live).catch(error => {
         if (!isLearnReadIncomplete(error)) throw error
         return todayReadLimit

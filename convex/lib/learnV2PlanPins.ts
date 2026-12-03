@@ -95,12 +95,23 @@ export async function readLearnSessionPlanPin(ctx: ReadCtx, session: Session, pl
       && session.studyPlanRevisionId === pin.studyPlanRevisionId && matchesLearnPlanReference(plan, session.userId, pin)
       && (includeReleased || pin.releasedAt === undefined) && (!threadId || pin.threadId === threadId)) return pin
   }
-  if (!session.assessmentOpportunityId) return null
-  const row = await ctx.db.get(session.assessmentOpportunityId)
-  if (row?.userId !== session.userId || row.contextPins.kind !== 'session' || row.contextPins.studySessionId !== session._id
-    || row.contextPins.studyPlanRevisionId !== session.studyPlanRevisionId || threadId && row.contextPins.canvas?.threadId !== threadId) return null
+  const row = await readLearnSessionAssessment(ctx, session)
+  if (!row || threadId && row.contextPins.canvas?.threadId !== threadId) return null
   const pin = await readLearnAssessmentPlanPin(ctx, row, plan, includeReleased)
   return pin?.studySessionId === session._id ? pin : null
+}
+
+export async function readLearnSessionAssessment(ctx: ReadCtx, session: Session) {
+  if (!session.assessmentOpportunityId) return null
+  const row = await ctx.db.get(session.assessmentOpportunityId)
+  const pins = row?.contextPins
+  if (!row || row.userId !== session.userId || row.objectiveId !== session.primaryObjectiveId || pins?.kind !== 'session'
+    || pins.studySessionId !== session._id || pins.studyPlanRevisionId !== session.studyPlanRevisionId) return null
+  return { ...row, contextPins: pins }
+}
+
+export async function hasStoredLearnAssessmentAuthority(ctx: ReadCtx, row: Assessment, plan?: Plan) {
+  return row.submissionId !== undefined || row.todayAdmission !== undefined || !!await readLearnAssessmentPlanPin(ctx, row, plan, true)
 }
 
 async function setThreadPlanPin(ctx: MutationCtx, threadId: Id<'learningThreads'>, userId: string, learningVoidId: Id<'learningVoids'>, pinId: Pin['_id']) {

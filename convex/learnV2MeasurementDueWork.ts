@@ -371,8 +371,9 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
     if (assignment?.status === 'admitted') {
       const opportunity = work.assessmentOpportunityId ? await ctx.db.get(work.assessmentOpportunityId) : null
       if (opportunity && (opportunity.userId !== work.userId || opportunity.assignmentId !== assignment._id)) throw new Error('Learn due-work opportunity scope conflicts')
-      if (work.kind === 'today_close' || work.kind === 'close' && opportunity?.todayAdmission !== undefined) {
-        if (opportunity && opportunity.todayAdmission !== undefined && opportunity.todayAdmission !== 'closed' && work.dueAt === opportunity.closeAt) {
+      const journalClose = (work.kind === 'today_close' || work.kind === 'close') && opportunity && await usesTodayAdmissionClose(ctx, opportunity, assignment)
+      if (work.kind === 'today_close' || journalClose) {
+        if (journalClose && opportunity && opportunity.todayAdmission !== 'closed' && work.dueAt === opportunity.closeAt) {
           const now = Date.now()
           if (now < opportunity.closeAt) { await waitForDomain(ctx, work, opportunity.closeAt); return null }
           const protocol = getFrozenLearnMeasurementProtocol()

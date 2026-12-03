@@ -8,7 +8,7 @@ import { matchesLearnCanvasActivity } from './learnV2CanvasBinding'
 import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { privacyRead } from './learnV2PrivacyReadContext'
-import { acceptedPlanRecordRevision, activeLearnPinnedSessions, isLiveLearnPlanWork, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './learnV2PlanPins'
+import { acceptedPlanRecordRevision, activeLearnPinnedSessions, isLiveLearnPlanWork, readLearnAssessmentPlanPin, readLearnSessionAssessment, readLearnSessionPlanPin } from './learnV2PlanPins'
 import { hasTodayReadRoom, isLearnReadIncomplete, learnReadContext, LearnAuthorityReadLimit, readLearnAuthorityDocument, readLearnAuthorityRows, readTodayPreparationRows,
   requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { getLearnSession, hasCompactOrdinarySessions, hasLegacyFixedSessionInventory, legacyLearnSessionReads, LEARN_DELAYED_DELIVERY_VERSION, projectLearnSessionState,
@@ -197,7 +197,8 @@ async function hasLearnSupersededWorkAuthority(ctx: ReadCtx, userId: string, sou
 }
 
 export async function readLearnActiveWorkPlan(ctx: ReadCtx, userId: string, source: Plan, work?: Doc<'studySessions'> | Assessment) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !(work && source.status === 'superseded')) return source
+  const storedAssessment = work && 'contextPins' in work && (work.submissionId !== undefined || work.todayAdmission !== undefined)
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !storedAssessment && !work?.workPlanPinId && !(work && source.status === 'superseded')) return source
   const [root, learningVoid, blueprint] = await Promise.all([ctx.db.get(source.studyPlanId), ctx.db.get(source.learningVoidId),
     source.blueprintRevisionId ? ctx.db.get(source.blueprintRevisionId) : null])
   const active = root?.activeRevisionId ? await ctx.db.get(root.activeRevisionId) : null
@@ -324,8 +325,10 @@ export async function readLearnStartedSessionScope(ctx: ReadCtx, userId: string,
     && (opportunity.workPlanPinId ? await readLearnAssessmentPlanPin(ctx, opportunity, source, true) : currentPlanPins(lineage, pins)))) return null
   const started = session.status !== 'ready' && pins.sessionContentId === session.startedSessionContentId
     && pins.contentRevision === session.startedSessionContentRevision
+  const preparedCanvas = opportunity.purpose.kind === 'measurement_cold' && assessment.kind === 'measurement' && !!pins.canvas
+    && session.status === 'ready' && opportunity.phase === 'ready' && !opportunity.submissionId && !opportunity.deliveryGrantId
   let grant: Doc<'learnAssessmentExposures'> | null = null
-  if (!started || assessment.kind === 'measurement') {
+  if (!preparedCanvas && (!started || assessment.kind === 'measurement')) {
     grant = opportunity.deliveryGrantId ? await readLearnAuthorityDocument(ctx, opportunity.deliveryGrantId) : null
     const expected = assessment.kind === 'measurement' ? assessment.itemPins : assessment
     if (!grant || !opportunity.submissionId && opportunity.phase !== 'test_open' || grant.userId !== userId || grant.assessmentOpportunityId !== opportunity._id
@@ -353,10 +356,11 @@ export async function readLearnStartedSessionScope(ctx: ReadCtx, userId: string,
   if (pins.canvas) {
     const canvas = await readPinnedCanvasRows(ctx, pins.canvas)
     if (!canvas.activity || !matchesLearnCanvasActivity(opportunity, userId, pins, canvas.thread, canvas.activity)
+      || preparedCanvas && canvas.activity.status !== 'eligible'
       || getDocumentSize(canvas.activity) > CANVAS_ASSESSMENT_ACTIVITY_BYTES) return null
     activity = canvas.activity
   }
-  return { content, pins, activity, grant, learningVoid }
+  return { content, pins, activity, grant, preparedCanvas, learningVoid }
 }
 
 export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, lineage: ApplicationPlanScope,
@@ -437,9 +441,12 @@ export async function hasLearnCarriedSessionAuthority(ctx: ReadCtx, userId: stri
 
 async function readLearnSessionReflowRevision(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, pinnedRecordRevision?: number) {
   if (session.userId !== userId || session.studyPlanRevisionId !== plan._id) return undefined
-  if (session.workPlanPinId || session.assessmentOpportunityId && LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const pinned = await readLearnSessionPlanPin(ctx, session, plan, undefined, session.status === 'completed')
-    if (pinned) {
+  if (session.workPlanPinId || session.assessmentOpportunityId) {
+    const assessment = await readLearnSessionAssessment(ctx, session)
+    const pinned = assessment
+      ? await readLearnAssessmentPlanPin(ctx, assessment, plan, assessment.submissionId !== undefined || session.status === 'completed')
+      : session.workPlanPinId ? await readLearnSessionPlanPin(ctx, session, plan, undefined, session.status === 'completed') : null
+    if (pinned?.studySessionId === session._id) {
       if (pinnedRecordRevision !== undefined && pinned.planRecordRevision !== pinnedRecordRevision) return undefined
       if (!isStoredLearnApplication(session)) return pinned.planRecordRevision
       const legacy = legacyLearnSessionReads(ctx)
@@ -455,7 +462,7 @@ async function readLearnSessionReflowRevision(ctx: ReadCtx, userId: string, sess
         blueprintRevisionId: plan.blueprintRevisionId, blueprintRecordRevision: plan.blueprintRecordRevision,
         revisions: new Map([...(coldPlan ? [[coldPlan.id, coldPlan] as const] : []),
           [plan._id, { id: plan._id, revision: plan.revision, acceptedRecordRevision: pinned.planRecordRevision }]]),
-      }, plan, legacy)
+      }, plan, legacy, undefined, assessment ?? undefined)
       if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
       return binding ? pinned.planRecordRevision : undefined
     }

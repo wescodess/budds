@@ -12,12 +12,16 @@ import { getLearnSession, legacyLearnSessionReads } from './learnV2SessionStates
 import { isLearnReadIncomplete, learnReadContext, readLearnAuthorityDocument, requireLearnAuthorityReadRoom, throwLearnReadBudgetExceeded } from './learnV2AuthorityReads'
 import { createResponsePrivacyReadContext } from './learnV2PrivacyReadContext'
 import { readPreservedReflowSessionIds } from './learnV2SchedulingProjection'
+import { isTodayDelayedAssignment } from './learnV2TodayAdmission'
+import { retainTodayCloseWork } from './learnV2DueWorkQueue'
 
 type Plan = Doc<'studyPlanRevisions'>
 type Root = Doc<'studyPlans'>
 type Assessment = Doc<'learnAssessmentOpportunities'>
 type Session = Doc<'studySessions'>
 type Lineage = NonNullable<Awaited<ReturnType<typeof readLearnPlanLineage>>>
+type LegacyWorkBinding = { sourceSnapshotIds: Id<'learnSourceSnapshots'>[], todayAssignmentId?: Id<'learnMeasurementAssignments'>,
+  coldPlan?: NonNullable<Doc<'learnPlanWorkPins'>['legacyCarry']>['coldPlan'] }
 const CONVERSION_PAGE_SIZE = 4
 const CONVERSION_PAGE_BYTES = CONVERSION_PAGE_SIZE * 1024 * 1024
 
@@ -63,7 +67,7 @@ async function readLegacyFixedCheckBinding(ctx: MutationCtx, row: Assessment, se
   if (row.purpose.kind === 'measurement_delayed' && (row.horizonDays !== row.purpose.horizonDays || row.openAt !== row.purpose.clock.openAt
     || row.closeAt !== row.purpose.clock.closeAt || row.dueAt !== row.purpose.clock.dueAt)) return null
   const scope = await readLearnStartedSessionScope(ctx, userId, session, row, lineage, source)
-  if (!scope?.grant || !matchesLearnPlanReference(source, userId, scope.pins)
+  if (!scope || !matchesLearnPlanReference(source, userId, scope.pins)
     || source.studyPlanId !== lineage.studyPlanId || source.learningVoidId !== lineage.learningVoidId
     || source.blueprintRevisionId !== lineage.blueprintRevisionId || source.blueprintRecordRevision !== lineage.blueprintRecordRevision) return null
   const assignment = await readLearnAuthorityDocument(ctx, row.assignmentId)
@@ -76,7 +80,8 @@ async function readLegacyFixedCheckBinding(ctx: MutationCtx, row: Assessment, se
   const flow = learnAssessmentBoundSurface(assignment, row.contextPins)
   const grant = scope.grant
   const item = learnMeasurementItemPinsSchema.safeParse(row.assessmentPins.itemPins)
-  if (!flow || !item.success || (flow === 'canvas') !== !!scope.activity || grant.assignmentId !== assignment._id
+  if (!flow || !item.success || (flow === 'canvas') !== !!scope.activity) return null
+  if (!grant ? !scope.preparedCanvas : grant.assignmentId !== assignment._id
     || grant.policyVersion !== LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION
     || grant.purpose !== (row.purpose.kind === 'measurement_cold' ? 'cold_measurement' : 'delayed_measurement')
     || grant.learningVoidId !== row.learningVoidId || grant.blueprintRevisionId !== row.blueprintRevisionId || grant.objectiveId !== row.objectiveId
@@ -84,7 +89,7 @@ async function readLegacyFixedCheckBinding(ctx: MutationCtx, row: Assessment, se
     || grant.provenanceVersion !== `learn-v2.assessment-delivery.${flow}.v1`
     || grant.itemId !== item.data.itemId || grant.itemRevision !== item.data.itemRevision
     || grant.familyId !== item.data.familyId || grant.formLabel !== item.data.formLabel) return null
-  const canvasReference = scope.activity ? await readVerifiedCanvasAssessmentReference(scope.activity, grant._id) : undefined
+  const canvasReference = scope.activity ? await readVerifiedCanvasAssessmentReference(scope.activity, grant?._id ?? null) : undefined
   if (scope.activity && (!canvasReference || canvasReference.assessmentOpportunityId !== row._id
     || canvasReference.item.itemId !== item.data.itemId || canvasReference.item.itemRevision !== item.data.itemRevision
     || canvasReference.item.promptDigest !== item.data.promptDigest)) return null
@@ -92,7 +97,7 @@ async function readLegacyFixedCheckBinding(ctx: MutationCtx, row: Assessment, se
   if (await measurementItemReason(ctx, userId, item.data, row, row.scoringBinding, {
     checkContents: true, checkDeliverySettings: false, canvasReference: canvasReference ?? undefined, sourceSnapshotIds,
   })) return null
-  return { coldPlan: undefined, sourceSnapshotIds: [...sourceSnapshotIds] }
+  return { coldPlan: undefined, sourceSnapshotIds: [...sourceSnapshotIds], todayAssignmentId: isTodayDelayedAssignment(assignment, row) ? assignment._id : undefined }
 }
 
 async function pinLegacyWork(ctx: MutationCtx, root: Root, plan: Plan, lineage: Lineage, row: Assessment, session: Session) {
@@ -110,15 +115,17 @@ async function pinLegacyWork(ctx: MutationCtx, root: Root, plan: Plan, lineage: 
   if (!source) return false
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
-  const binding = row.assessmentPins.kind === 'measurement'
+  const binding: LegacyWorkBinding | null = row.assessmentPins.kind === 'measurement'
     ? await readLegacyFixedCheckBinding(ctx, row, session, lineage, source)
     : await readLearnStartedSessionBinding(ctx, root.userId, session, lineage, source, legacy, undefined, row)
   if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
   if (!binding) return false
-  await requireLearnAuthorityReadRoom(ctx, 7)
+  const { todayAssignmentId } = binding
+  await requireLearnAuthorityReadRoom(ctx, todayAssignmentId ? 8 : 7)
   const id = await retainLearnAssessmentPlanPin(ctx, row, { plan: source, sourceSnapshotIds: binding.sourceSnapshotIds,
-    legacyCarry: binding.coldPlan ? { coldPlan: binding.coldPlan } : {} })
+    legacyCarry: { coldPlan: binding.coldPlan, ...(todayAssignmentId ? { todayClose: true } : {}) } })
   if (!id) throwLearnReadBudgetExceeded()
+  if (todayAssignmentId && !row.submissionId) await retainTodayCloseWork(ctx, row, todayAssignmentId)
   return true
 }
 

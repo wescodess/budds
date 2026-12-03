@@ -1,4 +1,4 @@
-import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { hasStoredLearnAssessmentAuthority, readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { matchesLearnCanvasActivity } from './lib/learnV2CanvasBinding'
 import { readLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { getLearnSession } from './lib/learnV2SessionStates'
@@ -1041,18 +1041,22 @@ async function canvasLifecycleBinding(ctx: MutationCtx, thread: Doc<'learningThr
   try {
     const content = await ctx.db.get(activity.sessionContentId)
     const session = content?.userId === thread.userId ? await getLearnSession(ctx, content.studySessionId) : null
-    if (resume && responses) {
-      const plan = session?.userId === thread.userId ? await ctx.db.get(session.studyPlanRevisionId) : null
-      if (!session || !plan || content?.studyPlanRevisionId !== plan._id || plan.learningVoidId !== thread.learningVoidId
-        || !await readLearnActiveWorkPlan(ctx, thread.userId, plan, session)) {
+    const owned = session?.userId === thread.userId ? session : null
+    const opportunity = owned && await readLearnSessionAssessment(ctx, owned)
+    const pins = opportunity?.contextPins
+    const bound = opportunity && pins?.canvas && matchesLearnCanvasActivity(opportunity, thread.userId, pins, thread, activity)
+      ? opportunity : null
+    const stored = resume && (thread.workPlanPinId !== undefined || bound && await hasStoredLearnAssessmentAuthority(ctx, bound))
+    if (resume && (responses || stored)) {
+      const plan = owned && await ctx.db.get(owned.studyPlanRevisionId)
+      if (!owned || !plan || content?.studyPlanRevisionId !== plan._id || plan.learningVoidId !== thread.learningVoidId
+        || stored && !bound && (!thread.workPlanPinId || owned.workPlanPinId !== thread.workPlanPinId)
+        || !await readLearnActiveWorkPlan(ctx, thread.userId, plan, bound ?? owned)) {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
       }
     }
-    const opportunity = session?.userId === thread.userId && session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
-    const pins = opportunity?.contextPins
-    if (opportunity?.userId === thread.userId && pins?.kind === 'session' && pins.canvas && pins.studySessionId === session?._id
-      && matchesLearnCanvasActivity(opportunity, thread.userId, pins, thread, activity)) {
-      return { activityId: activity._id, revision, boundRevision: pins.canvas.threadRevision }
+    if (bound?.contextPins.canvas) {
+      return { activityId: activity._id, revision, boundRevision: bound.contextPins.canvas.threadRevision }
     }
   } catch (error) {
     if (!isLearnReadIncomplete(error)) throw error

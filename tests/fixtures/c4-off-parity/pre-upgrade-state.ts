@@ -4,6 +4,7 @@ import { expect, vi } from 'vitest'
 import type { MutationCtx } from '../../../convex/_generated/server'
 import { states } from './c5-state-dev-24532072.json'
 import coldCanvas from './c5-canvas-cold-dev-24532072.json'
+import preparedCanvas from './c5-canvas-prepared-dev-24532072.json'
 import delayedToday from './c5-today-delayed-dev-24532072.json'
 import nativeReflow from './c5-native-reflow-dev-24532072.json'
 
@@ -15,6 +16,7 @@ type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
 
 const native = states['native.dev-application']
 const devStates = { ...states, 'canvas.dev-cold': coldCanvas, 'today.dev-delayed': delayedToday,
+  'canvas.dev-prepared': { ...coldCanvas, actions: [...coldCanvas.actions, ...preparedCanvas.actions] },
   'native.dev-reflow': { ...native, ...nativeReflow, actions: [...native.actions, ...nativeReflow.actions] } }
 
 export async function restoreDevState<Key extends keyof typeof devStates>(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: Key) {

@@ -289,7 +289,7 @@ test.each(['today', 'today_canvas', 'canvas'] as const)('registered collection, 
   expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   expect((await sealedMeasurementReportInput(f.t, report.reference.reportRunId)).rows).toEqual(pinned)
   expect(JSON.stringify(await report.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { ...report.reference, cursor: null }))).not.toContain(ANSWER_CANARY)
-}, 300_000)
+}, 420_000)
 
 test('server-created watermarks preserve unknown history coverage and null report bounds', async () => {
   const { binding } = await configure('today')

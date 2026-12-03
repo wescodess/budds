@@ -37,6 +37,10 @@ export default defineSchema({
     })),
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
     hasTodayAdmissions: v.optional(v.literal(true)),
+    activeTodayAdmissions: v.optional(v.array(v.object({
+      opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
+      canvasThreadId: v.optional(v.id('learningThreads')), openAt: v.number(), closeAt: v.number(),
+    }))),
   }).index('by_tokenIdentifier', ['tokenIdentifier'])
     .index('by_tokenIdentifier_and_hasTodayAdmissions', ['tokenIdentifier', 'hasTodayAdmissions']),
 
@@ -1625,6 +1629,7 @@ export default defineSchema({
     sourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
     legacyCarry: v.optional(v.object({
       coldPlan: v.optional(v.object({ id: v.id('studyPlanRevisions'), revision: v.number(), acceptedRecordRevision: v.number() })),
+      todayClose: v.optional(v.literal(true)),
     })),
   }).index('by_userId_and_studyPlanRevisionId_and_releasedAt', ['userId', 'studyPlanRevisionId', 'releasedAt'])
     .index('by_userId_and_learningVoidId_and_releasedAt', ['userId', 'learningVoidId', 'releasedAt'])

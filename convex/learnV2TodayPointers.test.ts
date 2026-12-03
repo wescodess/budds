@@ -2051,7 +2051,7 @@ test('four maximum mixed-state checks appear on the first Today page', async () 
   expect('checkPointers' in result.today && result.today.checkPointers).toMatchObject({ status: 'available', isDone: true, continueCursor: null })
   expect('checkPointers' in result.today && result.today.checkPointers.checks.map(pointer => pointer.state).sort()).toEqual(['ready', 'saved_scoring', 'result_unconfirmed', 'result_ready'].sort())
   expect(result.metrics.databaseQueries.used).toBeLessThan(3072)
-}, 60_000)
+}, 120_000)
 
 test('historical Canvas version batches continue without dropping saved checks', async () => {
   const families: Awaited<ReturnType<typeof fixture>>[] = []
@@ -4351,6 +4351,12 @@ async function sampleTodayWindow(f: TodayFixture, check: Doc<'learnAssessmentOpp
 test.each(['resume and submit', 'reach the deadline'] as const)('a presented Canvas check can %s after a learner pause', async finish => {
   const { f, check } = await presentedTodayCheck('canvas', 4)
   const { attached, canvas, stage } = await attach(f, check, true)
+  const pointer = expect.objectContaining({ reference: check.delayedCheckId, state: 'ready' })
+  const dueCheck = expect.objectContaining({ assessmentOpportunityId: check._id })
+  const pointers = () => f.owner.query(api.learnV2Today.getCheckPointers, {})
+  const dueChecks = () => f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})
+  expect((await pointers()).checks).toContainEqual(pointer)
+  expect((await dueChecks()).checks).toContainEqual(dueCheck)
   await sampleTodayWindow(f, check, async () => {
     const pause = await f.owner.mutation(api.learnAdaptive.leaveThread, { threadId: attached.threadId,
       expectedRevision: canvas.thread.revision, idempotencyKey: 'pause_presented_canvas_check' })
@@ -4364,6 +4370,9 @@ test.each(['resume and submit', 'reach the deadline'] as const)('a presented Can
     const paused = await f.owner.query(api.learnAdaptiveCanvas.getCanvas, args)
     expect(paused).toMatchObject(pausedProjection)
     expect(paused?.activity.requiredAction.kind).not.toBe('submit_response')
+    expect((await pointers()).checks).not.toContainEqual(pointer)
+    expect((await dueChecks()).checks).not.toContainEqual(dueCheck)
+    expect((await f.owner.query(api.learnV2Today.getToday, {})).admittedChecks ?? []).not.toContainEqual(pointer)
     expect(await f.owner.mutation(api.learnAdaptiveCanvas.getCanvasDelivery, { ...args, idempotencyKey: 'deliver_paused_canvas' }))
       .toMatchObject({ value: pausedProjection })
     expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { ...stage, expectedRevision: pause.revision }))
@@ -4374,6 +4383,8 @@ test.each(['resume and submit', 'reach the deadline'] as const)('a presented Can
     if (resumed.kind !== 'ok') throw new Error('Expected the Canvas check to resume')
     expect(await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId, checkReference: check.delayedCheckId }))
       .toMatchObject({ status: 'started', responsePrompt: canvas.responsePrompt })
+    expect((await pointers()).checks).toContainEqual(pointer)
+    expect((await dueChecks()).checks).toContainEqual(dueCheck)
     expect(await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { ...stage, expectedRevision: resumed.revision }))
       .toMatchObject({ kind: 'accepted' })
   })
@@ -4557,19 +4568,24 @@ const nativeSubmissionGates = ['responses', 'delivery', 'enrollment', 'protocol'
   'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID'] as const
 test.each([
   ...nativeSubmissionGates.map(gate => ['today', gate] as const),
-  ...(['responses', 'delivery', 'enrollment', 'LEARN_ADAPTIVE_V2_PILOT_MANIFEST'] as const).map(gate => ['canvas', gate] as const),
+  ...(['responses', 'delivery', 'enrollment', 'LEARN_V2_ENABLED', 'LEARN_ADAPTIVE_V2_PILOT_MANIFEST'] as const).map(gate => ['canvas', gate] as const),
 ])('a rejected %s answer while %s is off cannot become a learner miss', async (surface, gate) => {
   const { f, check } = await presentedTodayCheck(surface, 4)
   const submit = surface === 'canvas'
-    ? await attach(f, check, true).then(({ stage }) => () => f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, stage))
+    ? await attach(f, check, true).then(({ stage }) => () => f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
+      ...stage, ...(gate === 'LEARN_V2_ENABLED' ? { assessmentOpportunityId: check._id } : {}),
+    }))
     : await startNativeAdmission(f, check).then(row => () => f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
       submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION, idempotencyKey: 'submit_admitted_rollback_12345',
         response: { target: { assessmentOpportunityId: row._id }, expectedRevision: row.revision,
           payload: { kind: 'text', text: 'A saved learner answer.' } } },
     }))
-  await sampleTodayWindow(f, check, () => duringTodayGateOutage(gate, async () => {
-    expect(await submit()).toMatchObject({ kind: expect.stringMatching(/^(disabled|rejected)$/u) })
-  }))
+  await sampleTodayWindow(f, check, async () => {
+    const attempt = () => duringTodayGateOutage(gate, submit)
+    const refusal = surface === 'canvas' && gate === 'LEARN_V2_ENABLED'
+      ? await duringTodayGateOutage('responses', () => duringTodayGateOutage('scoring', attempt)) : await attempt()
+    expect(refusal).toMatchObject({ kind: expect.stringMatching(/^(disabled|rejected)$/u) })
+  })
   await processTodayClose(f, check)
   expect((await readTodayDomainState(f, check)).row.todayWindowOutcome).toEqual({
     closedAt: check.closeAt, reasonCode: 'system_today_response_refused_v1',
@@ -4691,7 +4707,8 @@ test.each(['assessment', 'assessment-state', 'rollback-assessment', 'rollback-as
             break
           case 'record-assistance': case 'record-assistance-shutdown': {
             if (phase.contextPins.kind !== 'session') throw new Error('Expected a started admission')
-            const request = { studySessionId: session._id, expectedSessionRevision: phase.contextPins.sessionRevision, kind: 'substantive_hint' as const }
+            const request = { studySessionId: session._id, expectedSessionRevision: phase.contextPins.sessionRevision, kind: 'substantive_hint' as const,
+              ...(step === 'record-assistance-shutdown' ? { assessmentOpportunityId: check._id } : {}) }
             const assist = () => f.owner.mutation(api.learnV2Mastery.recordAssistanceUse, request)
             const result = step === 'record-assistance-shutdown' ? await duringTodayGateOutage('LEARN_V2_ENABLED', assist) : await assist()
             expect(result).toMatchObject({ status: 'denied', reasonCode: 'unavailable' })

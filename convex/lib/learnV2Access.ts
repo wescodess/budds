@@ -1,9 +1,8 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import type { Doc } from '../_generated/dataModel'
+import type { Doc, Id } from '../_generated/dataModel'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
-import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 
 export type LearnV2PublicStatus =
   | {
@@ -26,10 +25,16 @@ export type LearnV2PublicStatus =
   }
 
 type AuthenticatedContext = QueryCtx | MutationCtx
-const observedTodayAdmissions = new WeakMap<AuthenticatedContext['meta'], Map<string, boolean>>()
+type ActiveTodayAdmissions = NonNullable<Doc<'users'>['activeTodayAdmissions']>
+type TodayAdmissionTarget = { studySessionId: Id<'studySessions'> } | { canvasThreadId: Id<'learningThreads'> }
+const observedTodayAdmissions = new WeakMap<AuthenticatedContext['meta'], Map<string, ActiveTodayAdmissions>>()
 
-export function mayHaveTodayAdmissions(ctx: AuthenticatedContext, userId: string) {
-  return LEARN_MEASUREMENT_CAPABILITIES.responses || observedTodayAdmissions.get(ctx.meta)?.get(userId) !== false
+export function observedTodayAdmission(ctx: AuthenticatedContext, userId: string, target: TodayAdmissionTarget) {
+  const admissions = observedTodayAdmissions.get(ctx.meta)?.get(userId)
+  if (!admissions) return undefined
+  const now = Date.now()
+  return admissions.find(entry => now >= entry.openAt && now < entry.closeAt
+    && ('studySessionId' in target ? entry.studySessionId === target.studySessionId : entry.canvasThreadId === target.canvasThreadId)) ?? null
 }
 
 function allowed(): LearnV2PublicStatus {
@@ -64,11 +69,9 @@ async function currentLearnV2Access(ctx: QueryCtx | MutationCtx, tokenIdentifier
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
     .unique()
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    const observations = observedTodayAdmissions.get(ctx.meta) ?? new Map<string, boolean>()
-    observations.set(tokenIdentifier, user?.hasTodayAdmissions === true)
-    observedTodayAdmissions.set(ctx.meta, observations)
-  }
+  const observations = observedTodayAdmissions.get(ctx.meta) ?? new Map<string, ActiveTodayAdmissions>()
+  observations.set(tokenIdentifier, user?.activeTodayAdmissions ?? [])
+  observedTodayAdmissions.set(ctx.meta, observations)
   observeOwner?.(user)
   return user?.learnV2Entitlement?.enabled === true
 }

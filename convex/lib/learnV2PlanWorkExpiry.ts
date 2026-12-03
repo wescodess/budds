@@ -1,6 +1,7 @@
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_SYSTEM_DUE_WORK_LATE } from '../../shared/learn-v2-delayed-check'
+import { usesTodayAdmissionClose } from './learnV2TodayAdmission'
 import { matchesLearnCanvasActivity } from './learnV2CanvasBinding'
 import { requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
 import { closeUnplayableLearnCheck, finalizeExpiredPinnedCheck } from './learnV2MeasurementDueWork'
@@ -84,7 +85,7 @@ export async function finalizePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPl
   }
 
   const fixed = row?.purpose.kind === 'measurement_cold' || row?.purpose.kind === 'measurement_delayed'
-  const closedTodayWindow = row?.todayAdmission !== undefined && now >= row.closeAt
+  const closedTodayWindow = row && now >= row.closeAt && await usesTodayAdmissionClose(ctx, row)
   const inspectAuthority = sweep && !options.verificationExhausted && !(closedTodayWindow && expired)
   const scopeLoss = inspectAuthority ? await canvasWorkLoss(ctx, pin, row) ?? await planWorkScopeLoss(ctx, pin, { row }) : null
   const authorityLost = inspectAuthority && (!!scopeLoss || !!row && await lostAssessmentAuthority(ctx, row, pin))
