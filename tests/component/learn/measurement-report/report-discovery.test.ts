@@ -23,6 +23,7 @@ const server = vi.hoisted(() => ({
   discover: (async () => null) as (principal: string | null) => Promise<unknown>,
   download: null as null | ((principal: string | null) => Promise<void>),
   deny: false,
+  denyCode: 'report_access_denied',
   denyDiscovery: false,
   calls: [] as { name: string, principal: string | null }[],
 }))
@@ -42,7 +43,7 @@ const FULL = admission('published', 'not_admitted', 'not_admitted')
 const sealed = sealedManifest('run_sealed', { populationAdmission: FULL })
 const pages = cellPages('run_sealed', SCENARIOS.complete())
 async function report(name: string, principal: string | null, args: { cursor?: string | null }) {
-  if (server.deny) throw Object.assign(new ConvexError({ code: 'report_access_denied', message: 'redacted' }), { message: 'Server Error' })
+  if (server.deny) throw Object.assign(new ConvexError({ code: server.denyCode, message: 'redacted' }), { message: 'Server Error' })
   if (name.endsWith('readReportManifest')) return sealed
   const page = pages[args.cursor ? Number(args.cursor) / 8 : 0]!
   if (name.endsWith('readReportCells')) return page
@@ -141,6 +142,7 @@ beforeEach(() => {
   convex.token = authRef<ConvexTokenClaims | null>('convexToken', null)
   useState('learn-report-denied-account').value = null
   server.deny = false
+  server.denyCode = 'report_access_denied'
   server.denyDiscovery = false
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(FIXTURE_NOW)
@@ -327,6 +329,24 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await settle()
     expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+  })
+
+  it.each(['report_access_denied', 'report_account_deletion'])('regression: a %s refusal from Download hides the sidebar link through the shared gate', async (code) => {
+    const user = nextUser()
+    signIn(user)
+    server.discover = async () => grantFor()
+    const { page, sidebar } = await mountPage()
+    await settle()
+    expect(page.find('[data-testid="baseline-heading"]').exists()).toBe(true)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    exportSpies()
+    server.discover = () => new Promise(() => {})
+    server.denyCode = code
+    server.deny = true
+    await startExport(page)
+    await settle()
+    expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
   })
 
   it('regression: a sidebar discovery started before a refusal never clears it, even when its response arrives during recovery', async () => {

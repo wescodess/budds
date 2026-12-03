@@ -790,6 +790,8 @@ Resolve these against the real report API before building:
   - Every disabled branch of the report endpoints matches dev: the same discovery envelope (no `serverTime`), unwrapped errors (no structured report codes), and the same failed receipt for a cell-page digest exception.
   - `serverTime`, structured codes and operational-failure handling apply only while reports are on.
 - **Auth plugin:** with reports off, ordinary sign-in and renewal schedule nothing after a token fetch and never read token claims, as on dev.
+- **Every ending refusal:** every refusal code that ends access sets the shared gate for both the dashboard and the sidebar, under the same rule that only a later discovery clears it. That covers access denied, account deletion and unauthenticated.
+- **Default layout:** with reports off, the layout no longer mounts the report sidebar controller, so ordinary pages run no report code and add no report state to the payload.
 - **Tests:**
   - the route test compares the reports-off rule table and page list against dev's;
   - the Convex tests check dev's envelope and uncoded errors on every disabled branch;

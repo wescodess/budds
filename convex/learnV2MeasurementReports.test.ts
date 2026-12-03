@@ -705,6 +705,9 @@ describe('viewer grants and current revocation', () => {
     const log = vi.spyOn(console, 'info').mockImplementation(() => {})
     const shapeOf = (call: Promise<unknown>) => call.then(() => null, (error: Error & { data?: unknown }) => ({ data: error.data, message: error.message }))
     for (const [caller, message] of [[f.t.withIdentity(FOREIGN), 'Learn access denied'], [f.t, 'Unauthenticated']] as const) {
+      const legacy = await shapeOf(caller.query(api.learnV2MeasurementReports.getReport, { version, reportRunId }))
+      expect(legacy).toMatchObject({ data: undefined })
+      expect(legacy!.message).toContain(message)
       const shapes = await Promise.all([
         caller.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }),
         caller.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }),
@@ -712,10 +715,12 @@ describe('viewer grants and current revocation', () => {
         caller.mutation(api.learnV2MeasurementReports.requestReport, f.request),
       ].map(shapeOf))
       for (const shape of shapes) {
-        expect(shape).toMatchObject({ data: undefined })
+        expect(shape).toMatchObject({ data: legacy!.data })
         expect(shape!.message).toContain(message)
       }
     }
+    expect(await f.t.withIdentity(FOREIGN).mutation(api.learnV2MeasurementReports.discoverReports, { version }))
+      .toEqual({ version, status: 'disabled', grants: [], isComplete: true })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }))
       .toEqual({ version, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.requestReport, f.request)).toMatchObject({ status: 'disabled' })

@@ -509,13 +509,13 @@ export function createReportSession(deps: ReportSessionDeps) {
       return true
     }
     refusedOrder = ++issued
+    deps.onGrantRefused?.()
     if (reason !== 'denied' || (!run && !grantScoped)) {
       destroy(reason)
       return true
     }
     heldView.value = null
     state.grantRefused = true
-    deps.onGrantRefused?.()
     const blocked = run?.id ?? target.value
     if (run) {
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
