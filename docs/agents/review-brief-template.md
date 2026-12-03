@@ -29,7 +29,7 @@ Run only `<targeted tests and probes>`. CI runs the full suite. Report which che
 
 ## Return
 
-Start every review with `CLEAN FOR <dark-merge|full> BAR at <sha>` (select the applicable bar) or `NOT CLEAN at <sha>`. Then report every finding, including activation blockers and P3 findings, using this format:
+Start with the verdict required by the [review mechanics](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work). Then report every finding, including activation blockers and P3 findings, using this format:
 
 ```text
 <P0/P1/P2/P3> | <file:line> | <merge-blocking or activation-blocking, if applicable>
