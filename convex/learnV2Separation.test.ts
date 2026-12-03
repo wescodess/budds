@@ -1963,6 +1963,8 @@ test('owner export pages preserve ordinary data and read costs with a published 
   }
   expect(baseline.get('sessionContentBlocks')?.result).toMatchObject({ page: [], isDone: true })
   const f = await pilot(false, 'ABC', false, { test: t })
+  const provisioned = await read(['documents'])
+  expect(provisioned.get('documents')).toEqual(baseline.get('documents'))
   await f.reserve()
   await f.publish()
   const idle = await read(PERSONAL_EXPORT_COLLECTIONS)
@@ -1997,13 +1999,41 @@ test('owner export pages preserve ordinary data and read costs with a published 
     } else {
       expect(active, table).toEqual(inactive)
       expect(active.result, table).toEqual(baseline.get(table)!.result)
-      if (members.some(member => member.table === table)) expect(active, table).toEqual(baseline.get(table))
+      if (table === 'documents' || members.some(member => member.table === table)) expect(active, table).toEqual(baseline.get(table))
     }
   }
   expect(open.get('learnAssessmentOpportunities')?.result.page).toEqual(expect.arrayContaining([
     expect.objectContaining({ _id: check.assessmentOpportunityId, phase: 'test_open' }),
   ]))
 }, 60_000)
+
+test('a populated documents export reuses its ordinary folder and bounds legacy scope checks', async () => {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(identity)
+  await owner.mutation(api.users.upsertUser, {})
+  const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary source folder' })
+  const documentId = await t.run(ctx => ctx.db.insert('documents', { userId, folderId, filename: 'ordinary.txt', status: 'success', fileSize: 8 }))
+  const read = async () => {
+    const authorizationId = await authorizeExport(owner)
+    return await owner.query(async ctx => {
+      const result = await ctx.runQuery(api.dataExport.getUserDataPage, { collection: 'documents', authorizationId, paginationOpts: { cursor: null, numItems: 8 } })
+      const cost = await ctx.meta.getTransactionMetrics()
+      return { page: result.page, done: result.isDone, ranges: cost.databaseQueries.used, rows: cost.documentsRead.used }
+    })
+  }
+  const baseline = await read()
+  expect(baseline.page).toMatchObject([{ _id: documentId }])
+  const { graph } = await pilot(false, 'ABC', false, { test: t })
+  expect(await read()).toEqual(baseline)
+
+  const space = await owner.query(api.learnV2PilotSpaces.get, { learningVoidId: graph.learningVoidId })
+  expect(space).not.toBeNull()
+  await t.run(ctx => ctx.db.insert('documents', { userId, folderId: space!.folderId, filename: 'legacy-pilot.txt', status: 'success', fileSize: 8 }))
+  const legacy = await read()
+  expect(legacy.page).toEqual(baseline.page)
+  expect(legacy.done).toBe(true)
+  expect(legacy.ranges).toBe(baseline.ranges + 1)
+})
 
 test('an open Canvas pilot leaves its thread, activity, and command receipts outside ordinary export pages', async () => {
   const { f } = await attachPilotCanvas()

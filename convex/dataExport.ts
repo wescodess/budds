@@ -12,7 +12,7 @@ import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } 
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
 import { exportRetainedMessage } from './lib/learnV2ReplayAccess'
-import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, outsidePilotSpace } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, isPilotScopedTable, outsidePilotSpace, ownerPilotMarkerForObservedScope } from './lib/learnV2PilotBoundary'
 import type { QueryCtx } from './_generated/server'
 import type { TableNames } from './_generated/dataModel'
 
@@ -99,10 +99,16 @@ export const getUserDataPage = pilotQuery({
     const boundary = partitioned ? null : ctx
     ctx = createResponsePrivacyReadContext(personalExportResponseContext(ctx, userId), userId).ctx
     const paginationOpts = boundedPaginationOpts(args.paginationOpts)
-    await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: !partitioned
+    const ordinaryFolderId = await requirePersonalExportAuthorization(ctx, userId, args.authorizationId, { includeScope: !partitioned
       && !withholdsMeasurementExport(args.collection) && isPilotScopedTable(args.collection)
-      && !['folders', 'learningVoids', 'messages', 'tasks'].includes(args.collection) })
+      && !['folders', 'documents', 'learningVoids', 'messages', 'tasks'].includes(args.collection) })
 
+    if (args.collection === 'documents') {
+      const result = await personalOwnerPage(ctx, userId, 'documents', paginationOpts)
+      const rows = result.page.filter(row => !row.pilotScoped)
+      const marker = rows.some(row => row.folderId !== ordinaryFolderId) ? await ownerPilotMarkerForObservedScope(ctx, userId) : null
+      return { ...result, page: rows.filter(row => row.folderId !== marker?.folderId) }
+    }
     if (args.collection === 'masteryAttempts') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportLegacyAttempt(ctx, userId, row)))
     if (args.collection === 'learningThreadActivities') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportActivity(ctx, userId, row)))
     if (args.collection === 'learnResponses') return await exportOutsidePilot(boundary, args.collection, await personalResponsePage(ctx, userId, args.collection, paginationOpts, row => exportPersonalResponse(ctx, userId, row)), true)
@@ -143,8 +149,6 @@ export const getUserDataPage = pilotQuery({
     switch (args.collection) {
       case 'folders':
         return await personalOwnerPage(ctx, userId, 'folders', paginationOpts)
-      case 'documents':
-        return await personalOwnerPage(ctx, userId, 'documents', paginationOpts)
       case 'conversations':
         return await personalOwnerPage(ctx, userId, 'conversations', paginationOpts)
       case 'quizzes':

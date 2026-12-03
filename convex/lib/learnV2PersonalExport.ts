@@ -19,9 +19,7 @@ function restartExportAuthorization(): never {
   throw new ConvexError({ code: 'personal_export_cursor_restart', message: 'Export authorization cursor must restart' })
 }
 
-async function latestFolder(ctx: QueryCtx | MutationCtx, userId: string, includeScope: boolean) {
-  if (!includeScope) return await ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q =>
-    q.eq('userId', userId).eq('pilotSpaceId', undefined)).order('desc').first()
+async function latestFolderWithLegacyScope(ctx: QueryCtx | MutationCtx, userId: string) {
   let pilot = false
   for await (const folder of ctx.db.query('folders').withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId)).order('desc')) {
     if (folder.pilotSpaceId) { pilot = true; continue }
@@ -32,10 +30,7 @@ async function latestFolder(ctx: QueryCtx | MutationCtx, userId: string, include
   return null
 }
 
-async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, table: PersonalExportContentCollection | 'learnAssessmentOpportunities', includeScope: boolean) {
-  if (table === 'folders') {
-    return await latestFolder(ctx, userId, includeScope)
-  }
+async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, table: Exclude<PersonalExportContentCollection, 'folders'> | 'learnAssessmentOpportunities') {
   if (table === 'learnAssessmentOpportunities') return await ctx.db.query(table).withIndex('by_userId_and_pilotScoped', q =>
     q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc').first()
   const ordinary = ordinaryExportRange(ctx, userId, table)
@@ -47,10 +42,13 @@ async function latestInventoryRow(ctx: QueryCtx | MutationCtx, userId: string, t
 
 async function inventoryDigest(ctx: QueryCtx | MutationCtx, userId: string, documentId?: Id<'documents'>, includeScope = false) {
   const tables = ['learnAssessmentOpportunities', ...PERSONAL_EXPORT_CONTENT_COLLECTIONS] as const
-  const latest = await Promise.all(tables.map(table => latestInventoryRow(ctx, userId, table, includeScope)))
+  const folder = includeScope ? latestFolderWithLegacyScope(ctx, userId) : ctx.db.query('folders')
+    .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId).eq('pilotSpaceId', undefined)).order('desc').first()
+  const latest = await Promise.all(tables.map(table => table === 'folders' ? folder : latestInventoryRow(ctx, userId, table)))
   return { digest: await privacyDigest([tables.map((table, index) => [table,
     table === 'learnAssessmentOpportunities' ? 'authority' : PERSONAL_EXPORT_COLLECTION_POLICY[table], latest[index]?._id ?? null]), documentId ?? null]),
-  mayHelp: PERSONAL_EXPORT_CONTENT_COLLECTIONS.some((table, index) => PERSONAL_EXPORT_COLLECTION_POLICY[table] === 'content' && latest[index + 1] !== null) }
+  mayHelp: PERSONAL_EXPORT_CONTENT_COLLECTIONS.some((table, index) => PERSONAL_EXPORT_COLLECTION_POLICY[table] === 'content' && latest[index + 1] !== null),
+  ordinaryFolderId: (await folder)?._id }
 }
 
 export async function authorizePersonalExportPage(ctx: MutationCtx, userId: string, args: {
@@ -127,6 +125,7 @@ export async function requirePersonalExportAuthorization(ctx: QueryCtx, userId: 
   if (authorization.projectionDigest !== full.digest && (!documentId || authorization.projectionDigest !== (await inventoryDigest(ctx, userId, documentId)).digest)) {
     throw new ConvexError({ code: 'personal_export_inventory_changed', message: 'Export authorization unavailable' })
   }
+  return full.ordinaryFolderId
 }
 
 export const PERSONAL_METADATA = {
