@@ -7,7 +7,7 @@ import {
 } from './model'
 import { ANNOUNCEMENTS, resolveReportView, type Decision, type DecisionDiscovery, type DecisionInput, type DecisionRequested } from './reportDecision'
 import {
-  EMPTY_FACTS, NO_READ, attemptFailed, buildKnown, buildUnresolved, recheckFailed, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
+  EMPTY_FACTS, NO_READ, attemptFailed, pendingRead, buildKnown, buildUnresolved, heldRecheckFailed, heldSuspended, sealResolved, suspended, unconfirmedTarget, deriveRead, exactStatus, inFlight, inRange, nextEffects, readFailed, reduce, requestedStatus, sealRefused,
   type BuildingRun, type Carry, type EnrollmentRange, type FactEvent, type NoticeScope, type ReportAction, type ReportFacts, type RequestRecord, type TargetRead,
 } from './reportFacts'
 import { REPORT_PAGE_LIMIT } from './reportPages'
@@ -214,9 +214,12 @@ export function createReportSession(deps: ReportSessionDeps) {
       const latest = latestRun.value
       return latest && latest.reportRunId === target.value ? { start: latest.enrollmentStartAt, end: latest.enrollmentEndAt } : null
     })
-    const settledRead = computed(() => deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy }))
-    const unconfirmable = computed(() => unresolvedListing.value && !!settledRead.value.seal && ['seal', 'fallback_ended'].includes(settledRead.value.state))
+    const verifiedRead = computed(() => deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy }))
+    const settledRead = computed(() => pendingRead(state.facts, target.value, verifiedRead.value))
+    const unconfirmableRead = (value: TargetRead) => unresolvedListing.value && !!value.seal && ['seal', 'fallback_ended'].includes(value.state)
+    const unconfirmable = computed(() => unconfirmableRead(settledRead.value))
     const read = computed(() => unconfirmable.value ? { ...settledRead.value, state: 'fallback_unknown' as const } : settledRead.value)
+    const liveRead = computed(() => unconfirmableRead(verifiedRead.value) ? { ...verifiedRead.value, state: 'fallback_unknown' as const } : verifiedRead.value)
     view.read = read
     const relevant = computed(() => {
       const current = request.value
@@ -230,9 +233,10 @@ export function createReportSession(deps: ReportSessionDeps) {
         authority: 'live',
         gate: state.requesting ? 'refresh' : 'none',
         discovery: discoveryState.value,
-        requested: suspended(state.facts) || blocked ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
+        requested: heldSuspended(state.facts) || blocked ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
         manifest: blocked ? 'none' : read.value.state,
-        readFailed: blocked || readFailed(state.facts, target.value) || recheckFailed(state.facts) || (attemptFailed(state.facts) && read.value.state === 'reading'),
+        readFailed: blocked || readFailed(state.facts, target.value) || heldRecheckFailed(state.facts) || (attemptFailed(state.facts) && read.value.state === 'reading'),
+        unverified: attemptFailed(state.facts),
         watching: !blocked && watching.value,
         stalled: state.facts.failures >= STALL_AFTER,
       }
@@ -354,7 +358,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (range.end <= range.start) return 'Nothing to refresh: this enrollment range ends before the protocol was frozen.'
       return null
     })
-    const canRefresh = computed(() => !attemptFailed(state.facts) && !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !suspended(state.facts) && !state.rechecking
+    const canRefresh = computed(() => !attemptFailed(state.facts) && !(blockedRun.value !== null && blockedRun.value === target.value) && !refreshBlock.value && !gated.value && reportView.value.kind !== 'loading' && !heldSuspended(state.facts) && !state.rechecking
       && !unresolvedListing.value)
     const settledSeal = computed(() => decision.value.exportable && reportView.value.kind === 'sealed' && !state.rechecking && !attemptFailed(state.facts))
     const canExport = computed(() => settledSeal.value && !state.exporting)
@@ -373,12 +377,12 @@ export function createReportSession(deps: ReportSessionDeps) {
       dispatch({ type: 'target', at: ++issued, carry: previous ? lastShown : null })
     }, { flush: 'sync' })
     return {
-      grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, building,
+      grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
       refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision,
     }
   })!
   const {
-    grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, building,
+    grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
     refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision,
   } = derived
 
@@ -496,10 +500,10 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function settledOutcome(): Outcome {
     const current = reportView.value
-    if (building.value) return { text: BANNER_TITLES.building }
     if (current.kind === 'error') return { text: BANNER_TITLES.error }
+    if (current.kind === 'sealed' && current.latestUnconfirmed) return { text: BANNER_TITLES.latestUnconfirmed }
+    if (building.value) return { text: BANNER_TITLES.building }
     if (current.kind === 'sealed') {
-      if (current.latestUnconfirmed) return { text: BANNER_TITLES.latestUnconfirmed }
       if (current.latestUnavailable) return { text: BANNER_TITLES.latestUnavailable }
       return { text: freshDecision.value ?? BANNER_TITLES.checked }
     }
@@ -514,7 +518,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   function drive() {
     if (!owns()) return
     const effects = nextEffects({
-      facts: state.facts, target: target.value, read: read.value, poll: decision.value.poll, running: running !== null,
+      facts: state.facts, target: target.value, read: liveRead.value, poll: decision.value.poll, running: running !== null,
       discovering: activeDiscovery !== 0 && activeDiscovery === discoverySequence, pollScheduled: pollTimer !== undefined, hasGrant: !!grant.value && !!deps.transport,
     })
     if (effects.rediscover) {
@@ -786,7 +790,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const finish = (result: boolean) => {
       commit(() => {
         state.clock = serverNow()
-        dispatch({ type: 'cycle', run: reportRunId, at: ++issued, ok: result && (read.value.state !== 'reading' || Object.values(state.facts.refusals).some(refusal => refusal > startedAt)), confirmed })
+        dispatch({ type: 'cycle', run: reportRunId, at: ++issued, ok: result && (liveRead.value.state !== 'reading' || Object.values(state.facts.refusals).some(refusal => refusal > startedAt)), confirmed })
       })
     }
     try {
@@ -854,7 +858,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   async function verification(options: { action?: 'retry' | 'recheck', gate: boolean }, body: () => Promise<unknown>) {
     if (!alive) return false
     const at = ++issued
-    dispatch({ type: 'verify', at })
+    dispatch({ type: 'verify', at, seal: shownSeal.value })
     if (options.gate) state.rechecking = ++gates > 0
     if (options.action) begin(options.action, null)
     let ok = false

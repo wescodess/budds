@@ -17,6 +17,7 @@ export type DecisionInput = {
   readFailed: boolean
   watching: boolean
   stalled: boolean
+  unverified: boolean
 }
 
 export type Decision = {
@@ -69,8 +70,14 @@ export function resolveReportView(input: DecisionInput): Decision {
   const idle = { latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null }
   if (input.authority === 'mismatch') return { ...idle, view: 'mismatch' }
   if (input.authority === 'denied') return { ...idle, view: 'denied' }
-  const decision = resolveLive(input)
+  const live = resolveLive(input)
+  const decision = input.unverified ? unconfirmed(live) : live
   return input.stalled && decision.poll ? { ...idle, view: 'error' } : decision
+}
+
+function unconfirmed(decision: Decision): Decision {
+  if (!BUILDING_VIEWS.includes(decision.view)) return { ...decision, exportable: false }
+  return { ...decision, view: decision.view === 'building_over_seal' ? 'report_unconfirmed' : 'error', settle: false, exportable: false, announcement: null }
 }
 
 function resolveLive(input: DecisionInput): Decision {
@@ -133,6 +140,6 @@ export function recoveryFor(view: RecoveryView): Recovery {
 
 export function screenFor(authority: DecisionAuthority, session: string): string {
   return authority === 'live' ? session : resolveReportView({
-    authority, gate: 'none', discovery: 'run', requested: 'none', manifest: 'none', readFailed: false, watching: false, stalled: false,
+    authority, gate: 'none', discovery: 'run', requested: 'none', manifest: 'none', readFailed: false, watching: false, stalled: false, unverified: false,
   }).view
 }

@@ -34,6 +34,8 @@ export type ReportFacts = {
   disabledAt: number
   enabledAt: number
   attempt: { at: number, ok: boolean | null } | null
+  unverifiedAt: number
+  held: { suspended: boolean, recheckFailed: boolean, seal: string | null } | null
   failures: number
   carry: Carry | null
   since: number
@@ -60,7 +62,7 @@ export type FactEvent =
   | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number }
   | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
   | { type: 'retry', at: number }
-  | { type: 'verify', at: number }
+  | { type: 'verify', at: number, seal: string | null }
   | { type: 'verified', at: number, ok: boolean }
   | { type: 'expired' }
   | { type: 'unconfirmed', value: boolean }
@@ -71,7 +73,7 @@ export type FactEvent =
 
 export const NO_READ: TargetRead = { target: null, state: 'none', seal: null, receipt: null, cells: null }
 export const EMPTY_FACTS: ReportFacts = {
-  runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, attempt: null, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
+  runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, attempt: null, unverifiedAt: 0, held: null, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
   phase: 'discovering', discovery: null, discoveryErrored: false, requesting: 0, exporting: 0, notice: null, event: null,
 }
 const NO_RUN: RunFacts = { exact: null, exactFailed: 0, ordinary: null, buildSeen: 0, sealedAt: 0, endedAt: 0, resolvedAt: 0, failed: 0, settled: 0 }
@@ -189,11 +191,16 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
     }
     case 'retry':
       return { ...facts, failures: 0, notice: null, event: null, since: Math.max(facts.since, event.at) }
-    case 'verify':
-      return facts.attempt && facts.attempt.at > event.at ? facts : { ...facts, attempt: { at: event.at, ok: null } }
+    case 'verify': {
+      if (facts.attempt && facts.attempt.at > event.at) return facts
+      const held = { suspended: heldSuspended(facts), recheckFailed: heldRecheckFailed(facts), seal: facts.held ? facts.held.seal : event.seal }
+      return { ...facts, attempt: { at: event.at, ok: null }, held }
+    }
     case 'verified':
       if (facts.attempt?.at !== event.at) return facts
-      return event.ok ? { ...facts, attempt: { at: event.at, ok: true }, discoveryErrored: false } : { ...facts, attempt: { at: event.at, ok: false } }
+      return event.ok
+        ? { ...facts, attempt: { at: event.at, ok: true }, unverifiedAt: 0, held: null, discoveryErrored: false }
+        : { ...facts, attempt: { at: event.at, ok: false }, unverifiedAt: event.at, held: null }
     case 'expired':
       return { ...facts, expired: true }
     case 'unconfirmed':
@@ -236,6 +243,8 @@ export function ownSealKnown(facts: ReportFacts, target: string | null) {
 }
 export const suspended = (facts: ReportFacts) => facts.disabledAt > facts.enabledAt
 export const recheckFailed = (facts: ReportFacts) => suspended(facts) && facts.discoveryErrored && facts.discoveryAt > facts.disabledAt
+export const heldSuspended = (facts: ReportFacts) => suspended(facts) || !!facts.held?.suspended
+export const heldRecheckFailed = (facts: ReportFacts) => recheckFailed(facts) || !!facts.held?.recheckFailed
 export function usableSeal(facts: ReportFacts, id: string | null | undefined): SealFacts | null {
   const seal = id ? facts.seals[id] : undefined
   return seal?.cells && seal.verified > refusedAt(facts, id!) ? seal : null
@@ -285,12 +294,18 @@ const placeholder = (target: string, state: DecisionManifest, receipt: Unavailab
 
 export type DeriveContext = { range: EnrollmentRange | null, pending: boolean }
 
-export const attemptFailed = (facts: ReportFacts) => facts.attempt?.ok === false
+export const attemptFailed = (facts: ReportFacts) => facts.unverifiedAt > 0
+
+export function pendingRead(facts: ReportFacts, target: string | null, value: TargetRead): TargetRead {
+  if (!target || !attemptFailed(facts) || facts.attempt?.ok !== null) return value
+  if (value.seal && value.seal.reportRunId === facts.held?.seal) return { ...value, state: 'fallback_unknown' }
+  return value.state === 'none' ? value : { ...NO_READ, target, state: 'reading' }
+}
 
 export function deriveRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
   const value = settledRead(facts, target, context)
   if (!target || !attemptFailed(facts)) return value
-  const since = facts.attempt!.at
+  const since = facts.unverifiedAt
   const run = facts.runs[target]
   const confirmedAt = Math.max(run?.ordinary && run.ordinary.kind !== 'seal' ? run.ordinary.at : 0, run?.exact?.status === 'unavailable' ? run.exact.at : 0, run?.endedAt ?? 0)
   if (value.seal && (value.state === 'seal' || value.state === 'fallback_ended')) {
@@ -301,7 +316,7 @@ export function deriveRead(facts: ReportFacts, target: string | null, context: D
 }
 
 function settledRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
-  if (!target || facts.expired || facts.tokenUnconfirmed || suspended(facts)) return NO_READ
+  if (!target || facts.expired || facts.tokenUnconfirmed || heldSuspended(facts)) return NO_READ
   const run = facts.runs[target]
   const exact = exactOf(run)
   const ordinary = run?.ordinary ?? null

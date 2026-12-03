@@ -22,8 +22,8 @@ function reachable(input: DecisionInput) {
 const combinations: DecisionInput[] = []
 for (const authority of AUTHORITIES) for (const gate of GATES) for (const discovery of DISCOVERIES)
   for (const requested of REQUESTED) for (const manifest of MANIFESTS) for (const readFailed of [false, true]) for (const watching of [false, true])
-  for (const stalled of [false, true]) {
-    const input = { authority, gate, discovery, requested, manifest, readFailed, watching, stalled }
+  for (const stalled of [false, true]) for (const unverified of [false, true]) {
+    const input = { authority, gate, discovery, requested, manifest, readFailed, watching, stalled, unverified }
     if (reachable(input)) combinations.push(input)
   }
 
@@ -119,17 +119,21 @@ const ROWS: Row[] = [
 ]
 
 const STALLED = 'a stalled build stops polling and shows the retry state'
+const UNVERIFIED = 'after a failed verification a known build shows the unconfirmed state with Try again and keeps polling'
 function expected(input: DecisionInput): Decision & { row: string } {
   const row = ROWS.find(candidate => candidate.when(input))!
   const { reportable, ...rest } = row.then(input)
-  const result = { ...rest, exportable: reportable && input.gate === 'none', row: row.name }
+  let result = { ...rest, exportable: reportable && input.gate === 'none' && !(input.unverified && input.authority === 'live'), row: row.name }
+  if (input.unverified && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
+    result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'error', settle: false, announcement: null, row: UNVERIFIED }
+  }
   if (!input.stalled || !result.poll) return result
   return { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null, row: STALLED }
 }
 
 describe('resolveReportView decision table', () => {
   it('covers a known number of reachable combinations', () => {
-    expect(combinations.length).toBe(5328)
+    expect(combinations.length).toBe(10656)
   })
 
   it.each(combinations.map(input => [JSON.stringify(input), input] as const))('%s', (_name, input) => {
@@ -139,12 +143,20 @@ describe('resolveReportView decision table', () => {
 
   it('uses every rule row', () => {
     const used = new Set(combinations.map(input => expected(input).row))
-    expect([...used].sort()).toEqual([...ROWS.map(row => row.name), STALLED].sort())
+    expect([...used].sort()).toEqual([...ROWS.map(row => row.name), STALLED, UNVERIFIED].sort())
   })
 })
 
 describe('resolveReportView properties', () => {
   const results = combinations.map(input => ({ input, decision: resolveReportView(input) }))
+
+  it('after a failed verification never shows a build as the primary state, and never exports', () => {
+    for (const { decision } of results.filter(({ input }) => input.authority === 'live' && input.unverified)) {
+      expect(['building_over_seal', 'building_placeholder']).not.toContain(decision.view)
+      expect(decision.exportable).toBe(false)
+      if (decision.poll) expect(['report_unconfirmed', 'error']).toContain(decision.view)
+    }
+  })
 
   it('announces success only while the newly sealed report is the one shown', () => {
     for (const { input, decision } of results.filter(({ decision }) => decision.announcement === ANNOUNCEMENTS.sealed)) {
@@ -208,7 +220,7 @@ describe('resolveReportView properties', () => {
   it('settles on a readable replacement seal before looking at the replaced request’s status', () => {
     for (const { input, decision } of results.filter(({ input }) => input.authority === 'live' && input.discovery === 'run_other' && input.manifest === 'seal')) {
       expect(decision).toEqual({
-        view: 'report', latestUnavailable: false, poll: false, settle: true, exportable: input.gate === 'none', announcement: ANNOUNCEMENTS.displaced,
+        view: 'report', latestUnavailable: false, poll: false, settle: true, exportable: input.gate === 'none' && !input.unverified, announcement: ANNOUNCEMENTS.displaced,
       })
     }
   })
@@ -230,7 +242,7 @@ describe('resolveReportView properties', () => {
       expect(['building_over_seal', 'building_placeholder']).not.toContain(decision.view)
       if (input.discovery !== 'run_other') {
         expect(decision.view).toBe('report_unconfirmed')
-        expect(decision.exportable).toBe(input.gate === 'none')
+        expect(decision.exportable).toBe(input.gate === 'none' && !input.unverified)
       }
     }
   })
@@ -267,7 +279,8 @@ describe('resolveReportView properties', () => {
 
   it('polls exactly while a building view is shown and settles only a pending request', () => {
     for (const { input, decision } of results) {
-      expect(decision.poll).toBe(decision.view === 'building_over_seal' || decision.view === 'building_placeholder')
+      const built = decision.view === 'building_over_seal' || decision.view === 'building_placeholder'
+      expect(decision.poll).toBe(built || (input.unverified && resolveReportView({ ...input, unverified: false }).poll))
       if (decision.settle) expect(input.requested).not.toBe('none')
     }
   })

@@ -2387,7 +2387,7 @@ describe('Baseline report: inputs derived from raw endpoint responses', () => {
   afterEach(() => { vi.restoreAllMocks() })
   const previous = () => sealedManifest('run_sealed', { populationAdmission: FULL })
   const listed = discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
-  const base = { authority: 'live', gate: 'none', discovery: 'run', requested: 'none', readFailed: false, watching: false, stalled: false }
+  const base = { authority: 'live', gate: 'none', discovery: 'run', requested: 'none', readFailed: false, watching: false, stalled: false, unverified: false }
 
   it.each([
     ['its own seal', { manifest: sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() }, null, { manifest: 'seal' }],
@@ -2396,8 +2396,8 @@ describe('Baseline report: inputs derived from raw endpoint responses', () => {
     ['a protocol receipt', { manifest: unavailableManifest('unavailable', ['protocol_not_frozen']) }, null, { manifest: 'protocol' }],
     ['an earlier seal while the run builds', { manifest: previous(), exact: BUILDING }, null, { manifest: 'fallback_building', watching: true }],
     ['an earlier seal after the run failed', { manifest: previous(), exact: failedReceipt() }, null, { manifest: 'fallback_ended' }],
-    ['an earlier seal with an exact read error', { manifest: previous(), exact: BUILDING }, 'exact', { manifest: 'fallback_unknown' }],
-    ['an operational failure code', { manifest: previous() }, 'ordinary', { manifest: 'reading', readFailed: true }],
+    ['an earlier seal with an exact read error', { manifest: previous(), exact: BUILDING }, 'exact', { manifest: 'fallback_unknown', unverified: true }],
+    ['an operational failure code', { manifest: previous() }, 'ordinary', { manifest: 'reading', readFailed: true, unverified: true }],
   ] as const)('derives the inputs for %s', async (_name, run, failing, expected) => {
     const api = transport({ ...sealedRuns(), run_next: run as Run })
     const original = api.readManifest.getMockImplementation()!
@@ -2856,7 +2856,7 @@ describe('Baseline report: round 18 regressions', () => {
     wrapper.unmount()
   })
 
-  it('regression: records a build the exact read confirmed even when the first fallback page throws', async () => {
+  it('regression: records a build the exact read confirmed even when the first fallback page throws, and offers Try again', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
     const api = transport(runs)
@@ -2868,7 +2868,8 @@ describe('Baseline report: round 18 regressions', () => {
     expect(session.state.failures).toBe(0)
     expect(session.state.build).toEqual({ reportRunId: 'run_next', cutoff: FIXTURE_NOW })
     expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
     expect(session.polling).toBe(true)
     const polls = discover.mock.calls.length
@@ -3453,7 +3454,7 @@ describe('Baseline report: round 20 regressions', () => {
     wrapper.unmount()
   })
 
-  it('regression: Try again replaces the error with Loading, so a repeated failure is announced again', async () => {
+  it('regression: Try again keeps the error on screen while it runs, and a repeated failure is announced again', async () => {
     const api = transport(sealedRuns())
     const manifest = api.readManifest.getMockImplementation()!
     api.readManifest.mockRejectedValueOnce(new Error('network'))
@@ -3463,11 +3464,13 @@ describe('Baseline report: round 20 regressions', () => {
     api.readManifest.mockImplementationOnce(() => held.promise)
     await wrapper.get('[data-testid="baseline-error-retry"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="baseline-report"]').attributes('data-view')).toBe('loading')
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-error-retry"]').attributes('disabled')).toBeDefined()
+    expect(text(wrapper, 'baseline-live')).toBe('')
     held.reject(new Error('network'))
     await flushPromises()
     expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    expect(text(wrapper, 'baseline-live')).toBe('The report didn’t load')
     api.readManifest.mockImplementation(manifest)
     wrapper.unmount()
   })
@@ -4587,6 +4590,99 @@ describe('Baseline report: round 32a harness findings', () => {
     await flushPromises()
     expect(api.readManifest.mock.calls.slice(reads).filter(([id, exactRun]) => id === 'run_next' && !exactRun)).toHaveLength(1)
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 32b regressions', () => {
+  it('regression: a pending Try again after a failed attempt keeps the fallback unconfirmed until it succeeds', async () => {
+    const { wrapper, api, discover, authority, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    api.readManifest.mockRejectedValueOnce(new Error('network'))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => listing.promise)
+    const retry = session.retryList()
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBeNull()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-unconfirmed-retry"]').attributes('disabled')).toBeDefined()
+    listing.resolve(discovery(sealedRun()))
+    await retry
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: a pending recheck after a suspension keeps the page suspended until it succeeds', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async () => unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']))
+    discover.mockRejectedValueOnce(new Error('network'))
+    await session.load()
+    await flushPromises()
+    expect(session.state.suspended).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    api.readManifest.mockImplementation(manifest)
+    const cells = deferred<LearnV2ReportCells>()
+    const readCells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementationOnce(() => cells.promise)
+    const retry = session.retryList()
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBeNull()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    cells.resolve(await readCells('run_sealed' as never, null))
+    await retry
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: a failed verification of a known build shows the unconfirmed state with Try again and keeps polling the build', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const { wrapper, api, authority, setFound } = await mount(discovery(sealedRun()), buildingRuns())
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      if (exactRun) throw refused('report_operational_failure')
+      return manifest(id, exactRun)
+    })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    const banners = wrapper.findAll('[data-testid^="baseline-banner-"]').map(banner => banner.attributes('data-testid'))
+    expect(banners.indexOf('baseline-banner-latest-unconfirmed')).toBeLessThan(banners.indexOf('baseline-banner-building'))
+    const reads = api.readManifest.mock.calls.length
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    await flushPromises()
+    expect(api.readManifest.mock.calls.length).toBeGreaterThan(reads)
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps keyboard focus in the report when rediscovery switches grants with the measure drawer open', async () => {
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const first = reports().session.value!
+    await wrapper.get('[data-testid="baseline-tile-today-vlg-7"]').trigger('click')
+    await flushPromises()
+    const drawer = document.querySelector('[data-testid="baseline-drawer"]') as HTMLElement
+    expect(drawer.contains(document.activeElement)).toBe(true)
+    const found = discovery(sealedRun())
+    setFound({ ...found, grants: found.grants.map(grant => ({ ...grant, viewerGrantId: 'grant_remaining' as never })) })
+    api.request.mockRejectedValueOnce(refused('report_access_denied'))
+    await first.refresh()
+    await flushPromises()
+    await flushPromises()
+    expect(reports().session.value).not.toBe(first)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-heading"]').element)
     wrapper.unmount()
   })
 })

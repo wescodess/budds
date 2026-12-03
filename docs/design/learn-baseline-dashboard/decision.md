@@ -485,4 +485,17 @@ Resolve these against the real report API before building:
 - A renewal whose discovery has already started reads for a new target doesn't restart them, so each manifest is read once.
 - The model-based harness adds a renewal whose exact status read fails. It checks that the attempt fails, that Export and Refresh stay off, and that "Try again" is offered unless a build is in progress.
 
+### 2026-12-03: a pending attempt never weakens the view, unverified builds and portal focus (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new copy.
+
+**Change:**
+- An earlier failed attempt, suspension or latch keeps controlling the view until a later attempt succeeds. While that attempt is pending, the page shows only the seal that was on screen when it started, still as unconfirmed. It shows no terminal outcome and no newly read seal, and a held suspension or failed recheck stays in place. Starting an attempt no longer clears the earlier failure.
+- Every read needed to verify the target must succeed during the attempt, including the exact status read (as in 32a), before the latch clears or a terminal outcome shows.
+- After a failed attempt, a known build no longer hides recovery. The page shows the unconfirmed seal, or the error state when no seal is shown, with "Try again". The build banner moves below it, and polling continues. Export stays off.
+- This replaces two earlier rules. "Try again" no longer swaps the error for Loading while it runs: the error stays on screen with "Try again" disabled, and a repeated failure is announced again when the attempt settles. A known build whose first fallback page fails at startup now shows the error state with "Try again" above the build banner, instead of the build banner alone.
+- The pending hold only changes what is displayed. Verification and read scheduling use the underlying read, so a pending attempt can still succeed.
+- The focus handoff on a session change also covers report-owned portals, which are tagged `data-report-portal`: the measure drawer and the Export menu. If focus was inside one, it moves to the replacement report's heading.
+- The model-based harness checks that, while an attempt that started from a failure, suspension or latch is pending, the page never shows a seal as current that wasn't shown as current before, and never shows a seal when none was shown before. After a renewal whose exact read fails, it now requires "Try again" even while a build is known.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

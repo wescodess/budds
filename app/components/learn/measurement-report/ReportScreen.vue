@@ -12,7 +12,8 @@ function retryFrom() {
 }
 let carried = false
 watch(() => session.value, (next, previous) => {
-  if (previous && next !== previous) carried = !!document.activeElement && document.activeElement !== document.body && !!root.value?.contains(document.activeElement)
+  const active = document.activeElement
+  if (previous && next !== previous) carried = !!active && active !== document.body && (!!root.value?.contains(active) || !!active.closest('[data-report-portal]'))
   if (next && carried) {
     handoff = true
     carried = false

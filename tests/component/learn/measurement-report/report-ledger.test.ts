@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -291,6 +291,9 @@ describe('Baseline report: model-based ledger', () => {
     let exported: string | null = null
     let retryMark: number | null = null
     let renewal: { at: number, mark: number } | null = null
+    type Shown = { shown: string | null, current: boolean, restricted: boolean }
+    let lastView: Shown | null = null
+    let pendingFrom: { at: number, view: Shown | null } | null = null
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
     let previousLive = ''
     const outcomes = new Map<string, number>()
@@ -299,6 +302,21 @@ describe('Baseline report: model-based ledger', () => {
 
     async function check() {
       const session = wrapper.session()
+      const viewNow: Shown = {
+        shown: onScreen(),
+        current: !!onScreen() && !find('baseline-banner-latest-unconfirmed').exists(),
+        restricted: !!session && (session.state.facts.unverifiedAt > 0 || session.state.suspended || session.blocked),
+      }
+      const pendingAttempt = session?.state.facts.attempt
+      if (pendingAttempt?.ok === null) {
+        pendingFrom ??= { at: pendingAttempt.at, view: lastView }
+        const base = pendingFrom.view?.restricted ? pendingFrom.view : null
+        if (base && !base.current) expect(viewNow.current).toBe(false)
+        if (base && !base.shown) expect(viewNow.shown).toBeNull()
+        if (base) reached.add('pending_kept_restriction')
+      }
+      else pendingFrom = null
+      lastView = viewNow
       const request = session?.state.request
       const live = find('baseline-live').text()
       if (request) {
@@ -327,9 +345,8 @@ describe('Baseline report: model-based ledger', () => {
           expect(attempt.ok).toBe(false)
           expect(enabled('baseline-export')).toBe(false)
           expect(enabled('baseline-refresh')).toBe(false)
-          const offered = RETRIES.some(id => enabled(id))
-          expect(offered || find('baseline-banner-building').exists()).toBe(true)
-          if (offered) reached.add('failed_exact_unconfirmed')
+          expect(RETRIES.some(id => enabled(id))).toBe(true)
+          reached.add('failed_exact_unconfirmed')
         }
         renewal = null
       }

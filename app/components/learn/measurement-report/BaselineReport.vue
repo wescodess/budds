@@ -81,10 +81,12 @@ type Banner = { tone: Tone, icon: Component, title: string, body: string, testid
 const banners = computed<Banner[]>(() => {
   const list: Banner[] = []
   const current = view.value
-  if (building.value) {
-    list.push({ tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: BANNER_TITLES.building,
-      body: `Started with cutoff ${formatDateTime(building.value.cutoff)}. ${sealed.value ? 'The sealed report below stays unchanged until the new one seals.' : 'Results appear here when it seals.'}` })
-  }
+  const build: Banner | null = building.value
+    ? { tone: 'warning', icon: RefreshCw, testid: 'baseline-banner-building', title: BANNER_TITLES.building,
+        body: `Started with cutoff ${formatDateTime(building.value.cutoff)}. ${sealed.value ? 'The sealed report below stays unchanged until the new one seals.' : 'Results appear here when it seals.'}` }
+    : null
+  const secondary = current.kind === 'error' || (current.kind === 'sealed' && current.latestUnconfirmed)
+  if (build && !secondary) list.push(build)
   if (current.kind === 'sealed' && current.latestUnconfirmed) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: BANNER_TITLES.latestUnconfirmed,
       body: 'An earlier sealed report for this range is shown instead. Try again in a moment.' })
@@ -113,6 +115,7 @@ const banners = computed<Banner[]>(() => {
     if (listIncomplete.value) list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-list-incomplete', title: BANNER_TITLES.listIncomplete,
       body: 'A report may exist that isn’t listed here. Try again in a moment.' })
   }
+  if (build && secondary) list.push(build)
   return list
 })
 
@@ -200,7 +203,7 @@ async function copyReference() {
                 {{ exporting ? 'Exporting…' : 'Export' }}
               </UiButton>
             </UiDropdownMenuTrigger>
-            <UiDropdownMenuContent align="end" class="w-72 rounded-xl p-1" @close-auto-focus="exportMenuClosed">
+            <UiDropdownMenuContent align="end" class="w-72 rounded-xl p-1" data-report-portal @close-auto-focus="exportMenuClosed">
               <UiDropdownMenuItem class="flex flex-col items-start rounded-lg px-3 py-2" :disabled="!canExport" data-testid="baseline-export-json" @select="downloadJson">
                 <span class="text-sm font-medium">Download aggregate JSON</span>
                 <span class="font-inter text-xs font-medium text-muted-foreground">Safe manifest and every cell page. No learner rows.</span>
