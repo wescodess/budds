@@ -702,4 +702,17 @@ Resolve these against the real report API before building:
 
   The harness's checks now also handle the neutral shell.
 
+### 2026-12-03: recovery polls verify, suspension rechecks keep going, and lent focus returns to Refresh (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- After a failed attempt, each poll runs as a fresh verification attempt, on the same path as "Try again". A poll that sees a complete listing, a fresh exact "sealed" read and every page clears the earlier failure, settles the open Refresh outcome and brings the controls back.
+- While reports are suspended, rechecks are scheduled from the last successful discovery, not the last one attempted. A failed recheck discovery is therefore followed by bounded rechecks until one succeeds.
+- When the stalled-state shortcut moves focus to "Try again", the Refresh focus target stays saved while the outcome is open. When the outcome settles and that "Try again" has gone away, focus returns to Refresh, and only falls back to the heading if no control is enabled.
+- The model-based harness checks that:
+  - Refresh is off whenever the session reports an open outcome;
+  - a poll or recheck is scheduled whenever an outcome or withdrawal is open, including while suspended;
+  - a failed attempt never outlives a later clean poll that confirms the seal.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

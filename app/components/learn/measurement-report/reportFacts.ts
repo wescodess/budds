@@ -422,7 +422,7 @@ export type Effects = { read: boolean, rediscover: boolean, poll: boolean }
 export function nextEffects(input: EffectInput): Effects {
   const { facts, target } = input
   const ready = facts.phase === 'ready' && input.hasGrant && !facts.expired
-  if (suspended(facts)) return { read: false, rediscover: ready && !input.discovering && facts.discoveryAt < facts.disabledAt, poll: false }
+  if (suspended(facts)) return { read: false, rediscover: ready && !input.discovering && facts.discoveredAt < facts.disabledAt, poll: false }
   const request = facts.request
   const awaitingListing = !!request && !request.listed
   const gatedRead = !!request && request.id === target && awaitingListing

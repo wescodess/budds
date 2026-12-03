@@ -53,17 +53,21 @@ const usableButton = (id: string) => {
   return button && !button.disabled ? button : null
 }
 let stranded: string | null = null
+let lent: string | null = null
 function recoverFocus() {
   if (!stranded) return
   const now = document.activeElement as HTMLButtonElement | null
-  const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
-  const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value || (!!session?.outcomeOpen && view.value.kind !== 'error')))
+  const onLent = !!lent && now?.dataset.testid === lent
+  const lost = !now || now === document.body || ((now.dataset.testid === stranded || onLent) && now.disabled)
+  const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value || !!session?.outcomeOpen))
   const waiting = !settled.value || (!usableButton(stranded) && working)
   const recovery = RETRY_BUTTONS.map(usableButton).find(Boolean)
   const holdTarget = stranded === 'baseline-refresh' && !!session?.outcomeOpen && view.value.kind !== 'error'
   if (settled.value && waiting && recovery && !usableButton(stranded) && !holdTarget) {
-    stranded = null
-    if (lost || now === heading.value) recovery.focus()
+    if (lost || now === heading.value) {
+      recovery.focus()
+      lent = recovery.dataset.testid ?? null
+    }
     return
   }
   if (waiting) {
@@ -72,12 +76,17 @@ function recoverFocus() {
   }
   const id = stranded
   stranded = null
+  lent = null
+  if (onLent && !lost) return
   if (!lost && now !== heading.value) return
   ;(usableButton(id) ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
 }
 watch([canRefresh, canExport, rechecking, requesting, exporting, copying, () => !!building.value, refreshOpen, () => view.value.kind, () => session?.outcomeOpen], async () => {
   const active = document.activeElement as HTMLElement | null
-  if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active)) stranded = active.dataset.testid
+  if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active) && active.dataset.testid !== lent) {
+    stranded = active.dataset.testid
+    lent = null
+  }
   await nextTick()
   recoverFocus()
 }, { flush: 'pre' })

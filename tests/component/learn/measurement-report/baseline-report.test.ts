@@ -5954,6 +5954,94 @@ describe('Baseline report: round 40a regressions', () => {
   })
 })
 
+describe('Baseline report: round 40b regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+
+  it('regression: a successful poll after a failed renewal verifies the report, settles the outcome and restores the controls', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs = buildingRuns()
+    const { wrapper, api, setFound, authority, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockRejectedValue(refused('report_operational_failure'))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    const session = reports().session.value!
+    expect(session.state.facts.attempt?.ok).toBe(false)
+    api.readManifest.mockImplementation(manifest)
+    runs.run_next = { manifest: own(), exact: own(), cells: SCENARIOS.complete() }
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    for (let poll = 0; poll < 3; poll++) {
+      await vi.advanceTimersByTimeAsync(POLL_MS)
+      await flushPromises()
+    }
+    observer.disconnect()
+    expect(session.state.facts.attempt?.ok).toBe(true)
+    expect(updates).toContain('The new report sealed and is now shown.')
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: a failed suspension recheck keeps rechecking while a Refresh outcome is open', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs = buildingRuns()
+    const { wrapper, api, discover, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const session = reports().session.value!
+    api.readManifest.mockResolvedValueOnce(unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']))
+    discover.mockImplementationOnce(async () => BUILDING_FOUND()).mockRejectedValueOnce(new Error('network'))
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    await flushPromises()
+    expect(session.state.suspended).toBe(true)
+    runs.run_next = { manifest: own(), exact: own(), cells: SCENARIOS.complete() }
+    const before = discover.mock.calls.length
+    for (let interval = 0; interval < 3; interval++) {
+      await vi.advanceTimersByTimeAsync(POLL_MS)
+      await flushPromises()
+    }
+    expect(discover.mock.calls.length).toBeGreaterThan(before)
+    expect(session.outcomeOpen).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: returns focus to Refresh when a stalled Refresh recovers by itself after focus was lent to Try again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs = buildingRuns()
+    const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
+    setFound(BUILDING_FOUND())
+    const refresh = () => wrapper.get('[data-testid="baseline-refresh"]')
+    ;(refresh().element as HTMLElement).focus()
+    await refresh().trigger('click')
+    await flushPromises()
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockRejectedValue(refused('report_operational_failure'))
+    for (let poll = 0; poll <= STALL_AFTER + 1 && !wrapper.find('[data-testid="baseline-error-retry"]').exists(); poll++) {
+      await vi.advanceTimersByTimeAsync(POLL_MS + READ_DEADLINE_MS)
+      await flushPromises()
+    }
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-error-retry"]').element)
+    api.readManifest.mockImplementation(manifest)
+    runs.run_next = { manifest: own(), exact: own(), cells: SCENARIOS.complete() }
+    for (let poll = 0; poll < 3 && wrapper.find('[data-testid="baseline-error-retry"]').exists(); poll++) {
+      await vi.advanceTimersByTimeAsync(POLL_MS)
+      await flushPromises()
+    }
+    expect(wrapper.find('[data-testid="baseline-error-retry"]').exists()).toBe(false)
+    expect(refresh().attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(refresh().element)
+    wrapper.unmount()
+  })
+})
+
 describe('Baseline report: round 31a regressions', () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })

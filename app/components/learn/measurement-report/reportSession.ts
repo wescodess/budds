@@ -658,6 +658,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     pollTimer = setTimeout(async () => {
       pollTimer = undefined
       if (selectingFor !== null) return
+      if (attemptFailed(state.facts)) {
+        await verification({}, async (attempt) => {
+          if (await rediscover(attempt) === 'current') await load()
+        })
+        return
+      }
       if (await rediscover() === 'current') await load()
     }, POLL_MS)
   }
@@ -1223,6 +1229,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get busy() { return running !== null || activeDiscovery !== 0 || state.requesting || replacedRead !== null },
     get polling() { return pollTimer !== undefined },
     get blocked() { return blockedRun.value !== null && blockedRun.value === target.value },
+    get recheckScheduled() { return recheckTimer !== undefined },
     get outcomeOpen() { return refreshOutcomeOpen.value },
     grant: grant as ComputedRef<DiscoveredGrant | null>,
     latestRun,

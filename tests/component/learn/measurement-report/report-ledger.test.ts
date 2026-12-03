@@ -497,15 +497,29 @@ describe('Baseline report: model-based ledger', () => {
         expect(enabled('baseline-refresh')).toBe(false)
         reached.add('withdrawal_gates_actions')
       }
-      if (request && ![...outcomes.keys()].some(key => key.startsWith(`${request.id}|`))) expect(enabled('baseline-refresh')).toBe(false)
+      if (session?.outcomeOpen) expect(enabled('baseline-refresh')).toBe(false)
+      const lastAttempt = session?.state.facts.attempt
+      const failedEnd = lastAttempt?.ok === false ? ends.get(lastAttempt.at) : undefined
+      if (session && failedEnd !== undefined && ledger.quiet() && !session.state.rechecking) {
+        const after = ledger.entries.slice(failedEnd)
+        const current = session.target.value
+        const clean = !after.some(failedRead)
+        const listed = after.some(entry => entry.kind === 'discover' && entry.ok && (entry.value as LearnV2ReportDiscovery).isComplete !== false)
+        const sealed = after.some(entry => entry.kind === 'exact' && entry.ok && entry.run === current && (entry.value as { status?: string }).status === 'sealed')
+        const paged = after.some(entry => entry.kind === 'cells' && entry.ok && entry.last && entry.run === current)
+        if (clean && listed && sealed && paged) {
+          expect(lastAttempt!.ok).not.toBe(false)
+          reached.add('recovery_poll_verifies')
+        }
+      }
       const viewKind = find('baseline-report').attributes('data-view')
       if (session?.state.discovery?.isComplete === false) {
         expect(OUTCOMES).not.toContain(find('baseline-live').text())
         reached.add('incomplete_silent')
       }
-      if (session && ledger.quiet() && !session.busy && !session.state.rechecking && !session.state.suspended && session.state.phase === 'ready'
+      if (session && ledger.quiet() && !session.busy && !session.state.rechecking && session.state.phase === 'ready'
         && (session.outcomeOpen || withdrawalPending?.(session.state.facts, session.target.value))) {
-        expect(session.polling).toBe(true)
+        expect(session.polling || (session.state.suspended && (session.recheckScheduled || session.state.facts.discoveredAt >= session.state.facts.disabledAt))).toBe(true)
         reached.add('open_keeps_polling')
       }
       const liveBanners = wrapper.findAll('[data-testid^="baseline-banner-"]').filter(banner => banner.attributes('role')).length
