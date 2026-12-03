@@ -10,7 +10,7 @@ export type TargetRead = {
   receipt: UnavailableManifest | null
   cells: ReportCell[] | null
 }
-export type RequestRecord = { id: string, cutoff: number, range: EnrollmentRange, discovered: boolean, listed: boolean, replacedBy: string | null }
+export type RequestRecord = { id: string, cutoff: number, range: EnrollmentRange, discovered: boolean, listed: boolean, replacedBy: string | null, overtaken?: boolean }
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
 export type ReportAction = 'copy' | 'export' | 'refresh' | 'retry' | 'recheck'
 export type NoticeScope = { target: string | null, seal: string | null, building: boolean, view: string | null, refusal: number | null, action: ReportAction | null }
@@ -109,6 +109,7 @@ function enable(facts: ReportFacts, discovery: ReportDiscovery | null, at: numbe
 export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
   switch (event.type) {
     case 'exact': {
+      if (event.manifest?.status === 'disabled') return facts
       if (!event.manifest) return withRun(facts, event.run, current => ({ ...current, exactFailed: Math.max(current.exactFailed, event.at) }))
       const status = exactStatus(event.manifest, event.run)
       const receipt = event.manifest.status !== 'sealed' ? event.manifest : null
@@ -121,6 +122,7 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       return event.manifest.status === 'sealed' && status === 'sealed' ? withSeal(next, event.manifest) : next
     }
     case 'manifest': {
+      if (event.manifest.status === 'disabled') return facts
       const manifest = event.manifest
       const fact: OrdinaryFact = manifest.status === 'sealed'
         ? { kind: 'seal', seal: manifest.reportRunId, at: event.at }
@@ -163,8 +165,10 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       const request = listed.request
       if (!request || request.id !== event.requestId) return listed
       if (!event.discovery) return { ...listed, request: { ...request, listed: true } }
-      const replacedBy = freshest && event.latest && event.latest !== request.id ? event.latest : request.replacedBy
-      return { ...listed, request: { ...request, discovered: true, listed: true, replacedBy } }
+      const open = inFlight(requestedStatus(listed) as DecisionRequested)
+      const replacedBy = open && freshest && event.latest && event.latest !== request.id ? event.latest : request.replacedBy
+      const overtaken = request.overtaken || (!open && freshest && event.discovery.isComplete !== false)
+      return { ...listed, request: { ...request, discovered: true, listed: true, replacedBy, overtaken } }
     }
     case 'discovered': {
       const enabled = enable(facts, event.discovery, event.at)

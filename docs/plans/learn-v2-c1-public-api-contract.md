@@ -263,9 +263,10 @@ report data. A cached query cannot commit a record for each access. The mutation
 paths retain the existing DTOs and commit the read and its audit together;
 failed audit persistence withholds the result. With reports disabled, all
 original query receipts, ownership checks and errors remain unchanged, and no
-audit is written or logged. The three legacy queries keep `dev` error parity:
-while reports are off they throw their original errors without a report code,
-and they sit outside the coded-error contract below in every state. Denied
+audit is written or logged. While reports are off, the three legacy queries
+throw `dev`'s original uncoded errors. While reports are on, they share the
+audited endpoints' authorization, so their refusals may carry the report
+refusal codes. They are not part of the audited endpoints' contract. Denied
 enabled attempts log only `{status: 'denied'}` and operational failures only
 `{status: 'failed'}`, without an actor, supplied reference, existence result or
 exception payload.
@@ -327,9 +328,9 @@ Public operational outcomes reflect current configuration, command state and acc
 | `unavailable` with `protocol_not_frozen` or `roster_capacity_exceeded` on request | The requested times and the approved configuration determine whether the service can start a build. |
 | `unavailable` with `idempotency_conflict` or `refresh_inventory_overflow` on request | Request keys and run or replay-key inventory determine command admission before source reads. See the viewer-grant residuals below. |
 | `unavailable` with `audited_access_required` | Enabled legacy queries cannot record access audits. |
-| Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. Each is thrown as a `ConvexError` with a structured code (below), except from the legacy queries. |
+| Access, request validation or audit error | Current actor and grant authority, input validation and availability of the audit store govern admission. Each is thrown as a `ConvexError` with a structured code (below). The legacy queries are not part of this contract: while reports are off they throw `dev`'s original uncoded errors, and while reports are on their refusals may carry these codes. |
 
-Report endpoints and discovery throw errors as `ConvexError` with `data: { code, message }`, including while reports are off, when they otherwise return their disabled receipts. The legacy queries `getReport`, `getReportCells` and `exportAggregateReport` are outside this contract in every state. While reports are off they keep `dev` error parity and throw their original errors without a report code. While reports are on they only return `unavailable` / `audited_access_required` after authorization, and clients must not depend on a code from them. Production redacts error messages, so clients classify by `data.code` only and never by message text.
+Report endpoints and discovery throw errors as `ConvexError` with `data: { code, message }`, including while reports are off, when they otherwise return their disabled receipts. The legacy queries `getReport`, `getReportCells` and `exportAggregateReport` are not part of the audited endpoints' contract. While reports are off they throw `dev`'s original uncoded errors. While reports are on they return `unavailable` / `audited_access_required` after authorization, and their refusals may carry the report refusal codes. Clients must not depend on those codes. Production redacts error messages, so clients classify by `data.code` only and never by message text.
 
 | `data.code` | Meaning | Client handling |
 | --- | --- | --- |

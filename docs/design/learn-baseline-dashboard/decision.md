@@ -390,4 +390,17 @@ Resolve these against the real report API before building:
 
 **404 outcome:** neither this branch nor `dev` has a custom error page, so an unknown route such as `/app/does-not-exist` renders Nuxt's default 404 page. Its title is "404 - Page not found: <path> | Nuxt", and the body repeats "Page not found: <path>" with "Go back home". The report route's no-grant 404 now raises the same error as Nuxt's router for an unmatched path: status 404, non-fatal, `Page not found: <path>`, with the path as data. Its title and body therefore match an unknown route at the same path. The "Budds" title applies only to the neutral pre-grant shell, never to the 404. A test renders the real error page for both errors and compares title and body. It also pins Nuxt's router source, so an upstream change fails the test.
 
+### 2026-12-02: settled requests, run refusals and legacy query wording (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No copy change.
+
+**Change:**
+- A run refusal becomes an account denial only after a successful discovery that still targets the refused run. If that discovery fails, the run's data is hidden and the page shows the retryable error with "Try again". A repeated refusal of the same run shows the same error, and "Try again" confirms again from the start.
+- A Refresh request decides the display target only while it is unresolved or not yet listed, or until a complete listing arrives after it has settled. After that, the listing decides: a complete listing with no run gives the first-report state, whether or not a Refresh came earlier. The model-based harness oracle follows the same rule.
+- A replacement is recorded only while the Refresh is unresolved. A newer report that appears after the Refresh settled is ordinary discovery and gets no "replaced" announcement.
+- "Try again" from a suspended session goes through the same recheck gate as the automatic recheck, so no action unlocks until its discovery and reads have settled.
+- A `disabled` manifest is an authority fact only. It no longer replaces a run's stored status, so a run's real status survives a capability flicker.
+- The model-based harness enforces its read budget when each call is issued. Once a step exceeds the budget, it records the seed and step, holds every further response and fails the test, so a read loop fails within the timeout instead of hanging. It also covers "Try again" from a suspended session.
+- The C1.4 contract now says, in its auditing section, error table and error paragraph alike: while reports are off, the three legacy queries throw `dev`'s original uncoded errors; while reports are on, their refusals may carry the report refusal codes; and they aren't part of the audited endpoints' contract. The code is unchanged.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

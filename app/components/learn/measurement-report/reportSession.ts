@@ -186,36 +186,45 @@ export function createReportSession(deps: ReportSessionDeps) {
     })
     view.request = request
     const pending = computed(() => !!request.value && inFlight(request.value.exact))
-    const discoveryState = computed<DecisionDiscovery>(() => {
+    const deciding = computed(() => {
       const current = request.value
-      if (current?.replacedBy) return 'run_other'
+      return current && (inFlight(current.exact) || !current.listed || !current.overtaken) ? current : null
+    })
+    const discoveryState = computed<DecisionDiscovery>(() => {
+      const current = deciding.value
+      const replaced = request.value?.replacedBy
+      if (replaced && (current || latestRun.value?.reportRunId === replaced)) return 'run_other'
       if (state.discoveryErrored || (current && !current.discovered)) return 'errored'
       if (latestRun.value) return 'run'
       return state.discovery?.isComplete === false ? 'incomplete' : 'empty'
     })
     let lastTarget: string | null = null
     const target = computed<string | null>(() => {
-      const current = request.value
+      const current = deciding.value
       if (current) return current.replacedBy ?? current.id
       const latest = latestRun.value?.reportRunId ?? null
       if (discoveryState.value === 'errored' || discoveryState.value === 'incomplete') return lastTarget ?? latest
       return latest
     })
     const targetRange = computed<EnrollmentRange | null>(() => {
-      const current = request.value
+      const current = deciding.value
       if (current && !current.replacedBy) return current.range
       const latest = latestRun.value
       return latest && latest.reportRunId === target.value ? { start: latest.enrollmentStartAt, end: latest.enrollmentEndAt } : null
     })
     const read = computed(() => deriveRead(state.facts, target.value, { range: targetRange.value, pending: pending.value && !request.value?.replacedBy }))
     view.read = read
-    const watching = computed(() => (!request.value || request.value.replacedBy !== null) && !(sealResolved(state.facts, target.value) && read.value.state !== 'seal') && buildKnown(state.facts, target.value, read.value))
+    const relevant = computed(() => {
+      const current = request.value
+      return deciding.value ?? (current && (target.value === current.id || target.value === current.replacedBy) ? current : null)
+    })
+    const watching = computed(() => (!relevant.value || relevant.value.replacedBy !== null) && !(sealResolved(state.facts, target.value) && read.value.state !== 'seal') && buildKnown(state.facts, target.value, read.value))
     view.watching = watching
     const inputs = computed<DecisionInput>(() => ({
       authority: 'live',
       gate: state.requesting ? 'refresh' : 'none',
       discovery: discoveryState.value,
-      requested: suspended(state.facts) ? 'none' : request.value && sealResolved(state.facts, target.value) ? 'sealed' : request.value?.exact ?? 'none',
+      requested: suspended(state.facts) ? 'none' : relevant.value && sealResolved(state.facts, target.value) ? 'sealed' : relevant.value?.exact ?? 'none',
       manifest: read.value.state,
       readFailed: readFailed(state.facts, target.value) || recheckFailed(state.facts),
       watching: watching.value,
@@ -371,13 +380,19 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!authorized()) return true
     if (reason === 'denied' && run && !deniedRuns.has(run.id)) {
       deniedRuns.add(run.id)
+      dispatch({ type: 'refused', seal: run.id, at: ++issued })
       invalidate()
       void rediscover().then((result) => {
-        if (result === 'current' && authorized() && target.value === run.id) destroy('denied')
+        if (result !== 'current' || !authorized()) return
+        if (!state.discoveryErrored && target.value === run.id) destroy('denied')
+        else if (state.discoveryErrored) commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
       })
       return true
     }
-    if (reason === 'denied' && run) return true
+    if (reason === 'denied' && run) {
+      commit(() => dispatch({ type: 'cycle', run: run.id, at: ++issued, ok: false, confirmed: false }))
+      return true
+    }
     destroy(reason)
     return true
   }
@@ -752,10 +767,17 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   async function retryList() {
+    deniedRuns.clear()
+    const gated = suspended(state.facts)
     if (!commit(() => dispatch({ type: 'retry', at: ++issued }))) return
+    if (gated) state.rechecking = true
     begin('retry', null)
-    if (await rediscover() === 'current') await load()
-    await settle()
+    try {
+      if (await rediscover() === 'current') await load()
+      await settle()
+    } finally {
+      if (gated && alive) state.rechecking = false
+    }
     await finish('retry', { ...settledOutcome(), seal: null })
   }
   async function recheck() {

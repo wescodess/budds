@@ -18,7 +18,7 @@ const SEED_TIMEOUT_MS = 30_000
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended',
 ] as const
 const TRANSITIONS = [
   'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh',
@@ -100,10 +100,15 @@ function createServer() {
 function createLedger() {
   const entries: Entry[] = []
   const held: Entry[] = []
+  const frozen: Entry[] = []
   let tick = 0
+  let budget = { reads: 0, label: '' }
+  let exceeded: string | null = null
   const plan = new Map<Fault, 'hold' | 'fail'>()
   return {
     entries, held,
+    get exceeded() { return exceeded },
+    step(label: string) { budget = { reads: 0, label } },
     arm: (fault: Fault, mode: 'hold' | 'fail') => { plan.set(fault, mode) },
     disarm: () => plan.clear(),
     quiet: () => entries.every(entry => entry.done),
@@ -119,6 +124,12 @@ function createLedger() {
           },
         }
         entries.push(entry)
+        if (kind === 'ordinary' || kind === 'exact') budget.reads++
+        if (!exceeded && budget.reads > READS_PER_STEP) exceeded = `${budget.label}: ${budget.reads} manifest reads`
+        if (exceeded) {
+          frozen.push(entry)
+          return
+        }
         const fault = kind === 'cells' && detail.last ? 'last_page' : kind
         const mode = plan.get(fault)
         plan.delete(fault)
@@ -137,14 +148,21 @@ function createModel(entries: Entry[]) {
   const verifiedAt = (seal: string) => Math.max(0, ...entries.filter(entry => entry.kind === 'cells' && entry.run === seal && entry.last && entry.ok && !refusal(entry))
     .map(entry => entries.find(first => first.kind === 'cells' && first.attempt === entry.attempt)!.tick))
   const usable = (seal: string) => verifiedAt(seal) > refusedAt(seal)
-  const newest = (run: string, kind: Kind) => entries.filter(entry => entry.ok && entry.kind === kind && entry.run === run).at(-1)
+  const known = (entry: Entry) => entry.ok && status(entry) !== 'disabled'
+  const newest = (run: string, kind: Kind) => entries.filter(entry => known(entry) && entry.kind === kind && entry.run === run).at(-1)
   const terminal = (entry: Entry | undefined) => !!entry && status(entry) === 'failed'
   const withdrawn = (run: string) => [newest(run, 'ordinary'), newest(run, 'exact')].some(entry => terminal(entry) && entry!.tick > verifiedAt(run))
   function latestStatus(run: string) {
     const ownSeal = (entry: Entry) => status(entry) !== 'sealed' || (entry.value as { reportRunId?: string }).reportRunId === run
-    return entries.filter(entry => entry.ok && entry.run === run && (entry.kind === 'exact' || (entry.kind === 'ordinary' && ownSeal(entry)))).at(-1)
+    return entries.filter(entry => known(entry) && entry.run === run && (entry.kind === 'exact' || (entry.kind === 'ordinary' && ownSeal(entry)))).at(-1)
   }
   const namesSeal = (run: string) => newest(run, 'ordinary') !== undefined && status(newest(run, 'ordinary')!) === 'sealed'
+  function settledBefore(run: string, tick: number) {
+    const known = entries.filter(entry => entry.ok && entry.run === run && entry.deliveredTick < tick
+      && (entry.kind === 'exact' || (entry.kind === 'ordinary' && (status(entry) !== 'sealed' || (entry.value as { reportRunId?: string }).reportRunId === run))))
+      .sort((a, b) => a.deliveredTick - b.deliveredTick).at(-1)
+    return !!known && (status(known) === 'sealed' || status(known) === 'failed')
+  }
   function target() {
     let latest: string | null = null
     let request: string | null = null
@@ -162,8 +180,17 @@ function createModel(entries: Entry[]) {
         const newer = entries.some(other => other.kind === 'discover' && other.tick > entry.tick && other.tick < entry.deliveredTick)
         const overtaken = [...acceptedKeys.values()].some(accepted => accepted > entry.tick && accepted < entry.deliveredTick)
         if (newer || overtaken) continue
-        latest = (entry.value as LearnV2ReportDiscovery).grants[0]?.latestRun?.reportRunId ?? null
-        if (request && latest && latest !== request) replacedBy = latest
+        const listing = entry.value as LearnV2ReportDiscovery
+        latest = listing.grants[0]?.latestRun?.reportRunId ?? null
+        if (request && listing.isComplete !== false && settledBefore(request, entry.deliveredTick)) {
+          request = null
+          replacedBy = null
+        }
+        if (request && latest && latest !== request && !settledBefore(request, entry.deliveredTick)) replacedBy = latest
+        if (!request && listing.isComplete !== false) {
+          current = latest
+          continue
+        }
       } else continue
       current = request ? replacedBy ?? request : latest ?? current
     }
@@ -215,7 +242,9 @@ async function mountReport(server: ReturnType<typeof createServer>, ledger: Retu
 beforeAll(async () => {
   (await mountSuspended(defineComponent({ render: () => null }))).unmount()
 })
+const mounted: { unmount: () => void }[] = []
 afterEach(() => {
+  for (const wrapper of mounted.splice(0)) wrapper.unmount()
   vi.restoreAllMocks()
   vi.useRealTimers()
   document.body.innerHTML = ''
@@ -234,6 +263,7 @@ describe('Baseline report: model-based ledger', () => {
     const ledger = createLedger()
     const model = createModel(ledger.entries)
     const wrapper = await mountReport(server, ledger)
+    mounted.push(wrapper)
 
     const find = (id: string) => wrapper.find(`[data-testid="${id}"]`)
     const enabled = (id: string) => find(id).exists() && find(id).attributes('disabled') === undefined
@@ -244,12 +274,14 @@ describe('Baseline report: model-based ledger', () => {
     }
     const picture = () => [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
     let exported: string | null = null
+    let retryMark: number | null = null
     const exportedAll = new Set<string>()
     let before: { shown: string | null, building: boolean } = { shown: null, building: false }
 
     async function check() {
       const session = wrapper.session()
-      if (session?.state.suspended || session?.state.rechecking) {
+      const retryPending = retryMark !== null && ledger.entries.slice(retryMark).some(entry => !entry.done && entry.kind === 'ordinary')
+      if (session?.state.suspended || session?.state.rechecking || retryPending) {
         expect(enabled('baseline-export')).toBe(false)
         expect(enabled('baseline-refresh')).toBe(false)
         expect(await session.copyReference(async () => {})).toBe(false)
@@ -306,12 +338,33 @@ describe('Baseline report: model-based ledger', () => {
     const unfinished = () => [...server.runs].filter(([, life]) => life === 'building').map(([id]) => id)
 
     await check()
+    const withinBudget = () => {
+      if (ledger.exceeded) throw new Error(`Read budget exceeded at ${ledger.exceeded}`)
+    }
     for (let step = 0; step < STEPS; step++) {
       const action = ACTIONS[pick(ACTIONS.length)]!
+      ledger.step(`seed ${seed}, step ${step} (${action})`)
+      retryMark = null
       const picturedBefore = picture()
       const issuedBefore = ledger.entries.length
       switch (action) {
         case 'list_gap': server.toggleGap(); effective.add(action); break
+        case 'retry_suspended': {
+          const session = wrapper.session()
+          if (!session || session.reading) break
+          if (!session.state.suspended) {
+            server.flickering = true
+            ledger.arm('discover', 'fail')
+            void session.load()
+            await flushPromises()
+          }
+          const retry = retryButton()
+          if (!session.alive || !session.state.suspended || !retry) break
+          ledger.arm('ordinary', 'hold')
+          retryMark = ledger.entries.length
+          await retry.trigger('click')
+          break
+        }
         case 'flicker': {
           const session = wrapper.session()
           if (!session || session.state.suspended || session.reading) break
@@ -418,11 +471,12 @@ describe('Baseline report: model-based ledger', () => {
       }
       await flushPromises()
       await check()
+      withinBudget()
       if (picture() !== picturedBefore || ledger.entries.length > issuedBefore) effective.add(action)
-      expect(ledger.entries.slice(issuedBefore).filter(entry => entry.kind === 'ordinary' || entry.kind === 'exact').length).toBeLessThanOrEqual(READS_PER_STEP)
     }
 
     ledger.disarm()
+    ledger.step(`seed ${seed}, final release`)
     for (const entry of ledger.held.splice(0)) entry.settle(true)
     await flushPromises()
     if (find('baseline-banner-building').exists()) {
@@ -435,6 +489,7 @@ describe('Baseline report: model-based ledger', () => {
     for (const id of unfinished()) server.runs.set(id, 'sealed')
     const settled = () => onScreen() !== null && !find('baseline-banner-building').exists()
     for (let round = 0; round < 8 && !(settled() && !ledger.held.length); round++) {
+      ledger.step(`seed ${seed}, settle round ${round}`)
       for (const entry of ledger.held.splice(0)) entry.settle(true)
       await flushPromises()
       await vi.advanceTimersByTimeAsync(POLL_MS)
@@ -442,9 +497,9 @@ describe('Baseline report: model-based ledger', () => {
       if (!settled()) await retryButton()?.trigger('click')
       await flushPromises()
       await check()
+      withinBudget()
     }
     expect(settled() || !!retryButton() || enabled('baseline-refresh')).toBe(true)
-    wrapper.unmount()
   }, SEED_TIMEOUT_MS)
 
   it('takes effect with every action and reaches every transition across the seeds', () => {
