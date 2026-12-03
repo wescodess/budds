@@ -69,6 +69,7 @@ const coverage = {
     projected: ['_id', 'courseId', 'userId', 'order', 'title', 'knowledgeType', 'contentBlocks'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'The teaching boundary verifies the section scope separately from its payload.',
       status: 'Lifecycle admission is checked separately; it is not teaching content.',
       failureNotice: 'Failure diagnostics are separate from current lifecycle admission.',
       practiceScore: 'Learner progress does not change teaching content.',
@@ -187,6 +188,7 @@ const coverage = {
     projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'familyId', 'familyRevision', 'itemKey', 'revision', 'caseId', 'formLabel', 'reserve', 'prompt', 'declaredStimulus', 'promptDigest', 'responseSpec', 'scoringSpecId', 'scoringSpecRevision', 'scoringSpecDigest', 'generatorVersion', 'generationJobId', 'inputDigest', 'supportManifestDigest', 'publicationValidationId'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'Assessment admission verifies the item scope against the live Void.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',
@@ -199,6 +201,7 @@ const coverage = {
     projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'familyKey', 'revision', 'recordRevision', 'equivalenceVersion', 'equivalenceDescriptor', 'coreFormCount', 'totalFormCount', 'validationId', 'validationArtifactDigest'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'Family admission verifies the family scope against the live Void.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',
@@ -213,6 +216,7 @@ const coverage = {
     projected: ['_id', 'userId', 'learningVoidId', 'blueprintRevisionId', 'objectiveId', 'blueprintRecordRevision', 'assessmentContractVersion', 'assessmentContractDigest', 'depth', 'itemId', 'revision', 'digest', 'payload', 'referenceSolution', 'derivation', 'scoringBinding'],
     excluded: {
       _creationTime: 'Database timestamp is not content; actual returned index ordering is pinned.',
+      pilotScoped: 'Scoring admission verifies the spec scope against the live assessment.',
       storageVersion: 'Storage format marker, not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       evidenceStatus: 'Current evidence availability is checked separately from the immutable pin.',
