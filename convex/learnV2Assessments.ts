@@ -89,7 +89,10 @@ function todayAssessmentRead<Result extends LearnV2AssessmentDelivery | LearnV2A
       let value: Result
       try { value = await readForOwner(ctx, input, () => { hasOpenAdmission = true }) }
       catch (error) {
-        if (hasOpenAdmission && todayDeliveryAccessDenied(error) && await queueTodayDeliveryInterruption(ctx, target, error)) return unavailableDelivery
+        if (todayDeliveryAccessDenied(error)) {
+          if (hasOpenAdmission && await queueTodayDeliveryInterruption(ctx, target, error)) return unavailableDelivery
+          if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return unavailableDelivery
+        }
         throw error
       }
       if (hasOpenAdmission && assessmentReadRefused(value)) await queueTodayDeliveryInterruption(ctx, target)

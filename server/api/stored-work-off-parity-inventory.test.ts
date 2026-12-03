@@ -1,149 +1,164 @@
 import { readFileSync } from 'node:fs'
-import { join, posix, relative } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import { createHash } from 'node:crypto'
+import { convexTest } from 'convex-test'
+import { v } from 'convex/values'
 import { expect, test, vi } from 'vitest'
-import { query } from '../../convex/_generated/server'
-import captured from '../../tests/fixtures/c4-off-parity/c5-stored-work-dev-24532072.json'
-import staleScoringDev from '../../tests/fixtures/c4-off-parity/c5-stale-scoring-dev-89c4fee7.json'
-import coverage from '../../tests/fixtures/c4-off-parity/c5-registration-coverage.json'
+import { mutation, query } from '../../convex/_generated/server'
+import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContract'
+import schema from '../../convex/schema'
+import {
+  assertExactParity, invokeRegistration, measuredModules, observeParityCase, requireRegistrationEvidence,
+  type Owner,
+} from '../../tests/fixtures/c4-off-parity/registration-parity'
+import {
+  affectedRegistrations, convexModules, getRegistrations, publicFunctions, type ScopeGolden,
+} from '../../tests/fixtures/c4-off-parity/registration-parity-scope'
+import {
+  configureRegistrationDiscovery, runRegistrationCase,
+} from '../../tests/fixtures/c4-off-parity/registration-parity-runner'
 
-const registrations = import.meta.glob(['../../convex/**/*.{ts,js,mjs}', '!../../convex/_generated/**',
-  '!../../convex/**/*.test.ts', '!../../convex/**/*.d.ts', '!../../convex/**/*.config.ts'])
-const root = fileURLToPath(new URL('../../', import.meta.url))
-const extensions = ['.ts', '.js', '.mjs', '.mts', '.cts', '.cjs', '.tsx', '.jsx']
+const mock = vi.hoisted(() => ({ owner: null as Owner | null }))
+vi.mock('convex/browser', () => ({
+  ConvexHttpClient: class {
+    setAuth() {}
+    query(...args: Parameters<Owner['query']>) { return mock.owner!.query(...args) }
+    mutation(...args: Parameters<Owner['mutation']>) { return mock.owner!.mutation(...args) }
+    action(...args: Parameters<Owner['action']>) { return mock.owner!.action(...args) }
+  },
+}))
 
-type Registration = { name: string, source: string }
-type SourceMap = Record<string, string>
-type ModuleLoaders = Record<string, () => Promise<unknown>>
-const extension = /\.(?:[cm]?[jt]s|[jt]sx)$/u
-const affectedTables = new Set(coverage.tables)
+const pin = '89c4fee766a910c11f0f42dac067ff40b1a87aa2'
+type Sample = Awaited<ReturnType<typeof runRegistrationCase>>
+type Golden = { base: string, scope: ScopeGolden, cases: Record<string, Sample>, disabled: Record<string, Sample> }
 
-function readSources(): SourceMap {
-  return Object.fromEntries(['convex', 'server', 'shared', 'app/utils'].flatMap(directory =>
-    ts.sys.readDirectory(join(root, directory), extensions, ['_generated', '**/*.test.*', '**/*.d.ts'], ['**/*'])
-      .map(file => [relative(root, file), readFileSync(file, 'utf8')]),
-  ))
+const allowedCompactRange: Readonly<Record<string, string>> = {
+  'learnV2Plans:reflowFutureIncomplete': 'learnAssessmentOpportunities.userIdLearningVoidIdStudyPlanIdWorkPlanPinIdContextKindPhase',
 }
 
-function sourceFile(base: string, files: SourceMap) {
-  const stem = base.replace(extension, '')
-  return [base, ...extensions.map(suffix => `${stem}${suffix}`), `${stem}/index.ts`].find(path => Object.hasOwn(files, path))
+function loadGolden() {
+  return JSON.parse(readFileSync(new URL('../../tests/fixtures/c4-off-parity/c5-registration-dev-89c4fee7.json', import.meta.url), 'utf8')) as Golden
 }
 
-function localImport(from: string, specifier: string, files: SourceMap) {
-  const base = specifier.startsWith('.') ? posix.join(posix.dirname(from), specifier)
-    : specifier.startsWith('#shared/') ? specifier.slice(1) : specifier.startsWith('~~/') ? specifier.slice(3) : null
-  return base === null ? undefined : sourceFile(base, files)
+function assertDisabled(name: string, result: Sample) {
+  if (name === 'learnV2Assessments:getAssessmentDelivery' || name === 'learnV2Assessments:getAssessmentStateDelivery') {
+    expect(result.outcome, name).toStrictEqual({
+      status: 'ok', value: { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }, value: null },
+    })
+  } else expect(result.outcome, name).toStrictEqual({ status: 'ok', value: { status: expect.stringMatching(/^(?:disabled|unavailable)$/u) } })
+  expect(result.documents, name).toEqual([])
+  expect(result.jobs, name).toEqual([])
+  expect(result.cost.writes, name).toBe(0)
+  expect(result.cost.scheduled, name).toBe(0)
+  expect(result.cost.documents, name).toBeLessThanOrEqual(2)
+  expect(result.cost.ranges, name).toBeLessThanOrEqual(8)
+  expect(result.cost.bytes, name).toBeLessThanOrEqual(4096)
 }
 
-function references(path: string, source: string, files: SourceMap) {
-  const parsed = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true)
-  const dependencies = new Set<string>()
-  let table = false
-  const link = (target: string | undefined) => { if (target) dependencies.add(target) }
-  const referenceModule = (reference: string) => link(sourceFile(`convex/${reference}`, files))
-  const visit = (node: ts.Node) => {
-    if (ts.isStringLiteralLike(node) && affectedTables.has(node.text)) table = true
-    if ((ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly || ts.isExportDeclaration(node) && !node.isTypeOnly)
-      && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) link(localImport(path, node.moduleSpecifier.text, files))
-    if (ts.isCallExpression(node) && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])) {
-      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) link(localImport(path, node.arguments[0].text, files))
-      if (ts.isIdentifier(node.expression) && node.expression.text === 'makeFunctionReference') {
-        const match = /^([^:]+):[^:]+$/u.exec(node.arguments[0].text)
-        if (match) referenceModule(match[1]!)
-      }
-    }
-    if (ts.isPropertyAccessExpression(node) && !ts.isPropertyAccessExpression(node.parent)) {
-      const names: string[] = []
-      let root: ts.Expression = node
-      while (ts.isPropertyAccessExpression(root)) { names.unshift(root.name.text); root = root.expression }
-      if (ts.isIdentifier(root) && (root.text === 'api' || root.text === 'internal') && names.length >= 2)
-        referenceModule(names.slice(0, -1).join('/'))
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(parsed)
-  return { table, dependencies }
-}
-
-function affectedSources(files: SourceMap) {
-  const affected = new Set<string>(coverage.modules)
-  const consumers = new Map<string, string[]>()
-  for (const [path, source] of Object.entries(files)) {
-    const { table, dependencies } = references(path, source, files)
-    if (table) affected.add(path)
-    for (const dependency of dependencies) {
-      const usedBy = consumers.get(dependency) ?? []
-      usedBy.push(path)
-      consumers.set(dependency, usedBy)
-    }
-  }
-  const visit = [...affected]
-  for (const path of visit) for (const consumer of consumers.get(path) ?? []) if (!affected.has(consumer)) {
-    affected.add(consumer)
-    visit.push(consumer)
-  }
-  return affected
-}
-
-async function publicFunctions(modules: ModuleLoaders): Promise<Registration[]> {
-  const files = await Promise.all(Object.entries(modules).map(async ([source, load]) => {
-    const exports = await load() as Record<string, unknown>
-    const module = source.slice('convex/'.length).replace(extension, '')
-    return Object.entries(exports).flatMap(([name, value]) =>
-      typeof value === 'function' && Reflect.get(value, 'isPublic') === true
-        && ['isQuery', 'isMutation', 'isAction'].some(kind => Reflect.get(value, kind) === true) ? [{ source, name: `${module}:${name}` }] : [])
-  }))
-  return files.flat()
-}
-
-function nitroRoutes(files: SourceMap): Registration[] {
-  return Object.keys(files).flatMap(source => {
-    if (!/^server\/(?:api|routes)\//u.test(source)) return []
-    const stem = source.replace(/^server\/(?:routes\/)?/u, '').replace(extension, '')
-    const method = /\.(get|post|put|patch|delete|head|options)$/u.exec(stem)
-    const route = stem.replace(/\.(get|post|put|patch|delete|head|options)$/u, '').replace(/(?:^|\/)index$/u, '')
-      .replace(/\[\.\.\.([^\]]+)\]/gu, '**:$1').replace(/\[([^\]]+)\]/gu, ':$1')
-    return [{ source, name: `${method?.[1]?.toUpperCase() ?? 'ANY'} /${route}` }]
+function assertExpectedPath(name: string, sample: Sample) {
+  if (name === 'GET /api/export/me') expect(sample.outcome).toMatchObject({
+    status: 200, body: { 'studySessions.json': expect.stringContaining('studyPlanRevisionId') },
   })
+  if (name === 'Convex POST /api/auth/*') {
+    expect(sample.outcome).toMatchObject({ status: 200, body: { success: true } })
+    expect(sample.documents).toEqual(expect.arrayContaining([expect.objectContaining({
+      table: 'studySessions', deleted: expect.any(Object),
+    })]))
+  }
+  if (name === 'POST /api/e2e/session') {
+    expect(sample.outcome).toMatchObject({ status: 200, body: { authenticated: true } })
+    expect(sample.documents).toEqual(expect.arrayContaining([expect.objectContaining({
+      table: 'betterAuth.session', inserted: expect.any(Object),
+    })]))
+  }
+  if (name === 'learnV2Calendar:projectSession') expect(sample.outcome).toMatchObject({ status: 'ok', value: { kind: 'projected' } })
 }
 
-function requireDisposition(functions: Registration[], affected: ReadonlySet<string>, compared: ReadonlySet<string>, dispositions: ReadonlyMap<string, string>) {
-  const missing = functions.filter(({ name, source }) => affected.has(source) && !compared.has(name) && !dispositions.get(name)?.trim())
-  if (missing.length) throw new Error(`Missing capability-off evidence for:\n${missing.map(row => row.name).sort().join('\n')}`)
-}
+test('every affected registration replays pinned capability-off evidence', { timeout: 900_000 }, async () => {
+  const { scope, cases, disabled, base } = loadGolden()
+  expect([scope.base, base]).toEqual([pin, pin])
+  configureRegistrationDiscovery()
+  const { files, registrations } = await getRegistrations()
+  const affected = affectedRegistrations(files, registrations, scope)
+  const dev = new Set(scope.registrations)
+  const executed = new Set<string>()
 
-test('all affected public Convex and HTTP registrations have pinned parity or a disposition', async () => {
-  vi.stubEnv('SITE_URL', 'https://inventory.example')
-  vi.stubEnv('BETTER_AUTH_SECRET', 'inventory-test-fixture-only-00000000')
-  try {
-    const files = readSources()
-    const { default: http } = await import('../../convex/http')
-    const native = http.getRoutes().map(([path, method]) => ({ source: 'convex/http.ts', name: `Convex ${method} ${path}` }))
-    const modules = Object.fromEntries(Object.entries(registrations).map(([path, load]) => [path.slice(6), load]))
-    const functions = [...await publicFunctions(modules), ...nitroRoutes(files), ...native]
-    const affected = affectedSources(files)
-    const compared = new Set([...Object.keys(captured.off), ...Object.keys(staleScoringDev)])
-    const entries = coverage.dispositions.flatMap(({ reason, registrations }) => registrations.map(name => [name, reason] as const))
-    const dispositions = new Map(entries)
-    const affectedNames = new Set(functions.filter(({ source }) => affected.has(source)).map(({ name }) => name))
-    expect([...affectedNames]).toEqual(expect.arrayContaining([
-      'GET /api/export/me', 'learnV2Calendar:projectSession', 'Convex POST /learn-v2/calendar/webhook', 'Convex POST /api/auth/*',
-    ]))
-    requireDisposition(functions, affected, compared, dispositions)
-    expect(dispositions.size).toBe(entries.length)
-    expect([...compared, ...dispositions.keys()].filter(name => !affectedNames.has(name))).toEqual([])
-  } finally { vi.unstubAllEnvs() }
-}, 120_000)
+  expect([...affected].filter(([, reaches]) => reaches).map(([name]) => name)).toEqual(expect.arrayContaining([
+    'GET /api/export/me', 'learnV2Calendar:projectSession', 'Convex POST /api/auth/*', 'POST /api/e2e/session',
+  ]))
+  for (const registration of registrations) {
+    const { name } = registration
+    const hasDevPeer = dev.has(name)
+    if (!affected.get(name) && hasDevPeer) continue
+    const expected = hasDevPeer ? cases[name] : disabled[name]
+    if (!expected) continue
+    const sample = await runRegistrationCase(registration, owner => { mock.owner = owner })
+    assertExpectedPath(name, sample)
+    if (!hasDevPeer) assertDisabled(name, sample)
+    assertExactParity(name, sample, expected, hasDevPeer ? allowedCompactRange[name] : undefined)
+    executed.add(name)
+  }
+  requireRegistrationEvidence(affected, executed, new Set(), dev, new Set(Object.keys(disabled)))
+  expect([...executed].filter(name => dev.has(name)).sort()).toEqual(Object.keys(cases).sort())
+  expect([...executed].filter(name => !dev.has(name)).sort()).toEqual(Object.keys(disabled).sort())
+})
 
-test('an uncovered registered function and its HTTP consumer fail the parity inventory', async () => {
-  const source = 'convex/extraParityRegistration.ts'
-  const uncovered = query({ args: {}, handler: async ctx => await ctx.db.query('studySessions').first() })
-  const files = { [source]: String(Reflect.get(uncovered, '_handler')), 'server/api/extra-parity.get.ts': 'api.extraParityRegistration.uncovered' }
-  const functions = [...await publicFunctions({ [source]: async () => ({ uncovered }) }), ...nitroRoutes(files)]
-  const affected = affectedSources(files)
-  expect(() => requireDisposition(functions, affected, new Set(), new Map())).toThrow(
-    'Missing capability-off evidence for:\nGET /api/extra-parity\nextraParityRegistration:uncovered',
+test('a disposition on a registration that reaches an affected table fails', async () => {
+  const source = 'convex/paritySentinel.ts'
+  const caller = 'server/api/sentinel.get.ts'
+  const registered = query({ args: {}, handler: async ctx => await ctx.db.query('studySessions').first() })
+  const registrations = await publicFunctions({ [source]: async () => ({ registered }) })
+  const unchanged = 'api.paritySentinel.registered'
+  const sources = { [source]: String(Reflect.get(registered, '_handler')), [caller]: unchanged }
+  const baseline: ScopeGolden = {
+    base: pin, sources: [[caller, createHash('sha256').update(unchanged).digest('hex')]],
+    tables: [], registrations: ['paritySentinel:registered', 'GET /api/sentinel'],
+  }
+  const affected = affectedRegistrations(sources, [...registrations, { source: caller, name: 'GET /api/sentinel' }], baseline)
+  const names = new Set(baseline.registrations)
+  expect(() => requireRegistrationEvidence(affected, new Set(), names, names, new Set())).toThrow(
+    'Disposition reaches changed code: GET /api/sentinel',
   )
+})
+
+test('a deleted executed parity case fails even with its golden still present', () => {
+  const route = 'GET /api/export/me'
+  expect(() => requireRegistrationEvidence(new Map([[route, true]]), new Set(), new Set(), new Set([route]), new Set()))
+    .toThrow(`Missing executed parity case: ${route}`)
+})
+
+test('a new registration requires an executed pinned disabled case', () => {
+  const route = 'learnV2Today:recordCheckPresentation'
+  expect(() => requireRegistrationEvidence(new Map([[route, true]]), new Set([route]), new Set(), new Set(), new Set()))
+    .toThrow(`Missing executed disabled case: ${route}`)
+  expect(() => requireRegistrationEvidence(new Map([[route, true]]), new Set(), new Set(), new Set(), new Set([route])))
+    .toThrow(`Missing executed disabled case: ${route}`)
+})
+
+async function writeFixture(field: 'name' | 'documentCount') {
+  const write = mutation({
+    args: { id: v.id('folders') },
+    handler: async (ctx, { id }) => {
+      await ctx.db.patch(id, field === 'name' ? { name: 'New value' } : { documentCount: 1 })
+      return null
+    },
+  })
+  const t = convexTest({ schema, modules: measuredModules({ ...convexModules, '../../../convex/parityWrite.ts': async () => ({ write }) }),
+    transactionLimits: true })
+  const id = await t.run(ctx => ctx.db.insert('folders', { userId: 'parity-owner', name: 'Original', documentCount: 0 }))
+  return await observeParityCase(t, ['folders'], false, () => invokeRegistration(t.withIdentity({ tokenIdentifier: 'parity-owner' }),
+    'mutation', 'parityWrite:write', { id }))
+}
+
+test('a write to a different field fails even when its write count matches', async () => {
+  const golden = await writeFixture('name')
+  const result = await writeFixture('documentCount')
+  expect([golden.cost.writes, result.cost.writes]).toEqual([1, 1])
+  expect(() => assertExactParity('write sentinel', result, golden)).toThrow('differs from its pinned')
+})
+
+test('removing a pinned field fails rather than loosening comparison', async () => {
+  const result = await writeFixture('name')
+  const incomplete = structuredClone(result)
+  Reflect.deleteProperty(incomplete.cost, 'bytes')
+  expect(() => assertExactParity('golden sentinel', result, incomplete)).toThrow('differs from its pinned')
 })

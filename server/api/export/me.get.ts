@@ -2,7 +2,7 @@ import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
 import { PERSONAL_EXPORT_COLLECTIONS } from '../../../convex/lib/learnV2PersonalExportCollections'
-import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { requireRateLimit } from '../../utils/rate-limit'
@@ -10,6 +10,8 @@ import { requireRateLimit } from '../../utils/rate-limit'
 const EXPORT_PAGE_SIZE = 8
 
 export const EXPORT_COLLECTIONS = PERSONAL_EXPORT_COLLECTIONS
+const TODAY_OPERATIONAL_COLLECTIONS = new Set(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents'])
+const includeCollection = (collection: string) => LEARN_MEASUREMENT_CAPABILITIES.responses || !TODAY_OPERATIONAL_COLLECTIONS.has(collection)
 
 type ExportCollection = typeof EXPORT_COLLECTIONS[number]
 type ExportRow = Record<string, unknown> & { _id: string }
@@ -268,7 +270,7 @@ export default defineEventHandler(async (event) => {
 
   ;(async () => {
     try {
-      for (const collection of EXPORT_COLLECTIONS) {
+      for (const collection of EXPORT_COLLECTIONS.filter(includeCollection)) {
         counts[collection] = await addJsonStream(`${collection}.json`, readCollection(collection))
       }
 
@@ -287,7 +289,8 @@ export default defineEventHandler(async (event) => {
         },
         measurementStorage: {
           version: LEARN_MEASUREMENT_STORAGE_VERSION,
-          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.map(entry => ({ collection: entry.table, projection: entry.export })),
+          policies: LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => includeCollection(entry.table))
+            .map(entry => ({ collection: entry.table, projection: entry.export })),
           omitted: ['unseen_prompts', 'keys', 'private_rubrics', 'solutions', 'private_evidence', 'scorer_payloads', 'assignment_seeds', 'viewer_grants'],
         },
         exportedAt: new Date().toISOString(),
