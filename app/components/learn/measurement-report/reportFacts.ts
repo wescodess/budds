@@ -35,7 +35,7 @@ export type ReportFacts = {
   enabledAt: number
   attempt: { at: number, ok: boolean | null } | null
   unverifiedAt: number
-  held: { suspended: boolean, recheckFailed: boolean, seal: string | null } | null
+  held: { suspended: boolean, recheckFailed: boolean, seal: string | null, state: DecisionManifest } | null
   failures: number
   carry: Carry | null
   since: number
@@ -62,7 +62,7 @@ export type FactEvent =
   | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number }
   | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
   | { type: 'retry', at: number }
-  | { type: 'verify', at: number, seal: string | null }
+  | { type: 'verify', at: number, seal: string | null, state: DecisionManifest }
   | { type: 'verified', at: number, ok: boolean }
   | { type: 'expired' }
   | { type: 'unconfirmed', value: boolean }
@@ -193,7 +193,8 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       return { ...facts, failures: 0, notice: null, event: null, since: Math.max(facts.since, event.at) }
     case 'verify': {
       if (facts.attempt && facts.attempt.at > event.at) return facts
-      const held = { suspended: heldSuspended(facts), recheckFailed: heldRecheckFailed(facts), seal: facts.held ? facts.held.seal : event.seal }
+      const held = facts.held ? { ...facts.held, suspended: heldSuspended(facts), recheckFailed: heldRecheckFailed(facts) }
+        : { suspended: suspended(facts), recheckFailed: recheckFailed(facts), seal: event.seal, state: event.state }
       return { ...facts, attempt: { at: event.at, ok: null }, held }
     }
     case 'verified':
@@ -297,9 +298,12 @@ export type DeriveContext = { range: EnrollmentRange | null, pending: boolean }
 export const attemptFailed = (facts: ReportFacts) => facts.unverifiedAt > 0
 
 export function pendingRead(facts: ReportFacts, target: string | null, value: TargetRead): TargetRead {
-  if (!target || !attemptFailed(facts) || facts.attempt?.ok !== null) return value
-  if (value.seal && value.seal.reportRunId === facts.held?.seal) return { ...value, state: 'fallback_unknown' }
-  return value.state === 'none' ? value : { ...NO_READ, target, state: 'reading' }
+  const held = facts.held
+  if (!target || !held || facts.attempt?.ok !== null || value.state === 'none') return value
+  const seal = value.seal?.reportRunId ?? null
+  if (seal === held.seal && value.state === held.state) return value
+  if (seal && seal === held.seal) return { ...value, state: 'fallback_unknown' }
+  return { ...NO_READ, target, state: 'reading' }
 }
 
 export function deriveRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {

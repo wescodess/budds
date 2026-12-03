@@ -498,4 +498,17 @@ Resolve these against the real report API before building:
 - The focus handoff on a session change also covers report-owned portals, which are tagged `data-report-portal`: the measure drawer and the Export menu. If focus was inside one, it moves to the replacement report's heading.
 - The model-based harness checks that, while an attempt that started from a failure, suspension or latch is pending, the page never shows a seal as current that wasn't shown as current before, and never shows a seal when none was shown before. After a renewal whose exact read fails, it now requires "Try again" even while a build is known.
 
+### 2026-12-03: every pending attempt holds the display and the action gate (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new copy.
+
+**Change:**
+- Every pending verification attempt holds what's on screen and closes the action gate, whatever came before it. Attempts are "Try again", the recheck, credential renewal, startup discovery and refusal recovery.
+  - While an attempt is pending, the page keeps the read it showed when the attempt started. A seal that was on screen may stay as it was or show as unconfirmed. Anything else, including a newly read seal, a replacement or a terminal outcome, waits until the attempt succeeds.
+  - Refresh, Export and Copy stay off until the attempt completes.
+  - This extends the 32b hold, which applied only after a failed attempt, and the gate, which "Try again" closed only from a latched state.
+- Every read an attempt issues belongs to it, including the exact read of a replaced Refresh, and the attempt completes only when all of them have settled. A replacement can be read in parallel, but it isn't shown as current or announced until the attempt succeeds. If any of those reads fails, the attempt fails.
+- Three earlier regressions started Export, Refresh or a second "Try again" while a "Try again" was pending. They now check that those actions wait, and keep their original checks: a late read never restores an invalidated seal, the listed target is read, and server-time samples are ordered by issue.
+- The model-based harness checks this whenever any attempt is pending: nothing new is shown as current, no seal appears where none was shown, and Refresh, Export and Copy are off.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

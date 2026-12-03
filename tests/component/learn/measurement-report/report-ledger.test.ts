@@ -291,7 +291,7 @@ describe('Baseline report: model-based ledger', () => {
     let exported: string | null = null
     let retryMark: number | null = null
     let renewal: { at: number, mark: number } | null = null
-    type Shown = { shown: string | null, current: boolean, restricted: boolean }
+    type Shown = { shown: string | null, current: boolean }
     let lastView: Shown | null = null
     let pendingFrom: { at: number, view: Shown | null } | null = null
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
@@ -302,18 +302,17 @@ describe('Baseline report: model-based ledger', () => {
 
     async function check() {
       const session = wrapper.session()
-      const viewNow: Shown = {
-        shown: onScreen(),
-        current: !!onScreen() && !find('baseline-banner-latest-unconfirmed').exists(),
-        restricted: !!session && (session.state.facts.unverifiedAt > 0 || session.state.suspended || session.blocked),
-      }
+      const viewNow: Shown = { shown: onScreen(), current: !!onScreen() && !find('baseline-banner-latest-unconfirmed').exists() }
       const pendingAttempt = session?.state.facts.attempt
       if (pendingAttempt?.ok === null) {
-        pendingFrom ??= { at: pendingAttempt.at, view: lastView }
-        const base = pendingFrom.view?.restricted ? pendingFrom.view : null
-        if (base && !base.current) expect(viewNow.current).toBe(false)
-        if (base && !base.shown) expect(viewNow.shown).toBeNull()
-        if (base) reached.add('pending_kept_restriction')
+        if (pendingFrom?.at !== pendingAttempt.at) pendingFrom = { at: pendingAttempt.at, view: lastView }
+        const base = pendingFrom.view
+        if (viewNow.current) expect(!!base?.current && base.shown === viewNow.shown).toBe(true)
+        if (!base?.shown) expect(viewNow.shown).toBeNull()
+        expect(enabled('baseline-export')).toBe(false)
+        expect(enabled('baseline-refresh')).toBe(false)
+        expect(await session!.copyReference(async () => {})).toBe(false)
+        reached.add('pending_kept_restriction')
       }
       else pendingFrom = null
       lastView = viewNow

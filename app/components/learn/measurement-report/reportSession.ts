@@ -138,7 +138,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   let discoverySequence = 0
   let refreshToken = 0
   let exportToken = 0
-  let exactPending = false
+  let replacedRead: Promise<void> | null = null
   const deniedRuns = new Set<string>()
   let rechecks = 0
   let recheckTimer: ReturnType<typeof setTimeout> | undefined
@@ -429,7 +429,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       const grantIn = grant.value?.viewerGrantId
       const blocked = target.value
       invalidate()
-      void verification({ gate: true }, async () => {
+      void verification({}, async () => {
         const result = await rediscover()
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
@@ -444,7 +444,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       deniedRuns.add(run.id)
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
       invalidate()
-      void verification({ gate: true }, async () => {
+      void verification({}, async () => {
         const result = await rediscover()
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
@@ -494,8 +494,9 @@ export function createReportSession(deps: ReportSessionDeps) {
   async function settle() {
     for (;;) {
       await nextTick()
-      if (!alive || !running) return
-      await running
+      const reading = running ?? replacedRead
+      if (!alive || !reading) return
+      await reading
     }
   }
   function settledOutcome(): Outcome {
@@ -640,7 +641,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   async function start() {
     if (!commit(() => {})) return
-    await verification({ gate: false }, async () => {
+    await verification({}, async () => {
       const order = ++issued
       let found: ReportDiscovery
       try {
@@ -765,16 +766,17 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
   }
 
-  async function readReplacedExact(requestId: string, at: number) {
-    if (exactPending) return
-    exactPending = true
-    try {
-      await readExact(requestId, at)
-    } catch (error) {
-      if (!(error instanceof Stopped) && !refusalOf(error) && alive && at === generation) refuse(error)
-    } finally {
-      exactPending = false
-    }
+  function readReplacedExact(requestId: string, at: number) {
+    if (replacedRead) return
+    replacedRead = (async () => {
+      try {
+        await readExact(requestId, at)
+      } catch (error) {
+        if (!(error instanceof Stopped) && !refusalOf(error) && alive && at === generation) refuse(error)
+      } finally {
+        replacedRead = null
+      }
+    })()
   }
 
   async function loadOnce() {
@@ -794,7 +796,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       })
     }
     try {
-      if (pending && reportRunId !== current.id) void readReplacedExact(current.id, at)
+      if (pending && reportRunId !== current.id) readReplacedExact(current.id, at)
       const ownExact = pending && reportRunId === current.id
       const exact = ownExact ? await readExact(reportRunId, at) : null
       if (exact === 'building') confirmed = true
@@ -855,11 +857,11 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   let gates = 0
   let deferredOutcome: 'retry' | 'recheck' | null = null
-  async function verification(options: { action?: 'retry' | 'recheck', gate: boolean }, body: () => Promise<unknown>) {
+  async function verification(options: { action?: 'retry' | 'recheck' }, body: () => Promise<unknown>) {
     if (!alive) return false
     const at = ++issued
-    dispatch({ type: 'verify', at, seal: shownSeal.value })
-    if (options.gate) state.rechecking = ++gates > 0
+    dispatch({ type: 'verify', at, seal: shownSeal.value, state: read.value.state })
+    state.rechecking = ++gates > 0
     if (options.action) begin(options.action, null)
     let ok = false
     try {
@@ -873,7 +875,7 @@ export function createReportSession(deps: ReportSessionDeps) {
           blockedRun.value = null
           deniedRuns.clear()
         }
-        if (options.gate) state.rechecking = --gates > 0
+        state.rechecking = --gates > 0
       }
     }
     if (options.action && state.rechecking) deferredOutcome = options.action
@@ -887,14 +889,13 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   async function retryList() {
     if (state.rechecking) return
-    const latched = suspended(state.facts) || blockedRun.value !== null || attemptFailed(state.facts)
     if (!commit(() => dispatch({ type: 'retry', at: ++issued }))) return
-    await verification({ action: 'retry', gate: latched }, async () => {
+    await verification({ action: 'retry' }, async () => {
       if (await rediscover() === 'current') await load()
     })
   }
   async function recheck() {
-    await verification({ action: 'recheck', gate: true }, () => rediscover())
+    await verification({ action: 'recheck' }, () => rediscover())
   }
 
   async function refresh() {
@@ -1074,7 +1075,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     credential = authority
     syncToken()
     armExpiry()
-    void verification({ gate: true }, async () => {
+    void verification({}, async () => {
       const from = generation
       if (await rediscover() !== 'current' || !alive) return
       if (generation === from) invalidate()
@@ -1090,7 +1091,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get credential() { return credentialOf(credential) },
     get activeTimers() { return [expiryTimer, pollTimer, openingTimer, recheckTimer].filter(timer => timer !== undefined).length },
     get reading() { return running !== null },
-    get busy() { return running !== null || activeDiscovery !== 0 || state.requesting || exactPending },
+    get busy() { return running !== null || activeDiscovery !== 0 || state.requesting || replacedRead !== null },
     get polling() { return pollTimer !== undefined },
     get blocked() { return blockedRun.value !== null && blockedRun.value === target.value },
     grant: grant as ComputedRef<DiscoveredGrant | null>,
