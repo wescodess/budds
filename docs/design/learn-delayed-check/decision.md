@@ -75,7 +75,7 @@ Owner, 2026-11-09: "use your reccomendations". These override `approved.html`.
 
 ## Known debt
 
-Light-theme `--muted-foreground` measures below AA on `--background` and `--card`. The owner kept the token locked; it is every capture violation in this design.
+Light-theme `--muted-foreground` measured below AA on `--background` and `--card`, and was every capture violation in this design. Resolved on 2026-12-03 by [#633](https://github.com/wescodess/budds/issues/633): the token now measures 5.29:1 and 4.98:1.
 
 ## Building it
 

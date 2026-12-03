@@ -32,6 +32,14 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 
 ## Log
 
+### 2026-12-03 app-wide: light muted text below AA on cards and the page
+
+- Source: [#633](https://github.com/wescodess/budds/issues/633), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 13A
+- Words: "Darken the shared token to at least 4.5:1 on cards and the page."
+- Type: measurable
+- Judges: flagged
+- Promotion: the [token contrast test](../../tests/component/global/muted-foreground-contrast.test.ts) fails on the old `oklch(0.553 0.013 58.1)` (4.15:1 on `--card`, 4.41:1 on `--background`). It also checks the worst folder-tinted pairing in both themes, including the rail count badge on tinted `--muted`, which now uses `--foreground` (Sangria in light: 4.04:1 before, 11.45:1 after). The darker token also dropped unlabelled fenced code inside a quoted assistant message, on the fixed `#0f0d0c` code fill, from 4.03:1 to 3.36:1. Fenced code now uses stone-100 (17.78:1), which also fixes the same code outside quotes in light mode (`--foreground` at 1.01:1); the [chat message regression](../../tests/component/chat/chat-message.test.ts) resolves the classes and asserts the ratio. Axe `color-contrast` in `pnpm design:capture` already measures the rendered pair
+
 ### 2026-11-22 learner-map-editor: time range and Split below the map's 15-minute minimum
 
 - Source: [#514](https://github.com/wescodess/budds/pull/514)
