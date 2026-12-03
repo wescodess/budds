@@ -73,9 +73,10 @@ export function resolveReportView(input: DecisionInput): Decision {
   if (input.authority === 'denied') return { ...idle, view: 'denied' }
   const live = resolveLive(input)
   const checked = input.verification === 'failed' ? unconfirmed(live) : input.verification === 'pending' ? { ...live, settle: false, exportable: false, announcement: null } : live
-  const decision = input.discovery === 'incomplete' && BUILDING_VIEWS.includes(checked.view)
-    ? { ...checked, view: checked.view === 'building_over_seal' ? 'report_unconfirmed' as const : 'incomplete_list' as const, settle: false, exportable: false, announcement: null }
-    : checked
+  const decision = input.discovery !== 'incomplete' ? checked
+    : BUILDING_VIEWS.includes(checked.view)
+      ? { ...checked, view: checked.view === 'building_over_seal' ? 'report_unconfirmed' as const : 'incomplete_list' as const, settle: false, exportable: false, announcement: null }
+      : { ...checked, settle: false, announcement: null }
   return input.stalled && decision.poll ? { ...idle, view: 'error' } : decision
 }
 

@@ -33,7 +33,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt', 'banner_names_fallback', 'own_pages_after_exact', 'changed_target_held_unconfirmed', 'settled_shows_selected', 'error_announces_itself', 'incomplete_offers_retry', 'withdrawal_gates_actions', 'outcome_closes', 'incomplete_silent', 'open_keeps_polling',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -482,6 +482,17 @@ describe('Baseline report: model-based ledger', () => {
       }
       if (request && ![...outcomes.keys()].some(key => key.startsWith(`${request.id}|`))) expect(enabled('baseline-refresh')).toBe(false)
       const viewKind = find('baseline-report').attributes('data-view')
+      if (session?.state.discovery?.isComplete === false) {
+        expect(OUTCOMES).not.toContain(find('baseline-live').text())
+        reached.add('incomplete_silent')
+      }
+      if (session && ledger.quiet() && !session.busy && !session.state.rechecking && !session.state.suspended && session.state.phase === 'ready'
+        && (session.outcomeOpen || withdrawalPending?.(session.state.facts, session.target.value))) {
+        expect(session.polling).toBe(true)
+        reached.add('open_keeps_polling')
+      }
+      const liveBanners = wrapper.findAll('[data-testid^="baseline-banner-"]').filter(banner => banner.attributes('role')).length
+      expect(liveBanners + (find('baseline-live').text() ? 1 : 0)).toBeLessThanOrEqual(1)
       if (session && request && ledger.quiet() && !session.busy && !session.state.rechecking && session.state.facts.attempt?.ok === true
         && session.state.discovery?.isComplete !== false && request.exact !== 'building' && request.exact !== 'unknown'
         && !find('baseline-banner-building').exists() && viewKind !== 'loading' && viewKind !== 'error') {

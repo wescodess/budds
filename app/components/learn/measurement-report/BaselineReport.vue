@@ -57,10 +57,11 @@ function recoverFocus() {
   if (!stranded) return
   const now = document.activeElement as HTMLButtonElement | null
   const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
-  const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value))
+  const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value || (!!session?.outcomeOpen && view.value.kind !== 'error')))
   const waiting = !settled.value || (!usableButton(stranded) && working)
   const recovery = RETRY_BUTTONS.map(usableButton).find(Boolean)
-  if (waiting && recovery && !usableButton(stranded)) {
+  const holdTarget = stranded === 'baseline-refresh' && !!session?.outcomeOpen && view.value.kind !== 'error'
+  if (settled.value && waiting && recovery && !usableButton(stranded) && !holdTarget) {
     stranded = null
     if (lost || now === heading.value) recovery.focus()
     return
@@ -74,7 +75,7 @@ function recoverFocus() {
   if (!lost && now !== heading.value) return
   ;(usableButton(id) ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
 }
-watch([canRefresh, canExport, rechecking, requesting, exporting, copying, () => !!building.value, refreshOpen, () => view.value.kind], async () => {
+watch([canRefresh, canExport, rechecking, requesting, exporting, copying, () => !!building.value, refreshOpen, () => view.value.kind, () => session?.outcomeOpen], async () => {
   const active = document.activeElement as HTMLElement | null
   if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active)) stranded = active.dataset.testid
   await nextTick()
@@ -276,8 +277,8 @@ async function copyReference() {
       <div class="grid gap-3 md:grid-cols-3"><UiSkeleton v-for="index in 6" :key="index" class="h-32 rounded-xl" /></div>
     </div>
 
-    <LearnMeasurementReportBanner v-for="banner in banners" :key="banner.testid" v-bind="banner" :live="!announcement && !announcing" />
-    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="noticeBody" :live="!announcement && !announcing" testid="baseline-banner-notice" />
+    <LearnMeasurementReportBanner v-for="(banner, index) in banners" :key="banner.testid" v-bind="banner" :live="index === 0 && !announcement && !announcing" />
+    <LearnMeasurementReportBanner v-if="notice" :tone="notice.tone" :icon="TriangleAlert" :title="notice.title" :body="noticeBody" :live="!banners.length && !announcement && !announcing" testid="baseline-banner-notice" />
     <div v-if="view.kind === 'error'">
       <UiButton variant="outline" class="h-9 rounded-xl" :disabled="rechecking" data-testid="baseline-error-retry" @click="retryFrom">Try again</UiButton>
     </div>

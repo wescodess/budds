@@ -238,6 +238,7 @@ export function sealResolved(facts: ReportFacts, target: string | null) {
   const ended = Math.max(
     run.ordinary && (run.ordinary.kind === 'unavailable' || run.ordinary.kind === 'protocol') ? run.ordinary.at : 0,
     exact?.status === 'unavailable' ? exact.at : 0,
+    exact?.status === 'building' ? exact.at : 0,
   )
   return run.sealedAt > ended
 }

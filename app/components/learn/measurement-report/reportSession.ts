@@ -354,7 +354,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const openOutcome = computed(() => {
       const current = request.value
       if (!current || (settledRefreshes.value.has(current.id) && outcomeShowing.value !== current.id)) return null
-      if (building.value || inFlight(current.exact) || state.rechecking || attemptFailed(state.facts) || unresolvedListing.value) return null
+      if (building.value || (inFlight(current.exact) && target.value === current.id) || state.rechecking || attemptFailed(state.facts) || unresolvedListing.value) return null
       if (outcome(decision.value.announcement)) return null
       const shown = reportView.value
       if (shown.kind === 'loading' || shown.kind === 'error' || shown.kind === 'denied' || (shown.kind === 'sealed' && shown.latestUnconfirmed)) return null
@@ -415,7 +415,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       return next > state.clock ? next : null
     })
     watch(opensAt, scheduleOpening)
-    watch(() => decision.value.poll, (poll) => { if (!poll) stopPoll() })
+    const polling = computed(() => decision.value.poll || refreshOutcomeOpen.value || withdrawalPending(state.facts, target.value))
+    watch(polling, (poll) => { if (!poll) stopPoll() })
     watch([read, building], ([nextRead, nextBuilding]) => { lastShown = { read: nextRead, build: nextBuilding } })
     watch(target, (next, previous) => {
       if (next === previous) return
@@ -425,12 +426,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     }, { flush: 'sync' })
     return {
       grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
-      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome, refreshOutcomeOpen,
+      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome, refreshOutcomeOpen, polling,
     }
   })!
   const {
     grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
-    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome, refreshOutcomeOpen,
+    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome, refreshOutcomeOpen, polling,
   } = derived
 
   const skewed = () => Math.abs((now() - anchor.wall) - (monotonic() - anchor.mono)) > MAX_CLOCK_SKEW_MS
@@ -578,7 +579,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   function drive() {
     if (!owns()) return
     const effects = nextEffects({
-      facts: state.facts, target: target.value, read: liveRead.value, poll: decision.value.poll, running: running !== null,
+      facts: state.facts, target: target.value, read: liveRead.value, poll: polling.value, running: running !== null,
       discovering: activeDiscovery !== 0 && activeDiscovery === discoverySequence, pollScheduled: pollTimer !== undefined, hasGrant: !!grant.value && !!deps.transport,
     })
     if (effects.rediscover) {
@@ -642,7 +643,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function schedulePoll() {
     stopPoll()
-    if (!alive || !decision.value.poll || running || suspended(state.facts) || selectingFor !== null) return
+    if (!alive || !polling.value || running || suspended(state.facts) || selectingFor !== null) return
     pollTimer = setTimeout(async () => {
       pollTimer = undefined
       if (selectingFor !== null) return
@@ -900,6 +901,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       }
       let manifest = await readManifest(reportRunId, at)
       if (manifest.status === 'building') confirmed = true
+      if (manifest.status !== 'sealed' && !exact && withdrawalPending(state.facts, reportRunId)) exact = await readExact(reportRunId, at)
       for (let attempt = 0; manifest.status === 'sealed'; attempt++) {
         if (attempt === 3) throw new Error('Report page unavailable')
         if (!exact || (manifest.reportRunId === reportRunId && !exact.seal)) exact = await readExact(reportRunId, at)
@@ -949,7 +951,7 @@ export function createReportSession(deps: ReportSessionDeps) {
       } finally {
         running = null
         if (state.facts !== started) drive()
-        else if (decision.value.poll) schedulePoll()
+        else if (polling.value) schedulePoll()
       }
     })()
     return running
@@ -996,11 +998,13 @@ export function createReportSession(deps: ReportSessionDeps) {
       }
     }
     if (options.action && state.rechecking) deferredOutcome = options.action
-    else if (options.action) await finish(options.action, { ...settledOutcome(), seal: null })
-    else if (!state.rechecking && deferredOutcome) {
-      const action = deferredOutcome
-      deferredOutcome = null
-      await finish(action, { ...settledOutcome(), seal: null })
+    else {
+      if (options.action) await finish(options.action, { ...settledOutcome(), seal: null })
+      if (!state.rechecking && deferredOutcome) {
+        const action = deferredOutcome
+        deferredOutcome = null
+        await finish(action, { ...settledOutcome(), seal: null })
+      }
     }
     return ok
   }

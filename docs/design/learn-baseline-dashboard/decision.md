@@ -666,4 +666,23 @@ Resolve these against the real report API before building:
 - There is one credential-readiness deadline, held by the session and keyed by account. The viewer no longer runs its own timer, so a direct account switch gives the new account the full 15 seconds.
 - The model-based harness checks that once the listing is complete, verification has succeeded and nothing is pending, no Refresh outcome stays open.
 
+### 2026-12-03: one settle rule for Refresh outcomes, a withdrawal gate that always clears, and one live banner (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- **Open Refresh outcome.** It settles as soon as the listing is complete and the shown view is terminal or verified (sealed, unavailable or failed), whatever the target, including when the listed target has moved past the Refresh. It is announced once, using existing wording.
+  - An incomplete listing never settles or announces it, in any incomplete-list state; the decision table drops settle and announcement for every incomplete-listing view.
+  - Polling continues whenever an outcome is open or a withdrawal is pending.
+- **Withdrawal gate.** A pending withdrawal always reads the run exactly, even when the ordinary read returns no seal, and keeps polling. It clears after two matching exact "unavailable" results after the seal's verification, including in the "isn't available" view with no fallback.
+- **Ordinary own seal while exact says building.** If the ordinary read names the run's own seal while a newer exact read says "building", the run is still building. The page keeps the build and polling and shows no error. This replaces the earlier rule that an own sealed manifest ended Building over an earlier building exact status.
+- **Focus.** A saved Refresh focus target lasts until its outcome settles. It then returns to Refresh if Refresh is enabled, or otherwise to the enabled recovery control. The shortcut to "Try again" applies only after the action itself has settled, for example when a stalled poll leaves the error view.
+- **One live region per view.** Only the primary banner (the first one) has a live role. Secondary banners, such as the build banner below an unconfirmed state, have none. A notice is live only when no view banner is shown.
+- **Deferred outcomes.** A deferred "Try again" or recheck outcome is released when the gate frees, whichever attempt frees it.
+- **Harness.** The model-based harness checks that:
+  - no Refresh outcome is announced while the listing is incomplete;
+  - polling is scheduled whenever an outcome is open or a withdrawal is pending, unless the session is suspended;
+  - at most one live announcement exists at a time;
+  - no outcome stays open after a complete listing and successful verification (from 39a).
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

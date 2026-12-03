@@ -139,6 +139,7 @@ function expected(input: DecisionInput): Decision & { row: string } {
   if (input.discovery === 'incomplete' && input.authority === 'live' && ['building_over_seal', 'building_placeholder'].includes(result.view)) {
     result = { ...result, view: result.view === 'building_over_seal' ? 'report_unconfirmed' : 'incomplete_list', settle: false, exportable: false, announcement: null, row: INCOMPLETE }
   }
+  else if (input.discovery === 'incomplete' && input.authority === 'live') result = { ...result, settle: false, announcement: null }
   if (!input.stalled || !result.poll) return result
   return { view: 'error', latestUnavailable: false, poll: false, settle: false, exportable: false, announcement: null, row: STALLED }
 }
