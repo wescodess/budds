@@ -4,7 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '#shared/learn-v2-measurement-report'
 import type { ReportDiscovery, ReportTransport } from './model'
 import { screenFor } from './reportDecision'
-import { createReportSession, type ReportSession, type ServerClock, type SessionEnd } from './reportSession'
+import { createReportSession, credentialOf, type ReportSession, type ServerClock, type SessionEnd } from './reportSession'
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
 
@@ -20,7 +20,7 @@ export type ReportSessionOptions = {
   reload?: () => void
 }
 
-const RESTART: readonly SessionEnd[] = ['expired', 'clock', 'grant_changed']
+const RESTART: readonly SessionEnd[] = ['expired', 'token_expired', 'clock', 'grant_changed']
 let controllers = 0
 
 export function useReportSessions(options: ReportSessionOptions): ReportSessions {
@@ -41,11 +41,13 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const clock: { value: ServerClock } = { value: null }
   const mismatch = computed(() => viewer?.mismatch.value ?? false)
   let closed = false
+  let spent: string | null = null
 
   function end(target: ReportSession, reason: SessionEnd) {
     if (session.value !== target) return
     session.value = null
     if (reason === 'denied') deniedAccount.value = viewer?.account.value ?? null
+    if (reason === 'token_expired') spent = target.credential
     if (reason === 'expired' || reason === 'grant_changed') invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id }
     if (RESTART.includes(reason)) queueMicrotask(open)
   }
@@ -54,7 +56,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     session.value?.destroy('invalidated')
     if (!viewer || closed || hidden.value || mismatch.value || denied.value) return
     const authority = viewer.current()
-    if (!authority) return
+    if (!authority || credentialOf(authority) === spent) return
     const next = createReportSession({
       authority, discover, transport, now: options.now, onEnd: end, clock,
       owns: principal => viewer.current()?.principal === principal,

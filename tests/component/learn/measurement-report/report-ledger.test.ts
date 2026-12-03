@@ -260,6 +260,7 @@ describe('Baseline report: model-based ledger', () => {
         expect(building).toBe(false)
         if (before.building) reached.add('terminal_ended_build')
       }
+      if (status && (status.value as { status?: string }).status === 'sealed') expect(building).toBe(false)
       if (model.isBuilding(status) && !model.usable(target!)) {
         expect(enabled('baseline-refresh')).toBe(false)
         reached.add('build_gated_refresh')

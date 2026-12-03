@@ -1809,7 +1809,7 @@ describe('Baseline report: round 12 replacement, target change and exact seal', 
     wrapper.unmount()
   })
 
-  it('keeps polling when the exact read confirms a seal whose pages fail, then shows it', async () => {
+  it('regression: shows the retryable error, not Building, when the exact read confirms a seal whose pages fail', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING } }
     const { wrapper, api, setFound } = await mount(discovery(sealedRun()), runs)
@@ -1824,12 +1824,14 @@ describe('Baseline report: round 12 replacement, target change and exact seal', 
       return cells(id, cursor)
     })
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
 
     api.readCells.mockImplementation(cells)
-    await vi.advanceTimersByTimeAsync(15_000)
+    await wrapper.get('[data-testid="baseline-error-retry"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(false)
     expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
     expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
     wrapper.unmount()
@@ -1873,7 +1875,7 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     wrapper.unmount()
   })
 
-  it('drops a refusal from a superseded read instead of ending the current session', async () => {
+  it('regression: applies an audited denial from a superseded read under the same account and grant', async () => {
     const gate = deferred()
     const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW }), cells: SCENARIOS.complete() } }
     const api = transport(runs)
@@ -1895,10 +1897,10 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     gate.resolve()
     await retry
     await flushPromises()
-    expect(session.alive).toBe(true)
-    expect(status(wrapper)).toBe('active')
-    expect(useState('learn-report-denied-account').value).toBeNull()
-    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(session.alive).toBe(false)
+    expect(status(wrapper)).toBe('denied')
+    expect(useState('learn-report-denied-account').value).toBe('viewer-a')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -3190,6 +3192,114 @@ describe('Baseline report: round 20 regressions', () => {
     expect(session.alive).toBe(true)
     await vi.advanceTimersByTimeAsync(1_500)
     expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: waits for a new credential after token expiry, with one discovery per credential', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(FIXTURE_NOW - 120_000)
+    const { wrapper, reports, discover, authority } = await mount({ ...discovery(sealedRun()), serverTime: FIXTURE_NOW + 60_000 }, sealedRuns(),
+      () => FIXTURE_NOW - 120_000, { authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 30_000 } })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(discover).toHaveBeenCalledTimes(1)
+    expect(reports().session.value).toBeNull()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    reports().retry()
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(discover).toHaveBeenCalledTimes(1)
+    authority.value = { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 3_600_000 }
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(reports().session.value!.alive).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: moves the grant deadline when a later discovery first supplies server time', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const value = discovery(sealedRun())
+    const expiring = { ...value, grants: value.grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, reports, setFound } = await mount(expiring, sealedRuns(), () => FIXTURE_NOW - 120_000)
+    const session = reports().session.value!
+    setFound({ ...expiring, serverTime: FIXTURE_NOW })
+    await session.retryList()
+    await vi.advanceTimersByTimeAsync(59_000)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: keeps an accepted Refresh retry when the original response arrives later', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous(), exact: BUILDING }, run_other: { manifest: previous(), exact: BUILDING } }
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const original = deferred<Awaited<ReturnType<Api['request']>>>()
+    api.request.mockImplementationOnce(() => original.promise)
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS)
+    expect(api.request).toHaveBeenCalledTimes(2)
+    expect(reports().session.value!.state.request?.id).toBe('run_next')
+    original.resolve({ version: 'learn-v2.measurement-report.v3', status: 'requested', reportRunId: 'run_other' as never })
+    await flushPromises()
+    expect(reports().session.value!.state.request?.id).toBe('run_next')
+    expect(reports().session.value!.target.value).toBe('run_next')
+    wrapper.unmount()
+  })
+
+  it('regression: hides the report and its actions on a disabled Refresh receipt until discovery confirms reports', async () => {
+    const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const listing = deferred<LearnV2ReportDiscovery>()
+    discover.mockImplementationOnce(() => listing.promise)
+    api.request.mockResolvedValueOnce(unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) as never)
+    const discoveries = discover.mock.calls.length
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(discover).toHaveBeenCalledTimes(discoveries + 1)
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(await reports().session.value!.copyReference(async () => {})).toBe(false)
+    listing.resolve(discovery(sealedRun()))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: moves the grant deadline when a newer server-time sample keeps the same grant expiry', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const value = discovery(sealedRun())
+    const expiring = { ...value, serverTime: FIXTURE_NOW, grants: value.grants.map(grant => ({ ...grant, expiresAt: FIXTURE_NOW + 60_000 })) }
+    const { wrapper, reports, setFound } = await mount(expiring, sealedRuns(), () => FIXTURE_NOW - 120_000)
+    const session = reports().session.value!
+    await vi.advanceTimersByTimeAsync(10_000)
+    setFound({ ...expiring, serverTime: FIXTURE_NOW + 40_000 })
+    await session.retryList()
+    await vi.advanceTimersByTimeAsync(19_000)
+    expect(session.alive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(session.alive).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('regression: applies an audited denial from a superseded download', async () => {
+    exportSpies()
+    const runs: Record<string, Run> = { ...sealedRuns(), run_other: { manifest: ownSeal('run_other'), cells: SCENARIOS.complete() } }
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    const page = deferred<Awaited<ReturnType<Api['download']>>>()
+    api.download.mockImplementationOnce(() => page.promise)
+    await startExport(wrapper)
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW }))
+    await reports().session.value!.retryList()
+    await flushPromises()
+    page.reject(refused('report_access_denied'))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('denied')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

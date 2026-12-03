@@ -284,4 +284,22 @@ Resolve these against the real report API before building:
 - The last verified seal from the same enrollment range stays visible during a Refresh until a terminal result or a refusal of that seal. A fallback from another enrollment range is never shown.
 - No further pages are requested for a run the page has moved away from; a page already in flight still counts.
 
+### 2026-12-02: one expiry rule and ordered results (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No visual or copy change.
+
+**Change:**
+- **Server time:** the session keeps the latest server-time sample from discovery. A sample is the server time, anchored when the request was sent, so the round trip counts against every deadline. Each new sample recomputes the grant and token deadlines and re-arms the expiry timer. Before any sample, deadlines use the earliest plausible expiry: the later of the browser clock, the token’s issue time and the time elapsed since entry. Discovery always runs before any report is shown.
+- **Token expiry:** when the token expires, the report is hidden and the page waits for a different token from the auth client. It never restarts with the expired token, so each credential change leads to at most one discovery. Grant expiry still restarts through ordinary discovery.
+- **Arrival order:** every result keeps the issue order of the latest one applied, and an older result never overwrites a newer one. This holds for:
+  - seal verification and refusal (per seal; a refusal is kept even when it arrives before the seal is known);
+  - exact status and manifest (per run);
+  - the Refresh command (per attempt);
+  - export (per seal);
+  - the discovery listing.
+- **Refresh attempts:** an older Refresh response can resolve a command that is still open. Once a newer attempt is accepted, it keeps ownership.
+- **Disabled receipts:** a `disabled` receipt from any endpoint hides all report data and disables Refresh, Export and Copy. The page then runs discovery once and restores the report and its actions only when that discovery confirms reports are available. If discovery reports them off, the session ends at the no-grant screen. If that discovery fails, the page shows the retryable error with "Try again". A repeated recheck within one session waits for the poll interval.
+- **Authority facts:** an access denial, a sign-in refusal and `disabled` are authority facts. They apply whenever they come from the same account and grant, whatever action or generation issued the call. Only data-bearing results are fenced by order.
+- **Sealed runs:** a sealed run no longer counts as Building, whether or not its pages are verified. While its pages are read the page shows Loading; if the read fails, it shows the retryable error with "Try again", and never the Building banner.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

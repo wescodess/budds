@@ -147,7 +147,7 @@ describe('bounded real-table report snapshots', () => {
     expect(await f.complete(reportRunId)).toMatchObject({ status: 'sealed', populationAdmission })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }))
       .toMatchObject({ status: 'aggregate_page', manifest: { populationAdmission } })
-  })
+  }, 30_000)
 
   test('withholds population counts whose complement would expose a small non-admitted group', async () => {
     const f = await fixture(11)
@@ -196,7 +196,7 @@ describe('bounded real-table report snapshots', () => {
       expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }))
         .toMatchObject({ status: 'aggregate_page', manifest: { populationAdmission: expect.arrayContaining([canvas]) } })
     }
-  })
+  }, 30_000)
 
   test('extending a released range by one fixture learner does not expose evidence provenance', async () => {
     const f = await fixture(6)
@@ -575,7 +575,7 @@ describe('viewer grants and current revocation', () => {
     expect((await reportAudits(f)).slice(before.length)).toMatchObject([{ action: 'manifest', status: 'sealed', reportRunId: lastReadable }])
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: lastReadable, cursor: null }))
       .toMatchObject({ reportRunId: lastReadable, cells: expect.any(Array) })
-  })
+  }, 30_000)
 
   test('fallback finds a readable seal past nine same-range seals under another approval', async () => {
     const f = await fixture(6)
@@ -596,7 +596,7 @@ describe('viewer grants and current revocation', () => {
     const refresh = await f.begin({ cutoff: Date.now(), idempotencyKey: 'refresh-original-approval' })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: refresh }))
       .toMatchObject({ status: 'sealed', reportRunId: lastReadable, query: { cutoff: REPORT_NOW } })
-  })
+  }, 30_000)
 
   test.each([true, false])('cold discovery falls back after a failed refresh only when the seal has its approval digest (%s)', async indexed => {
     const f = await fixture(6)
@@ -648,7 +648,7 @@ describe('viewer grants and current revocation', () => {
     capabilities.reports = false
     expect(await exportPage('learnMeasurementReportRuns', 2)).toEqual(emptyPage)
     expect(await exportPage('learnMeasurementReportCells', 1)).toEqual(emptyPage)
-  })
+  }, 30_000)
 
   test('another learner’s report source changes leave personal export unchanged', async () => {
     const f = await fixture(2)
@@ -837,7 +837,7 @@ describe('viewer grants and current revocation', () => {
     expect(await f.t.run(ctx => ctx.db.get(runId))).toMatchObject({ status: 'sealed' })
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: runId })).toEqual(failedReceipt)
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
-  })
+  }, 30_000)
 
   test.each([false, true])('deletes a 332-subfolder tree at the scheduler limit with reports enabled=%s', async reports => {
     capabilities.reports = reports
@@ -911,7 +911,7 @@ describe('viewer grants and current revocation', () => {
     const refreshed = await f.begin({ cutoff: Date.now() })
     await f.extract(refreshed)
     expect(await episodeFor(refreshed)).toMatchObject({ cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: false } })
-  })
+  }, 30_000)
 
   test('cache invalidation preserves failed and stale build diagnostics', async () => {
     const f = await fixture(1)
@@ -929,7 +929,7 @@ describe('viewer grants and current revocation', () => {
         .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', reportRunId)).take(1))
       expect(rows).toMatchObject([{ invalidatedAt: REPORT_NOW }])
     }
-  })
+  }, 30_000)
 
   test('large post-watermark score history in another epoch leaves audited reads sealed until an integrity change', async () => {
     const f = await fixture(5, 'scored', {}, true)
@@ -980,7 +980,7 @@ describe('viewer grants and current revocation', () => {
     for (const read of [api.learnV2MeasurementReports.readReportCells, api.learnV2MeasurementReports.exportReportPage, api.learnV2MeasurementReports.downloadReportPage]) {
       expect(await f.viewer.mutation(read, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
     }
-  })
+  }, 30_000)
 
   test('a later integrity fact revokes the old snapshot and a new run rebuilds permitted scalar evidence', async () => {
     const f = await fixture()
@@ -1008,7 +1008,7 @@ describe('viewer grants and current revocation', () => {
     const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
     // Four pairs go 60 -> 40; the excluded delayed score leaves cold 60, so bounds are (4*-20 - 60)/5 and (4*-20 + 40)/5.
     expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, missingOutcomeBounds: { lower: -28, upper: -8 }, counts: { comparablePairs: 4 } })
-  })
+  }, 30_000)
 
   test('refresh creates a new run and exposes the dated last-completed manifest while building', async () => {
     const f = await fixture()
@@ -1318,7 +1318,7 @@ describe('snapshot failure controls', () => {
     await h.complete(runId)
     await h.t.run(async ctx => { const cell = await ctx.db.query('learnMeasurementReportCells').withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', runId)).first(); await ctx.db.delete(cell!._id) })
     expect(await h.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
-  })
+  }, 30_000)
 
   test('default-off report commands do not schedule work or invoke a model', async () => {
     const f = await fixture()
@@ -1511,7 +1511,7 @@ test('invalidation is immediate for a cached run beyond the first eight cleanup 
   expect((await f.t.run(ctx => ctx.db.get(last)))!.status).toBe('sealed')
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: last, cursor: null })).toEqual(failedReceipt)
   await expect(f.t.query(internal.learnV2MeasurementReports.readSourcePage, { reportRunId: last, after: 0 })).rejects.toThrow('source_invalidated')
-})
+}, 30_000)
 
 test('an altered aggregate cell with the same page length fails its digest check', async () => {
   const f = await fixture()

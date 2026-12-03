@@ -19,13 +19,19 @@ export type ReportEvent = { text: string, after: string | null } & NoticeScope
 type ExactFact = { status: DecisionRequested, receipt: UnavailableManifest | null, at: number }
 type OrdinaryFact = { kind: 'seal', seal: string, at: number } | { kind: 'building' | 'unavailable' | 'protocol', receipt: UnavailableManifest, at: number }
 type RunFacts = { exact: ExactFact | null, exactFailed: number, ordinary: OrdinaryFact | null, buildSeen: number, failed: number, settled: number }
-type SealFacts = { manifest: SealedManifest, cells: ReportCell[] | null, verified: number, refused: number }
+type SealFacts = { manifest: SealedManifest, cells: ReportCell[] | null, verified: number }
 export type Carry = { read: TargetRead, build: BuildingRun | null }
 
 export type ReportFacts = {
   runs: Record<string, RunFacts>
   seals: Record<string, SealFacts>
+  refusals: Record<string, number>
   request: RequestRecord | null
+  requestAt: number
+  discoveryAt: number
+  discoveredAt: number
+  disabledAt: number
+  enabledAt: number
   failures: number
   carry: Carry | null
   since: number
@@ -44,11 +50,12 @@ export type FactEvent =
   | { type: 'manifest', run: string, at: number, manifest: ReportManifest }
   | { type: 'cells', seal: SealedManifest, at: number, cells: ReportCell[] }
   | { type: 'refused', seal: string, at: number }
+  | { type: 'disabled', at: number }
   | { type: 'cycle', run: string, at: number, ok: boolean, confirmed: boolean }
   | { type: 'target', at: number, carry: Carry | null }
-  | { type: 'request', request: RequestRecord | null }
-  | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null }
-  | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null }
+  | { type: 'request', request: RequestRecord, at: number }
+  | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number }
+  | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
   | { type: 'retry' }
   | { type: 'expired' }
   | { type: 'requesting', token: number }
@@ -58,7 +65,7 @@ export type FactEvent =
 
 export const NO_READ: TargetRead = { target: null, state: 'none', seal: null, receipt: null, cells: null }
 export const EMPTY_FACTS: ReportFacts = {
-  runs: {}, seals: {}, request: null, failures: 0, carry: null, since: 0, expired: false,
+  runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, failures: 0, carry: null, since: 0, expired: false,
   phase: 'discovering', discovery: null, discoveryErrored: false, requesting: 0, exporting: 0, notice: null, event: null,
 }
 const NO_RUN: RunFacts = { exact: null, exactFailed: 0, ordinary: null, buildSeen: 0, failed: 0, settled: 0 }
@@ -78,7 +85,7 @@ function withRun(facts: ReportFacts, run: string, update: (current: RunFacts) =>
   return { ...facts, runs: { ...facts.runs, [run]: update(facts.runs[run] ?? NO_RUN) } }
 }
 function withSeal(facts: ReportFacts, manifest: SealedManifest, update: (current: SealFacts) => SealFacts = current => current): ReportFacts {
-  const current = facts.seals[manifest.reportRunId] ?? { manifest, cells: null, verified: 0, refused: 0 }
+  const current = facts.seals[manifest.reportRunId] ?? { manifest, cells: null, verified: 0 }
   return { ...facts, seals: { ...facts.seals, [manifest.reportRunId]: update({ ...current, manifest }) } }
 }
 
@@ -88,9 +95,11 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       if (!event.manifest) return withRun(facts, event.run, current => ({ ...current, exactFailed: Math.max(current.exactFailed, event.at) }))
       const status = exactStatus(event.manifest, event.run)
       const receipt = event.manifest.status !== 'sealed' ? event.manifest : null
-      const next = withRun(facts, event.run, current => current.exact && current.exact.at > event.at ? current : {
-        ...current, exact: { status, receipt, at: event.at }, buildSeen: status === 'building' ? Math.max(current.buildSeen, event.at) : current.buildSeen,
-      })
+      const next = withRun(facts, event.run, current => ({
+        ...current,
+        exact: current.exact && current.exact.at > event.at ? current.exact : { status, receipt, at: event.at },
+        buildSeen: status === 'building' ? Math.max(current.buildSeen, event.at) : current.buildSeen,
+      }))
       return event.manifest.status === 'sealed' && status === 'sealed' ? withSeal(next, event.manifest) : next
     }
     case 'manifest': {
@@ -98,18 +107,19 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       const fact: OrdinaryFact = manifest.status === 'sealed'
         ? { kind: 'seal', seal: manifest.reportRunId, at: event.at }
         : { kind: placeholderKind(manifest), receipt: manifest, at: event.at }
-      const next = withRun(facts, event.run, current => current.ordinary && current.ordinary.at > event.at ? current : {
-        ...current, ordinary: fact, buildSeen: fact.kind === 'building' ? Math.max(current.buildSeen, event.at) : current.buildSeen,
-      })
+      const next = withRun(facts, event.run, current => ({
+        ...current,
+        ordinary: current.ordinary && current.ordinary.at > event.at ? current.ordinary : fact,
+        buildSeen: fact.kind === 'building' ? Math.max(current.buildSeen, event.at) : current.buildSeen,
+      }))
       return manifest.status === 'sealed' ? withSeal(next, manifest) : next
     }
     case 'cells':
-      return withSeal(facts, event.seal, current => current.refused > event.at ? current : { ...current, cells: event.cells, verified: event.at })
-    case 'refused': {
-      const current = facts.seals[event.seal]
-      if (!current || current.verified > event.at) return facts
-      return withSeal(facts, current.manifest, seal => ({ ...seal, refused: Math.max(seal.refused, event.at) }))
-    }
+      return withSeal(facts, event.seal, current => current.verified > event.at ? current : { ...current, cells: event.cells, verified: event.at })
+    case 'disabled':
+      return { ...facts, disabledAt: Math.max(facts.disabledAt, event.at) }
+    case 'refused':
+      return (facts.refusals[event.seal] ?? 0) >= event.at ? facts : { ...facts, refusals: { ...facts.refusals, [event.seal]: event.at } }
     case 'cycle': {
       const next = withRun(facts, event.run, current => event.ok
         ? { ...current, settled: Math.max(current.settled, event.at) }
@@ -121,17 +131,27 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
     case 'target':
       return { ...facts, carry: event.carry, since: event.at }
     case 'request':
-      return { ...facts, request: event.request }
+      return event.at < facts.requestAt ? facts : { ...facts, request: event.request, requestAt: event.at }
     case 'listed': {
-      const listed = event.discovery ? { ...facts, discovery: event.discovery, discoveryErrored: false } : { ...facts, discoveryErrored: true }
+      const freshest = !!event.discovery && event.at >= facts.discoveredAt
+      const listed = {
+        ...facts,
+        enabledAt: event.discovery?.status === 'available' ? Math.max(facts.enabledAt, event.at) : facts.enabledAt,
+        ...(freshest ? { discovery: event.discovery, discoveredAt: event.at } : {}),
+        ...(event.at >= facts.discoveryAt ? { discoveryErrored: !event.discovery, discoveryAt: event.at } : {}),
+      }
       const request = listed.request
       if (!request || request.id !== event.requestId) return listed
       if (!event.discovery) return { ...listed, request: { ...request, listed: true } }
-      const replacedBy = event.latest && event.latest !== request.id ? event.latest : request.replacedBy
+      const replacedBy = freshest && event.latest && event.latest !== request.id ? event.latest : request.replacedBy
       return { ...listed, request: { ...request, discovered: true, listed: true, replacedBy } }
     }
-    case 'discovered':
-      return { ...facts, phase: event.phase, discovery: event.discovery ?? facts.discovery }
+    case 'discovered': {
+      const enabled = event.discovery?.status === 'available' ? { ...facts, enabledAt: Math.max(facts.enabledAt, event.at) } : facts
+      if (event.at < enabled.discoveryAt) return enabled
+      if (!event.discovery || event.at < enabled.discoveredAt) return { ...enabled, phase: event.phase, discoveryAt: event.at }
+      return { ...enabled, phase: event.phase, discovery: event.discovery, discoveryAt: event.at, discoveredAt: event.at }
+    }
     case 'retry':
       return { ...facts, failures: 0, notice: null, event: null }
     case 'expired':
@@ -155,13 +175,15 @@ export function exactOf(run: RunFacts | undefined): ExactFact | null {
   return exact
 }
 
+export const refusedAt = (facts: ReportFacts, id: string) => facts.refusals[id] ?? 0
+export const suspended = (facts: ReportFacts) => facts.disabledAt > facts.enabledAt
+export const recheckFailed = (facts: ReportFacts) => suspended(facts) && facts.discoveryErrored && facts.discoveryAt > facts.disabledAt
 export function usableSeal(facts: ReportFacts, id: string | null | undefined): SealFacts | null {
   const seal = id ? facts.seals[id] : undefined
-  return seal?.cells && seal.verified > seal.refused ? seal : null
+  return seal?.cells && seal.verified > refusedAt(facts, id!) ? seal : null
 }
 export function sealRefused(facts: ReportFacts, id: string) {
-  const seal = facts.seals[id]
-  return !!seal && seal.refused >= seal.verified && seal.refused > 0
+  return refusedAt(facts, id) > 0 && refusedAt(facts, id) >= (facts.seals[id]?.verified ?? 0)
 }
 export function readFailed(facts: ReportFacts, run: string | null) {
   const current = run ? facts.runs[run] : undefined
@@ -177,7 +199,7 @@ export function refusedSinceRead(facts: ReportFacts, run: string) {
   const current = facts.runs[run]
   const lastRead = Math.max(current?.settled ?? 0, current?.failed ?? 0)
   const seals = [run, current?.ordinary?.kind === 'seal' ? current.ordinary.seal : null]
-  return seals.some(id => !!id && (facts.seals[id]?.refused ?? 0) > lastRead)
+  return seals.some(id => !!id && refusedAt(facts, id) > lastRead)
 }
 
 export function requestedStatus(facts: ReportFacts): DecisionRequested | 'none' {
@@ -188,7 +210,6 @@ export function requestedStatus(facts: ReportFacts): DecisionRequested | 'none' 
   const exact = exactOf(run)
   if (!exact) return 'unknown'
   let status = exact.status
-  if (status === 'sealed' && !request.replacedBy && !usableSeal(facts, request.id)) status = 'unknown'
   const ordinary = run!.ordinary
   if (inFlight(status) && ordinary && ordinary.kind === 'unavailable' && ordinary.at > exact.at) status = 'unavailable'
   return status
@@ -203,7 +224,7 @@ const placeholder = (target: string, state: DecisionManifest, receipt: Unavailab
 export type DeriveContext = { range: EnrollmentRange | null, pending: boolean }
 
 export function deriveRead(facts: ReportFacts, target: string | null, context: DeriveContext): TargetRead {
-  if (!target || facts.expired) return NO_READ
+  if (!target || facts.expired || suspended(facts)) return NO_READ
   const run = facts.runs[target]
   const exact = exactOf(run)
   const ordinary = run?.ordinary ?? null
@@ -216,15 +237,17 @@ export function deriveRead(facts: ReportFacts, target: string | null, context: D
   const ownNamed = ordinary?.kind === 'seal' && ordinary.seal === target
   const fallback = named && !ownNamed && (!context.range || inRange(named.manifest, context.range)) ? named : null
   const unverified = ordinary?.kind === 'seal' && !fallback && !(ownNamed && named)
-  const exactBuilding = exact?.status === 'building' || (exact?.status === 'sealed' && !own)
+  const exactBuilding = exact?.status === 'building'
+  const exactSealed = exact?.status === 'sealed'
   const ordinaryBuilding = ordinary?.kind === 'building'
-  if (ordinary && (ordinary.kind === 'unavailable' || ordinary.kind === 'protocol') && !(exactBuilding && exact!.at > ordinary.at)) {
+  if (ordinary && (ordinary.kind === 'unavailable' || ordinary.kind === 'protocol') && !((exactBuilding || exactSealed) && exact!.at > ordinary.at)) {
     return placeholder(target, ordinary.kind, ordinary.receipt)
   }
   if (exact?.status === 'unavailable' && !(ordinaryBuilding && ordinary!.at > exact.at)) {
     if (fallback) return sealed(target, 'fallback_ended', fallback)
     return unverified ? { ...NO_READ, target, state: 'reading' } : placeholder(target, 'unavailable', exact.receipt)
   }
+  if (exactSealed) return { ...NO_READ, target, state: 'reading' }
   const carried = facts.carry?.read
   const carriedSeal = carried?.seal && carried.cells && usableSeal(facts, carried.seal.reportRunId) && inRange(carried.seal, context.range)
     ? usableSeal(facts, carried.seal.reportRunId)
@@ -279,6 +302,7 @@ export type Effects = { read: boolean, rediscover: boolean, poll: boolean }
 export function nextEffects(input: EffectInput): Effects {
   const { facts, target } = input
   const ready = facts.phase === 'ready' && input.hasGrant && !facts.expired
+  if (suspended(facts)) return { read: false, rediscover: ready && !input.discovering && facts.discoveryAt < facts.disabledAt, poll: false }
   const request = facts.request
   const awaitingListing = !!request && !request.listed
   const gatedRead = !!request && request.id === target && awaitingListing
