@@ -2,6 +2,8 @@ import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } from '../server/utils/audio-overview-job-auth'
 import { seedTeachingReads } from '../tests/fixtures/learn-v2-teaching-reads'
 import { anyApi, makeFunctionReference, type ApiFromModules, type GenericDatabaseReader, type GenericDataModel } from 'convex/server'
+import { convexTest } from 'convex-test'
+import { v } from 'convex/values'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
@@ -13,7 +15,7 @@ import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessme
 import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
-import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
+import { settlePilotCheck } from './lib/learnV2MeasurementDueWork'
 import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import {
@@ -32,6 +34,8 @@ import { transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
 import { buildLearningMeasurementReport, fingerprintLearnReportInput, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, type LearnReportInputSnapshot } from '../shared/learn-v2-measurement-report'
+import { pilotMutation } from './lib/pilotSpaceFunctions'
+import schema from './schema'
 
 const policy = vi.hoisted(() => ({ enabled: true, pointers: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
@@ -380,9 +384,16 @@ test.each([
     expect(await enroll()).toEqual(excluded)
   } else {
     const before = await f.t.run(ctx => ctx.db.get(checkId!))
+    const terminalize = () => f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
+      version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: checkId! }, expectedRevision: before!.revision,
+      idempotencyKey: 'system_loss_terminalize_12345', reason: 'abandoned',
+    })
+    await expect(terminalize()).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['verification_incomplete'] })
+    expect(await f.t.run(ctx => ctx.db.get(checkId!))).toEqual(before)
     await expect(materialize()).resolves.toMatchObject({ status: 'verification_incomplete', complete: false })
     expect(await f.t.run(ctx => ctx.db.get(checkId!))).toEqual(before)
     vi.setSystemTime(Date.now() + fifteenMinutes)
+    await expect(terminalize()).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['verification_incomplete'] })
     await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
     const closed = (await f.t.run(ctx => ctx.db.get(checkId!)))!
     expect(closed).toMatchObject({ phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'system_due_work_late' })
@@ -417,7 +428,7 @@ test.each([
     const row = (await ctx.db.get(id))!
     const assignment = (await ctx.db.get(row.assignmentId!))!
     if (assignment.status !== 'admitted') throw new Error('Expected admitted assignment')
-    await closeUnplayableLearnCheck(ctx, assignment, row, reasonCode)
+    await settlePilotCheck(ctx, assignment, row, { kind: reasonCode === 'system_check_capacity' ? 'capacity_exhausted' : 'withdrawn' })
   })
   if (kind === 'cold') await close(cold._id)
   if (kind === 'first check') await seedIndependentBasis(f, cold._id)
@@ -431,10 +442,33 @@ test.each([
   await expectSystemLossReport(f, cold.assignmentId!, reasonCode, episodeDisposition, firstDisposition)
 })
 
+test('registered check writers reject direct terminal fields', async () => {
+  const bypass = pilotMutation({ args: { id: v.id('learnAssessmentOpportunities'), operation: v.union(
+    v.literal('reason'), v.literal('phase'), v.literal('replace'), v.literal('insert')) },
+  handler: async (ctx, { id, operation }) => {
+    const { _id, _creationTime, ...row } = (await ctx.db.get(id))!
+    if (operation === 'reason') await ctx.db.patch(id, { reasonCode: 'abandoned' })
+    else if (operation === 'phase') await ctx.db.patch('learnAssessmentOpportunities', id, { phase: 'abandoned' })
+    else if (operation === 'replace') await ctx.db.replace(id, { ...row, phase: 'abandoned' })
+    else await ctx.db.insert('learnAssessmentOpportunities', { ...row, phase: 'abandoned' })
+  } })
+  const t = convexTest({ schema, modules: { ...import.meta.glob('./**/*.ts'), './checkWrites.ts': async () => ({ bypass }) }, transactionLimits: true })
+  const f = await pilot(false, 'ABC', false, { test: t })
+  await f.reserve()
+  await f.publish()
+  const cold = await enrollTodayCold(f)
+  const command = makeFunctionReference<'mutation', { id: typeof cold._id, operation: 'reason' | 'phase' | 'replace' | 'insert' }>('checkWrites:bypass')
+  for (const operation of ['reason', 'phase', 'replace', 'insert'] as const) {
+    await expect(f.owner.mutation(command, { id: cold._id, operation })).rejects.toThrow('Learn check terminal fields require a disposition')
+  }
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toEqual(cold)
+})
+
 type NoveltyCase = {
   check: 'cold' | 'delayed' | 'first_check'
   timing: 'before_readiness' | 'before_grant' | 'after_grant' | 'after_close'
   action: 'never_opened' | 'denied' | 'granted'
+  closeVia?: 'response' | 'plan'
   reasonCode: 'novel_item_unavailable' | 'missing_cold' | 'missed_window'
   episode: 'invalid_item_novelty' | 'missing_cold' | 'abandoned'
   firstCheck: 'invalid_item_novelty' | 'abandoned' | null
@@ -451,6 +485,10 @@ const noveltyCases: Record<string, NoveltyCase> = {
   'ordinary exposure before delayed readiness': { check: 'delayed', timing: 'before_readiness', action: 'never_opened',
     reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
   'ordinary exposure after delayed readiness with a grant attempt': { check: 'delayed', timing: 'before_grant', action: 'denied',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure before terminalizing the response': { check: 'delayed', timing: 'before_grant', action: 'denied', closeVia: 'response',
+    reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
+  'ordinary exposure before the plan expiry sweep': { check: 'delayed', timing: 'before_grant', action: 'denied', closeVia: 'plan',
     reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
   'ordinary exposure after delayed readiness without a grant attempt': { check: 'delayed', timing: 'before_grant', action: 'never_opened',
     reasonCode: 'novel_item_unavailable', episode: 'invalid_item_novelty', firstCheck: null },
@@ -660,6 +698,23 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       }
     }
     vi.setSystemTime(pilotDelay.closeAt)
+    if (scenario.closeVia === 'response') {
+      const current = (await f.t.run(ctx => ctx.db.get(pilotDelay._id)))!
+      const request = { version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: current._id }, expectedRevision: current.revision,
+        idempotencyKey: 'novelty_terminalize_123456', reason: 'abandoned' as const }
+      const terminalized = await f.owner.mutation(api.learnV2Responses.terminalizeResponse, request)
+      expect(terminalized).toMatchObject({ status: 'terminal', reason: 'cancelled' })
+      expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, request)).toEqual(terminalized)
+    } else if (scenario.closeVia === 'plan') {
+      await expect(f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+        learningVoidId: f.graph.learningVoidId, idempotencyKey: 'novelty_plan_expiry_123456',
+      })).rejects.toThrow('pilot_space_generation_off')
+      if (whenOpened.contextPins.kind !== 'session') throw new Error('Expected a bound delayed check')
+      await expect(f.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+        studySessionId: whenOpened.contextPins.studySessionId, expectedSessionRevision: 1, idempotencyKey: 'novelty_session_expiry_123456',
+      })).rejects.toThrow('pilot_space_generation_off')
+      expect(await f.t.run(ctx => ctx.db.get(whenOpened._id))).toMatchObject({ phase: 'ready', reasonCode: 'novel_item_unavailable' })
+    }
     await materialize()
     await assertDisposition(pilotDelay)
     if (!beforeReadiness && scenario.action !== 'granted' && whenOpened.contextPins.kind === 'session') {

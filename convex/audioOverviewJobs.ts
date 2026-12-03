@@ -321,7 +321,7 @@ export const admitTeachingHelp = mutation({
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
     const admission = await admitLearnHelpForAudioJob(ctx, job)
-    if (admission.status === 'ordinary') await assertAudioJobSources(ctx, job)
+    if (admission.status === 'ordinary') await assertAudioJobSources(ctx, job, { helpAdmitted: true })
     return admission
   },
 })

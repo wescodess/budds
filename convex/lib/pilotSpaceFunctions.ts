@@ -3,6 +3,7 @@ import { asObjectValidator, type GenericValidator, type PropertyValidators } fro
 import * as server from '../_generated/server'
 import { assertInternalPilotGenerationAllowed, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, pilotMarkerReadContext, pilotTargets, storesPilotScope, type PilotTarget } from './learnV2PilotBoundary'
 import { isPilotScopedTable, scopeFields } from './learnV2PilotReferences'
+import { protectLearnCheckWrites } from './learnV2PilotCheckDisposition'
 
 export type { ActionCtx, MutationCtx, QueryCtx } from '../_generated/server'
 
@@ -96,7 +97,7 @@ async function guardUsingStoredScope(ctx: server.QueryCtx | server.MutationCtx, 
 function withPilotContext<Builder>(builder: Builder): Builder {
   const register = builder as (definition: Definition) => unknown
   return ((definition: Definition) => register({ ...definition,
-    handler: (ctx, args) => definition.handler('db' in ctx ? pilotMarkerReadContext(ctx) : ctx, args),
+    handler: (ctx, args) => definition.handler('db' in ctx ? protectLearnCheckWrites(pilotMarkerReadContext(ctx)) : ctx, args),
   })) as Builder
 }
 

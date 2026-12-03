@@ -1,4 +1,4 @@
-import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
+import { closePilotCheckForSeparation } from './lib/learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../shared/learn-v2-errors'
 import { ZodError } from 'zod'
@@ -442,7 +442,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
   if (separation === 'unavailable' && opportunity.assignmentId) {
     const assignment = await ctx.db.get(opportunity.assignmentId)
     if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === opportunity.learningVoidId) {
-      await closeUnplayableLearnCheck(ctx, assignment, opportunity, 'evidence_unavailable')
+      await closePilotCheckForSeparation(ctx, assignment, opportunity)
     }
     return unavailable('evidence_unavailable')
   }
@@ -1473,7 +1473,7 @@ async function acceptCanvasSubmission(ctx: MutationCtx, args: CanvasSubmissionRe
     if (separation === 'unavailable' && opportunity.assignmentId) {
       const assignment = await ctx.db.get(opportunity.assignmentId)
       if (assignment?.userId === userId && assignment.status === 'admitted' && assignment.learningVoidId === opportunity.learningVoidId) {
-        await closeUnplayableLearnCheck(ctx, assignment, opportunity, 'evidence_unavailable')
+        await closePilotCheckForSeparation(ctx, assignment, opportunity)
       }
     }
     return { kind: 'rejected' as const, version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'evidence_unavailable' as const }

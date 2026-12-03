@@ -18,6 +18,8 @@ import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerC
 import { LEARN_V2_PUBLIC_API_VERSION, disabledLearnV2Result, type LearnV2SubmissionScore } from './learnV2PublicContract'
 import { learnSafeAssessmentResultSchema } from '../../shared/learn-v2-assessment-disclosure'
 import { assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
+import { settlePilotCheck } from './learnV2MeasurementDueWork'
+import { patchLearnCheckProgress, patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 
 type ReadCtx = QueryCtx | MutationCtx
 const limits = ADAPTIVE_V2_PILOT_MANIFEST.limits
@@ -131,13 +133,16 @@ export async function reserveSavedLearnScoring(ctx: MutationCtx, userId: string,
   if (job.status === 'running') {
     if ((job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
     await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
+    await patchLearnCheckProgress(ctx, opportunity, { phase: 'reconciliation_required', reasonCode: 'provider_outcome_requires_reconciliation', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   if (job.status === 'leased' && (job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
   if ((job.attempts ?? 0) >= limits.maxDispatchAttemptsPerJob) {
     await ctx.db.patch(job._id, { status: 'failed', terminalReason: 'scoring_attempt_limit', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
+    if (hasStoredPilotScope(opportunity)) {
+      const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
+      await settlePilotCheck(ctx, assignment?.status === 'admitted' ? assignment : null, opportunity, { kind: 'scoring_exhausted' })
+    } else await patchOrdinaryLearnCheckClosure(ctx, opportunity, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
   }
   const leaseToken = crypto.randomUUID()
@@ -195,7 +200,7 @@ export async function saveLearnModelScoringResult(ctx: MutationCtx, userId: stri
     const retryable = receipt.outcome === 'error' && ['not_dispatched', 'definitive_failure'].includes(result.terminal.failure ?? '')
     await ctx.db.patch(job._id, { status: retryable ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined,
       terminalReason: retryable ? 'provider_definitive_failure' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
+    await patchLearnCheckProgress(ctx, opportunity, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
   }
   return receipt.outcome === 'validated'
 }

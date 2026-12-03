@@ -2,8 +2,9 @@ import { hasStoredPilotScope, isRetiringPilot, pilotMarkerReadContext, withPilot
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, readPilotCheckDisposition, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
-import { pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { isCheckFailurePhase, patchLearnCheckProgress, patchOrdinaryLearnCheckClosure, writePilotCheckDisposition, type PilotCheckFact } from './learnV2PilotCheckDisposition'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
+import { PrivacyReadBudgetExceeded } from './learnV2PrivacyReadContext'
 import { LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
@@ -56,45 +57,87 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
   if (Object.entries(patch).every(([key, value]) => row[key as keyof typeof row] === value)) return
   ctx = pilotMarkerReadContext(ctx)
   if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
-  await ctx.db.patch(row._id, { ...patch, revision: row.revision + 1 })
-  if (patch.phase && ['invalid', 'cancelled', 'abandoned'].includes(patch.phase))
+  const { phase, ...state } = patch
+  const fields = { ...state, revision: row.revision + 1 }
+  if (isCheckFailurePhase(phase)) {
+    await patchOrdinaryLearnCheckClosure(ctx, row, { ...fields, phase })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, { ...row, ...patch })
+  } else await patchLearnCheckProgress(ctx, row, { ...fields, ...(phase ? { phase } : {}) })
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
 }
 
-export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, reasonCode: string) {
+type SeparationStatus = Awaited<ReturnType<typeof pilotCheckSeparationStatus>>
+
+export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>, reasonCode: string,
+  separation?: SeparationStatus) {
   if (row.submissionId || !['preparing', 'ready', 'test_open'].includes(row.phase)) return
-  if (hasStoredPilotScope(row)) {
-    const disposition = pilotCheckDisposition(reasonCode, row.purpose.kind) ?? await readPilotCheckDisposition(ctx, row)
-    if (disposition) {
-      if (disposition.kind === 'closed') await applyPilotCheckDisposition(ctx, assignment, row, disposition, true)
-      return
-    }
-  }
+  if (hasStoredPilotScope(row)) return await settlePilotCheck(ctx, assignment, row, { kind: 'unplayable', separation })
   await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode })
   await updateOpportunity(ctx, assignment, (await ctx.db.get(row._id))!, { phase: 'cancelled' })
 }
 
+type ReportScope = Pick<AdmittedAssignment, 'userId' | 'learningVoidId' | 'epoch'>
+type CheckSettlement = { kind: 'expiry' | 'learner_request' | 'unplayable' | 'replace', separation?: SeparationStatus }
+  | { kind: 'withdrawn' | 'capacity_exhausted' | 'scoring_exhausted' }
+
 export async function closePilotCheckForSeparation(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
-  if (!row.submissionId && !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return
-  await applyPilotCheckDisposition(ctx, assignment, row, pilotCheckDisposition('evidence_unavailable', row.purpose.kind), true)
+  await settlePilotCheck(ctx, assignment, row, { kind: 'withdrawn' })
 }
 
-export async function applyPilotCheckDisposition(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
-  disposition: ReturnType<typeof pilotCheckDisposition>, close: boolean) {
-  if (disposition?.kind !== 'closed') return
+async function settlementFact(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, event: CheckSettlement): Promise<PilotCheckFact | null> {
+  if (event.kind === 'withdrawn') return 'evidence_lost'
+  if (event.kind === 'scoring_exhausted' || event.kind === 'capacity_exhausted') return event.kind
+  const now = Date.now()
+  const expired = now >= row.closeAt
+  if (event.kind === 'expiry' && !expired) return null
+  const separation = ('separation' in event ? event.separation : undefined) ?? await pilotCheckSeparationStatus(ctx, row.userId, row)
+  if (separation === 'incomplete') return 'verification_pending'
+  if (separation === 'unavailable') return 'evidence_lost'
+  const novelty = await readPilotCheckDisposition(ctx, row)
+  if (novelty?.kind === 'retry') return event.kind === 'expiry' && now >= row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS
+    ? 'delivery_window_unavailable' : 'verification_pending'
+  if (novelty?.reasonCode === 'novel_item_unavailable') return 'stimulus_exposed'
+  if (novelty?.reasonCode === 'evidence_unavailable' || event.kind === 'unplayable') return 'evidence_lost'
+  if (event.kind === 'replace') return row.phase === 'abandoned' && row.reasonCode === 'abandoned' ? 'learner_ended' : null
+  if (!expired) return row.deliveryGrantId ? 'learner_ended' : null
+  if (row.purpose.kind === 'measurement_cold') return 'cold_window_ended'
+  const playable = row.deliveryGrantId !== undefined || row.operationalEligibility === 'eligible' && row.eligibleAt !== undefined
+    && row.eligibleAt < row.closeAt && await readLearnDelayedCheckBinding(ctx, row.userId, row) !== null
+  return playable ? 'playable_window_ended' : 'delivery_window_unavailable'
+}
+
+export async function settlePilotCheck(ctx: MutationCtx, scope: ReportScope | null, row: Doc<'learnAssessmentOpportunities'>, event: CheckSettlement) {
+  if (!hasStoredPilotScope(row) && event.kind !== 'withdrawn' || scope && (scope.userId !== row.userId || scope.learningVoidId !== row.learningVoidId))
+    throw new Error('Pilot check scope conflicts')
   ctx = pilotMarkerReadContext(ctx)
-  if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
-  const writer = await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId)
-  await updateOpportunity(writer, assignment, row, { operationalEligibility: 'blocked', reasonCode: disposition.reasonCode,
-    ...(close ? { phase: row.submissionId ? 'invalid' : disposition.phase } : {}),
-    ...(disposition.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY ? { eligibleAt: undefined } : {}) })
+  if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
+  if (row.submissionId ? event.kind !== 'withdrawn' && event.kind !== 'scoring_exhausted' : !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
+  const fact = await settlementFact(ctx, row, event).catch((error: unknown) => {
+    if (error instanceof PrivacyReadBudgetExceeded) return 'verification_pending' as const
+    throw error
+  })
+  if (!fact) return null
+  return await applyPilotCheckSettlement(ctx, scope, row, fact)
 }
 
-async function expiringPilotCheckDisposition(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>) {
-  const disposition = await readPilotCheckDisposition(ctx, row)
-  return disposition?.kind === 'retry' && Date.now() >= row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS
-    ? pilotCheckDisposition(LEARN_SYSTEM_DUE_WORK_LATE, row.purpose.kind) : disposition
+async function applyPilotCheckSettlement(ctx: MutationCtx, scope: ReportScope | null, row: Doc<'learnAssessmentOpportunities'>, fact: PilotCheckFact,
+  replacementBinding?: Doc<'learnAssessmentOpportunities'>['replacementBinding']) {
+  const result = await writePilotCheckDisposition(ctx, row, fact, true, replacementBinding)
+  if (!result || result.kind === 'retry') return result
+  const writer = await withPilotMembership(ctx, row.userId, row.learningVoidId)
+  await finalizeLearnDelayedCheckSession(writer, row.userId, result.row)
+  if (scope) await writeMeasurementOpportunityFact(writer, scope, result.row)
+  return result
+}
+
+export async function recordPilotCheckDenial(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
+  fact: 'stimulus_exposed' | 'evidence_lost') {
+  if (assignment._id !== row.assignmentId || assignment.userId !== row.userId || assignment.learningVoidId !== row.learningVoidId)
+    throw new Error('Pilot check scope conflicts')
+  if (!LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase) || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
+  const result = await writePilotCheckDisposition(ctx, row, fact, false)
+  if (result?.kind === 'closed')
+    await writeMeasurementOpportunityFact(await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId), assignment, result.row)
 }
 
 async function emitEligibility(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
@@ -152,24 +195,26 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
-  const disposition = await expiringPilotCheckDisposition(ctx, row)
-  if (disposition?.kind === 'retry') return disposition.reasonCode
-  if (disposition && observedAt >= row.closeAt) return await applyPilotCheckDisposition(ctx, assignment, row, disposition, true)
   if (observedAt >= row.closeAt) {
+    if (hasStoredPilotScope(row)) {
+      const result = await settlePilotCheck(ctx, assignment, row, { kind: 'expiry', separation })
+      return result?.kind === 'retry' ? result.reasonCode : undefined
+    }
     const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
       && await readLearnDelayedCheckBinding(ctx, assignment.userId, row) !== null
     const unblocked = playable ? 'missed_window' : LEARN_SYSTEM_DUE_WORK_LATE
     const blocked = LEARN_MEASUREMENT_CAPABILITIES.responses && row.operationalEligibility === 'blocked' && row.reasonCode
     const reasonCode = !blocked ? unblocked : !learnDueWorkEnabled() ? row.reasonCode!
       : await learnOpportunityFaultedInWindow(ctx, row) ? unblocked : await closingBlockReason(ctx, assignment, protocol, row) ?? unblocked
-    const closure = hasStoredPilotScope(row) && pilotCheckDisposition(reasonCode, row.purpose.kind)
-    if (closure) await applyPilotCheckDisposition(ctx, assignment, row, closure, true)
-    else await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
+    await updateOpportunity(ctx, assignment, row, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode })
     return
   }
+  const disposition = await readPilotCheckDisposition(ctx, row)
+  if (disposition?.kind === 'retry') return disposition.reasonCode
   const reason = disposition?.reasonCode ?? await openingBlockReason(ctx, assignment, protocol, row)
   if (reason) {
-    if (disposition) await applyPilotCheckDisposition(ctx, assignment, row, disposition, false)
+    if (hasStoredPilotScope(row) && (reason === 'novel_item_unavailable' || reason === 'evidence_unavailable'))
+      await recordPilotCheckDenial(ctx, assignment, row, reason === 'novel_item_unavailable' ? 'stimulus_exposed' : 'evidence_lost')
     else await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: reason })
     await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: assignment._id,
       assessmentOpportunityId: row._id, key: `${row._id}:open`, kind: 'open', dueAt: Date.now() })
@@ -179,7 +224,10 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     const binding = await bindLearnDelayedCheck(ctx, assignment, row, undefined, undefined, true)
     if (binding.kind === 'blocked') {
       if (binding.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) return
-      await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: binding.reasonCode })
+      if (hasStoredPilotScope(row) && binding.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return binding.reasonCode
+      if (hasStoredPilotScope(row) && (binding.reasonCode === 'novel_item_unavailable' || binding.reasonCode === 'evidence_unavailable'))
+        await recordPilotCheckDenial(ctx, assignment, row, binding.reasonCode === 'novel_item_unavailable' ? 'stimulus_exposed' : 'evidence_lost')
+      else await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: binding.reasonCode })
       await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: assignment._id,
         assessmentOpportunityId: row._id, key: `${row._id}:open`, kind: 'open', dueAt: Date.now() })
       return
@@ -219,6 +267,10 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
   if (separation === 'unavailable') return { status: 'replacement_not_allowed' as const }
   const scopeReason = await measurementScopeReason(ctx, userId, original) ?? await measurementFlowReason(ctx, userId, assignment.flow, original, protocol)
   if (scopeReason) return { status: 'blocked' as const, reasonCode: scopeReason }
+  const pilot = hasStoredPilotScope(original)
+  const originalLoss = pilot ? await settlementFact(ctx, original, { kind: 'replace', separation }) : null
+  if (originalLoss === 'verification_pending') return { status: SEPARATION_VERIFICATION_INCOMPLETE } as const
+  if (pilot && !originalLoss) return { status: 'replacement_not_allowed' as const }
   ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', assignment.familyId).eq('familyRevision', assignment.familyRevision)).take(7)
   if (items.length > 6) return { status: 'novel_item_unavailable' as const }
@@ -244,8 +296,10 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
     const id = await ctx.db.insert('learnAssessmentOpportunities', { ...fields, createdAt: Date.now(), delayedCheckId,
       assessmentPins: { kind: 'measurement', itemPins: parsed.data }, phase: 'ready', revision: 1, operationalEligibility: 'eligible', eligibleAt: Date.now(),
       reasonCode: undefined, replacesOpportunityId: original._id, replacementReason: input.reason, originalSlot: false, checkSequence: 0 })
-    await updateOpportunity(ctx, assignment, original, { phase: original.phase === 'abandoned' ? 'abandoned' : 'invalid', operationalEligibility: 'blocked', reasonCode: input.reason,
-      ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { replacementBinding: { assessmentOpportunityId: id, itemPinsDigest: await privacyDigest(parsed.data) } } : {}) })
+    const replacementBinding = LEARN_MEASUREMENT_CAPABILITIES.responses ? { assessmentOpportunityId: id, itemPinsDigest: await privacyDigest(parsed.data) } : undefined
+    if (originalLoss) await applyPilotCheckSettlement(ctx, assignment, original, originalLoss, replacementBinding)
+    else await updateOpportunity(ctx, assignment, original, { phase: original.phase === 'abandoned' ? 'abandoned' : 'invalid', operationalEligibility: 'blocked', reasonCode: input.reason,
+      ...(replacementBinding ? { replacementBinding } : {}) })
     const replacement = (await ctx.db.get(id))!
     await enqueueLearnOpportunityEdges(ctx, replacement)
     await writeMeasurementOpportunityFact(ctx, assignment, replacement)
@@ -274,12 +328,10 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   const pilot = hasStoredPilotScope(cold)
   let coldClosed = pilot && !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === cold.phase)
   if (Date.now() >= cold.closeAt && !cold.submissionId && !coldClosed) {
-    const disposition = await expiringPilotCheckDisposition(ctx, cold)
-      ?? (pilot && assignment.anchorKind === 'enrollment' ? pilotCheckDisposition('missing_cold', cold.purpose.kind) : null)
-    if (disposition?.kind === 'retry') return disposition.reasonCode
-    if (disposition) {
-      await applyPilotCheckDisposition(ctx, assignment, cold, disposition, true)
-      coldClosed = true
+    if (pilot) {
+      const result = await settlePilotCheck(ctx, assignment, cold, { kind: 'expiry', separation })
+      if (result?.kind === 'retry') return result.reasonCode
+      coldClosed = result?.kind === 'closed'
     } else if (assignment.anchorKind === 'enrollment') {
       await updateOpportunity(ctx, assignment, cold, { phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'missing_cold' })
     }

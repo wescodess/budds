@@ -15,6 +15,7 @@ import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../shared/audio-overview-prof
 import { CLAIM_ENTAILMENT_VERSION, type SpokenUtteranceEntailmentInput } from '../utils/audio-overview-grounding'
 
 const { mutation, query, fetchMedia, evaluateTypedDecision } = vi.hoisted(() => ({ mutation: vi.fn(), query: vi.fn(), fetchMedia: vi.fn(), evaluateTypedDecision: vi.fn() }))
+const disclosure = vi.hoisted(() => ({ responses: false }))
 vi.mock('convex/browser', () => ({ ConvexHttpClient: class { setAuth() {}; mutation = mutation; query = query } }))
 vi.mock('../utils/r2-folder', () => ({ fetchPrivateR2Object: fetchMedia }))
 vi.mock('../utils/rate-limit', () => ({ requireRateLimit: async () => undefined }))
@@ -27,7 +28,7 @@ vi.mock('../utils/learning-decisions', async original => ({
 }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, responses: false } }
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get responses() { return disclosure.responses } } }
 })
 vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
 vi.stubGlobal('createError', (options: { message: string }) => Object.assign(new Error(options.message), options))
@@ -74,6 +75,7 @@ const event = { context: eventContext } as never
 const modules = import.meta.glob('../../convex/**/*.ts')
 let s: Awaited<ReturnType<typeof helpConsumerFixture>>, r: Awaited<ReturnType<typeof seedTeachingReads>>
 beforeEach(async () => {
+  disclosure.responses = false
   vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', 'fixture-job-secret'); vi.stubEnv('AUDIO_OVERVIEW_WORKER_TOKEN', 'fixture-worker-token-00000000000000000'); vi.stubEnv('NUXT_BETTER_AUTH_SECRET', ''); vi.stubEnv('BETTER_AUTH_SECRET', ''); vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001)
   vi.mocked(useRuntimeConfig).mockReturnValue({ public: { convex: { url: 'https://test.convex.cloud' } } } as never)
   s = await helpConsumerFixture(modules, true, true)
@@ -122,6 +124,26 @@ function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestC
   expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + extraRanges)
   expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
   expect(cost.writes, `${name} writes`).toBe(baseline.writes)
+}
+
+function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>) {
+  const fixture = `${name}.responsesOn`
+  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioResponsesOnSha256 as Record<string, string>)[fixture])
+  expectRequestCost(fixture, cost, 1)
+}
+
+async function enableOrdinaryAudioResponses(responses: boolean) {
+  disclosure.responses = responses
+  if (!responses) return
+  await s.t.run(async ctx => {
+    await ctx.db.patch(s.f.rows.learnAssessmentOpportunities, { phase: 'cancelled' })
+    const job = (await ctx.db.get(r.jobId))!
+    const task = (await ctx.db.get(job.taskId))!
+    const pin = task.audioOverviewRequest!.documents[0]!
+    await ctx.db.patch(s.f.documentId, { r2Key: pin.r2Key })
+    await ctx.db.patch(s.f.sourceSnapshotId, { objectKey: pin.r2Key, contentHash: pin.contentHash, sourceRevision: pin.sourceRevision })
+  })
+  vi.mocked(getRequestHeader).mockReturnValue('audio_admission_fixture_123456')
 }
 
 test.each([
@@ -429,7 +451,8 @@ test.each(['flashcards', 'quiz'] as const)('real %s handler retains dev output a
   expectDev(`nitro.${name}.oversize`, result)
 })
 
-test('real audio generate handler retains the completed legacy job result', async () => {
+test.each([false, true])('real audio generate handler retains the completed legacy job result with responses=%s', async responses => {
+  await enableOrdinaryAudioResponses(responses)
   const { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } = await import('../utils/audio-overview-job-auth')
   const taskId = await s.t.run(async ctx => (await ctx.db.get(r.jobId))!.taskId)
   const key = `legacy_${taskId}`
@@ -438,37 +461,57 @@ test('real audio generate handler retains the completed legacy job result', asyn
   await s.t.run(ctx => ctx.db.patch(r.jobId, { capabilityHash }))
   vi.mocked(readBody).mockResolvedValue({ taskId })
   const cost = measureRequestCost()
-  expectDev('nitro.audio.generate.legacy', await outcome(() => audioGenerate(event)))
-  expectRequestCost('audio.generate.legacy', cost, 1)
+  const result = await outcome(() => audioGenerate(event))
+  expect(result).toHaveProperty('value')
+  if (responses) expectEnabledAudioParity('audio.generate.legacy', result, cost)
+  else {
+    expectDev('nitro.audio.generate.legacy', result)
+    expectRequestCost('audio.generate.legacy', cost, 1)
+  }
   expect(generateCompletion).not.toHaveBeenCalled()
 })
 
-async function audioLaunch(mode: 'folder' | 'explicit') {
-  const roomId = await s.t.run(async ctx => {
-    await ctx.db.patch(s.f.documentId, { sourceRevision: `sha256:${'a'.repeat(64)}` })
-    return await ctx.db.insert('audioOverviewRooms', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId,
+async function audioLaunch(mode: 'folder' | 'explicit', responses = false) {
+  const { folderId, roomId, documentId } = await s.t.run(async ctx => {
+    const userId = HELP_OWNER.tokenIdentifier
+    const sourceRevision = `sha256:${'a'.repeat(64)}`
+    let { folderId, documentId } = s.f
+    if (responses) {
+      const { _id, _creationTime, ...document } = (await ctx.db.get(documentId))!
+      folderId = await ctx.db.insert('folders', { userId, name: 'Unrelated audio', documentCount: 1 })
+      documentId = await ctx.db.insert('documents', { ...document, folderId, sourceRevision })
+    } else await ctx.db.patch(documentId, { sourceRevision })
+    const roomId = await ctx.db.insert('audioOverviewRooms', { userId, folderId,
       title: 'New Audio Overview', createdAt: Date.now(), updatedAt: Date.now() })
+    return { folderId, roomId, documentId }
   })
   const launch = vi.fn(async () => Response.json({ accepted: true }, { status: 202 }))
   const launchEvent = { context: { ...eventContext, cloudflare: { env: { AUDIO_OVERVIEW_WORKFLOW: { fetch: launch } } } } } as never
-  const body = { folderId: s.f.folderId, roomId,
-    scope: mode === 'explicit' ? { mode, documentIds: [s.f.documentId] } : { mode },
+  const body = { folderId, roomId,
+    scope: mode === 'explicit' ? { mode, documentIds: [documentId] } : { mode },
     preferences: { lengthMinutes: 5, complexity: 'beginner' }, hostNames: { hostA: 'Maya', hostB: 'Leo' }, idempotencyKey: 'fresh_audio_request_123456' }
   return { body, launch, launchEvent }
 }
 
-test.each(['folder', 'explicit'] as const)('ordinary audio launches from a fresh %s reservation within the pinned request budget', async mode => {
-  const { body, launch, launchEvent } = await audioLaunch(mode)
+test.each([
+  ['folder', false], ['explicit', false], ['folder', true], ['explicit', true],
+] as const)('ordinary audio launches from a fresh %s reservation with responses=%s within the pinned request budget', async (mode, responses) => {
+  disclosure.responses = responses
+  const { body, launch, launchEvent } = await audioLaunch(mode, responses)
+  if (responses) vi.mocked(getRequestHeader).mockReturnValue('audio_admission_fixture_123456')
   vi.mocked(readBody).mockResolvedValue(body)
   const cost = measureRequestCost()
   const result = await audioGenerate(launchEvent)
   expect(result).toMatchObject({ accepted: true, status: 'accepted', duplicate: false, quota: { used: 1 } })
   expect(setResponseStatus).toHaveBeenCalledWith(launchEvent, 202)
   expect(launch).toHaveBeenCalledOnce()
-  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioLaunchSha256[mode])
-  expectRequestCost(`audio.generate.${mode}`, cost, 1)
-  expect(query).not.toHaveBeenCalled()
-  expect(mutation).toHaveBeenCalledOnce()
+  const fixture = responses ? `${mode}.responsesOn` : mode
+  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioLaunchSha256 as Record<string, string>)[fixture])
+  expectRequestCost(`audio.generate.${fixture}`, cost, 1)
+  if (!responses) {
+    expect(query).not.toHaveBeenCalled()
+    expect(mutation).toHaveBeenCalledOnce()
+  }
 })
 
 test.each(['destination', 'explicit source', 'secondary task', 'adopted task', 'reserved job'] as const)(
@@ -500,7 +543,8 @@ test.each(['destination', 'explicit source', 'secondary task', 'adopted task', '
   },
 )
 
-test('real audio interject handler retains a ready answer without delivery RPC', async () => {
+test.each([false, true])('real audio interject handler retains a ready answer with responses=%s', async responses => {
+  await enableOrdinaryAudioResponses(responses)
   const key = 'fixture_interjection_key'
   const { AUDIO_OVERVIEW_PROFILE_CURRENT: profile } = await import('../../shared/audio-overview-profile')
   await s.t.run(async ctx => {
@@ -513,12 +557,16 @@ test('real audio interject handler retains a ready answer without delivery RPC',
   const cost = measureRequestCost()
   const result = await outcome(() => audioInterject(event))
   expect(result).toHaveProperty('value')
-  expectDev('nitro.audio.interject.ready', result)
-  expectRequestCost('audio.interject.ready', cost, 1)
+  if (responses) expectEnabledAudioParity('audio.interject.ready', result, cost)
+  else {
+    expectDev('nitro.audio.interject.ready', result)
+    expectRequestCost('audio.interject.ready', cost, 1)
+  }
   expect(generateCompletion).not.toHaveBeenCalled()
 })
 
-test('off-state audio interjection reserves, scripts and renders with dev read counts', async () => {
+test.each([false, true])('audio interjection reserves, scripts and renders with responses=%s and dev read counts', async responses => {
+  await enableOrdinaryAudioResponses(responses)
   const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
   await s.t.run(async ctx => {
     const row = (await ctx.db.get(r.interjectionV2Id))!
@@ -552,9 +600,10 @@ test('off-state audio interjection reserves, scripts and renders with dev read c
   expect(response).toMatchObject({ schemaVersion: 2, artifactId: expect.any(String), totalDurationMs: 1000, utterances: [expect.objectContaining({ text: source }), expect.objectContaining({ text: source })] })
   expect(render).toHaveBeenCalledOnce()
   expect(generateCompletion).toHaveBeenCalledTimes(2)
-  expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference))).toEqual(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish']
-    .map(name => `audioOverviewInterjectionsV2:${name}`))
-  expectRequestCost('audioInterjection', cost, 1)
+  expect(mutation.mock.calls.map(([reference]) => getFunctionName(reference)).filter(name => !name.startsWith('learnV2Assistance:') && !name.endsWith(':getForOwnerDelivery')))
+    .toEqual(['reserve', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish'].map(name => `audioOverviewInterjectionsV2:${name}`))
+  if (responses) expectEnabledAudioParity('audioInterjection', response, cost)
+  else expectRequestCost('audioInterjection', cost, 1)
 })
 
 async function audioWorkerCapability() {
@@ -565,18 +614,23 @@ async function audioWorkerCapability() {
   vi.mocked(getRequestHeader).mockReturnValue(capability)
 }
 
-test('real audio step handler retains the existing workflow plan without new admission RPC', async () => {
+test.each([false, true])('real audio step handler retains the existing workflow plan with responses=%s', async responses => {
+  await enableOrdinaryAudioResponses(responses)
   await audioWorkerCapability()
-  vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare', legacyWorkerField: true })
+  vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare', ...(!responses ? { legacyWorkerField: true } : {}) })
   const cost = measureRequestCost(s.t)
   const result = await outcome(() => audioStep(event))
   expect(result).toHaveProperty('value.ok', true)
-  expectDev('nitro.audio.step.existing', result)
-  expectRequestCost('audio.step.existing', cost, 1)
+  if (responses) expectEnabledAudioParity('audio.step.existing', result, cost)
+  else {
+    expectDev('nitro.audio.step.existing', result)
+    expectRequestCost('audio.step.existing', cost, 1)
+  }
   expect(generateCompletion).not.toHaveBeenCalled()
 })
 
 type AudioReplayStage = 'scene-context' | 'claim-render' | 'commit-scene' | 'publish' | 'align' | 'fail'
+const audioReplayStages: AudioReplayStage[] = ['scene-context', 'claim-render', 'commit-scene', 'publish', 'align', 'fail']
 
 async function audioReplay(stage: AudioReplayStage) {
   await audioWorkerCapability()
@@ -620,17 +674,21 @@ async function audioReplay(stage: AudioReplayStage) {
   return { body: { ...common, error: 'Replay of a failure notification' }, expected: { changed: false } }
 }
 
-test.each<AudioReplayStage>(['scene-context', 'claim-render', 'commit-scene', 'publish', 'align', 'fail'])(
-  'ordinary audio %s replay stays within the pinned request budget', async (stage) => {
+test.each(audioReplayStages.flatMap(stage => [false, true].map(responses => [stage, responses] as const)))(
+  'ordinary audio %s replay with responses=%s stays within the pinned request budget', async (stage, responses) => {
+    await enableOrdinaryAudioResponses(responses)
     const { body, expected } = await audioReplay(stage)
     vi.mocked(readBody).mockResolvedValue(body)
     const cost = measureRequestCost(s.t)
     const result = await audioStep(event)
     expect(result).toMatchObject({ ok: true, ...expected })
-    expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioReplaySha256[stage])
     const combined = stage === 'scene-context' || stage === 'commit-scene'
-    expectRequestCost(`audio.step.${stage}`, cost, combined ? 0 : 1)
-    if (combined) expect(query).toHaveBeenCalledOnce()
+    if (responses) expectEnabledAudioParity(`audio.step.${stage}`, result, cost)
+    else {
+      expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioReplaySha256[stage])
+      expectRequestCost(`audio.step.${stage}`, cost, combined ? 0 : 1)
+      if (combined) expect(query).toHaveBeenCalledOnce()
+    }
     expect(generateCompletion).not.toHaveBeenCalled()
     expect(fetchMedia).not.toHaveBeenCalled()
   },

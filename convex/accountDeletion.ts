@@ -19,7 +19,7 @@ import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER } from '../shared/adaptive-learn-storage-manifest'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
-import { assertPilotCleanupAuthority } from './lib/learnV2PilotBoundary'
+import { assertPilotCleanupAuthority, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 
 export { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 
@@ -359,7 +359,7 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
 async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationCtx, table: TableName, userId: string) {
   if (LEARN_MEASUREMENT_CAPABILITIES.responses && table === 'learnAssessmentOpportunities') {
     const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
-    for (const row of rows) await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: 'cancelled', reasonCode: 'account_deleted' })
+    for (const row of rows) if (!hasStoredPilotScope(row)) await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: 'cancelled', reasonCode: 'account_deleted' })
     return await deleteRows(ctx, rows)
   }
   if (table === 'learnMeasurementReportRuns') return await deleteMeasurementReportRunsBatch(ctx, userId)
@@ -1013,7 +1013,10 @@ async function performCleanupRow(ctx: ActionCtx, row: PendingCleanupRow): Promis
     outcome = await ctx.runMutation(internal.accountDeletion.performConvexStorageCleanup, { id: row._id })
   }
   else {
-    outcome = await ctx.runAction(internal.documentActions.performCleanupAttempt, { id: row._id })
+    const input = row.pilotRetirementId ? { id: row._id } : {
+      kind: row.kind, userId: row.userId, documentId: row.documentId, r2Key: row.r2Key, scanPage: row.scanPage,
+    }
+    outcome = await ctx.runAction(internal.documentActions.performCleanupAttempt, input)
     if (outcome.ok) {
       if ('done' in outcome && outcome.done === false) {
         await ctx.runMutation(internal.accountDeletion.recordCleanupProgress, {

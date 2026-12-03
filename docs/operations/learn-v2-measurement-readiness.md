@@ -156,6 +156,8 @@ Keep a completion record with the marker ID, deployment and commit, UTC completi
 
 Pilot novelty uses the learner's existing exposure rows across ordinary and pilot scope. New grants have a private stimulus index key on the existing exposure row. Older grants resolve through their stored case IDs. Only pilot exposures create the separate hash history that survives retirement and appears in personal export. Ordinary grants keep the `dev` export collections. Verify that exposure before delivery prevents an ungranted cold or delayed check from counting as a learner miss. Expiry uses exposures before the check window closed, and a successful grant fixes the novelty decision for that check. Episode and first-check reports classify the stored `novel_item_unavailable` reason as `invalid_item_novelty`. An incomplete legacy lookup remains retryable until the verification deadline. Persistent verification failure settles as system-side unavailability.
 
+Verify the same stored reason and report disposition when an expired pilot check is terminalized through the response command. If verification is incomplete, the command leaves the check open for due work.
+
 ## Pending owner work before collection
 
 The proof does not establish the owner decisions and environment checks below; synthetic approvals authorize none of them.

@@ -1,4 +1,5 @@
 import { isRetiringPilot, outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -1265,7 +1266,7 @@ export const failSealedMasteryScoring = pilotInternalMutation({
     await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
     await ctx.db.patch(job._id, { status: dispatched ? 'blocked' : 'queued', leaseToken: undefined, leaseExpiresAt: undefined,
       terminalReason: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable', revision: job.revision + 1, updatedAt: Date.now() })
-    await ctx.db.patch(opportunity._id, { phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
+    await patchLearnCheckProgress(ctx, opportunity, { phase: dispatched ? 'reconciliation_required' : 'retryable_failure',
       reasonCode: dispatched ? 'provider_outcome_requires_reconciliation' : 'scorer_unavailable', revision: opportunity.revision + 1 })
   },
 })

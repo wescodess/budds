@@ -28,6 +28,7 @@ const alternateAuthority = {
   audioOverviewV2: ['appendAlignmentSegments'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
+  documentActions: ['performCleanupAttempt'],
   folders: ['deleteFolder', 'resolveScope', 'setReferenceScope'],
   learnAdaptive: ['requestThreadDeletion', 'submitResponse'],
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],

@@ -306,13 +306,15 @@ export default definePilotRoute(async (event) => {
       statusCode: 500,
       message: "Convex client unavailable",
     });
-  const checkScope = body?.folderId
-    ? createTeachingHelpGuard(event, convexClient, { folderId: body.folderId as Id<'folders'>,
-        documentIds: body.scope?.mode === 'explicit' ? body.scope.documentIds as Id<'documents'>[] : undefined }, 'audio',
-        { audioOverviewRooms: body.roomId, tasks: body.taskId })
-    : createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true, scope: null }, convexClient);
-  const authorizeHelp = async () => { await checkScope(); };
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses) await authorizeHelp();
+  const folderId = body?.folderId as Id<'folders'> | undefined;
+  const documentIds = body?.scope?.mode === 'explicit' ? body.scope.documentIds as Id<'documents'>[] : undefined;
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const admit = createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true,
+      scope: folderId ? { references: [{ kind: 'folder', id: folderId }] } : null,
+      ...(folderId ? { audioSources: { documentIds } } : {}),
+    }, convexClient);
+    await admit();
+  }
   const config = useRuntimeConfig(event);
   const jobSecret = readConfiguredRuntimeValue(
     config.audioOverviewJobSecret,
@@ -382,7 +384,10 @@ export default definePilotRoute(async (event) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/authoritative immutable revision/i.test(message)) {
-        if (!LEARN_MEASUREMENT_CAPABILITIES.responses) await authorizeHelp();
+        const checkScope = createTeachingHelpGuard(event, convexClient, { folderId, documentIds }, 'audio',
+          { audioOverviewRooms: body.roomId, tasks: body.taskId });
+        const authorizeHelp = async () => { await checkScope(); };
+        await authorizeHelp();
         const repairing = await repairLegacySourceIdentities(
           event,
           convexClient,

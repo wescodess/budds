@@ -2,8 +2,7 @@ import { normalizedInstructionalCaseFingerprint, pilotCheckSeparationStatus } fr
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { readPilotCheckDisposition, retainPilotStimulusExposure, stimulusExposureHash } from './learnV2PilotStimulusExposure'
-import { applyPilotCheckDisposition, closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
-import { pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { closePilotCheckForSeparation, recordPilotCheckDenial } from './learnV2MeasurementDueWork'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -211,7 +210,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision, authority.studyCase)
   if (reason) {
     if (reason === 'novel_item_unavailable' && authority.assignment?.status === 'admitted' && hasStoredPilotScope(row))
-      await applyPilotCheckDisposition(ctx, authority.assignment, row, pilotCheckDisposition(reason, row.purpose.kind), false)
+      await recordPilotCheckDenial(ctx, authority.assignment, row, 'stimulus_exposed')
     return unavailable(reason)
   }
   const pins = row.assessmentPins

@@ -12,8 +12,8 @@ import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
-import { applyPilotCheckDisposition, materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
-import { pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './learnV2MeasurementDueWork'
+import { isCheckFailurePhase, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
 import { readPilotCheckDisposition } from './learnV2PilotStimulusExposure'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
@@ -49,17 +49,20 @@ export async function readLearnDelayedCheckBinding(ctx: MutationCtx | QueryCtx, 
 
 export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>,
   current?: Doc<'studySessions'>): Promise<'completed' | 'missed' | 'cancelled' | null> {
+  const pilot = hasStoredPilotScope(row)
+  if (pilot && !row.submissionId && !isCheckFailurePhase(row.phase)) return null
   const now = Date.now()
   const systemLate = isLearnSystemMissingReason(row.reasonCode)
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase) ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
   if (!status || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)) return null
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
-  if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(systemLate ? ['missed'] : [])].includes(binding.session.status)) return null
+  const correctMiss = systemLate || pilot && status === 'cancelled'
+  if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(correctMiss ? ['missed'] : [])].includes(binding.session.status)) return null
   const { session } = binding
   // Operational closure keeps the accepted content and assistance revision pinned.
   await ctx.db.patch(session._id, { status, ...(status === 'missed' ? { missedAt: now, auditReasonCode: 'session_expired' }
-    : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(systemLate ? { missedAt: undefined } : {}) } : {}) })
+    : status === 'cancelled' ? { auditReasonCode: row.reasonCode ?? 'assessment_unavailable', ...(correctMiss ? { missedAt: undefined } : {}) } : {}) })
   return status
 }
 
@@ -69,8 +72,8 @@ async function recordCheckCapacityMissing(ctx: MutationCtx, assignment: Admitted
   if (row.userId !== assignment.userId || row.assignmentId !== assignment._id) throw new Error('Learn check capacity scope conflicts')
   if (row.submissionId || row.authoritativeAttemptId || !['preparing', 'ready', 'test_open'].includes(row.phase)
     || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
-  if (hasStoredPilotScope(row)) return await applyPilotCheckDisposition(ctx, assignment, row, pilotCheckDisposition(LEARN_SYSTEM_CHECK_CAPACITY, row.purpose.kind), true)
-  await ctx.db.patch(row._id, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
+  if (hasStoredPilotScope(row)) return await settlePilotCheck(ctx, assignment, row, { kind: 'capacity_exhausted' })
+  await patchOrdinaryLearnCheckClosure(ctx, row, { phase: 'cancelled', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_CHECK_CAPACITY,
     eligibleAt: undefined, revision: row.revision + 1 })
   const closed = (await ctx.db.get(row._id))!
   await finalizeLearnDelayedCheckSession(ctx, assignment.userId, closed)
@@ -138,7 +141,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, noveltyVerified)
   if (reason) {
     if (reason === 'novel_item_unavailable' && hasStoredPilotScope(row))
-      await applyPilotCheckDisposition(ctx, assignment, row, pilotCheckDisposition(reason, row.purpose.kind), false)
+      await recordPilotCheckDenial(ctx, assignment, row, 'stimulus_exposed')
     return blocked(reason)
   }
   if (row.userId !== assignment.userId || row.contextPins.kind === 'calibration') return blocked('pins_mismatch')

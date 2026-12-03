@@ -1,6 +1,7 @@
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
-import { closePilotCheckForSeparation } from './learnV2MeasurementDueWork'
+import { closePilotCheckForSeparation, settlePilotCheck } from './learnV2MeasurementDueWork'
+import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { LearnAccessError, LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
@@ -704,15 +705,27 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (row.submissionId) return unavailable('already_accepted')
   if (request.expectedRevision !== row.revision) return unavailable('stale_revision')
   if ('stage' in row ? row.status !== 'open' : !['preparing', 'ready', 'test_open'].includes(row.phase)) return unavailable('unavailable')
+  const pilot = 'assessmentPins' in row && hasStoredPilotScope(row)
+  let reason = request.reason
+  let revision = row.revision + 1
+  if (pilot) {
+    const assignment = await matchingAssignment(ctx, userId, row)
+    if (assignment?.status !== 'admitted') return unavailable('unavailable')
+    const settled = await settlePilotCheck(ctx, assignment, row, { kind: 'learner_request', separation: 'available' })
+    if (settled?.kind === 'retry') return unavailable(settled.reasonCode)
+    if (!settled) return unavailable('unavailable')
+    reason = settled.phase === 'abandoned' ? 'abandoned' : 'cancelled'
+    revision = settled.row.revision
+  }
   const result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
-    revision: row.revision + 1, reasonCode: request.reason, terminalizedAt: Date.now() })
+    revision, reasonCode: reason, terminalizedAt: Date.now() })
   if (row.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
   await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: result.terminalizedAt, ...anchors(row), idempotencyKeyHash, requestDigest: await digest(request),
     commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION, target: result.target, result })
   if ('stage' in row) await ctx.db.patch(row._id, { status: 'terminal', terminalReason: result.reasonCode, revision: result.revision })
-  else {
-    await ctx.db.patch(row._id, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
+  else if (!pilot) {
+    await patchOrdinaryLearnCheckClosure(ctx, row, { phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     await finalizeLearnDelayedCheckSession(ctx, userId, { ...row, phase: result.reasonCode, reasonCode: result.reasonCode, revision: result.revision })
     const assignment = await matchingAssignment(ctx, userId, row)
     const firstCheck = await readLearnFirstCheckFact(ctx, userId, row)

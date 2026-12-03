@@ -7,9 +7,19 @@
       "rows": 6,
       "writes": 3
     },
+    "audio.generate.explicit.responsesOn": {
+      "ranges": 67,
+      "rows": 43,
+      "writes": 3
+    },
     "audio.generate.folder": {
       "ranges": 10,
       "rows": 6,
+      "writes": 3
+    },
+    "audio.generate.folder.responsesOn": {
+      "ranges": 68,
+      "rows": 44,
       "writes": 3
     },
     "audio.generate.legacy": {
@@ -17,9 +27,19 @@
       "rows": 3,
       "writes": 0
     },
+    "audio.generate.legacy.responsesOn": {
+      "ranges": 53,
+      "rows": 27,
+      "writes": 0
+    },
     "audio.interject.ready": {
       "ranges": 15,
       "rows": 14,
+      "writes": 0
+    },
+    "audio.interject.ready.responsesOn": {
+      "ranges": 236,
+      "rows": 140,
       "writes": 0
     },
     "audio.step.align": {
@@ -27,9 +47,19 @@
       "rows": 12,
       "writes": 0
     },
+    "audio.step.align.responsesOn": {
+      "ranges": 127,
+      "rows": 73,
+      "writes": 0
+    },
     "audio.step.claim-render": {
       "ranges": 4,
       "rows": 3,
+      "writes": 0
+    },
+    "audio.step.claim-render.responsesOn": {
+      "ranges": 107,
+      "rows": 62,
       "writes": 0
     },
     "audio.step.commit-scene": {
@@ -37,12 +67,27 @@
       "rows": 14,
       "writes": 0
     },
+    "audio.step.commit-scene.responsesOn": {
+      "ranges": 173,
+      "rows": 102,
+      "writes": 0
+    },
     "audio.step.existing": {
       "ranges": 18,
       "rows": 11,
       "writes": 0
     },
+    "audio.step.existing.responsesOn": {
+      "ranges": 175,
+      "rows": 100,
+      "writes": 0
+    },
     "audio.step.fail": {
+      "ranges": 3,
+      "rows": 2,
+      "writes": 0
+    },
+    "audio.step.fail.responsesOn": {
       "ranges": 3,
       "rows": 2,
       "writes": 0
@@ -52,14 +97,29 @@
       "rows": 9,
       "writes": 3
     },
+    "audio.step.publish.responsesOn": {
+      "ranges": 122,
+      "rows": 74,
+      "writes": 3
+    },
     "audio.step.scene-context": {
       "ranges": 21,
       "rows": 13,
       "writes": 0
     },
+    "audio.step.scene-context.responsesOn": {
+      "ranges": 227,
+      "rows": 131,
+      "writes": 0
+    },
     "audioInterjection": {
       "ranges": 33,
       "rows": 32,
+      "writes": 11
+    },
+    "audioInterjection.responsesOn": {
+      "ranges": 411,
+      "rows": 239,
       "writes": 11
     },
     "flashcards.room.taskfalse": {
@@ -180,7 +240,9 @@
   },
   "audioLaunchSha256": {
     "explicit": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
-    "folder": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3"
+    "explicit.responsesOn": "8365ab0346c8b0a7e17acd3b8b25870342ae195430d90895c7754e6fb15b2a7a",
+    "folder": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
+    "folder.responsesOn": "8365ab0346c8b0a7e17acd3b8b25870342ae195430d90895c7754e6fb15b2a7a"
   },
   "audioReplaySha256": {
     "align": "19c029e6062611da0b131f0b00621269dbac26768af413b0393a50a50dd2ca49",
@@ -189,5 +251,17 @@
     "fail": "4692962246347ffa511deb3d1bbba1ac457e0ce42c8ca67503c9124224d28102",
     "publish": "0b96324e369ece69688d9ebdf4e03e78f343a21173f7de21d69c7be13a8a8dfb",
     "scene-context": "5dfc097c457b65d6ee97e2ced2a5dd6288332ea19daec98e1f47daa645f2d090"
+  },
+  "audioResponsesOnSha256": {
+    "audio.generate.legacy.responsesOn": "2b2ee7c67035f4273ae67aee329d9e9f7bc5b7a96365750438d519c87025eb92",
+    "audio.interject.ready.responsesOn": "849d5980bcfc2d6c9d30e5dab8ad11bc2f3b93ad3b66817db5bf3320d74fbd61",
+    "audio.step.align.responsesOn": "19c029e6062611da0b131f0b00621269dbac26768af413b0393a50a50dd2ca49",
+    "audio.step.claim-render.responsesOn": "905b7787dc5ce95c47649b0a63276d93e245f520fffd84a9b698c0d35ac55f38",
+    "audio.step.commit-scene.responsesOn": "df004be61795359b0bbe12b6164276671a0cb387359ab33b8e3768319cf831d5",
+    "audio.step.existing.responsesOn": "409bf076d36ba52597820fbfee68c2e57f32e5c803682544e7a559d21da69ba4",
+    "audio.step.fail.responsesOn": "4692962246347ffa511deb3d1bbba1ac457e0ce42c8ca67503c9124224d28102",
+    "audio.step.publish.responsesOn": "0b96324e369ece69688d9ebdf4e03e78f343a21173f7de21d69c7be13a8a8dfb",
+    "audio.step.scene-context.responsesOn": "5dfc097c457b65d6ee97e2ced2a5dd6288332ea19daec98e1f47daa645f2d090",
+    "audioInterjection.responsesOn": "1607bde5faaf8a353d6ffb51b9156861c0ca8de6ab33226a427cbde929998bcd"
   }
 }

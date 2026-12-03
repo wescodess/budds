@@ -17,7 +17,7 @@ export { LEARN_REPORT_PUBLICATION_POLICY_VERSION, LEARN_REPORT_MINIMUM_CONTRIBUT
 export { LEARN_V2_REPORT_PRECISION } from './learn-v2-measurement-report-math'
 
 export const LEARN_V2_MEASUREMENT_REPORT_VERSION = 'learn-v2.measurement-report.v3' as const
-export const LEARN_REPORT_COLD_CLOSURE_REASONS = ['evidence_unavailable', 'novel_item_unavailable', 'missing_cold', LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY] as const
+export const LEARN_REPORT_COLD_CLOSURE_REASONS = ['evidence_unavailable', 'novel_item_unavailable', 'missing_cold', 'abandoned', 'scoring_attempt_limit', LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY] as const
 export const LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION = 'learn-v2.measurement-report-source.v4' as const
 export const LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION = 'learn-v2.measurement-report-query.v1' as const
 export const LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION = 'learn-v2.report-code.c6.2.v9' as const
@@ -31,7 +31,7 @@ export const LEARN_V2_REPORT_DISPOSITIONS = [
   'missing_cold', 'missing_delayed', 'abandoned', 'assisted_contaminated', 'invalid_item_novelty', 'evidence_unavailable',
   'pin_flow_treatment_mismatch', 'access_provider_blocked', 'scoring_pending', 'reconciliation_required', 'valid_scored',
 ] as const
-export const LEARN_REPORT_CHECK_CLOSURE_DISPOSITIONS = ['missing_cold', 'missing_delayed', 'abandoned', 'invalid_item_novelty', 'evidence_unavailable'] as const
+export const LEARN_REPORT_CHECK_CLOSURE_DISPOSITIONS = ['missing_cold', 'missing_delayed', 'abandoned', 'invalid_item_novelty', 'evidence_unavailable', 'reconciliation_required'] as const
 export const LEARN_V2_REPORT_RESPONSE_KINDS = ['keyed', 'numeric', 'ordered', 'bounded_rubric'] as const
 export const LEARN_V2_REPORT_STARTING_BANDS = ['0_40', '40_80', '80_100', 'unknown', 'all'] as const
 export const LEARN_V2_REPORT_SENSITIVITY_POLICY_VERSION = 'learn-v2.exclude-observed-instrumentation-flags.v1' as const

@@ -6,7 +6,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { materializeLearnMeasurementAssignment } from './learnV2MeasurementDueWork'
-import { pilotCheckDisposition } from './learnV2PilotCheckDisposition'
+import { isCheckFailurePhase, patchLearnCheckProgress, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
 import { enqueueLearnOpportunityEdges, isRetiringLearnDueWork, learnDueWorkEnabled, learnOpeningWorkFaultedInWindow, retireLearnOpportunityDueWork } from './learnV2DueWorkQueue'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
@@ -262,15 +262,15 @@ function sameOpportunityFact(previous: Record<string, unknown>, next: Record<str
 export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignment: Pick<AdmittedAssignment, 'userId' | 'epoch' | 'learningVoidId'>, row: Doc<'learnAssessmentOpportunities'>) {
   ctx = pilotMarkerReadContext(ctx)
   if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return null
-  const pilotDisposition = hasStoredPilotScope(row) ? pilotCheckDisposition(row.reasonCode, row.purpose.kind) : null
+  const pilot = hasStoredPilotScope(row)
+  const pilotDisposition = pilot ? pilotCheckDisposition(row.reasonCode, row.purpose.kind) : null
   const faulted = await retireLearnOpportunityDueWork(ctx, row)
-  if (faulted && row.purpose.kind === 'measurement_delayed' && ['abandoned', 'cancelled', 'invalid'].includes(row.phase) && Date.now() >= row.closeAt
+  if (!pilot && faulted && row.purpose.kind === 'measurement_delayed' && isCheckFailurePhase(row.phase) && Date.now() >= row.closeAt
     && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
     && (row.phase !== 'abandoned' || row.reasonCode !== LEARN_SYSTEM_DUE_WORK_LATE) && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
-    && pilotDisposition?.reportDisposition !== 'invalid_item_novelty'
     && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))) {
     row = { ...row, phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-    await ctx.db.patch(row._id, { phase: row.phase, operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
+    await patchOrdinaryLearnCheckClosure(ctx, row, { phase: 'abandoned', operationalEligibility: row.operationalEligibility, reasonCode: row.reasonCode, revision: row.revision })
     await finalizeLearnDelayedCheckSession(ctx, assignment.userId, row)
   }
   const previous = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q => q.eq('userId', assignment.userId).eq('fact.assessmentOpportunityId', row._id)).order('desc').first()
@@ -309,14 +309,13 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
     if (row?.userId === work.userId && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, work.userId)) return
-    if (row && row.userId === work.userId && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
+    if (row && row.userId === work.userId && !hasStoredPilotScope(row) && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
-      && !(hasStoredPilotScope(row) && pilotCheckDisposition(row.reasonCode, row.purpose.kind)?.reportDisposition === 'invalid_item_novelty')
       && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))
       && !row.submissionId && !row.deliveryGrantId && !row.authoritativeAttemptId && !(row.eligibleAt !== undefined && row.eligibleAt < row.closeAt)
       && learnOpeningWorkFaultedInWindow(work, row.closeAt)) {
       const closed = { ...row, phase: 'abandoned' as const, operationalEligibility: 'blocked' as const, reasonCode: LEARN_SYSTEM_DUE_WORK_LATE, revision: row.revision + 1 }
-      await ctx.db.patch(row._id, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
+      await patchOrdinaryLearnCheckClosure(ctx, row, { phase: closed.phase, operationalEligibility: closed.operationalEligibility, reasonCode: closed.reasonCode, revision: closed.revision })
       await finalizeLearnDelayedCheckSession(ctx, work.userId, closed)
       const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
       if (assignment?.userId === work.userId && assignment.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, closed)
@@ -513,8 +512,9 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
   const mixed = input.flow !== assignment.flow
   if (mixed && !assignment.exclusionReasons.includes('mixed_flow')) await ctx.db.patch(assignment._id, { exclusionReasons: [...assignment.exclusionReasons, 'mixed_flow'] })
   const coldDisposition = hasStoredPilotScope(cold) ? pilotCheckDisposition(cold.reasonCode, cold.purpose.kind) : null
-  if ((mixed || !cold.submissionId) && cold.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY && coldDisposition?.kind !== 'closed') {
-    await ctx.db.patch(cold._id, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
+  if ((mixed || !cold.submissionId) && cold.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY && coldDisposition?.kind !== 'closed'
+    && (!hasStoredPilotScope(cold) || !isCheckFailurePhase(cold.phase))) {
+    await patchLearnCheckProgress(ctx, cold, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
     await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(cold._id))!)
   }
   ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)

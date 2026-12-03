@@ -1,5 +1,6 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { hasLearnReflowPlanAuthority, hasLearnStartedSessionBinding, isDedicatedLearnCheck, isLearnCanvasColdContinuation, readLearnOrdinaryPlanSessions, readLearnCarriedSessions, readLearnFixedPlanChecks, requireLearnActiveWorkPlan, learnSessionReadLimit } from './lib/learnV2FixedChecks'
 import { v } from 'convex/values'
 import { z } from 'zod'
@@ -260,6 +261,7 @@ export const markExpiredSessionsMissed = mutation({
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && session.assessmentPurpose === 'measurement_delayed' && session.assessmentOpportunityId
         && ['planned', 'ready', 'in_progress'].includes(session.status) && now >= (session.scheduledEndAt ?? session.scheduledStartAt)) {
         const opportunity = await ctx.db.get(session.assessmentOpportunityId)
+        if (hasStoredPilotScope(opportunity)) continue
         const terminal = opportunity && !opportunity.submissionId && await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session)
         if (terminal) {
           if (terminal === 'missed') {
@@ -298,7 +300,7 @@ export const markStudySessionMissed = mutation({
     let revision = session.revision + 1
     if (isDedicatedLearnCheck(session)) {
       const opportunity = await ctx.db.get(session.assessmentOpportunityId!)
-      if (!opportunity || await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session) !== 'missed') throw new Error('Fixed check window is unavailable')
+      if (!opportunity || hasStoredPilotScope(opportunity) || await finalizeLearnDelayedCheckSession(ctx, userId, opportunity, session) !== 'missed') throw new Error('Fixed check window is unavailable')
       revision = session.revision
     } else await ctx.db.patch(session._id, { status: 'missed', revision, missedAt: now, auditReasonCode: 'session_expired' })
     const response = { _id: session._id, status: 'missed' as const, revision }

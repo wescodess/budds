@@ -103,7 +103,7 @@ function dueTodayChecks(checks: Doc<'learnAssessmentOpportunities'>[], now: numb
     && row.submissionId === undefined && ['preparing', 'ready', 'test_open'].includes(row.phase) && row.openAt <= now && now < row.closeAt)
 }
 
-type UnplayableCheck = { row: Doc<'learnAssessmentOpportunities'>, assignment: AdmittedAssignment, reasonCode: string }
+type UnplayableCheck = { row: Doc<'learnAssessmentOpportunities'>, assignment: AdmittedAssignment, reasonCode: string, separation: 'available' | 'unavailable' }
 export type TodayLesson = { assessment: TodayAssessment, own: TodayAssessment, unplayable: UnplayableCheck[] }
 
 function canvasTodayAssignment(assignment: Doc<'learnMeasurementAssignments'> | null): assignment is AdmittedAssignment {
@@ -143,10 +143,11 @@ async function gateTodayLesson(ctx: QueryCtx | MutationCtx, userId: string, sess
   for (const { row, resolved } of disclosure.checks) {
     const assignment = row.assignmentId && !row.submissionId && isLearnAssessmentTestOnly(row.purpose) ? await ctx.db.get(row.assignmentId) : null
     if (assignment?.userId === userId && canvasTodayAssignment(assignment)) {
-      if (await pilotCheckSeparationStatus(ctx, userId, row) === 'incomplete') return { kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE }
+      const separation = await pilotCheckSeparationStatus(ctx, userId, row)
+      if (separation === 'incomplete') return { kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE }
       const reasonCode = await unplayableReason(ctx, assignment, row)
       if (reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return { kind: 'blocked', reasonCode }
-      unplayable.push({ row, assignment, reasonCode })
+      unplayable.push({ row, assignment, reasonCode, separation })
     } else if (!resolved || row.submissionId || row.phase !== 'test_open' || isLearnAssessmentTestOnly(row.purpose))
       return { kind: 'blocked', reasonCode: 'open_check_unavailable' }
   }
@@ -171,7 +172,7 @@ export async function resolveTodayLesson(ctx: QueryCtx | MutationCtx, userId: st
   if (assessment.kind === 'teach') {
     const separation = await pilotCheckSeparationStatus(ctx, userId, assessment.opportunity)
     if (separation === 'incomplete') return gatedLesson(assessment, { kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE })
-    if (separation === 'unavailable') return { assessment, own: assessment, unplayable: [{ row: assessment.opportunity, assignment: assessment.assignment, reasonCode: 'evidence_unavailable' }] }
+    if (separation === 'unavailable') return { assessment, own: assessment, unplayable: [{ row: assessment.opportunity, assignment: assessment.assignment, reasonCode: 'evidence_unavailable', separation }] }
   }
   return gatedLesson(assessment, await lessonGate(ctx, userId, session, assessment))
 }
@@ -184,9 +185,9 @@ export async function prepareTodayLesson(ctx: MutationCtx, userId: string, sessi
 }
 
 export async function closeUnplayableTodayChecks(ctx: MutationCtx, lesson: TodayLesson) {
-  for (const { row, assignment, reasonCode } of lesson.unplayable) {
+  for (const { row, assignment, reasonCode, separation } of lesson.unplayable) {
     const current = await ctx.db.get(row._id)
-    if (current) await closeUnplayableLearnCheck(ctx, assignment, current, reasonCode)
+    if (current) await closeUnplayableLearnCheck(ctx, assignment, current, reasonCode, current.revision === row.revision ? separation : undefined)
   }
 }
 

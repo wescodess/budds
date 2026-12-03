@@ -83,7 +83,7 @@ export async function pilotStimulusExposureStatus(ctx: ReadCtx, userId: string, 
 export async function readPilotCheckDisposition(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>, verifiedCase?: Doc<'learnAssessmentCases'> | null) {
   if (!hasStoredPilotScope(row) || row.deliveryGrantId || row.assessmentPins.kind !== 'measurement') return null
   const disposition = (reason: string | null) => pilotCheckDisposition(reason, row.purpose.kind)
-  if (row.reasonCode === 'novel_item_unavailable') return disposition(row.reasonCode)
+  if (row.reasonCode === 'novel_item_unavailable' || row.reasonCode === 'evidence_unavailable') return disposition(row.reasonCode)
   try {
     const studyCase = verifiedCase ?? await ctx.db.get(row.assessmentPins.itemPins.caseId)
     if (!studyCase || studyCase.userId !== row.userId) return disposition('evidence_unavailable')
