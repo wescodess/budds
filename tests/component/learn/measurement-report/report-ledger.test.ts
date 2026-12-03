@@ -1,6 +1,6 @@
 // Limits: one account and one grant; no clock, expiry, discovery-level shutdown or authority refusals, which named regressions in baseline-report.test.ts cover.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { computed, defineComponent, h, nextTick, shallowRef } from 'vue'
+import { computed, defineComponent, h, nextTick, shallowRef, watch } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { ConvexError } from 'convex/values'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
@@ -32,7 +32,7 @@ const ACTIONS = [
   'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -294,6 +294,22 @@ describe('Baseline report: model-based ledger', () => {
     type Shown = { shown: string | null, current: boolean }
     let lastView: Shown | null = null
     let pendingFrom: { at: number, view: Shown | null } | null = null
+    const VERIFYING: Kind[] = ['discover', 'ordinary', 'exact', 'cells']
+    const failedRead = (entry: Entry) => VERIFYING.includes(entry.kind) && entry.done
+      && (!entry.ok || (entry.kind === 'cells' && (entry.value as { status?: string }).status === 'failed'))
+    const windows = new Map<number, { start: number, failed?: boolean, ok?: boolean }>()
+    watch(() => {
+      const attempt = wrapper.session()?.state.facts.attempt
+      return attempt ? `${attempt.at}:${attempt.ok}` : ''
+    }, () => {
+      const attempt = wrapper.session()?.state.facts.attempt
+      if (!attempt) return
+      const window = windows.get(attempt.at)
+      if (attempt.ok === null && !window) windows.set(attempt.at, { start: ledger.entries.length })
+      else if (attempt.ok !== null && window && window.ok === undefined) {
+        Object.assign(window, { ok: attempt.ok, failed: ledger.entries.slice(window.start).some(failedRead) })
+      }
+    }, { flush: 'sync' })
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
     let previousLive = ''
     const outcomes = new Map<string, number>()
@@ -319,10 +335,19 @@ describe('Baseline report: model-based ledger', () => {
         reached.add('pending_kept_restriction')
       }
       else pendingFrom = null
+      for (const [at, window] of windows) {
+        if (window.ok === undefined) continue
+        if (window.failed) {
+          expect(window.ok).toBe(false)
+          reached.add('failed_read_failed_attempt')
+        }
+        windows.delete(at)
+      }
       const banners = wrapper.findAll('[data-testid^="baseline-banner-"]')
       if (banners.some(banner => /Refresh (to build|builds|this report)/.test(banner.text()))) expect(enabled('baseline-refresh')).toBe(true)
-      if (!session?.state.rechecking && banners.some(banner => banner.attributes('data-testid') !== 'baseline-banner-notice' && banner.text().includes('Try again'))) {
-        expect(RETRIES.some(id => enabled(id))).toBe(true)
+      for (const banner of banners.filter(banner => banner.text().includes('Try again'))) {
+        const retry = RETRIES.some(id => enabled(id))
+        expect(banner.attributes('data-testid') === 'baseline-banner-notice' ? retry || enabled('baseline-refresh') : retry).toBe(true)
       }
       lastView = viewNow
       const request = session?.state.request

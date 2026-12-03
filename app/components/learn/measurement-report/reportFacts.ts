@@ -14,7 +14,7 @@ export type RequestRecord = { id: string, cutoff: number, range: EnrollmentRange
 export type SessionPhase = 'discovering' | 'ready' | 'no_grant' | 'failed'
 export type ReportAction = 'copy' | 'export' | 'refresh' | 'retry' | 'recheck'
 export type NoticeScope = { target: string | null, seal: string | null, building: boolean, view: string | null, refusal: number | null, action: ReportAction | null }
-export type ReportNotice = { tone: 'warning' | 'destructive', title: string, body: string, recovery?: 'refresh' } & NoticeScope
+export type ReportNotice = { tone: 'warning' | 'destructive', title: string, body: string, recovery?: 'refresh' | 'repeat' } & NoticeScope
 export type ReportEvent = { text: string, after: string | null } & NoticeScope
 
 type ExactFact = { status: DecisionRequested, receipt: UnavailableManifest | null, at: number }

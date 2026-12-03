@@ -543,4 +543,15 @@ Resolve these against the real report API before building:
 - A download chosen from the Export menu returns focus to the Export trigger when it settles, whether it succeeds or fails.
 - A renewal that finds a newer run keeps the open measure drawer, its selection and its focus while the held report is shown. They're also kept after the replacement settles when it has the same measure.
 
+### 2026-12-03: every failed read fails its attempt, view snapshots and pending Refresh outcomes (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording: sentences are dropped while their control is off.
+
+**Change:**
+- Any read that fails during an attempt makes that attempt fail. This covers exact, manifest, cell pages (including a refused page) and discovery, and counts failures that arrive after a read was superseded or timed out. A later success can't clear it. The model-based harness checks that an attempt during which any verifying read failed is never marked successful.
+- When an attempt succeeds and a Refresh outcome hasn't been announced yet, "Try again" announces that outcome first ("The refresh didn’t finish.", "The new report sealed and is now shown." or "A newer report replaced this refresh."), and the outcome is then used up.
+- A pending attempt shows a snapshot of the view and build banner that were on screen when it started: a seal, a placeholder such as the first-report state, a build, an error or an unconfirmed seal. The snapshot stays for the whole attempt unless the session is suspended, the token is unconfirmed or expired, a refusal latch holds, or the held seal is refused. Startup discovery takes no snapshot, because nothing was rendered yet.
+- When the view offers an enabled "Try again" and the action's own control can't come back in that view (for example when a Refresh's polling stalls), the focus wait ends and focus moves to that "Try again".
+- "Try again in a moment." appears in the unconfirmed, error and incomplete-list banners only while their "Try again" is enabled. In the "Refresh didn’t start" notices it appears only while Refresh is enabled. The harness checks every banner and notice sentence that names a control.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

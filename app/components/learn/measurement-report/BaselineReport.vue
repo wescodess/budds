@@ -58,6 +58,12 @@ function recoverFocus() {
   const now = document.activeElement as HTMLButtonElement | null
   const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
   const waiting = !settled.value || (stranded === 'baseline-refresh' && !usableButton(stranded) && (!!building.value || refreshOpen.value || view.value.kind === 'loading'))
+  const recovery = RETRY_BUTTONS.map(usableButton).find(Boolean)
+  if (waiting && recovery && !usableButton(stranded)) {
+    stranded = null
+    if (lost || now === heading.value) recovery.focus()
+    return
+  }
   if (waiting) {
     if (lost && !usableButton(stranded)) heading.value?.focus()
     return
@@ -85,10 +91,12 @@ async function exportMenuClosed(event: Event) {
   await nextTick()
   if (settled.value) recoverFocus()
 }
+const retryHint = computed(() => rechecking.value ? '' : ' Try again in a moment.')
 const offersRetry = computed(() => view.value.kind === 'error' || listIncomplete.value || !!sealed.value?.latestUnconfirmed || recovery.value === 'retry')
 const noticeBody = computed(() => {
   const current = notice.value
-  if (!current || current.recovery !== 'refresh') return current?.body ?? ''
+  if (!current?.recovery) return current?.body ?? ''
+  if (current.recovery === 'repeat') return canRefresh.value ? `${current.body} Try again in a moment.` : current.body
   if (canRefresh.value) return `${current.body} Refresh this report before exporting.`
   return offersRetry.value && !rechecking.value ? `${current.body} Try again in a moment.` : current.body
 })
@@ -121,7 +129,7 @@ const banners = computed<Banner[]>(() => {
   if (build && !secondary) list.push(build)
   if (current.kind === 'sealed' && current.latestUnconfirmed) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unconfirmed', title: BANNER_TITLES.latestUnconfirmed,
-      body: 'An earlier sealed report for this range is shown instead. Try again in a moment.' })
+      body: `An earlier sealed report for this range is shown instead.${retryHint.value}` })
   }
   if (current.kind === 'sealed' && current.latestUnavailable) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: BANNER_TITLES.latestUnavailable,
@@ -132,7 +140,7 @@ const banners = computed<Banner[]>(() => {
       body: 'Reading baseline reports needs a viewer grant for this cohort. Ask the project owner to add one for your account; grants are set on the server, not on this page.' })
   }
   if (current.kind === 'error') {
-    list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-error', title: BANNER_TITLES.error, body: 'Nothing is shown in its place. Try again in a moment.' })
+    list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-error', title: BANNER_TITLES.error, body: `Nothing is shown in its place.${retryHint.value}` })
   }
   if (current.kind === 'placeholder') {
     if (current.placeholder === 'protocol_not_frozen') list.push({ tone: 'muted', icon: Lock, testid: 'baseline-banner-protocol', title: BANNER_TITLES.protocol,
@@ -145,7 +153,7 @@ const banners = computed<Banner[]>(() => {
         body: `Nothing has sealed for this cohort.${range && canRefresh.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
     }
     if (listIncomplete.value) list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-list-incomplete', title: BANNER_TITLES.listIncomplete,
-      body: 'A report may exist that isn’t listed here. Try again in a moment.' })
+      body: `A report may exist that isn’t listed here.${retryHint.value}` })
   }
   if (build && secondary) list.push(build)
   return list
