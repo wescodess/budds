@@ -13,8 +13,18 @@ const epochRefFields = {
   digest: learnDigestSchema,
 }
 
+export const learnTeachingCanonicalDigestSchema = z.string().regex(
+  /^sha256:[a-f0-9]{64}$/,
+  'Teaching epoch digest must use the sha256: prefix',
+)
+
 export const learnTeachingEpochRefSchema = z.strictObject(epochRefFields).readonly()
 export type LearnTeachingEpochRef = z.infer<typeof learnTeachingEpochRefSchema>
+
+export const learnTeachingPriorEpochRefSchema = z.strictObject({
+  epochId: epochRefFields.epochId,
+  digest: learnTeachingCanonicalDigestSchema,
+}).readonly()
 
 // A missing execution reference represents the frozen baseline.
 export const learnTeachingExecutionRefSchema = z.strictObject({
@@ -103,7 +113,7 @@ function rotr(value: number, bits: number): number {
   return (value >>> bits) | (value << (32 - bits))
 }
 
-function sha256Hex(text: string): string {
+export function sha256Hex(text: string): string {
   const input = new TextEncoder().encode(text)
   const paddedLength = Math.ceil((input.length + 9) / 64) * 64
   const padded = new Uint8Array(paddedLength)

@@ -11,6 +11,7 @@ import {
   learnTeachingEpochSchema,
   learnTeachingExecutionRefSchema,
   learnTeachingProtocolRefSchema,
+  sha256Hex,
   type LearnTeachingBaselineFallbackReason,
   type LearnTeachingEpochSnapshotInput,
 } from './lib/learnV2TeachingEpochContract'
@@ -205,6 +206,20 @@ describe('teaching epoch contracts', () => {
     expect(registry.lookup(second.epochId, second.digest)).toEqual(second)
   })
 
+  test('match NIST FIPS 180-4 and Web Crypto SHA-256 across standard and block-boundary inputs', async () => {
+    const webCryptoSha256Hex = async (text: string) => {
+      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+      return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+    }
+
+    expect(sha256Hex('')).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
+    expect(sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+
+    for (const sample of ['', 'abc', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64), 'é'.repeat(28)]) {
+      expect(sha256Hex(sample)).toBe(await webCryptoSha256Hex(sample))
+    }
+  })
+
   test('verify canonical SHA-256 snapshot digest independently of key order and defaults', async () => {
     const { digest, ...normalizedSnapshot } = epoch
     expect(digest).toBe(await privacyDigest(normalizedSnapshot))
@@ -288,6 +303,10 @@ describe('teaching epoch contracts', () => {
     expect(initialRegistry.lookup(epoch.epochId, epoch.digest)?.policies.generator).toBe('generator.v1')
 
     const priorApprovedRefs = [{ epochId: epoch.epochId, digest: epoch.digest }]
+    const bareHexPriorRef = { epochId: epoch.epochId, digest: epoch.digest.slice('sha256:'.length) }
+    expect(() => buildLearnTeachingEpochRegistry([epoch], [bareHexPriorRef]))
+      .toThrow('Teaching epoch digest must use the sha256: prefix')
+
     const changedSameId = makeEpoch({ policies: { generator: 'generator.v2' } })
     expect(() => buildLearnTeachingEpochRegistry([changedSameId], priorApprovedRefs))
       .toThrow(`Previously approved teaching epoch changed or removed: ${epoch.epochId}`)
@@ -306,6 +325,49 @@ describe('teaching epoch contracts', () => {
     expect(appendedRegistry.size).toBe(2)
     expect(appendedRegistry.lookup(epoch.epochId, epoch.digest)?.policies.generator).toBe('generator.v1')
     expect(appendedRegistry.lookup(nextTreatment.epochId, nextTreatment.digest)?.policies.generator).toBe('generator.v2')
+  })
+
+  test('isolate stored frozen snapshots from post-build caller mutations', () => {
+    const mutableSnapshot = {
+      epochId: 'fixture.mutable.1',
+      arm: 'treatment' as const,
+      supportedContracts: [contract],
+      convexAdapterVersion: epochSnapshot.convexAdapterVersion,
+      policies: { ...epochSnapshot.policies },
+      measurementProtocol: { ...protocol },
+      ownerPolicy: {
+        treatmentMeasurementEnrollment: 'refuse' as const,
+        sameEpochRepair: 'refuse' as const,
+        treatmentBaselineFallback: {
+          mode: 'allow' as const,
+          reasons: ['controls_off' as const],
+        },
+      },
+    }
+    const expectedDigest = computeLearnTeachingEpochDigest(mutableSnapshot)
+    const mutableInput = { ...mutableSnapshot, digest: expectedDigest }
+    const expectedSnapshot = structuredClone(mutableInput)
+    const registry = buildLearnTeachingEpochRegistry([mutableInput])
+
+    mutableInput.epochId = 'fixture.mutated'
+    mutableInput.convexAdapterVersion = 'adapter.mutated'
+    mutableInput.supportedContracts.length = 0
+    mutableInput.policies.generator = 'generator.mutated'
+    mutableInput.measurementProtocol.version = 'measurement.mutated'
+    mutableInput.ownerPolicy.sameEpochRepair = 'allow' as unknown as 'refuse'
+    mutableInput.ownerPolicy.treatmentBaselineFallback.reasons.push('unsupported_registration' as unknown as 'controls_off')
+
+    const stored = registry.lookup(expectedSnapshot.epochId, expectedDigest)
+    expect(stored).toEqual(expectedSnapshot)
+    expect(Object.isFrozen(stored)).toBe(true)
+    expect(Object.isFrozen(stored?.supportedContracts)).toBe(true)
+    expect(Object.isFrozen(stored?.policies)).toBe(true)
+    expect(Object.isFrozen(stored?.measurementProtocol)).toBe(true)
+    expect(Object.isFrozen(stored?.ownerPolicy)).toBe(true)
+    expect(Object.isFrozen(stored?.ownerPolicy.treatmentBaselineFallback)).toBe(true)
+    if (stored && stored.ownerPolicy.treatmentBaselineFallback !== 'refuse') {
+      expect(Object.isFrozen(stored.ownerPolicy.treatmentBaselineFallback.reasons)).toBe(true)
+    }
   })
 
   test('freeze the snapshot and default each owner slot to refusal', () => {
@@ -398,7 +460,18 @@ describe('teaching epoch contracts', () => {
     expect(Object.isFrozen(registry.LEARN_TEACHING_ADMISSION_CONTROLS)).toBe(true)
     expect(registry.APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
     expect(Object.isFrozen(registry.APPROVED_LEARN_TEACHING_EPOCHS)).toBe(true)
-    expect(registry.buildLearnTeachingEpochRegistry(registry.APPROVED_LEARN_TEACHING_EPOCHS, []).size).toBe(0)
+    expect(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS).toEqual([])
+    expect(Object.isFrozen(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS)).toBe(true)
+    for (const priorRef of registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS) {
+      expect(Object.isFrozen(priorRef)).toBe(true)
+      expect(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.lookup(priorRef.epochId, priorRef.digest)).not.toBeNull()
+    }
+    expect(
+      registry.buildLearnTeachingEpochRegistry(
+        registry.APPROVED_LEARN_TEACHING_EPOCHS,
+        registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS,
+      ).size,
+    ).toBe(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size)
     expect(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size).toBe(0)
     expect(registry.getFrozenLearnTeachingEpoch(epoch.epochId, epoch.digest)).toBeNull()
 
