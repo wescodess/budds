@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "kind": "html",
+  "file": "docs/design/learn-session-recovery/approved.html",
+  "notes": "Approved design \"Count with See all\" for #376 and #381 (round 2 of the gate). An html surface loads one static file for every case, so the single case stacks all 19 states as labelled sections inside one main element, each drawn at desktop width and again in a 390-wide frame; each capture covers every state in one theme and viewport. States cover the prerequisite block on Today and the Canvas (one, two and three gaps, See all open, check, pass, next gap, miss, source gone, error, plan changed) and the deferred map change (open session, two blockers, See all open, waiting for a result, taking longer, can't confirm, booked check, nothing in the way). Synthetic copy only, with no learner data, answer keys or rubrics. Review annotations above each frame are not product UI. Fill separation compares the check card with the page.",
+  "themes": [
+    "dark",
+    "light"
+  ],
+  "viewports": [
+    {
+      "width": 1280,
+      "height": 832
+    },
+    {
+      "width": 390,
+      "height": 844
+    },
+    {
+      "width": 320,
+      "height": 640
+    }
+  ],
+  "readySelector": "main[data-ready=true][data-concept=see-all]",
+  "contentSelector": "main[data-concept=see-all]",
+  "requiredFonts": [
+    "DM Sans",
+    "Inter"
+  ],
+  "surfaceSeparation": [
+    {
+      "selectors": [
+        "#p-check figure:first-of-type [data-separation=card]",
+        "body"
+      ],
+      "minContrast": 1.06
+    }
+  ],
+  "cases": [
+    {
+      "kind": "concept",
+      "state": "all-states"
+    }
+  ]
+}

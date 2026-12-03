@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "kind": "html",
+  "file": "docs/design/learn-session-flow/approved.html",
+  "notes": "Approved design \"Refined threshold\" for #379 (round 2 of the gate). One static file stacks every state as labelled sections inside one main element: worked example, practice, practice compared, the threshold, looking back, opening, the new case, missing parts on submit, help options, example in the dimmed drawer, back on the case after help, submitted, no new case ready, Canvas, and a phone-width row. Synthetic copy only, with no learner data, answer keys or rubrics. Review annotations above each frame are not product UI. The page compiles the proposed light and dark --input values and the #633 light --muted-foreground. Fill separation compares the new-case card with the page.",
+  "themes": ["dark", "light"],
+  "viewports": [
+    { "width": 1280, "height": 832 },
+    { "width": 390, "height": 844 },
+    { "width": 320, "height": 640 }
+  ],
+  "readySelector": "main[data-ready=true][data-concept=approved]",
+  "contentSelector": "main[data-concept=approved]",
+  "requiredFonts": ["DM Sans", "Inter"],
+  "surfaceSeparation": [
+    { "selectors": ["#case section.rounded-xl", "body"], "minContrast": 1.06 }
+  ],
+  "cases": [{ "kind": "concept", "state": "all-states" }]
+}

@@ -86,6 +86,12 @@ _Avoid_: Confidence level, trust score
 An assessment item held out of all teaching and practice, used only to test unassisted capability.
 _Avoid_: Quiz question, practice item
 
+**Teaching Epoch (`epochId`)**:
+An opaque identifier for an immutable set of teaching behavior and compatibility policies. Treatment work carries a reference to its teaching epoch. Unstamped work follows the frozen baseline on `dev`.
+
+**Measurement Epoch (`epoch`)**:
+The Phase C identifier for a measurement protocol and reporting stratum. Its protocol, cohort, baseline SHA, flow, surface, case allocation, scorer and clock pins govern measurement independently of the teaching epoch.
+
 **Verified Learning Gain**:
 The change in unassisted score from a cold attempt to a delayed check on a new, equivalent item.
 _Avoid_: Progress, completion, mastery percentage
