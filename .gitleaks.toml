@@ -25,7 +25,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = ['''(?:^|/)tests/fixtures/c4-off-parity/c5-state-dev-[0-9a-f]{8}\.json$''']
-regexes = ['''^\s*"idempotencyKey"\s*:''']
+regexes = ['''(?m)^[ \t]*"idempotencyKey"[ \t]*:[ \t]*"(?:[^"\\\r\n]|\\.)*"[ \t]*,?[ \t\r]*$''']
 
 [[allowlists]]
 description = "Scorer corpus fixtures hold SHA-256 content digests, not credentials"

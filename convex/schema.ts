@@ -1614,7 +1614,8 @@ export default defineSchema({
     userId: v.string(), learningVoidId: v.id('learningVoids'), studyPlanId: v.id('studyPlans'),
     studyPlanRevisionId: v.id('studyPlanRevisions'), planRevision: v.number(), planRecordRevision: v.number(),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), studySessionId: v.optional(v.id('studySessions')),
-    threadId: v.optional(v.id('learningThreads')), fixed: v.optional(v.boolean()), releasedAt: v.optional(v.number()),
+    threadId: v.optional(v.id('learningThreads')), fixed: v.optional(v.boolean()), releasedAt: v.optional(v.number()), releaseDeadline: v.optional(v.number()),
+    sourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
   }).index('by_userId_and_studyPlanRevisionId_and_releasedAt', ['userId', 'studyPlanRevisionId', 'releasedAt'])
     .index('by_userId_and_learningVoidId_and_releasedAt', ['userId', 'learningVoidId', 'releasedAt'])
     .index('by_userId_and_studyPlanId_and_releasedAt_and_fixed', ['userId', 'studyPlanId', 'releasedAt', 'fixed'])
@@ -2036,8 +2037,9 @@ export default defineSchema({
     userId: v.string(), storageVersion: v.literal('learn-v2.measurement-storage.v1'), createdAt: v.number(), updatedAt: v.number(),
     learningVoidId: v.optional(v.id('learningVoids')), assignmentId: v.optional(v.id('learnMeasurementAssignments')),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), key: v.string(),
-    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_close'), v.literal('today_retry'), v.literal('today_dependency')),
-    state: v.union(v.literal('scheduled'), v.literal('pending'), v.literal('parked'), v.literal('terminal'), v.literal('observed')),
+    kind: v.union(v.literal('owner'), v.literal('assignment'), v.literal('open'), v.literal('close'), v.literal('today_authority'), v.literal('today_close'), v.literal('today_retry'), v.literal('today_dependency'), v.literal('plan_pin_release')),
+    state: v.union(v.literal('scheduled'), v.literal('pending'), v.literal('parked'), v.literal('terminal'), v.literal('observed'), v.literal('maintenance')),
+    workPlanPinId: v.optional(v.id('learnPlanWorkPins')),
     dueAt: v.number(), nextAttemptAt: v.number(), attempts: v.number(), generation: v.number(),
     domainChecks: v.optional(v.number()), recoveryAttempts: v.optional(v.number()), inFlight: v.optional(v.boolean()),
     incompleteChecks: v.optional(v.number()),

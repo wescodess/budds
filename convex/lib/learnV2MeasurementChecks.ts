@@ -69,9 +69,9 @@ export function measurementDeliveryProviderAvailable(binding: Doc<'learnAssessme
 }
 
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
-  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true, availableSince }: {
+  scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], { dependencies, checkContents = false, canvasReference, checkDeliverySettings = true, availableSince, sourceSnapshotIds }: {
     dependencies?: Set<string>, checkContents?: boolean, canvasReference?: AdaptiveAssessmentReference, checkDeliverySettings?: boolean,
-    availableSince?: number,
+    availableSince?: number, sourceSnapshotIds?: Set<Id<'learnSourceSnapshots'>>,
   } = {}) {
   ctx = measurementReadContext(ctx, userId)
   if (checkContents) await requireLearnAuthorityReadRoom(ctx, 5)
@@ -117,7 +117,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     return reference?.claimId !== claim._id || reference.revision !== claim.revision || reference.claimDigest !== claim.claimDigest
   }))) return 'pins_mismatch'
   let evidenceRows = 0
-  const sources = new Set<string>()
+  const sources = new Set<Id<'learnSourceSnapshots'>>()
   const manifest = []
   for (const claim of claims) {
     if (claim.evidenceStatus !== 'available' || claim.invalidatedAt !== undefined || claim.scoringSpecId !== spec._id
@@ -170,12 +170,13 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
   }
   if (checkContents && await privacyDigest(manifest) !== pins.supportManifestDigest) return 'pins_mismatch'
   if (scope.contextPins.kind === 'session' && scope.contextPins.canvas) {
-    const sourceRows = await Promise.all([...sources].map(id => ctx.db.get(id as Id<'learnSourceSnapshots'>)))
+    const sourceRows = await Promise.all([...sources].map(id => ctx.db.get(id)))
     if (sourceRows.some(source => source?.rightsStatus !== 'permitted')) return 'provider_blocked'
     if (!validateAdaptiveProviderPayload({ learnerResponse: 'pending', challenge: item.prompt, evidence: claims.map(claim => claim.claim ?? ''),
       rubric: spec.payload.kind === 'bounded_rubric' ? spec.payload.criteria.map(criterion => criterion.description) : [] }).allowed) return 'provider_blocked'
   }
   if (checkDeliverySettings && !measurementDeliveryProviderAvailable(scoringBinding)) return 'provider_blocked'
+  if (sourceSnapshotIds) for (const source of sources) sourceSnapshotIds.add(source)
   return null
 }
 

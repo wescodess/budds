@@ -16,7 +16,7 @@ import { getValidatedMeasurementFamily, measurementCanonical, requireMeasurement
 import { measurementCaseExposed, measurementItemReason, measurementPromptMatches, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
-import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
+import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import {
@@ -165,7 +165,8 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   }
   if (row.contextPins.kind !== 'session') return null
   const content = await ctx.db.get(row.contextPins.sessionContentId)
-  if (!content || !await isLearnV2ContentEvidenceReady(ctx, userId, content, row.learningVoidId)) return null
+  const sources = content && await readLearnV2ContentEvidenceSources(ctx, userId, content, row.learningVoidId)
+  if (!content || !sources) return null
   let rubric: unknown
   try { rubric = JSON.parse(content.assessmentRubricSnapshot ?? '') } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
@@ -176,7 +177,8 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   const prompts = blocks.filter(block => (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && block.content)
   if (blocks.length > 16 || prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== pins.promptDigest) return null
   return { identity: { kind: 'session_application' as const, sessionContentId: content._id, contentRevision: content.revision, promptDigest: pins.promptDigest },
-    prompt: prompts[0]!.content!, declaredStimulus: null, instructions: 'Respond to the check.', responseSpec, projectionDigest: pins.promptDigest }
+    prompt: prompts[0]!.content!, declaredStimulus: null, instructions: 'Respond to the check.', responseSpec, projectionDigest: pins.promptDigest,
+    sourceSnapshotIds: [...sources] }
 }
 
 async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, expectedRevision: number) {
@@ -215,7 +217,8 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const fingerprint = await privacyDigest({ command, ...input, flow })
   const prior = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', key)).unique()
   if (prior && (prior.command !== command || prior.requestFingerprint !== fingerprint)) return unavailable('idempotency_conflict')
-  if (!await assessmentProjection(ctx, userId, row)) return unavailable('evidence_unavailable')
+  const projection = await assessmentProjection(ctx, userId, row)
+  if (!projection) return unavailable('evidence_unavailable')
   if (prior) {
     const saved: unknown = JSON.parse(prior.response)
     if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
@@ -226,7 +229,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
     assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
   const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
   if (reason) return unavailable(reason)
-  await retainLearnAssessmentPlanPin(ctx, row)
+  await retainLearnAssessmentPlanPin(ctx, row, { sourceSnapshotIds: projection.sourceSnapshotIds })
   const pins = row.assessmentPins
   const now = Date.now()
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {

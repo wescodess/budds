@@ -101,10 +101,13 @@ test('enrollment and its due records roll back together when their mutation fail
     const enrolled = await ctx.runMutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
       familyId: f.begun.familyId, entryPoint: 'today' })
     expect(enrolled).toMatchObject({ status: 'admitted' })
-    expect(await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).take(8)).toHaveLength(4)
+    const work = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).take(8)
+    expect(work.filter(row => row.kind !== 'plan_pin_release')).toHaveLength(4)
+    expect(work.filter(row => row.kind === 'plan_pin_release')).toEqual([expect.objectContaining({ state: 'maintenance', duringRollback: true })])
     throw new Error('synthetic_enrollment_failure')
   })).rejects.toThrow('synthetic_enrollment_failure')
   expect(await f.work()).toEqual([])
+  expect(await f.t.run(ctx => ctx.db.query('learnPlanWorkPins').first())).toBeNull()
   expect(await f.opportunities()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])
   expect(await f.enroll()).toMatchObject({ status: 'admitted' })
@@ -259,7 +262,7 @@ test.each(['archived_void', 'missing_cold_opportunity', 'protocol_pins_mismatch'
     await runLearnDueCron(f.t)
     const remaining = await f.work()
     expect(remaining.filter(row => row.kind === 'owner' || row.kind === 'assignment')).toEqual([])
-    expect(remaining.every(row => row.state === 'scheduled')).toBe(true)
+    expect(remaining.filter(row => row.kind !== 'plan_pin_release').every(row => row.state === 'scheduled')).toBe(true)
     const watermark = await f.t.run(ctx => ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())
     expect(watermark?.dueWorkThrough).toBe(START + 1)
     expect((await f.opportunities()).filter(row => row.horizonDays)).toHaveLength(reason === 'missing_cold_opportunity' ? 2 : 0)
@@ -366,7 +369,8 @@ test('a poisoned recovery cannot block a healthy learner and is parked after bou
   expect(parked).toMatchObject({ state: 'terminal', nextAttemptAt: Date.now() + learnDueWorkRecoveryBackoff(LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS + 1) })
   expect(failure.mock.calls.filter(call => call[3]._id === slot._id)).toHaveLength(LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS)
   vi.setSystemTime(Date.now() + 3_600_000)
-  expect(await tick(f)).toMatchObject({ scheduledLearners: 0 })
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(poisoned._id))).toEqual(parked)
   failure.mockRestore()
   await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
   expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
@@ -995,7 +999,7 @@ test('a legacy dispatch without optional outcome fields cannot claim successful 
 
 test('direct retirement is inert before the scheduler gate', async () => {
   const f = await materialized()
-  const work = (await f.work())[0]!
+  const work = (await f.work()).find(row => row.kind === 'open')!
   const { retireLearnMeasurementDueWork } = await import('./lib/learnV2Measurement')
   vi.stubEnv('LEARN_V2_ENABLED', 'false')
   const metrics = await f.t.mutation(async ctx => {

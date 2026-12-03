@@ -1742,10 +1742,17 @@ test('the registered cron binds overlapping horizons at maximum published invent
   for (const row of originals) expect(row).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible', contextPins: { generatorVersion: 'learn-v2.delayed-delivery.v1' } })
 }, 20_000)
 
+async function settleColdForDueWorkTest(f: Awaited<ReturnType<typeof fixture>>) {
+  const { accepted } = await f.seal()
+  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: accepted.submissionId, idempotencyKey: 'cron_fixture_cold_score_12345' })).toMatchObject({ status: 'scored' })
+  await releaseFinishedFixturePins(f)
+  await runLearnDueCron(f.t)
+}
+
 test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as const)('the due-work cron is inert with %s off', async gate => {
   const f = await fixture()
-  await f.seal()
-  await runLearnDueCron(f.t)
+  await settleColdForDueWorkTest(f)
   const before = await f.opportunities()
   const work = (await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
   const slot = before.find(row => row.horizonDays === 7)!
@@ -1844,8 +1851,7 @@ test('due-work fan-out is bounded, single-flight and idempotent under duplicate 
 
 test('a due-work tick with nothing due schedules no learner work', async () => {
   const f = await fixture()
-  await f.seal()
-  await runLearnDueCron(f.t)
+  await settleColdForDueWorkTest(f)
   const before = await f.t.run(ctx => ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())
   expect(before?.dueWorkThrough).toBe(Date.now())
   for (let minute = 1; minute <= 3; minute++) {
@@ -1862,15 +1868,14 @@ test('a due-work tick with nothing due schedules no learner work', async () => {
 
 test('a disabled measurement catalogue retains work with backoff until it is enabled again', async () => {
   const f = await fixture()
-  await f.seal()
-  await runLearnDueCron(f.t)
+  await settleColdForDueWorkTest(f)
   const catalog = (await f.t.run(ctx => ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique()))!
   await f.t.run(ctx => ctx.db.patch(catalog._id, { measurementCapability: { enabled: false } }))
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
   vi.setSystemTime(slot.openAt)
   const due = await measuredTick(f)
-  expect(due.value).toMatchObject({ status: 'scheduled', scheduledLearners: 2 })
-  expect(ownerJobs(await pendingJobs(f))).toHaveLength(2)
+  expect(due.value).toMatchObject({ status: 'scheduled', scheduledLearners: 1 })
+  expect(ownerJobs(await pendingJobs(f))).toHaveLength(1)
   await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
   expect((await f.opportunities()).find(row => row._id === slot._id)).toMatchObject({ phase: 'preparing', operationalEligibility: 'blocked', reasonCode: 'not_admitted' })
   const pending = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_state_and_dueAt', q =>

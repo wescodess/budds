@@ -112,12 +112,12 @@ async function closeExpiredLegacyCheck(ctx: MutationCtx, assignment: AdmittedAss
   return reasonCode
 }
 
-export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>) {
+export async function finalizeExpiredPinnedCheck(ctx: MutationCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, verificationExhausted = false) {
   if (row.userId !== userId || !row.assignmentId || row.submissionId || Date.now() < row.closeAt
     || !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === row.phase)) return null
   const assignment = await ctx.db.get(row.assignmentId)
   if (!assignment || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId || assignment.status !== 'admitted') return null
-  if (await usesTodayAdmission(ctx, row, assignment)) return await finalizeExpiredTodayAdmission(ctx, userId, row) ? 'missed' : 'closed'
+  if (await usesTodayAdmission(ctx, row, assignment)) return await finalizeExpiredTodayAdmission(ctx, userId, row, verificationExhausted) ? 'missed' : 'closed'
   const reason = await closeExpiredLegacyCheck(ctx, assignment, row, getFrozenLearnMeasurementProtocol())
   return reason === 'missed_window' && row.contextPins.kind === 'session'
     && (await getLearnSession(ctx, row.contextPins.studySessionId))?.status === 'missed' ? 'missed' : 'closed'
@@ -337,7 +337,7 @@ async function openTodayAdmission(ctx: MutationCtx, assignment: AdmittedAssignme
   await transitionTodayAdmission(ctx, row.userId, { kind: 'open', row: ready, assignment, protocol, dependencies,
     surface: learnCheckUsesCanvasSurface(assignment) ? 'canvas' : 'today', activePlan, teachingScope, availabilityGenerationId })
   await emitEligibility(ctx, assignment, ready)
-  if (held + others.open.length + 1 < MAX_TODAY_ADMISSIONS) await wakeTodayAdmission(ctx, row.userId)
+  await wakeTodayAdmission(ctx, row.userId)
 }
 
 export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, assignment: AdmittedAssignment, protocol: LearnMeasurementProtocol,

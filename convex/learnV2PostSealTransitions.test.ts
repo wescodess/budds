@@ -24,15 +24,17 @@ import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
 import { learnAssessmentBoundSurface, LEARN_CHECK_SURFACE_VERSION } from '../shared/learn-v2-measurement'
 import { learnReportCheckSurface } from '../shared/learn-v2-measurement-report'
 import { seedFixedCheckPlan, seedPreDeferralReflow } from '../tests/fixtures/learn-v2-fixed-check-plan'
+import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import * as postSealTeaching from './lib/learnV2PostSealTeaching'
 
-const policy = vi.hoisted(() => ({ protocol: null as unknown, scorer: null as unknown, todayCanvas: false, responses: true, scoring: true }))
+const policy = vi.hoisted(() => ({ protocol: null as unknown, scorer: null as unknown, todayCanvas: false,
+  responses: true, enrollment: true, delivery: true, scoring: true }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    get responses() { return policy.responses }, enrollment: true, delivery: true,
+    get responses() { return policy.responses }, get enrollment() { return policy.enrollment }, get delivery() { return policy.delivery },
     get scoring() { return policy.scoring }, get todayCanvasChecks() { return policy.todayCanvas } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
@@ -50,7 +52,8 @@ const enrollProspect = makeFunctionReference<'mutation', { studySessionId: Id<'s
   entryPoint: 'today' | 'session_deep_link' | 'canvas' }>('learnV2Measurement:enrollProspect')
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
-  policy.protocol = syntheticDeliveryProtocol(); policy.scorer = null; policy.todayCanvas = false; policy.responses = true; policy.scoring = true
+  Object.assign(policy, { protocol: syntheticDeliveryProtocol(), scorer: null, todayCanvas: false,
+    responses: true, enrollment: true, delivery: true, scoring: true })
   vi.spyOn(instructionalReservationSemanticAdapter, 'compare').mockResolvedValue({ decision: 'pass', coverage: 'complete' })
 })
 afterEach(() => {
@@ -200,6 +203,7 @@ async function finishRollbackAssessment(f: Awaited<ReturnType<typeof fixture>>, 
     expect(await f.score(submissionId)).toMatchObject({ status: 'scored' })
   } finally { publication?.mockRestore() }
   if (stage === 'scored') {
+    await runLearnDueCron(f.t)
     expect((await pin())?.releasedAt).toBeUndefined()
     expect(await read()).toMatchObject({ status: 'available', feedback: null })
     await expectRollbackReflow(f, studySessionId, true)
@@ -480,16 +484,16 @@ test.each([{ pass: false, separate: true }, { pass: true, separate: true }, { pa
   'retained-transfer teaching uses its exact Independent basis and a fresh pair proof: %j', verifyRetainedTransfer,
 )
 
-async function verifyRetainedTransfer({ pass, separate, rollback }: { pass: boolean, separate: boolean, rollback?: RollbackStage }) {
+async function startRetainedTransfer(reflowSchedule: boolean) {
   const f = await ordinary()
   expect(await f.score(f.receipt.submissionId)).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
-  if (rollback) await releaseScoredColdFixturePin(f)
+  if (reflowSchedule) await releaseScoredColdFixturePin(f)
   const basis = (await f.t.run(ctx => ctx.db.get(f.row._id)))!
   const basisAt = Date.now()
   vi.setSystemTime(basisAt + 7 * 86_400_000)
   const retained = await f.t.run(async ctx => {
     const userId = deliveryIdentity.tokenIdentifier
-    if (rollback) {
+    if (reflowSchedule) {
       await seedFixedCheckPlan(ctx, userId, f.graph, Date.now())
       await patchLearnSession(ctx, f.graph.studySessionId, { status: 'completed', missedAt: undefined })
     }
@@ -512,7 +516,7 @@ async function verifyRetainedTransfer({ pass, separate, rollback }: { pass: bool
     const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: f.graph.studyPlanRevisionId,
       primaryObjectiveId: f.graph.objectiveId, status: 'ready', revision: 1, assistanceRevision: 0, scheduledStartAt: Date.now(),
       placementKind: 'retained_review', assessmentPurpose: 'retained_transfer',
-      ...(rollback ? { placementId: 'retained-transfer', schedulingPriority: 'overdue_retained_review', scheduledEndAt: Date.now() + 1_800_000 } : {}) })
+      ...(reflowSchedule ? { placementId: 'retained-transfer', schedulingPriority: 'overdue_retained_review', scheduledEndAt: Date.now() + 1_800_000 } : {}) })
     const original = (await ctx.db.get(f.contentId))!
     const sessionContentId = await ctx.db.insert('sessionContent', { ...postSealApplicationFields(original), studySessionId,
       assessmentPurpose: 'retained_transfer' })
@@ -551,6 +555,11 @@ async function verifyRetainedTransfer({ pass, separate, rollback }: { pass: bool
     expect(await f.t.run(ctx => ctx.db.get(accepted.submissionId))).toMatchObject({ validitySnapshot: { status: 'valid', masteryEligible: true } })
     return accepted.submissionId
   }
+  return { f, retained, submit }
+}
+
+async function verifyRetainedTransfer({ pass, separate, rollback }: { pass: boolean, separate: boolean, rollback?: RollbackStage }) {
+  const { f, retained, submit } = await startRetainedTransfer(rollback !== undefined)
   if (rollback) return await finishRollbackAssessment(f, rollback, retained.studySessionId, retained.opportunityId, submit)
   const submissionId = await submit()
   vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ id: 'retained-synthetic-execution', model: 'synthetic/model',
@@ -737,6 +746,7 @@ test('ending a sealed Canvas thread retains its pin through scoring and feedback
   expect(before?.releasedAt).toBeUndefined()
   expect(await f.owner.mutation(api.learnAdaptive.endThread, { threadId: thread._id, expectedRevision: thread.revision,
     idempotencyKey: 'end_sealed_canvas_before_feedback_12345' })).toMatchObject({ kind: 'ok' })
+  await runLearnDueCron(f.t)
   expect(await pin()).toEqual(before)
   await expectRollbackReflow(f, studySessionId, true)
   expect(await f.owner.action(api.learnAdaptive.submitResponse, { threadId: attached.threadId, activityId: attached.activityId,
@@ -755,6 +765,7 @@ test('deleting a Canvas thread releases its plan pin during rollback', async () 
   await expectRollbackReflow(f, studySessionId, true)
   policy.responses = false
   expect(await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })).toMatchObject({ status: 'queued' })
+  await runLearnDueCron(f.t)
   const pin = await f.t.run(async ctx => ctx.db.get((await ctx.db.get(row._id))!.workPlanPinId!))
   expect(pin).toMatchObject({ releasedAt: Date.now() })
   await expectRollbackReflow(f, studySessionId, false)
@@ -786,7 +797,7 @@ test('reflow cannot schedule a replacement over a live fixed check', async () =>
     changedSessionIds: expect.arrayContaining([f.graph.studySessionId]) })
 }, 30_000)
 
-async function verifyCanvasDelayedRollback(stage: RollbackStage, reflowCount = 2) {
+async function startCanvasDelayedCheck() {
   const f = await canvasColdTeaching('canvas')
   await fillOrdinaryPlan(f, 2)
   const delayed = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
@@ -804,7 +815,7 @@ async function verifyCanvasDelayedRollback(stage: RollbackStage, reflowCount = 2
   const read = () => f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
   const before = await read()
   if (before?.status !== 'started') throw new Error('Expected the Canvas delayed prompt')
-  await finishRollbackAssessment(f, stage, studySessionId, delayed._id, async () => {
+  const submit = async () => {
     expect(await read()).toEqual(before)
     const accepted = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, {
       studySessionId, threadId: attached.threadId, activityId: attached.activityId, expectedRevision: before.thread.revision,
@@ -813,7 +824,13 @@ async function verifyCanvasDelayedRollback(stage: RollbackStage, reflowCount = 2
     })
     if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
     return accepted.submissionId
-  }, reflowCount)
+  }
+  return { f, row: ready, studySessionId, threadId: attached.threadId, submit }
+}
+
+async function verifyCanvasDelayedRollback(stage: RollbackStage, reflowCount = 2) {
+  const { f, row, studySessionId, submit } = await startCanvasDelayedCheck()
+  await finishRollbackAssessment(f, stage, studySessionId, row._id, submit, reflowCount)
 }
 
 test('a started Canvas check stays playable through 33 deferred rollback reflow attempts', async () => {
@@ -1407,7 +1424,7 @@ test.each([[1, 'enabled'], [2, 'enabled'], [1, 'rollback'], [2, 'rollback'], [2,
     .toEqual([expect.objectContaining({ provenanceVersion: 'learn-v2.instructional-flow.v2_canvas.v1' })])
 }, 30_000)
 
-async function verifyNativeApplicationRollback(stage: RollbackStage, placementKind: 'learning' | 'review' = 'learning') {
+async function startNativeApplication(placementKind: 'learning' | 'review' = 'learning') {
   const f = await fixture()
   const first = await cold(f)
   const coldSubmissionId = (await f.t.run(ctx => ctx.db.get(first._id)))!.submissionId!
@@ -1424,7 +1441,7 @@ async function verifyNativeApplicationRollback(stage: RollbackStage, placementKi
   const application = (await f.t.run(ctx => ctx.db.get(started.assessmentOpportunityId!)))!
   expect(application.purpose.kind).toBe('independent_application')
   expect(started.placementKind).toBe(placementKind)
-  await finishRollbackAssessment(f, stage, started._id, application._id, async () => {
+  const submit = async () => {
     expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: started._id }))
       .toMatchObject({ studySessionId: started._id, status: 'in_progress' })
     const accepted = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: {
@@ -1433,7 +1450,13 @@ async function verifyNativeApplicationRollback(stage: RollbackStage, placementKi
         payload: { kind: 'text', text: 'A supported application after restoration.' }, confidence: 3 } } })
     if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
     return accepted.submissionId
-  })
+  }
+  return { f, row: application, studySessionId: started._id, submit }
+}
+
+async function verifyNativeApplicationRollback(stage: RollbackStage, placementKind: 'learning' | 'review' = 'learning') {
+  const { f, row, studySessionId, submit } = await startNativeApplication(placementKind)
+  await finishRollbackAssessment(f, stage, studySessionId, row._id, submit)
 }
 
 async function verifyUnboundSessionRollback(stage: RollbackStage) {
@@ -1532,7 +1555,154 @@ test.each(sessionValidators.placementKind.members.flatMap(member => rollbackStag
   await placementRollbackScenarios[kind](stage)
 }, 30_000)
 
-test.each([false, true])('reflow leaves an ended Canvas application untouched until expiry with responses=%s', async responses => {
+type PinnedAssessment = { f: Awaited<ReturnType<typeof fixture>>, row: Doc<'learnAssessmentOpportunities'>,
+  studySessionId: Id<'studySessions'>, threadId?: Id<'learningThreads'>, submit: () => Promise<Id<'learnResponses'>> }
+const startPinnedAssessment = {
+  independent_application: startNativeApplication,
+  retained_transfer: async () => {
+    const { f, retained, submit } = await startRetainedTransfer(true)
+    return { f, row: (await f.t.run(ctx => ctx.db.get(retained.opportunityId)))!, studySessionId: retained.studySessionId, submit }
+  },
+  measurement_cold: async () => {
+    const { f, row, studySessionId, attached, submit } = await startCanvasColdTeaching('canvas', {})
+    await fillOrdinaryPlan(f, 2)
+    await f.t.run(ctx => patchLearnSession(ctx, f.graph.studySessionId,
+      { status: 'completed', scheduledStartAt: Date.now(), scheduledEndAt: Date.now() + 30 * 60_000 }))
+    return { f, row, studySessionId, threadId: attached.threadId, submit }
+  },
+  measurement_delayed: startCanvasDelayedCheck,
+} satisfies Record<Exclude<AssessmentKind, 'calibration'>, () => Promise<PinnedAssessment>>
+const pinnedKinds = [...assessmentKinds].filter(kind => kind !== undefined && kind !== 'calibration')
+const pinReleasePaths = ['feedback published', 'terminal assessment', 'terminal scoring', 'unanswered expiry', 'sealed grace elapsed',
+  'source withdrawal', 'withdrawal before answer', 'entitlement revocation', 'folder deletion', 'account deletion'] as const
+
+async function expectReflowAfterPinRelease(f: PinnedAssessment['f']) {
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
+    expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_pin_release_12345' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
+}
+
+test.each(pinnedKinds.flatMap(kind => pinReleasePaths.flatMap(path => [true, false].map(responses => [kind, path, responses] as const))))(
+  'the due sweep releases %s after %s with responses=%s', async (kind, path, responses) => {
+    const { f, row, submit } = await startPinnedAssessment[kind]()
+    const readRow = () => f.t.run(ctx => ctx.db.get(row._id))
+    const pinId = (await readRow())!.workPlanPinId!
+    const readPin = () => f.t.run(ctx => ctx.db.get(pinId))
+    const pin = (await readPin())!
+    const end = row.closeAt < 8_640_000_000_000_000 ? row.closeAt : row.openAt
+    expect(pin.releaseDeadline).toBe(end + 24 * 60 * 60_000)
+    expect(pin.sourceSnapshotIds).toContain(f.graph.sourceSnapshotId)
+    expect(pin.releasedAt).toBeUndefined()
+    const sealed = ['source withdrawal', 'sealed grace elapsed', 'feedback published', 'terminal scoring'].includes(path) ? await submit() : undefined
+    if (path === 'feedback published') expect(await f.score(sealed!)).toMatchObject({ status: 'scored' })
+    if (path === 'terminal assessment') {
+      const current = (await readRow())!
+      expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
+        version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: row._id }, expectedRevision: current.revision,
+        reason: 'cancelled', idempotencyKey: 'pin_release_terminal_assessment_12345',
+      })).toMatchObject({ status: 'terminal' })
+    }
+    if (path === 'terminal scoring') {
+      const current = (await readRow())!
+      await f.t.run(ctx => ctx.db.patch(current.scoringJobId!, { attempts: 1000 }))
+      expect(await f.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+        tokenIdentifier: deliveryIdentity.tokenIdentifier, submissionId: sealed!,
+      })).toEqual({ kind: 'blocked' })
+      expect(await readRow()).toMatchObject({ phase: 'invalid', reasonCode: 'scoring_attempt_limit' })
+    }
+    policy.responses = responses
+    if (path === 'source withdrawal' || path === 'withdrawal before answer') {
+      const source = (await f.t.run(ctx => ctx.db.get(f.graph.sourceSnapshotId)))!
+      await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
+        idempotencyKey: 'pin_release_withdraw_source_12345', reason: 'access_lost' })
+      await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+    }
+    if (path === 'entitlement revocation') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, {
+      tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: false,
+    })
+    if (path === 'folder deletion') {
+      const learningVoid = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!
+      await f.owner.mutation(api.folders.deleteFolder, { id: learningVoid.folderId })
+    }
+    if (path === 'account deletion') {
+      await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+      for (let batch = 0; batch < 120 && await readPin(); batch++) {
+        await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId: deliveryIdentity.tokenIdentifier })
+      }
+      const cron = learnDueCron()
+      await f.t.mutation(cron.reference, cron.args)
+      expect(await readPin()).toBeNull()
+      expect(await readRow()).toBeNull()
+      return
+    }
+    const record = await readRow()
+    const response = sealed ? await f.t.run(ctx => ctx.db.get(sealed)) : null
+    if (path === 'unanswered expiry' || path === 'sealed grace elapsed') vi.setSystemTime(pin.releaseDeadline! + 1)
+    await runLearnDueCron(f.t)
+    if (path === 'folder deletion') {
+      expect(await readPin()).toBeNull()
+      expect(await readRow()).toBeNull()
+      return
+    }
+    expect((await readPin())?.releasedAt).toBeDefined()
+    if (sealed) {
+      expect(await readRow()).toEqual(record)
+      expect(await f.t.run(ctx => ctx.db.get(sealed))).toEqual(response)
+    }
+    if (path === 'entitlement revocation') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, {
+      tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: true,
+    })
+    await expectReflowAfterPinRelease(f)
+  }, 30_000)
+
+const pinRollbackGates = ['delivery', 'enrollment', 'scoring', 'protocol', 'feature', 'pilot'] as const
+test.each(pinnedKinds.flatMap(kind => pinRollbackGates.map(gate => [kind, gate] as const)))(
+  'the due sweep releases sealed %s at its deadline with %s off', async (kind, gate) => {
+  const { f, row, submit } = await startPinnedAssessment[kind]()
+  const submissionId = await submit()
+  const sealed = (await f.t.run(ctx => ctx.db.get(row._id)))!
+  const pin = (await f.t.run(ctx => ctx.db.get(sealed.workPlanPinId!)))!
+  vi.setSystemTime(pin.releaseDeadline! + 1)
+  if (gate === 'feature') vi.stubEnv('LEARN_V2_ENABLED', 'false')
+  else if (gate === 'pilot') Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { pilotApproved: false })
+  else if (gate === 'protocol') policy.protocol = null
+  else policy[gate] = false
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(pin._id))).toMatchObject({ releasedAt: Date.now() })
+  expect(await f.t.run(ctx => ctx.db.get(row._id))).toEqual(sealed)
+  expect(await f.t.run(ctx => ctx.db.get(submissionId))).toMatchObject({ _id: submissionId, evidenceStatus: 'available' })
+  if (gate === 'feature') vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  await expectReflowAfterPinRelease(f)
+}, 30_000)
+
+test('a sealed native application can score and publish from its released revision after reflow', async () => {
+  const { f, row, submit } = await startNativeApplication()
+  const submissionId = await submit()
+  const pin = (await f.t.run(ctx => ctx.db.get(row.workPlanPinId!)))!
+  policy.responses = false
+  vi.setSystemTime(pin.releaseDeadline! + 1)
+  await runLearnDueCron(f.t)
+  await expectReflowAfterPinRelease(f)
+  policy.responses = true
+  expect(await f.score(submissionId)).toMatchObject({ status: 'scored' })
+  expect(await f.read(row._id)).toMatchObject({ status: 'available', feedback: { tier: 'T0' } })
+}, 30_000)
+
+test.each(pinnedKinds.filter(kind => kind === 'measurement_cold' || kind === 'measurement_delayed')
+  .flatMap(kind => [true, false].flatMap(responses => [false, true].map(deletion => [kind, responses, deletion] as const))))(
+  'the due sweep releases unanswered %s with responses=%s and thread deletion=%s', async (kind, responses, deletion) => {
+    const { f, row, threadId } = await startPinnedAssessment[kind]()
+    const thread = (await f.t.run(ctx => ctx.db.get(threadId!)))!
+    policy.responses = responses
+    if (deletion) expect(await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: thread._id })).toMatchObject({ status: 'queued' })
+    else expect(await f.owner.mutation(api.learnAdaptive.endThread, { threadId: thread._id, expectedRevision: thread.revision,
+      idempotencyKey: 'end_pinned_check_thread_12345' })).toMatchObject({ kind: 'ok' })
+    await runLearnDueCron(f.t)
+    expect(await f.t.run(ctx => ctx.db.get(row.workPlanPinId!))).toMatchObject({ releasedAt: Date.now() })
+    expect(await f.t.run(ctx => ctx.db.get(row._id))).toMatchObject({ phase: 'cancelled' })
+    await expectReflowAfterPinRelease(f)
+  }, 30_000)
+
+test.each([false, true])('the due sweep releases an unanswered Canvas application after thread end with responses=%s', async responses => {
   const f = await canvasColdTeaching('canvas')
   const { futureId } = await f.t.run(async ctx => {
     const schedule = await seedFixedCheckPlan(ctx, deliveryIdentity.tokenIdentifier, f.graph, Date.now())
@@ -1554,9 +1724,9 @@ test.each([false, true])('reflow leaves an ended Canvas application untouched un
   expect(await reflow()).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   expect(await canvasContinuationWrites(f)).toEqual(before)
   const application = before.opportunities.find(row => row.purpose.kind === 'independent_application')!
-  vi.setSystemTime(Math.max(Date.now(), application.closeAt) + 1)
-  expect(await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: f.graph.learningVoidId,
-    idempotencyKey: 'ended_canvas_application_expire_12345' })).toMatchObject({ missedSessionIds: [] })
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(application._id))).toMatchObject({ phase: 'cancelled', reasonCode: 'thread_ended' })
+  expect(await f.t.run(ctx => ctx.db.get(application.workPlanPinId!))).toMatchObject({ releasedAt: Date.now() })
   const advanced = await reflow()
   expect(advanced).toMatchObject({ changedSessionIds: [futureId], successorPlanRevisionId: expect.any(String) })
   expect(advanced.preservedSessionIds).not.toContain(f.graph.studySessionId)

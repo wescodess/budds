@@ -105,11 +105,12 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId,
       expectedSessionRevision: 2, idempotencyKey: 'ordinary_canvas_reflow_attach_12345' })
     if (attached.kind !== 'attached') throw new Error('Expected ordinary Canvas attachment')
+    measurementPolicy.responses = responses
     await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId,
       expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'ordinary_canvas_reflow_start_12345' })
+    expect(await t.run(ctx => ctx.db.query('learnPlanWorkPins').first())).toBeNull()
     const before = (await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))!
     expect(before.status).toBe('started')
-    measurementPolicy.responses = responses
     const reflow = await owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
       expectedPlanRecordRevision: 5, idempotencyKey: 'ordinary_canvas_reflow_12345' })
     expect(await t.run(ctx => ctx.db.get(ids.studySessionId))).not.toHaveProperty('carriedPlanRevisionId')
@@ -179,11 +180,20 @@ describe('ready V2 adaptive Canvas', () => {
     const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, { studySessionId: ids.studySessionId,
       expectedSessionRevision: 2, idempotencyKey: 'ordinary_canvas_ended_attach_12345' })
     if (attached.kind !== 'attached') throw new Error('Expected ordinary Canvas attachment')
-    measurementPolicy.responses = true
     expect(await owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId: ids.studySessionId,
       expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'ordinary_canvas_ended_start_12345' }))
       .toMatchObject({ status: 'in_progress' })
-    const thread = (await t.run(ctx => ctx.db.get(attached.threadId)))!
+    const thread = await t.run(async ctx => {
+      const plan = (await ctx.db.get(prepared.studyPlanRevisionId))!
+      const workPlanPinId = await ctx.db.insert('learnPlanWorkPins', { userId: OWNER.tokenIdentifier, learningVoidId: ids.learningVoidId,
+        studyPlanId: plan.studyPlanId, studyPlanRevisionId: plan._id, planRevision: plan.revision, planRecordRevision: plan.recordRevision!,
+        studySessionId: ids.studySessionId, threadId: attached.threadId, fixed: false })
+      await ctx.db.patch(ids.studySessionId, { workPlanPinId })
+      await ctx.db.patch(attached.threadId, { workPlanPinId })
+      await ctx.db.patch(plan.studyPlanId, { hasWorkPlanPins: true })
+      await ctx.db.patch(ids.learningVoidId, { hasWorkPlanPins: true })
+      return (await ctx.db.get(attached.threadId))!
+    })
     expect(thread.workPlanPinId).toBeDefined()
     measurementPolicy.responses = false
     expect(await owner.mutation(api.learnAdaptive.endThread, { threadId: thread._id, expectedRevision: thread.revision,

@@ -187,7 +187,7 @@ export async function writeMeasurementOpportunityFact(ctx: MutationCtx, assignme
 }
 
 export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference: Doc<'learnMeasurementDueWork'>) {
-  if (!learnDueWorkEnabled() && reference.kind !== 'today_close') return
+  if (!learnDueWorkEnabled() && reference.kind !== 'today_close' && reference.kind !== 'plan_pin_release') return
   const work = await ctx.db.get(reference._id)
   if (!work) return
   if (work.userId !== reference.userId) throw new Error('Learn due-work retirement scope conflicts')
@@ -254,6 +254,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   const items = family ? await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7) : []
   const core = items.filter(item => !item.reserve)
   const pins: LearnMeasurementItemPins[] = []
+  const itemSources = new Map<Id<'learnMeasurementItems'>, Id<'learnSourceSnapshots'>[]>()
   const reasons = new Set<string>(request.exclusionReason ? [request.exclusionReason] : [])
   const capacityBlocked = !historySession && (checkSurface?.surface === 'canvas' || flow === 'v2_canvas') && !await hasLearnDedicatedCheckCapacity(ctx, userId, revision)
   if (capacityBlocked) reasons.add(LEARN_SYSTEM_CHECK_CAPACITY)
@@ -274,10 +275,12 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
       scoringSpecId: item.scoringSpecId, scoringSpecRevision: item.scoringSpecRevision, scoringSpecDigest: item.scoringSpecDigest,
       supportManifestDigest: item.supportManifestDigest, publicationValidationId: item.publicationValidationId })
     if (!parsed.success) { reasons.add('pins_mismatch'); continue }
-    const reason = await measurementItemReason(ctx, userId, parsed.data, scope, protocol.scoringBinding)
+    const sourceSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
+    const reason = await measurementItemReason(ctx, userId, parsed.data, scope, protocol.scoringBinding, { sourceSnapshotIds })
     if (reason) reasons.add(reason)
     if (await measurementCaseExposed(ctx, userId, parsed.data.caseId)) reasons.add('novel_item_unavailable')
     pins.push(parsed.data)
+    itemSources.set(item._id, [...sourceSnapshotIds])
   }
   if (family?.coreFormCount === 3 && protocol.windows.length !== 2 || family?.coreFormCount === 2 && protocol.windows.length !== 1) reasons.add('protocol_horizon_mismatch')
   if (new Set(core.map(item => item.responseSpec.kind)).size > 1) reasons.add('pins_mismatch')
@@ -313,7 +316,8 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
     delayedCheckId: await privacyDigest([assignmentId, 'cold']), purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: protocol.version },
     assessmentPins: { kind: 'measurement', itemPins: randomized.allocation.cold }, scoringBinding: protocol.scoringBinding, assignmentId,
     phase: 'ready', revision: 1, eligibilityPolicyVersion: LEARN_MEASUREMENT_ELIGIBILITY_VERSION, operationalEligibility: 'eligible',
-    dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true }, revision)
+    dueAt: Date.now(), openAt: Date.now(), closeAt: Date.now() + protocol.coldWindowMs, checkSequence: 0, originalSlot: true },
+  { plan: revision, sourceSnapshotIds: itemSources.get(randomized.allocation.cold.itemId) })
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(id))!)
   await enqueueLearnOpportunityEdges(ctx, (await ctx.db.get(id))!)
   return { status: 'admitted' as const, assignmentId, reasonCodes: [] }

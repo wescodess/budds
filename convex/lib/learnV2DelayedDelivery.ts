@@ -135,7 +135,8 @@ export function learnCheckUsesCanvasSurface(assignment: Pick<AdmittedAssignment,
 }
 
 export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx, assignment: AdmittedAssignment,
-  row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation, dependencies?: Set<string>): Promise<string | null> {
+  row: Doc<'learnAssessmentOpportunities'>, canvasPreparation?: CanvasPreparation, dependencies?: Set<string>,
+  sourceSnapshotIds?: Set<Id<'learnSourceSnapshots'>>): Promise<string | null> {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery || !LEARN_MEASUREMENT_CAPABILITIES.enrollment) return 'disabled'
   const protocol = getFrozenLearnMeasurementProtocol()
   if (!protocol) return 'protocol_not_frozen'
@@ -159,7 +160,7 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   const reason = await measurementScopeReason(ctx, userId, row, dependencies)
     ?? await measurementFlowReason(ctx, userId, assignment.flow, row, protocol)
     ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding,
-      { dependencies, checkContents: dependencies !== undefined })
+      { dependencies, checkContents: dependencies !== undefined, sourceSnapshotIds })
     ?? (await (dependencies ? todayMeasurementCaseExposed : measurementCaseExposed)(ctx, userId, row.assessmentPins.itemPins.caseId, row._id) ? 'novel_item_unavailable' : null)
   if (reason) return reason
   if (row.submissionId || ['invalid', 'abandoned', 'cancelled'].includes(row.phase)) return row.reasonCode ?? 'assessment_unavailable'
@@ -194,7 +195,8 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     if (entry) return { kind: 'ready', sessionId: entry.studySessionId, scheduledStartAt: entry.openAt }
     if (row.todayAdmission !== 'scheduled' || Date.now() >= row.openAt) return blocked(reason ?? 'assessment_unavailable')
   }
-  const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, dependencies)
+  const sourceSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
+  const reason = await learnDelayedCheckBindingBlock(ctx, assignment, row, canvasPreparation, dependencies, sourceSnapshotIds)
   if (reason) return blocked(reason)
   if (row.userId !== assignment.userId || row.contextPins.kind === 'calibration') return blocked('pins_mismatch')
   const existing = row.contextPins.kind === 'session' ? await readDelayedCheckSession(ctx, row.contextPins.studySessionId) : null
@@ -215,7 +217,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
   if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
-    await retainLearnAssessmentPlanPin(ctx, row)
+    await retainLearnAssessmentPlanPin(ctx, row, { sourceSnapshotIds: [...sourceSnapshotIds] })
     if (row.todayAdmission !== undefined) await promoteLearnSession(ctx, existing)
     return { kind: 'ready', sessionId: existing._id, scheduledStartAt: existing.scheduledStartAt }
   }
@@ -283,7 +285,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const boundPins = { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }
   await ctx.db.patch(row._id, { contextPins: boundPins, revision: row.revision + 1,
     ...(assignment.checkSurface ? { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } } : {}) })
-  await retainLearnAssessmentPlanPin(ctx, { ...row, contextPins: boundPins })
+  await retainLearnAssessmentPlanPin(ctx, { ...row, contextPins: boundPins }, { sourceSnapshotIds: [...sourceSnapshotIds] })
   await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
   return { kind: 'ready', sessionId, scheduledStartAt: row.openAt }
 }

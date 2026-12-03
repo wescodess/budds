@@ -11,13 +11,14 @@ import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssig
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { applyTodayAuthorityChangeWork, applyTodayDeliveryInterruption, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
+import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 
 export { LEARN_DUE_WORK_LEASE_MS } from './lib/learnV2DueWorkQueue'
 export const LEARN_DUE_WORK_PAGE_SIZE = 16
 export const LEARN_DUE_WORK_IDLE_PASSES = 8
 const MAX_INCOMPLETE_TODAY_CLOSES = 4
 const TODAY_CLOSE_RETRY_HORIZON_MS = 24 * LEARN_DUE_WORK_HOUR_MS
-const ROLLBACK_WORK_KINDS = new Set<Doc<'learnMeasurementDueWork'>['kind']>(['today_authority', 'today_close', 'today_retry', 'close'])
+const ROLLBACK_WORK_KINDS = new Set<Doc<'learnMeasurementDueWork'>['kind']>(['today_authority', 'today_close', 'today_retry', 'close', 'plan_pin_release'])
 type Chain = { leaseId: string, target: number, idlePasses?: number, authorityOnly?: boolean }
 type WorkArgs = { userId: string, workId: Id<'learnMeasurementDueWork'>, generation: number, recovering?: boolean, todayWork?: boolean }
 type SweepResult = { status: 'disabled' | 'busy' | 'stale' | 'scheduled' | 'complete', visited: number, scheduledLearners: number, continued: boolean }
@@ -55,7 +56,8 @@ async function runSweepStep(ctx: MutationCtx, chain: Chain): Promise<SweepResult
     const input = dispatchArgs(work)
     const { generation, recovering } = input
     const scheduledFunctionId = await ctx.scheduler.runAfter(0, ownerWork, input)
-    await ctx.db.patch(work._id, { state: work.state === 'terminal' ? 'terminal' : recovering ? 'parked' : 'pending', generation, scheduledFunctionId, inFlight: true,
+    const state = work.state === 'maintenance' || work.state === 'terminal' ? work.state : recovering ? 'parked' : 'pending'
+    await ctx.db.patch(work._id, { state, generation, scheduledFunctionId, inFlight: true,
       previousScheduledFunctionId: work.inFlight ? work.scheduledFunctionId : undefined,
       ...(work.kind === 'open' ? { lastDispatchedAt: now, lastDispatchedGeneration: generation, lastDispatchedFunctionId: scheduledFunctionId,
         undeliveredDispatchAt: learnUnprocessedOpeningDispatchAt(work) } : {}),
@@ -191,6 +193,14 @@ async function waitForDomain(ctx: MutationCtx, work: Doc<'learnMeasurementDueWor
       : Math.min(now + learnDueWorkBackoff(domainChecks), retryBy > now ? retryBy : Infinity), updatedAt: now })
 }
 
+async function deferPinRelease(ctx: MutationCtx, work: Doc<'learnMeasurementDueWork'>, verificationIncomplete = false) {
+  const now = Date.now()
+  const exhausted = verificationIncomplete && now >= work.dueAt && !work.todayVerificationExhausted
+  await ctx.db.patch(work._id, { inFlight: false, scheduledFunctionId: undefined, previousScheduledFunctionId: undefined,
+    ...(exhausted ? { todayVerificationExhausted: true as const } : {}),
+    nextAttemptAt: exhausted ? now : Math.min(now + 60_000, work.dueAt > now ? work.dueAt : Infinity), updatedAt: now })
+}
+
 async function hasOpenTodayRetry(ctx: MutationCtx, userId: string, now: number) {
   const ledger = await readTodayAdmissionLedger(ctx, userId)
   if (ledger?.entries.some(entry => entry.closeAt > now)) return true
@@ -236,7 +246,7 @@ export const processDelayedCheckWork = internalMutation({
         nextAttemptAt: Date.now(), updatedAt: Date.now() })
       return null
     }
-    if (work.previousScheduledFunctionId) {
+    if (work.previousScheduledFunctionId && work.kind !== 'plan_pin_release') {
       const previous = await ctx.db.system.get(work.previousScheduledFunctionId)
       if (previous?.state.kind === 'failed') {
         await recordFault(ctx, work, input.recovering === true, 'scheduled_function_failed', previous.scheduledTime)
@@ -245,6 +255,11 @@ export const processDelayedCheckWork = internalMutation({
     }
     try { await ctx.runMutation(applyWork, input) }
     catch (error) {
+      if (work.kind === 'plan_pin_release' && isLearnReadIncomplete(error)) {
+        await deferPinRelease(ctx, work, true)
+        return null
+      }
+      if (work.kind === 'plan_pin_release') throw error
       if (isLearnReadIncomplete(error)) {
         const closing = work.kind === 'close' || work.kind === 'today_close'
         const attempts = work.incompleteChecks ?? 0
@@ -280,6 +295,16 @@ async function applyDelayedCheckWorkWithinBudget(ctx: MutationCtx, input: WorkAr
   const work = await ctx.db.get(input.workId)
   if (!work || work.userId !== input.userId || !work.inFlight || work.generation !== input.generation) return null
   if (await hasAccountDeletionTombstone(ctx, work.userId)) { await ctx.db.delete(work._id); return null }
+  if (work.kind === 'plan_pin_release') {
+    const pin = work.workPlanPinId && await ctx.db.get(work.workPlanPinId)
+    if (!pin || pin.userId !== work.userId || pin.learningVoidId !== work.learningVoidId || pin.releaseDeadline !== work.dueAt || pin.releasedAt !== undefined)
+      await ctx.db.delete(work._id)
+    else if (await finalizePinnedPlanWork(ctx, pin, Date.now(), { sweep: true, verificationExhausted: work.todayVerificationExhausted })) {
+      if (await ctx.db.get(work._id)) await ctx.db.delete(work._id)
+    }
+    else await deferPinRelease(ctx, work)
+    return null
+  }
   if (work.kind === 'today_authority') {
     if (work.todayDeliveryInterrupted) await applyTodayDeliveryInterruption(ctx, work)
     else if (work.todayAuthorityChange || work.todayAuthorityId) await applyTodayAuthorityEvent(ctx, work)
@@ -388,7 +413,7 @@ export const listDelayedCheckFaults = internalQuery({
   handler: async (ctx, input) => {
     const rows = await ctx.db.query('learnMeasurementDueWork').withIndex('by_state_and_nextAttemptAt', q => q.eq('state', input.state))
       .take(Math.max(1, Math.min(Math.floor(input.limit ?? OPERATOR_PAGE), OPERATOR_PAGE)))
-    return rows.flatMap(row => row.kind === 'today_dependency' ? [] : [{ workId: row._id, kind: row.kind, state: input.state, assignmentId: row.assignmentId ?? null,
+    return rows.flatMap(row => row.kind === 'today_dependency' || row.kind === 'plan_pin_release' ? [] : [{ workId: row._id, kind: row.kind, state: input.state, assignmentId: row.assignmentId ?? null,
       assessmentOpportunityId: row.assessmentOpportunityId ?? null, attempts: row.attempts, recoveryAttempts: row.recoveryAttempts ?? 0,
       dueAt: row.dueAt, nextAttemptAt: row.nextAttemptAt, windowFaultAt: row.windowFaultAt ?? null, updatedAt: row.updatedAt }])
   },

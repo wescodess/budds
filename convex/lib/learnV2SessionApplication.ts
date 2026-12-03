@@ -6,7 +6,7 @@ import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-r
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
 import { normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
-import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
+import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -22,7 +22,8 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
     q.eq('userId', userId).eq('contextPins.studySessionId', session._id)).take(2)
   if (existing.length) throw new Error('Learn application is already bound')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
-  if (!await isLearnV2ContentEvidenceReady(ctx, userId, content, scope.learningVoidId)) return
+  const sourceIds = await readLearnV2ContentEvidenceSources(ctx, userId, content, scope.learningVoidId)
+  if (!sourceIds) return
   if (session.status !== 'in_progress' || session.startedSessionContentId !== content._id || !content.inputDigest || !content.generatorVersion) throw new Error('Learn application evidence unavailable')
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
   const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
@@ -51,7 +52,7 @@ export async function bindSessionApplication(ctx: MutationCtx, userId: string, s
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
     checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } },
-  plan, surface !== 'canvas')
+  { plan, boundSession: surface !== 'canvas', sourceSnapshotIds: [...sourceIds] })
   await releaseLearnPlanPin(ctx, session.workPlanPinId, userId, { studySessionId: session._id })
   await patchLearnSession(ctx, session._id, { assessmentPurpose: 'independent_application', assessmentOpportunityId: id,
     assistanceRevision: session.assistanceRevision ?? (historyKnown ? 0 : undefined) })

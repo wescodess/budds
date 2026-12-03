@@ -1,12 +1,13 @@
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
-import { finalizeExpiredPinnedCheck, finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
+import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
+import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
 import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, hasLiveLegacyCarry, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
-import { activeLearnVoidPlanPins, matchesLearnAssessmentPlanPin, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
+import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
 import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
@@ -287,29 +288,6 @@ async function expireStoredTodayAdmissions(ctx: MutationCtx, userId: string, lea
   return missed
 }
 
-async function expirePinnedPlanWork(ctx: MutationCtx, pin: Doc<'learnPlanWorkPins'>, now: number,
-  current?: Doc<'studySessions'>, assessment?: Doc<'learnAssessmentOpportunities'>) {
-  if (pin.releasedAt !== undefined) return null
-  const row = pin.assessmentOpportunityId && (assessment ?? await ctx.db.get(pin.assessmentOpportunityId))
-  if (pin.assessmentOpportunityId) {
-    if (!row || !matchesLearnAssessmentPlanPin(row, pin) || row.submissionId || now < row.closeAt
-      || !['preparing', 'ready', 'test_open'].includes(row.phase)) return null
-    if (row.purpose.kind === 'measurement_cold' || row.purpose.kind === 'measurement_delayed')
-      return await finalizeExpiredPinnedCheck(ctx, pin.userId, row)
-    if (row.contextPins.kind !== 'session' || row.contextPins.studySessionId !== pin.studySessionId) return null
-  }
-  const session = current ?? (pin.studySessionId ? await getLearnSession(ctx, pin.studySessionId) : null)
-  if (!session || session.userId !== pin.userId || session._id !== pin.studySessionId || session.studyPlanRevisionId !== pin.studyPlanRevisionId
-    || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed'].includes(session.status)
-    || now <= (session.scheduledEndAt ?? session.scheduledStartAt)
-    || (row ? session.assessmentOpportunityId !== row._id : session.workPlanPinId !== pin._id || !!session.assessmentOpportunityId)) return null
-  if (row) await patchLearnAssessment(ctx, row, { phase: 'abandoned', reasonCode: 'session_expired', operationalEligibility: 'blocked', revision: row.revision + 1 })
-  await patchLearnSession(ctx, session, { status: 'cancelled', revision: session.revision + 1, carriedPlanRevisionId: undefined, auditReasonCode: 'session_expired' })
-  await audit(ctx, { userId: pin.userId, learningVoidId: pin.learningVoidId, studyPlanRevisionId: session.studyPlanRevisionId,
-    studySessionId: session._id, reasonCode: 'session_expired', details: { priorStatus: session.status, scheduledEndAt: session.scheduledEndAt ?? session.scheduledStartAt }, nowUtcMs: now })
-  return 'closed' as const
-}
-
 const bulkExpiryOperation = {
   args: { learningVoidId: v.id('learningVoids'), idempotencyKey: v.string() },
   handler: async (ctx: MutationCtx, args: { learningVoidId: Id<'learningVoids'>, idempotencyKey: string }, bounded: boolean): Promise<Infer<typeof schedulingReceipt>> => {
@@ -348,7 +326,7 @@ const bulkExpiryOperation = {
     const pinnedSessions = new Set<Id<'studySessions'>>()
     if (hasPins) for await (const pin of activeLearnVoidPlanPins(ctx, userId, learningVoid._id)) {
       if (pin.studySessionId) pinnedSessions.add(pin.studySessionId)
-      if (await expirePinnedPlanWork(ctx, pin, now) === 'missed' && pin.studySessionId) missedSessionIds.push(pin.studySessionId)
+      if (await finalizePinnedPlanWork(ctx, pin, now) === 'missed' && pin.studySessionId) missedSessionIds.push(pin.studySessionId)
     }
     const currentSessions = await readLearnOrdinaryPlanSessions(ctx, userId, revision._id, MAX_SESSIONS)
     if (currentSessions.length > MAX_SESSIONS) throw new Error('Study plan session count is outside the bounded contract')
@@ -485,7 +463,7 @@ const sessionExpiryOperation = {
       if (session.revision !== args.expectedSessionRevision) throw new Error('Study Session revision conflict')
       if (pinnedAssessment ? now < pinnedAssessment.closeAt : now <= (session.scheduledEndAt ?? session.scheduledStartAt))
         throw new Error('Future Study Session cannot be marked missed')
-      const expired = await expirePinnedPlanWork(ctx, pin, now, session, pinnedAssessment ?? undefined)
+      const expired = await finalizePinnedPlanWork(ctx, pin, now, { session, assessment: pinnedAssessment ?? undefined })
       if (!expired) return schedulingUnavailable
       const response = expired === 'missed' ? { _id: session._id, status: 'missed' as const, revision: session.revision } : schedulingUnavailable
       await receipt(ctx, { userId, learningVoidId: pin.learningVoidId, idempotencyKey: args.idempotencyKey, command: 'markStudySessionMissed', requestFingerprint, response, nowUtcMs: now })
