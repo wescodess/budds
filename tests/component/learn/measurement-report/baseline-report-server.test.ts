@@ -328,7 +328,7 @@ describe('Baseline report against the registered report endpoints', () => {
     vi.restoreAllMocks()
   }, 180_000)
 
-  it('shows a direct grant denial from the server and stops showing results', async () => {
+  it('rediscovers after a grant-scoped Refresh denial, stops showing results and reaches not found when no grant remains', async () => {
     const f = await seed({ learners: 5 })
     const runId = await f.sealed()
     const page = await mountPage()
@@ -336,8 +336,7 @@ describe('Baseline report against the registered report endpoints', () => {
     await f.t.run((ctx: any) => ctx.db.patch(f.grantId!, { status: 'revoked', revokedAt: REPORT_NOW }))
     vi.setSystemTime(REPORT_NOW + 60_000)
     await page.get('[data-testid="baseline-refresh"]').trigger('click')
-    await until(() => page.find('[data-testid="baseline-banner-denied"]').exists())
-    expect(page.get('[data-testid="baseline-banner-denied"]').attributes('role')).toBe('alert')
+    await until(() => page.get('[data-testid="baseline-report-page"]').attributes('data-report-status') === 'not_found')
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     await expect(f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).rejects.toThrow('Learn access denied')
     expect(await discover()).toMatchObject({ grants: [] })

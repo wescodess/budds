@@ -8,7 +8,7 @@ import { createReportSession, credentialOf, type ReportSession, type ServerClock
 import { useReportTransport } from './useReportTransport'
 import { useReportViewer, type ReportViewer } from './useReportViewer'
 
-export type ReportStatus = 'off' | 'waiting' | 'mismatch' | 'active' | 'not_found' | 'failed' | 'denied'
+export type ReportStatus = 'off' | 'waiting' | 'mismatch' | 'active' | 'not_found' | 'failed' | 'denied' | 'signed_out'
 export type ReportSessions = { status: ComputedRef<ReportStatus>, session: ShallowRef<ReportSession | null>, retry: () => void, reload: () => void }
 export type ReportSessionOptions = {
   full: boolean
@@ -41,12 +41,17 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const clock: { value: ServerClock } = { value: null }
   const mismatch = computed(() => viewer?.mismatch.value ?? false)
   let closed = false
+  const signedOut = ref(false)
   let spent: string | null = null
 
   function end(target: ReportSession, reason: SessionEnd) {
     if (session.value !== target) return
     session.value = null
     if (reason === 'denied') deniedAccount.value = viewer?.account.value ?? null
+    if (reason === 'unauthorized') {
+      signedOut.value = true
+      void Promise.resolve(viewer?.refresh?.()).catch(() => {})
+    }
     if (reason === 'token_expired') spent = target.credential
     if (reason === 'expired' || reason === 'grant_changed') invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id }
     if (RESTART.includes(reason)) queueMicrotask(open)
@@ -57,6 +62,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!viewer || closed || hidden.value || mismatch.value || denied.value) return
     const authority = viewer.current()
     if (!authority || credentialOf(authority) === spent) return
+    signedOut.value = false
     const next = createReportSession({
       authority, discover, transport, now: options.now, onEnd: end, clock,
       owns: principal => viewer.current()?.principal === principal,
@@ -123,6 +129,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const status = computed<ReportStatus>(() => {
     if (!enabled) return 'off'
     const current = session.value
+    if (!current && signedOut.value && !mismatch.value) return 'signed_out'
     const phase = current ? ({ discovering: 'waiting', ready: 'active', no_grant: 'not_found', failed: 'failed' } as const)[current.state.phase] : 'waiting'
     return screenFor(mismatch.value ? 'mismatch' : denied.value ? 'denied' : 'live', phase) as ReportStatus
   })

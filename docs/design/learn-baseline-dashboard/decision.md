@@ -417,4 +417,21 @@ Resolve these against the real report API before building:
 - While a capability recheck runs, "Try again" is disabled and the recheck alone controls the live region. Other actions' outcomes and late Refresh acceptances don't announce until it settles. The harness checks both.
 - When a session has never confirmed a grant, the first successful discovery, including one triggered by a renewed credential, counts as initial discovery rather than a grant change. The report then shows without another discovery.
 
+### 2026-12-03: sign-in refusals hand off to the app (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. The page uses existing wording only.
+
+**Change:** a `report_unauthenticated` or `report_account_deletion` refusal clears the report as before and no longer leaves a busy skeleton. The page asks the app to re-check the sign-in session (`fetchSession({ force: true })`). If the session is gone, the app's existing redirect sends protected paths to `/login`. The app has no client path for a server-side account deletion in progress, or for a sign-in session that is still valid while the report credential is refused. In those cases the page shows the neutral pre-grant shell with "Go back home" linking to `/app`, the same wording as the app's 404 page. It uses no report wording. The shell clears when a new session opens, for example after signing in again.
+
+### 2026-12-03: unresolved listings, grant denials, once-only outcomes and the client-only status (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No copy change.
+
+**Change:**
+- A listing with `isComplete: false` stays unresolved until a complete discovery succeeds, whether or not it names a run, and failed discoveries don't clear it. While the listing decides the target and is unresolved, Refresh stays off with its note. The page shows the shown seal in the unconfirmed state with "Try again", or the incomplete-list state when there is no current seal.
+- A grant-scoped refusal, such as a Refresh denied with `report_access_denied`, always triggers rediscovery, and the result picks the next state. If the same grant is still listed, the denial applies to the account. A different grant becomes the active one, no grant reaches not-found, and a failed discovery shows the retryable error.
+- Each Refresh outcome ("sealed", "didn't finish", "replaced") is spoken at most once across all actions. Once it has been in the live region and left it, "Try again" and the recheck announce "Checked for the latest report." instead. The harness checks this, and also that Refresh stays off while the newest listing is unresolved.
+
+**Documented residual:** HTTP status under the client-only internal prefix is 200 for any path; the hydrated page is indistinguishable from an unknown-route 404. The report route is client-only (`ssr: false`), which is the approved architecture. Every path under `/app/learn/internal/` is served the same neutral shell with status 200, so the report URL can't be told apart from an unknown internal path, and after hydration it matches the unknown-route 404 exactly. A test checks that the report path and an unknown internal path resolve to the same client-only route rules and the same neutral shell.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

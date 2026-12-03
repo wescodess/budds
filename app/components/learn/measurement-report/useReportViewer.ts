@@ -7,11 +7,12 @@ export type ReportViewer = {
   account: ComputedRef<string | null>
   current: () => ReportAuthority | null
   mismatch: ComputedRef<boolean>
+  refresh?: () => unknown
 }
 export type ConvexAuthSource = { getAuth?: () => { token?: string } | undefined }
 
 export function useReportViewer(client: ConvexAuthSource): ReportViewer {
-  const { user, loggedIn, ready } = useUserSession()
+  const { user, loggedIn, ready, fetchSession } = useUserSession()
   const nuxtApp = useNuxtApp()
   const convexReady = (nuxtApp.$convexAuthReady as Ref<boolean> | undefined) ?? ref(false)
   const convexAuthenticated = (nuxtApp.$convexAuthenticated as Ref<boolean> | undefined) ?? ref(false)
@@ -38,5 +39,5 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     return { principal: expected.principal, expiresAt: live.expiresAt, issuedAt: live.issuedAt }
   }
 
-  return { authority, account, mismatch, current }
+  return { authority, account, mismatch, current, refresh: () => fetchSession({ force: true }) }
 }

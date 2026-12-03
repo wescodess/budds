@@ -15,10 +15,11 @@ import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery,
 const SEEDS = 256
 const STEPS = 40
 const SEED_TIMEOUT_MS = 30_000
+const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didn’t finish.', 'A newer report replaced this refresh.']
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run',
 ] as const
 const TRANSITIONS = [
   'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh',
@@ -65,6 +66,7 @@ function createServer() {
   const accepted = new Map<string, string>()
   const ids = () => [...runs.keys()]
   let gap = false
+  let partial = false
   const create = () => {
     const id = `run_${runs.size}`
     runs.set(id, 'building')
@@ -74,6 +76,7 @@ function createServer() {
   return {
     runs, refusing, create, flickering: false,
     toggleGap: () => { gap = !gap },
+    togglePartial: () => { partial = !partial },
     exact: (id: string): LearnV2Report => runs.get(id) === 'sealed' ? sealOf(id) : receipt(id),
     ordinary(id: string): LearnV2Report {
       const candidates = ids().slice(0, ids().indexOf(id) + 1).reverse()
@@ -87,7 +90,9 @@ function createServer() {
     },
     discover(): LearnV2ReportDiscovery {
       const latest = ids().at(-1)!
-      return gap ? { ...discovery(), isComplete: false } : discovery({ reportRunId: latest, cutoff: cutoffOf(latest) })
+      if (gap) return { ...discovery(), isComplete: false }
+      const listing = discovery({ reportRunId: latest, cutoff: cutoffOf(latest) })
+      return partial ? { ...listing, isComplete: false } : listing
     },
     request(key: string) {
       const id = accepted.get(key) ?? create()
@@ -158,7 +163,7 @@ function createModel(entries: Entry[]) {
   }
   const namesSeal = (run: string) => newest(run, 'ordinary') !== undefined && status(newest(run, 'ordinary')!) === 'sealed'
   function settledBefore(run: string, tick: number) {
-    const known = entries.filter(entry => entry.ok && entry.run === run && entry.deliveredTick < tick
+    const known = entries.filter(entry => entry.ok && status(entry) !== 'disabled' && entry.run === run && entry.deliveredTick < tick
       && (entry.kind === 'exact' || (entry.kind === 'ordinary' && (status(entry) !== 'sealed' || (entry.value as { reportRunId?: string }).reportRunId === run))))
       .sort((a, b) => a.deliveredTick - b.deliveredTick).at(-1)
     return !!known && (status(known) === 'sealed' || status(known) === 'failed')
@@ -278,6 +283,7 @@ describe('Baseline report: model-based ledger', () => {
     let retryMark: number | null = null
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
     let previousLive = ''
+    const outcomes = new Map<string, number>()
     const exportedAll = new Set<string>()
     let before: { shown: string | null, building: boolean } = { shown: null, building: false }
 
@@ -295,6 +301,14 @@ describe('Baseline report: model-based ledger', () => {
         expect(record.displaced).toBeLessThanOrEqual(1)
         refreshes.set(request.id, record)
       }
+      if (OUTCOMES.includes(live) && previousLive !== live) {
+        const key = `${request?.id ?? session?.target.value ?? ''}|${live}`
+        outcomes.set(key, (outcomes.get(key) ?? 0) + 1)
+        expect(outcomes.get(key)).toBeLessThanOrEqual(1)
+      }
+      const listings = ledger.entries.filter(entry => entry.kind === 'discover' && entry.ok)
+      const newest = listings.sort((a, b) => a.tick - b.tick).at(-1)
+      if (newest && (newest.value as LearnV2ReportDiscovery).isComplete === false && !request) expect(enabled('baseline-refresh')).toBe(false)
       previousLive = live
       const retryPending = retryMark !== null && ledger.entries.slice(retryMark).some(entry => !entry.done && entry.kind === 'ordinary')
       if (session?.state.suspended || session?.state.rechecking || retryPending) {
@@ -369,6 +383,7 @@ describe('Baseline report: model-based ledger', () => {
       const issuedBefore = ledger.entries.length
       switch (action) {
         case 'list_gap': server.toggleGap(); effective.add(action); break
+        case 'list_gap_run': server.togglePartial(); effective.add(action); break
         case 'retry_suspended': {
           const session = wrapper.session()
           if (!session || session.reading) break

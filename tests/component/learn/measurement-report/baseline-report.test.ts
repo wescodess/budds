@@ -56,6 +56,7 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
     account: computed(() => authority.value?.principal ?? null),
     current: () => live.value && !mismatch.value ? authority.value : null,
     mismatch: computed(() => mismatch.value),
+    refresh: vi.fn(),
   }
   useState('learn-report-denied-account').value = null
   let reports: ReportSessions | null = null
@@ -76,7 +77,7 @@ async function mount(found: LearnV2ReportDiscovery, runs: Record<string, Run | E
   hosts.push(wrapper)
   await flushPromises()
   return {
-    wrapper, api, discover, authority, mismatch, live, reload,
+    wrapper, api, discover, authority, mismatch, live, reload, refresh: viewer.refresh,
     setFound: (next: LearnV2ReportDiscovery) => { fixture.found = next },
     reports: () => reports!,
   }
@@ -1963,8 +1964,8 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
 
   it.each([
     ['access denied', 'report_access_denied', 'denied'],
-    ['an account deletion in progress', 'report_account_deletion', 'waiting'],
-    ['an unauthenticated caller', 'report_unauthenticated', 'waiting'],
+    ['an account deletion in progress', 'report_account_deletion', 'signed_out'],
+    ['an unauthenticated caller', 'report_unauthenticated', 'signed_out'],
   ] as const)('clears the report session when a read is refused for %s, even with a redacted message', async (_name, code, expected) => {
     const runs: Record<string, Run | Error> = { ...sealedRuns() }
     const { wrapper, api, discover, reports } = await mount(discovery(sealedRun()), runs)
@@ -1995,20 +1996,24 @@ describe('Baseline report: round 11 gates, refusals and renewal', () => {
     await session.retryList()
     await flushPromises()
     expect(session.alive).toBe(false)
-    expect(status(wrapper)).toBe('waiting')
+    expect(status(wrapper)).toBe('signed_out')
     expect(wrapper.find('[data-testid="baseline-matrix"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('clears the report session when a Refresh request is refused for account deletion', async () => {
-    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
+  it('regression: hands a Refresh refused for account deletion to the neutral signed-out shell with a way home', async () => {
+    const { wrapper, api, reports, refresh } = await mount(discovery(sealedRun()), sealedRuns())
     const session = reports().session.value!
     api.request.mockRejectedValueOnce(refused('report_account_deletion'))
     await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
     await flushPromises()
     expect(session.alive).toBe(false)
-    expect(status(wrapper)).toBe('waiting')
+    expect(status(wrapper)).toBe('signed_out')
     expect(wrapper.find('[data-testid="baseline-matrix"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-busy="true"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-signed-out-home"]').attributes('href')).toBe('/app')
+    expect(wrapper.text()).not.toMatch(/baseline|report/i)
+    expect(refresh).toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -2421,7 +2426,7 @@ describe('Baseline report: inputs derived from raw endpoint responses', () => {
 
   it.each([
     ['report_access_denied', 'denied'],
-    ['report_unauthenticated', 'waiting'],
+    ['report_unauthenticated', 'signed_out'],
   ] as const)('ends the session on a %s code from a raw manifest response', async (code, status) => {
     const { wrapper, reports } = await mount(listed, { ...sealedRuns(), run_next: refused(code) })
     expect(reports().session.value).toBeNull()
@@ -2794,10 +2799,15 @@ describe('Baseline report: round 18 regressions', () => {
     })
     const cells = api.readCells.getMockImplementation()!
     api.readCells.mockImplementation(async (id, cursor) => id === 'run_next' ? failedReceipt() as never : cells(id, cursor))
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
     await vi.advanceTimersByTimeAsync(15_000)
+    observer.disconnect()
     expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
     expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(true)
-    expect(text(wrapper, 'baseline-live')).toBe('The refresh didn’t finish.')
+    expect(updates.filter(update => update === 'The refresh didn’t finish.')).toHaveLength(1)
     wrapper.unmount()
   })
 
@@ -4240,6 +4250,67 @@ describe('Baseline report: round 28b regressions', () => {
     expect(discover).toHaveBeenCalledTimes(2)
     expect(status(wrapper)).toBe('active')
     expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('Baseline report: round 29b regressions', () => {
+  it('regression: holds an incomplete listing with a run as unresolved until a complete discovery, even across failed discoveries', async () => {
+    const { wrapper, discover, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    setFound({ ...discovery(sealedRun()), isComplete: false })
+    await session.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    discover.mockRejectedValueOnce(new Error('network'))
+    await session.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    setFound(discovery(sealedRun()))
+    await session.retryList()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: a Refresh denied for one revoked grant moves to the remaining grant instead of a lasting denial', async () => {
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const found = discovery(sealedRun())
+    setFound({ ...found, grants: found.grants.map(grant => ({ ...grant, viewerGrantId: 'grant_remaining' as never })) })
+    api.request.mockRejectedValueOnce(refused('report_access_denied'))
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-report-page"]').attributes('data-report-status')).toBe('active')
+    expect(useState('learn-report-denied-account').value).toBeNull()
+    expect(reports().session.value!.grant.value?.viewerGrantId).toBe('grant_remaining')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('regression: a settled Refresh outcome is announced once, not again on Try again or a recheck', async () => {
+    const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own, exact: own, cells: SCENARIOS.complete() } }
+    const { wrapper, api, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }))
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const session = reports().session.value!
+    await session.retryList()
+    await flushPromises()
+    api.readManifest.mockResolvedValueOnce(unavailableManifest('disabled', ['disabled', 'protocol_not_frozen']) as never)
+    void session.load()
+    await flushPromises()
+    observer.disconnect()
+    expect(updates.filter(update => update === 'The new report sealed and is now shown.')).toHaveLength(1)
+    expect(updates).toContain('Checked for the latest report.')
     wrapper.unmount()
   })
 })

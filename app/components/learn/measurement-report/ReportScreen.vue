@@ -32,6 +32,12 @@ watch(status, async (next) => {
       <LearnMeasurementReportBanner tone="muted" :icon="Info" title="Your sign-in changed" body="Reload the page to continue." testid="baseline-banner-mismatch" />
       <UiButton variant="outline" class="h-9 rounded-xl" data-testid="baseline-mismatch-reload" @click="reload()">Reload</UiButton>
     </div>
+    <div v-else-if="status === 'signed_out'" class="mx-auto w-full max-w-7xl space-y-3 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report-signed-out">
+      <UiSkeleton class="h-24 w-full rounded-2xl" />
+      <UiButton as-child variant="outline" class="h-9 rounded-xl">
+        <NuxtLink to="/app" data-testid="baseline-signed-out-home">Go back home</NuxtLink>
+      </UiButton>
+    </div>
     <div v-else-if="status !== 'off'" class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:py-8" aria-busy="true" data-testid="baseline-report-pending">
       <span class="sr-only">Loading</span>
       <UiSkeleton class="h-24 w-full rounded-2xl" />
