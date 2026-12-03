@@ -32,6 +32,14 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 
 ## Log
 
+### 2026-12-03 Today: small summaries, mismatched Leave name, offline banner contrast
+
+- Source: [#597](https://github.com/wescodess/budds/issues/597), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 14A
+- Words: "Prioritize target size, accessible Leave name and offline contrast."
+- Type: measurable
+- Judges: flagged
+- Promotion: `pnpm design:capture learn-delayed-check-build` already measures all three. Comparing the base capture `89c4fee` with the branch capture `192f75e`, `target-size-24` falls from 60 findings to 0, axe `label-content-name-mismatch` from 10 to 0, and axe `color-contrast` on the offline banner in the light `save-failed` state from 3 to 0 (`#bb4d00` on `#f7ecdb`, 4.3:1). The [offline banner regression](../../tests/component/learn/offline-banner.test.ts) resolves the banner's text and icon colours from the tokens and asserts their ratios in both themes. The [Today session regression](../../tests/component/learn-v2/today-session.test.ts) pins the Leave name and the targets
+
 ### 2026-12-03 app-wide: light muted text below AA on cards and the page
 
 - Source: [#633](https://github.com/wescodess/budds/issues/633), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 13A
