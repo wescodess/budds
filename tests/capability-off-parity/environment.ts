@@ -190,10 +190,11 @@ export function validateOutboundResponders(responders: OutboundResponder[] | und
   if (!responders) return
   if (!Array.isArray(responders)) throw new Error('Outbound responders must be an array')
   for (const responder of responders) {
-    const hasUrl = typeof responder.url === 'string' && responder.url.length > 0
-    const hasPrefix = typeof responder.urlPrefix === 'string' && responder.urlPrefix.length > 0
+    const hasUrl = responder.url !== undefined
+    const hasPrefix = responder.urlPrefix !== undefined
     if (hasUrl === hasPrefix) throw new Error('Outbound responder must specify exactly one of url or urlPrefix')
-    const target = hasUrl ? responder.url! : responder.urlPrefix!
+    const target = hasUrl ? responder.url : responder.urlPrefix
+    if (typeof target !== 'string' || !target.length) throw new Error('Outbound responder url/urlPrefix must be a non-empty string')
     const parsed = new URL(target)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`Unsupported outbound URL protocol: ${target}`)
     if (parsed.origin === CONVEX) throw new Error('Outbound responders cannot intercept Convex backend requests')

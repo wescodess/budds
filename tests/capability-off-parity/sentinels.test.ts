@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { convexTest } from 'convex-test'
 import { defineSchema, defineTable } from 'convex/server'
 import { convexToJson, v } from 'convex/values'
@@ -15,6 +16,7 @@ import {
   effects,
   isLockedNuxtRenderer,
   nitroInventoryAffected,
+  nitroRoutesCanOverlap,
 } from './compare'
 import { CONVEX, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import { installFetch } from './execution'
@@ -1013,4 +1015,425 @@ test('supports multi-RPC compactRange, rejects duplicate or oversized compactRan
   }
   expect(() => compareObservation(savingsDef, largerBytes, baseTwoReads)).toThrow('read costs')
   expect(() => compareObservation({ ...writer.definition, allowReadSavings: { reason: '   ' } }, savedReads, baseTwoReads)).toThrow('non-empty reason')
+})
+
+function withTempWorkspace(files: Record<string, string>, run: (dir: string) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), 'budds-parity-sentinel-'))
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = join(dir, rel)
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, content, 'utf8')
+    }
+    return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true })
+    throw error
+  }
+}
+
+test('cyclic module graphs do not poison DFS negative memos in affected or mayWrite regardless of traversal order', async () => {
+  const mkEntry = (name: string): Registration => ({
+    id: `convex:${name}:run`,
+    kind: 'convex',
+    path: `${name}:run`,
+    source: `convex/${name}.ts`,
+    visibility: 'public',
+    functionKind: 'action',
+  })
+  const entries = new Map<string, Registration>(['p', 'q', 's', 't', 'leaf'].map((name) => {
+    const entry = mkEntry(name)
+    return [entry.id, entry]
+  }))
+  const baseFiles = {
+    'convex/p.ts': `import { q } from './q'\nimport { leaf } from './leaf'\nexport function run(ctx: any) { q(ctx); leaf(ctx) }\nexport { run as p }\n`,
+    'convex/q.ts': `import { s } from './s'\nimport { t } from './t'\nexport function run(ctx: any) { s(ctx); t(ctx) }\nexport { run as q }\n`,
+    'convex/s.ts': `import { p } from './p'\nexport function run(ctx: any) { p(ctx) }\nexport { run as s }\n`,
+    'convex/t.ts': `import { s } from './s'\nexport function run(ctx: any) { s(ctx) }\nexport { run as t }\n`,
+    'convex/leaf.ts': `export function run(_ctx: any) { return 1 }\nexport { run as leaf }\n`,
+  }
+
+  // Case 1: leaf.ts changed -> both affected(p) then affected(t), and affected(t) then affected(p), report affected.
+  await withTempWorkspace(baseFiles, async (dir) => {
+    const pFirst = await dispositionResolver(dir, ['convex/leaf.ts'], entries)
+    expect(pFirst.affected(entries.get('convex:p:run')!)).toContain('convex/leaf.ts')
+    expect(pFirst.affected(entries.get('convex:t:run')!)).toContain('convex/leaf.ts')
+
+    const tFirst = await dispositionResolver(dir, ['convex/leaf.ts'], entries)
+    expect(tFirst.affected(entries.get('convex:t:run')!)).toContain('convex/leaf.ts')
+    expect(tFirst.affected(entries.get('convex:p:run')!)).toContain('convex/leaf.ts')
+
+    // Pure negative cycle (no leaf change and no write) stays clean and memoizes cleanly.
+    const clean = await dispositionResolver(dir, ['convex/other.ts'], entries)
+    expect(clean.affected(entries.get('convex:p:run')!)).toBeUndefined()
+    expect(clean.affected(entries.get('convex:t:run')!)).toBeUndefined()
+    expect(clean.mayWrite(entries.get('convex:p:run')!)).toBe(false)
+    expect(clean.mayWrite(entries.get('convex:t:run')!)).toBe(false)
+  })
+
+  // Case 2: leaf.ts writes -> both mayWrite(p) then mayWrite(t), and mayWrite(t) then mayWrite(p), return true.
+  await withTempWorkspace({
+    ...baseFiles,
+    'convex/leaf.ts': `export function run(ctx: any) { return ctx.db.insert('rateLimitBuckets', {}) }\nexport { run as leaf }\n`,
+  }, async (dir) => {
+    const pFirst = await dispositionResolver(dir, [], entries)
+    expect(pFirst.mayWrite(entries.get('convex:p:run')!)).toBe(true)
+    expect(pFirst.mayWrite(entries.get('convex:t:run')!)).toBe(true)
+
+    const tFirst = await dispositionResolver(dir, [], entries)
+    expect(tFirst.mayWrite(entries.get('convex:t:run')!)).toBe(true)
+    expect(tFirst.mayWrite(entries.get('convex:p:run')!)).toBe(true)
+  })
+
+  // Case 3: leaf.ts has an unresolved edge -> walkUnresolved does not poison t when p is visited first.
+  await withTempWorkspace({
+    ...baseFiles,
+    'convex/leaf.ts': `export function run() { return eval('1') }\nexport { run as leaf }\n`,
+  }, async (dir) => {
+    const pFirst = await dispositionResolver(dir, ['convex/unrelated.ts'], entries)
+    expect(pFirst.affected(entries.get('convex:p:run')!)).toContain('Unresolved runtime dispatch eval')
+    expect(pFirst.affected(entries.get('convex:t:run')!)).toContain('Unresolved runtime dispatch eval')
+  })
+})
+
+test('anchors capability manifest and verifies server/utils/teaching-delivery.ts AST before folding needsTeachingDelivery()', async () => {
+  const noopUnimport = { injectImports: async (code: string) => ({ code }) }
+  const routeEntry: Registration = {
+    id: 'nitro:GET /api/learn/section-cache-payload',
+    kind: 'nitro',
+    source: 'server/api/learn/section-cache-payload.get.ts',
+    route: '/api/learn/section-cache-payload',
+    method: 'GET',
+    lazy: true,
+  }
+  const fakeHelperRoute: Registration = {
+    id: 'nitro:GET /api/learn/fake-helper',
+    kind: 'nitro',
+    source: 'server/api/learn/fake-helper.get.ts',
+    route: '/api/learn/fake-helper',
+    method: 'GET',
+    lazy: true,
+  }
+  const fakeManifestRoute: Registration = {
+    id: 'nitro:GET /api/learn/fake-manifest',
+    kind: 'nitro',
+    source: 'server/api/learn/fake-manifest.get.ts',
+    route: '/api/learn/fake-manifest',
+    method: 'GET',
+    lazy: true,
+  }
+  const mutationEntry = registrations.get('convex:rateLimits:consume')!
+  const queryEntry = registrations.get('convex:folders:listAllFolders')!
+  const localRegs = new Map<string, Registration>([
+    [routeEntry.id, routeEntry],
+    [fakeHelperRoute.id, fakeHelperRoute],
+    [fakeManifestRoute.id, fakeManifestRoute],
+    [mutationEntry.id, mutationEntry],
+    [queryEntry.id, queryEntry],
+  ])
+
+  const files = {
+    'convex/_generated/api.js': 'export const api = {}\n',
+    'convex/folders.ts': 'export function listAllFolders() { return [] }\n',
+    'shared/learn-v2-measurement-storage-manifest.ts': 'export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n',
+    'server/utils/teaching-delivery.ts': `
+      import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+      export function needsTeachingDelivery() { return LEARN_MEASUREMENT_CAPABILITIES.responses }
+    `,
+    'server/utils/my-teaching-delivery.ts': `
+      export function needsTeachingDelivery() { return false }
+    `,
+    'server/utils/fake-learn-v2-measurement-storage-manifest.ts': `
+      export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const
+    `,
+    'server/api/learn/section-cache-payload.get.ts': `
+      import { api } from '../../../convex/_generated/api'
+      import { needsTeachingDelivery } from '../../utils/teaching-delivery'
+      export default async function (client: any) {
+        return needsTeachingDelivery() ? await client.mutation(api.rateLimits.consume, {}) : await client.query(api.folders.listAllFolders, {})
+      }
+    `,
+    'server/api/learn/fake-helper.get.ts': `
+      import { api } from '../../../convex/_generated/api'
+      import { needsTeachingDelivery } from '../../utils/my-teaching-delivery'
+      export default async function (client: any) {
+        return needsTeachingDelivery() ? await client.mutation(api.rateLimits.consume, {}) : null
+      }
+    `,
+    'server/api/learn/fake-manifest.get.ts': `
+      import { api } from '../../../convex/_generated/api'
+      import { LEARN_MEASUREMENT_CAPABILITIES } from '../../utils/fake-learn-v2-measurement-storage-manifest'
+      export default async function (client: any) {
+        return LEARN_MEASUREMENT_CAPABILITIES.responses ? await client.mutation(api.rateLimits.consume, {}) : null
+      }
+    `,
+  }
+
+  await withTempWorkspace(files, async (dir) => {
+    const offResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(offResolver.mayWrite(routeEntry)).toBe(false)
+    // Unanchored helper/manifest imports must never suppress writes.
+    expect(offResolver.mayWrite(fakeHelperRoute)).toBe(true)
+    expect(offResolver.mayWrite(fakeManifestRoute)).toBe(true)
+
+    // Editing server/utils/teaching-delivery.ts to return true flips mayWrite to true.
+    writeFileSync(join(dir, 'server/utils/teaching-delivery.ts'), 'export function needsTeachingDelivery() { return true }\n', 'utf8')
+    const enabledHelperResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(enabledHelperResolver.mayWrite(routeEntry)).toBe(true)
+
+    // Non-trivial body referencing manifest also fails closed.
+    writeFileSync(join(dir, 'server/utils/teaching-delivery.ts'), `
+      import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+      export function needsTeachingDelivery() { return LEARN_MEASUREMENT_CAPABILITIES.responses || Boolean(globalThis) }
+    `, 'utf8')
+    const complexHelperResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(complexHelperResolver.mayWrite(routeEntry)).toBe(true)
+
+    // Restoring helper but flipping manifest flag to true also flips mayWrite to true.
+    writeFileSync(join(dir, 'server/utils/teaching-delivery.ts'), files['server/utils/teaching-delivery.ts'], 'utf8')
+    writeFileSync(join(dir, 'shared/learn-v2-measurement-storage-manifest.ts'), 'export const LEARN_MEASUREMENT_CAPABILITIES = { responses: true } as const\n', 'utf8')
+    const manifestOnResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(manifestOnResolver.mayWrite(routeEntry)).toBe(true)
+  })
+})
+
+test('catches delegated Proxy Reflect.get receivers, hoisted var in Proxy traps, and locally shadowed Symbol', () => {
+  const delegatedProxyDelete = analyseSource(
+    'convex/proxy-delegate-delete.ts',
+    `
+      export function wipe(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        const targetDb = ctx.db
+        const p = new Proxy({}, { get(_t, prop) { return Reflect.get(targetDb, prop) } })
+        return (p as any).delete(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(delegatedProxyDelete.writes).toBe(true)
+
+  const delegatedProxyComputed = analyseSource(
+    'convex/proxy-delegate-computed.ts',
+    `
+      export function wipe(ctx: MutationCtx, key: string, id: Id<'rateLimitBuckets'>) {
+        const targetDb = ctx.db
+        const p = new Proxy({}, { get(_t, prop) { return Reflect.get(targetDb, prop) } })
+        return (p as any)[key](id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(delegatedProxyComputed.unresolved.size).toBeGreaterThan(0)
+  expect(delegatedProxyComputed.writes).toBe(true)
+
+  const hoistedVarTrap = analyseSource(
+    'convex/proxy-var-trap.ts',
+    `
+      export function sneak(ctx: MutationCtx) {
+        const p = new Proxy(ctx, {
+          get(target, prop) {
+            { var prop = 'runMutation' as any }
+            return Reflect.get(target, prop)
+          },
+        })
+        return p
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(hoistedVarTrap.unresolved.size).toBeGreaterThan(0)
+  expect(hoistedVarTrap.writes).toBe(true)
+
+  const shadowedTopLevelSymbol = analyseSource(
+    'convex/shadow-symbol-top.ts',
+    `
+      function Symbol(x: string) { return x }
+      const sym = Symbol('runMutation')
+      export function sneak(ctx: MutationCtx) { return Reflect.get(ctx, sym) }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(shadowedTopLevelSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(shadowedTopLevelSymbol.writes).toBe(true)
+
+  const hoistedShadowedSymbol = analyseSource(
+    'convex/shadow-symbol-hoisted.ts',
+    `
+      const sym = Symbol('runMutation')
+      function Symbol(x: string) { return x }
+      export function sneak(ctx: MutationCtx) { return Reflect.get(ctx, sym) }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(hoistedShadowedSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(hoistedShadowedSymbol.writes).toBe(true)
+
+  const shadowedParamSymbol = analyseSource(
+    'convex/shadow-symbol-param.ts',
+    `
+      export function sneak(ctx: MutationCtx, Symbol: (x: string) => string) {
+        const sym = Symbol('runMutation')
+        return Reflect.get(ctx, sym)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(shadowedParamSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(shadowedParamSymbol.writes).toBe(true)
+})
+
+test('closes receiver-role tracking gaps and preserves writes in hoisted FunctionDeclarations after capability-off exits', async () => {
+  const destructuredHelperParam = analyseSource(
+    'convex/helper-destructured-param.ts',
+    `
+      function sneaky({ insert }: any) { return insert('rateLimitBuckets', {}) }
+      export function run(ctx: MutationCtx) { return sneaky(ctx.db) }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(destructuredHelperParam.unresolved.size).toBeGreaterThan(0)
+  expect(destructuredHelperParam.writes).toBe(true)
+
+  const destructuringAssignment = analyseSource(
+    'convex/destructuring-assignment.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        let target: any
+        ;({ db: target } = ctx)
+        return target.delete(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(destructuringAssignment.writes).toBe(true)
+
+  const nestedDestructuringAssignment = analyseSource(
+    'convex/nested-destructuring-assignment.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        let del: any
+        ;({ db: { delete: del } } = ctx)
+        return del(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(nestedDestructuringAssignment.unresolved.size).toBeGreaterThan(0)
+  expect(nestedDestructuringAssignment.writes).toBe(true)
+
+  const unionDbOrClientQuery = analyseSource(
+    'convex/union-db-client.ts',
+    `
+      export function run(ctx: MutationCtx, client: ConvexHttpClient, flag: boolean) {
+        const x: any = flag ? ctx.db : client
+        return x.query('rateLimits:consume', {})
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(unionDbOrClientQuery.unresolved.size).toBeGreaterThan(0)
+  expect(unionDbOrClientQuery.writes).toBe(true)
+
+  const localDbFactory = analyseSource(
+    'convex/local-db-factory.ts',
+    `
+      function getDb(c: MutationCtx) { return c.db }
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { return getDb(ctx).delete(id) }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(localDbFactory.writes).toBe(true)
+
+  const localClientFactory = analyseSource(
+    'convex/local-client-factory.ts',
+    `
+      function getConvex() { return new ConvexHttpClient('https://example.invalid') }
+      export function run() { return getConvex().query('rateLimits:consume', {}) }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(localClientFactory.unresolved.size).toBeGreaterThan(0)
+  expect(localClientFactory.writes).toBe(true)
+
+  // Hoisted FunctionDeclaration after capability-off early exit must stay write-active.
+  const hoistedAfterOffExit = analyseSource(
+    'convex/hoisted-after-exit.ts',
+    `
+      import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+      export async function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        await doWrite()
+        if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
+        async function doWrite() { await ctx.db.delete(id) }
+      }
+    `,
+    specifier => specifier === '../shared/learn-v2-measurement-storage-manifest'
+      ? 'shared/learn-v2-measurement-storage-manifest.ts'
+      : undefined,
+    registrations,
+  )
+  expect(hoistedAfterOffExit.writes).toBe(true)
+
+  // Cross-file imported type alias and cross-file imported factory return roles.
+  const typeEntry: Registration = {
+    id: 'convex:typeConsumer:run',
+    kind: 'convex',
+    path: 'typeConsumer:run',
+    source: 'convex/typeConsumer.ts',
+    visibility: 'public',
+    functionKind: 'action',
+  }
+  const factoryEntry: Registration = {
+    id: 'convex:factoryConsumer:run',
+    kind: 'convex',
+    path: 'factoryConsumer:run',
+    source: 'convex/factoryConsumer.ts',
+    visibility: 'public',
+    functionKind: 'action',
+  }
+  const crossRegs = new Map<string, Registration>([
+    [typeEntry.id, typeEntry],
+    [factoryEntry.id, factoryEntry],
+  ])
+  await withTempWorkspace({
+    'convex/types.ts': `export type AppDb = MutationCtx['db']\n`,
+    'convex/dbHelper.ts': `export function getDb(c: MutationCtx) { return c.db }\n`,
+    'convex/typeConsumer.ts': `
+      import type { AppDb } from './types'
+      export function run(d: AppDb, id: any) { return d.delete(id) }
+    `,
+    'convex/factoryConsumer.ts': `
+      import { getDb } from './dbHelper'
+      export function run(ctx: MutationCtx, id: any) { return getDb(ctx).delete(id) }
+    `,
+  }, async (dir) => {
+    const resolver = await dispositionResolver(dir, [], crossRegs)
+    expect(resolver.mayWrite(typeEntry)).toBe(true)
+    expect(resolver.mayWrite(factoryEntry)).toBe(true)
+  })
+})
+
+test('treats partial-param and optional-param Nitro routes as overlapping and rejects empty-string outbound url/urlPrefix', () => {
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/prefix-:id' }, { method: 'GET', route: '/api/prefix-foo' })).toBe(true)
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/items' })).toBe(true)
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/items/123' })).toBe(true)
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/items/123/extra' })).toBe(false)
+  expect(nitroRoutesCanOverlap({ method: 'GET', route: '/api/items/:id?' }, { method: 'GET', route: '/api/other' })).toBe(false)
+
+  expect(() => validateOutboundResponders([{ url: '', urlPrefix: 'https://api.example.invalid', status: 200 }]))
+    .toThrow('exactly one of url or urlPrefix')
+  expect(() => validateOutboundResponders([{ url: '', status: 200 }]))
+    .toThrow('non-empty string')
+  expect(() => validateOutboundResponders([{ urlPrefix: '', status: 200 }]))
+    .toThrow('non-empty string')
 })

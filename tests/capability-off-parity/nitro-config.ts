@@ -205,7 +205,7 @@ export async function configureNitro(root: string, buildDir: string) {
       dev: false,
       dotenv: false,
       overrides: {
-        _prepare: true, buildDir, telemetry: false,
+        _prepare: true, buildDir, typesDir: buildDir, telemetry: false,
         nitro: { output: { dir: resolve(buildDir, 'output'), publicDir: resolve(buildDir, 'public') } },
       },
     })
@@ -216,7 +216,7 @@ export async function configureNitro(root: string, buildDir: string) {
     return await withPinnedEnvironment(async () => {
       const { buildNuxt, writeTypes } = await import(pathToFileURL(requireNitro.resolve('@nuxt/kit')).href)
       await buildNuxt(nuxt)
-      if (!existsSync(resolve(root, '.nuxt/tsconfig.json'))) await writeTypes(nuxt)
+      if (buildDir === resolve(root, '.nuxt') && !existsSync(resolve(buildDir, 'tsconfig.json'))) await writeTypes(nuxt)
       const { scanHandlers, scanModules, scanPlugins } = await import(pathToFileURL(resolve(nitroRoot, 'dist/core/index.mjs')).href) as {
         scanHandlers: (n: Nitro) => Promise<unknown>
         scanModules: (n: Nitro) => Promise<string[]>

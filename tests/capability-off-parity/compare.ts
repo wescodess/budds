@@ -252,7 +252,8 @@ export function isNitroInventory(entry: Registration) {
 function parseRouteSegments(route: string) {
   return route.split('/').filter(Boolean).map((segment) => {
     if (segment === '**' || segment.startsWith('**:')) return { kind: 'catchall' as const, raw: segment }
-    if (segment === '*' || segment.startsWith(':') || segment.includes('*')) return { kind: 'param' as const, raw: segment }
+    if (segment.endsWith('?')) return { kind: 'optional-param' as const, raw: segment }
+    if (segment === '*' || segment.includes(':') || segment.includes('*')) return { kind: 'param' as const, raw: segment }
     return { kind: 'static' as const, raw: segment }
   })
 }
@@ -277,6 +278,10 @@ export function nitroRoutesCanOverlap(
       result = match(i + 1, j) || (j < b.length && match(i, j + 1))
     } else if (sb?.kind === 'catchall') {
       result = match(i, j + 1) || (i < a.length && match(i + 1, j))
+    } else if (sa?.kind === 'optional-param') {
+      result = match(i + 1, j) || (j < b.length && match(i + 1, j + 1))
+    } else if (sb?.kind === 'optional-param') {
+      result = match(i, j + 1) || (i < a.length && match(i + 1, j + 1))
     } else if (sa && sb) {
       if (sa.kind === 'param' || sb.kind === 'param' || sa.raw === sb.raw) {
         result = match(i + 1, j + 1)
