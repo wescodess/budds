@@ -1,6 +1,6 @@
-// Limits: one account and one grant; no clock, expiry, credential renewal, discovery-level shutdown or authority refusals, which named regressions in baseline-report.test.ts cover.
+// Limits: one account and one grant; no clock, expiry, discovery-level shutdown or authority refusals, which named regressions in baseline-report.test.ts cover.
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { computed, defineComponent, h, shallowRef } from 'vue'
+import { computed, defineComponent, h, nextTick, shallowRef } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { ConvexError } from 'convex/values'
 import { mountSuspended } from '@nuxt/test-utils/runtime'
@@ -29,10 +29,10 @@ const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didnâ€
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -290,6 +290,7 @@ describe('Baseline report: model-based ledger', () => {
     const picture = () => [find('baseline-report').attributes('data-view'), onScreen(), find('baseline-live').text(), RETRIES.filter(id => find(id).exists()), find('baseline-banner-building').exists()].join('|')
     let exported: string | null = null
     let retryMark: number | null = null
+    let renewal: { at: number, mark: number } | null = null
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
     let previousLive = ''
     const outcomes = new Map<string, number>()
@@ -319,6 +320,19 @@ describe('Baseline report: model-based ledger', () => {
       const newest = listings.sort((a, b) => a.tick - b.tick).at(-1)
       if (newest && (newest.value as LearnV2ReportDiscovery).isComplete === false && !request) expect(enabled('baseline-refresh')).toBe(false)
       previousLive = live
+      const attempt = session?.state.facts.attempt
+      if (renewal && attempt?.at === renewal.at && attempt.ok !== null && ledger.quiet()) {
+        const exacts = ledger.entries.slice(renewal.mark).filter(entry => entry.kind === 'exact')
+        if ([...new Set(exacts.map(entry => entry.run))].some(run => !exacts.filter(entry => entry.run === run).at(-1)!.ok)) {
+          expect(attempt.ok).toBe(false)
+          expect(enabled('baseline-export')).toBe(false)
+          expect(enabled('baseline-refresh')).toBe(false)
+          const offered = RETRIES.some(id => enabled(id))
+          expect(offered || find('baseline-banner-building').exists()).toBe(true)
+          if (offered) reached.add('failed_exact_unconfirmed')
+        }
+        renewal = null
+      }
       const retryPending = retryMark !== null && ledger.entries.slice(retryMark).some(entry => !entry.done && entry.kind === 'ordinary')
       if (session?.blocked) {
         expect(enabled('baseline-export')).toBe(false)
@@ -353,7 +367,6 @@ describe('Baseline report: model-based ledger', () => {
         if (model.withdrawn(target)) expect(shown).not.toBe(target)
         else expect(shown).toBe(target)
       }
-      const attempt = session?.state.facts.attempt
       const targetRun = session?.target.value ? session.state.facts.runs[session.target.value] : undefined
       if (attempt?.ok === false && TERMINAL.some(id => find(id).exists())) {
         expect(Math.max(targetRun?.endedAt ?? 0, targetRun?.ordinary && targetRun.ordinary.kind !== 'seal' && targetRun.ordinary.kind !== 'building' ? targetRun.ordinary.at : 0)).toBeGreaterThan(attempt.at)
@@ -413,10 +426,17 @@ describe('Baseline report: model-based ledger', () => {
       switch (action) {
         case 'list_gap': server.toggleGap(); effective.add(action); break
         case 'list_gap_run': server.togglePartial(); effective.add(action); break
-        case 'renew_fail_read': {
-          if (!wrapper.session()?.state.facts.discovery) break
-          ledger.arm('ordinary', 'fail')
+        case 'renew_fail_read':
+        case 'renew_fail_exact': {
+          const session = wrapper.session()
+          if (!session?.state.facts.discovery) break
+          ledger.arm(action === 'renew_fail_read' ? 'ordinary' : 'exact', 'fail')
+          const mark = ledger.entries.length
+          const before = session.state.facts.attempt?.at
           wrapper.renew()
+          await nextTick()
+          const attempt = session.state.facts.attempt
+          if (attempt && attempt.at !== before) renewal = { at: attempt.at, mark }
           break
         }
         case 'refresh_denied': {

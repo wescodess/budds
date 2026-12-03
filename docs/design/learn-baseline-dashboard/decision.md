@@ -473,4 +473,16 @@ Resolve these against the real report API before building:
 - Once a Refresh outcome ("sealed", "didn't finish" or "replaced") has been announced, it stays settled. No later outcome is announced for that Refresh. A later incomplete listing speaks through the current state, the unconfirmed banner, and never says a successful Refresh failed.
 - The report viewer starts discovery with a matching installed credential even while the app's profile write is still pending or has stalled. The auth plugin is unchanged for other pages.
 
+### 2026-12-03: every read in an attempt, and the Export menu under the gate (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new copy.
+
+**Change:**
+- A verification attempt succeeds only when every read issued during it succeeds, including the exact status read. If any read fails, the attempt fails: the fallback shows as unconfirmed with "Try again", and Export, Copy and Refresh stay off.
+- Startup discovery is an attempt too, so a failed exact read at startup now leaves Export and Refresh off with "Try again". This replaces the earlier rule that kept them on over an unconfirmed fallback.
+- When the action gate closes while the Export menu is open, the menu closes and its items are disabled, so nothing can be selected while it closes. Focus moves the same way as when Export is disabled: to Refresh if it is enabled, otherwise to the heading.
+- An action announcement that has left the live region is dropped, so it can't return when the page goes back to the view it was announced over.
+- A renewal whose discovery has already started reads for a new target doesn't restart them, so each manifest is read once.
+- The model-based harness adds a renewal whose exact status read fails. It checks that the attempt fails, that Export and Refresh stay off, and that "Try again" is offered unless a build is in progress.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

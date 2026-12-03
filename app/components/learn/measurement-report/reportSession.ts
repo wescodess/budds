@@ -293,6 +293,9 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (value?.action && !value.text) return value
       return value && value.after === decision.value.announcement && inScope(value) ? value : null
     })
+    watch(visibleEvent, (now, before) => {
+      if (before?.text && !now && state.facts.event === before) dispatch({ type: 'event', event: null })
+    }, { flush: 'sync' })
     const heard = shallowRef(new Set<string>())
     const showing = shallowRef<string | null>(null)
     const decisionKey = computed(() => decision.value.announcement ? `${state.facts.request?.id ?? target.value ?? ''}|${decision.value.announcement}` : null)
@@ -842,6 +845,7 @@ export function createReportSession(deps: ReportSessionDeps) {
 
   function attemptSucceeded(at: number) {
     if (!alive || state.discoveryErrored || state.facts.discoveryAt < at || state.facts.phase !== 'ready' || !grant.value || suspended(state.facts)) return false
+    if (Object.values(state.facts.runs).some(run => run.exactFailed > at && run.exactFailed > (run.exact?.at ?? 0))) return false
     const run = target.value ? state.facts.runs[target.value] : undefined
     return !run || !(run.failed > at && run.failed > run.settled)
   }
@@ -1067,8 +1071,9 @@ export function createReportSession(deps: ReportSessionDeps) {
     syncToken()
     armExpiry()
     void verification({ gate: true }, async () => {
+      const from = generation
       if (await rediscover() !== 'current' || !alive) return
-      invalidate()
+      if (generation === from) invalidate()
       await load()
     })
   }

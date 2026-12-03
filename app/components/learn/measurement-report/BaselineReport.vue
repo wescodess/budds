@@ -52,6 +52,8 @@ function keepFocus(button: () => HTMLElement | undefined, enabled: () => boolean
 }
 keepFocus(() => refreshButton.value?.$el, () => canRefresh.value)
 keepFocus(() => exportTrigger.value?.$el, () => canExport.value)
+const exportMenuOpen = ref(false)
+watch(canExport, (now) => { if (!now) exportMenuOpen.value = false }, { flush: 'pre' })
 function exportMenuClosed(event: Event) {
   if (!exportTrigger.value?.$el.disabled) return
   event.preventDefault()
@@ -191,7 +193,7 @@ async function copyReference() {
       </div>
       <div>
         <div class="flex shrink-0 items-center gap-2">
-          <UiDropdownMenu>
+          <UiDropdownMenu v-model:open="exportMenuOpen">
             <UiDropdownMenuTrigger as-child :disabled="!canExport">
               <UiButton ref="exportTrigger" variant="outline" class="h-9 gap-2 rounded-xl" :disabled="!canExport" data-testid="baseline-export">
                 <Download class="size-4" aria-hidden="true" />
@@ -199,11 +201,11 @@ async function copyReference() {
               </UiButton>
             </UiDropdownMenuTrigger>
             <UiDropdownMenuContent align="end" class="w-72 rounded-xl p-1" @close-auto-focus="exportMenuClosed">
-              <UiDropdownMenuItem class="flex flex-col items-start rounded-lg px-3 py-2" data-testid="baseline-export-json" @select="downloadJson">
+              <UiDropdownMenuItem class="flex flex-col items-start rounded-lg px-3 py-2" :disabled="!canExport" data-testid="baseline-export-json" @select="downloadJson">
                 <span class="text-sm font-medium">Download aggregate JSON</span>
                 <span class="font-inter text-xs font-medium text-muted-foreground">Safe manifest and every cell page. No learner rows.</span>
               </UiDropdownMenuItem>
-              <UiDropdownMenuItem class="flex flex-col items-start rounded-lg px-3 py-2" data-testid="baseline-export-reference" @select="copyReference">
+              <UiDropdownMenuItem class="flex flex-col items-start rounded-lg px-3 py-2" :disabled="!canExport" data-testid="baseline-export-reference" @select="copyReference">
                 <span class="text-sm font-medium">Copy report reference</span>
                 <span class="font-inter text-xs font-medium text-muted-foreground">Run ID, cutoff and input digest.</span>
               </UiDropdownMenuItem>
