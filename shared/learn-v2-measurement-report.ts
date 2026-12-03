@@ -601,8 +601,8 @@ export const learnReportMetricSchema = z.strictObject({
   const observed = gain ? value.counts.comparablePairs : value.counts.checkedClaims
   const learners = gain ? value.counts.distinctLearners.comparablePairs : value.counts.distinctLearners.checkedClaims
   const accepted = gain ? value.counts.acceptedSubmissions : value.counts.acceptedClaims
-  const scored = gain ? value.counts.validDelayedScores : value.counts.checkedClaims
   const excludedScores = value.counts.scoredEvidenceExcluded ?? 0
+  const historicallyScored = gain ? value.counts.validDelayedScores : value.counts.checkedClaims + excludedScores
   refineEstimate({ ...value, population, observed, contributingLearners: learners }, ctx)
   const estimates = [value, value.replacements.secondary, value.sensitivity.excludingFlagged]
   const validityStates = {
@@ -623,8 +623,8 @@ export const learnReportMetricSchema = z.strictObject({
   const sum = (counts: Record<string, number>) => Object.values(counts).reduce((total, number) => total + number, 0)
   const bands = Object.values(value.attritionByStartingBand)
   const selectedBand = { '0_40': 'below40', '40_80': 'from40To80', '80_100': 'from80To100', unknown: 'unknown' } as const
-  if (sum(value.counts.dispositions) !== population || value.counts.dispositions.valid_scored > scored + excludedScores
-    || excludedScores > value.counts.dispositions.valid_scored || scored + excludedScores > accepted
+  if (sum(value.counts.dispositions) !== population || value.counts.dispositions.valid_scored > historicallyScored
+    || excludedScores > value.counts.dispositions.valid_scored || historicallyScored > accepted
     || value.replacements.originalPopulation !== population || value.replacements.primaryIncludedPairs > observed
     || (!gain && value.replacements.primaryIncludedPairs !== 0)
     || value.replacements.secondary.observed !== (gain ? value.replacements.withComparableReplacement : value.replacements.withValidReplacement)
@@ -643,7 +643,7 @@ export const learnReportMetricSchema = z.strictObject({
     || value.sourceAccounting.replacement.affected < value.replacements.withLinkedReplacement
     || bands.reduce((total, band) => total + band.population, 0) !== population
     || bands.reduce((total, band) => total + band.accepted, 0) !== accepted
-    || bands.reduce((total, band) => total + band.validScored, 0) !== scored
+    || bands.reduce((total, band) => total + band.validScored, 0) !== historicallyScored
     || bands.reduce((total, band) => total + band.paired, 0) !== observed
     || (value.stratum.startingBand !== 'all' && value.attritionByStartingBand[selectedBand[value.stratum.startingBand]].population !== population)) {
     ctx.addIssue({ code: 'custom', message: 'Aggregate breakdowns do not reconcile with the original population' })
@@ -840,6 +840,10 @@ function reportableResult(result: ReportResult | null, withdrawn?: true) {
 function reportEvidenceExclusionReasons(withdrawn: true | undefined, sourceExcluded: boolean) {
   return [...(withdrawn ? ['pilot_evidence_withdrawn'] : []), ...(sourceExcluded ? ['purged_evidence'] : [])]
 }
+function resultSourceReasons(result: ReportResult | null | undefined) {
+  const reasons = result?.exclusionReasons ?? []
+  return result?.evidenceExcludedBySource ? [...reasons, 'purged_evidence'] : reasons
+}
 function reportDisposition(reasons: readonly string[], valid: boolean): z.infer<typeof learnReportDispositionSchema> {
   if (valid) return 'valid_scored'
   for (const disposition of ['reconciliation_required', 'evidence_unavailable', 'pin_flow_treatment_mismatch', 'assisted_contaminated',
@@ -946,7 +950,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   const reportSecondaryCold = secondaryColdValid ? reportableResult(secondaryCold, withdrawn) : null
   const reportSecondaryDelayed = secondaryDelayedValid ? reportableResult(secondaryDelayed, withdrawn) : null
   const sourceExcluded = cold?.evidenceExcludedBySource === true || delayed?.evidenceExcludedBySource === true
-  return { learnerKey: row.learnerKey, band: reportBand(reportableResult(originalCold, withdrawn)), stage,
+  return { learnerKey: row.learnerKey, band: reportBand(originalCold), stage,
     scoredEvidenceExcluded: pair && (!reportCold || !reportDelayed),
     known: assignment.sourceCoverage === 'complete' && assignment.historyStatus !== 'unknown' && stage !== 'unknown',
     reasons: [...new Set([...reasons, ...reportEvidenceExclusionReasons(withdrawn, sourceExcluded)])],
@@ -954,9 +958,9 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
     secondary: linked ? reportObservation(row.learnerKey, reportSecondaryCold, reportSecondaryDelayed, secondaryPair) : null,
     disposition: closureDisposition ?? reportDisposition(reasons, pair), eligible: row.operationalEligibility === 'eligible',
     acceptedCold: acceptedBy(selectedColdAcceptance, cutoff), accepted: acceptedBy(selectedDelayedAcceptance, cutoff),
-    validCold: reportCold !== null, validDelayed: reportDelayed !== null,
+    validCold: cold !== null, validDelayed: delayed !== null,
     replacementAccepted: acceptedBy(coldReplacement?.acceptance ?? null, cutoff) || acceptedBy(row.replacementAcceptance, cutoff),
-    replacementValid: (coldReplacement !== null && reportSecondaryCold !== null) || (row.replacementOpportunityId !== null && reportSecondaryDelayed !== null),
+    replacementValid: (coldReplacement !== null && secondaryColdValid) || (row.replacementOpportunityId !== null && secondaryDelayedValid),
     primaryIncluded: reportCold !== null && reportDelayed !== null && pair && (useColdReplacement || useDelayedReplacement),
     paste: reportFlags([resultBy(selectedCold, cutoff), resultBy(selectedDelayed, cutoff)], 'pasteObserved'),
     focus: reportFlags([resultBy(selectedCold, cutoff), resultBy(selectedDelayed, cutoff)], 'focusLossObserved'),
@@ -1015,12 +1019,12 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
   const withdrawn = row.evidenceExcludedByWithdrawal
   const reportResult = valid ? reportableResult(result, withdrawn) : null
   const value = reportResult ? (reportResult.scorePercent < reportResult.thresholdPercent ? 1 : 0) : null
-  return { learnerKey: row.learnerKey, band: reportBand(reportableResult(cold, withdrawn)), stage: slotStage(row.clock, row.claim.firstIndependentAt, cutoff), known: stateKnown,
+  return { learnerKey: row.learnerKey, band: reportBand(cold), stage: slotStage(row.clock, row.claim.firstIndependentAt, cutoff), known: stateKnown,
     scoredEvidenceExcluded: valid && !reportResult,
     reasons: [...new Set([...reasons, ...reportEvidenceExclusionReasons(withdrawn, result?.evidenceExcludedBySource === true)])],
     observation: { learnerKey: row.learnerKey, value, lower: value ?? 0, upper: value ?? 1 }, secondary: null,
     disposition: row.closureDisposition ?? reportDisposition(reasons, valid), eligible: stateEligible && !systemLate && !inventoryLoss, acceptedCold: false, accepted: acceptedBy(row.acceptance, cutoff),
-    validCold: false, validDelayed: reportResult !== null, replacementAccepted: false, replacementValid: false, primaryIncluded: false,
+    validCold: false, validDelayed: valid, replacementAccepted: false, replacementValid: false, primaryIncluded: false,
     paste: result?.pasteObserved ?? 'unknown', focus: result?.focusLossObserved ?? 'unknown', order: 'unknown', observedOrder: 'unknown', coldForm: 'unknown',
     delayedForm: 'unknown', observedColdForm: null, observedDelayedForm: acceptedBy(row.acceptance, cutoff) ? result?.formLabel ?? 'unknown' : null }
 }
@@ -1050,13 +1054,12 @@ function sourceReportAccounting(rows: readonly (ReportEpisode | ReportFirstClaim
     const unresolvedReason = row.kind === 'first_check_claim_v2' && row.firstSlot.kind === 'unresolved' ? row.firstSlot.reason : slot?.unresolvedReason
     const results = row.kind === 'episode' ? [row.cold, row.delayed, row.replacement, row.coldReplacement?.result] : [slot?.result]
     const reasons = new Set([...(row.kind === 'episode' ? row.reasonCodes : unresolvedReason ? [unresolvedReason] : []),
-      ...results.flatMap(result => result?.exclusionReasons ?? [])])
+      ...results.flatMap(resultSourceReasons)])
     const known = row.kind !== 'episode' || row.assignment.sourceCoverage === 'complete'
     const affected = { missingT0: reasons.has('unmeasurable_no_t0'),
       unknownExposure: reasons.has('unknown_exposure') || reasons.has('unknown_history') || (row.kind === 'episode' && row.assignment.historyStatus === 'unknown'),
       exhaustedInventory: reasons.has('novel_item_unavailable') || slot?.inventoryLossReason === 'novel_item_unavailable',
-      purgedEvidence: reasons.has('purged_evidence') || reasons.has('evidence_unavailable') || reasons.has('body_purged')
-        || results.some(result => result?.evidenceExcludedBySource),
+      purgedEvidence: reasons.has('purged_evidence') || reasons.has('evidence_unavailable') || reasons.has('body_purged'),
       replacement: row.kind === 'episode' && (row.coldReplacement !== null || row.replacementOpportunityId !== null),
       treatmentChange: row.kind === 'episode' && row.treatmentEpochChanged,
       outsideHelpUncertainty: reasons.has('outside_help_unknown') || reasons.has('outside_help_reported') }
@@ -1243,7 +1246,7 @@ async function computeLearningMeasurementReport(input: LearnReportBuildInput, pu
     const previous = inventoryByAssignment.get(row.assignmentId)
     inventoryByAssignment.set(row.assignmentId, previous ? { ...row,
       reasonCodes: [...new Set([...previous.reasonCodes, ...row.reasonCodes,
-        ...[previous.cold, previous.delayed, previous.replacement, row.cold, row.delayed, row.replacement].flatMap(result => result?.exclusionReasons ?? [])])],
+        ...[previous.cold, previous.delayed, previous.replacement, row.cold, row.delayed, row.replacement].flatMap(resultSourceReasons)])],
       replacementOpportunityId: previous.replacementOpportunityId ?? row.replacementOpportunityId,
       treatmentEpochChanged: previous.treatmentEpochChanged || row.treatmentEpochChanged } : row)
   }
@@ -1269,7 +1272,7 @@ async function computeLearningMeasurementReport(input: LearnReportBuildInput, pu
     const configuration = row.assignment.scorerConfiguration!
     const cold = validReportResult(row.cold, metadata.query.cutoff, configuration, null)
       && !reportPinConflicts(row.cold, row.assignment.allocationOrder![0]!, row.assignment.familyRevision).length
-      ? reportableResult(row.cold, row.evidenceExcludedByWithdrawal) : null
+      ? row.cold : null
     if (row.originalOpportunityId) sharedCold.set(row.originalOpportunityId, cold)
     if (row.replacementOpportunityId) sharedCold.set(row.replacementOpportunityId, cold)
   }

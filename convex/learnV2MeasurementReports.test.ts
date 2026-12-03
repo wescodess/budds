@@ -900,8 +900,11 @@ describe('viewer grants and current revocation', () => {
     expect(rebuiltMetrics).toMatchObject({
       firstSlot: { evidenceExcludedByWithdrawal: true, unresolvedReason: null, result: { evidenceAvailable: true } },
       episode: { evidenceExcludedByWithdrawal: true, disposition: 'valid_scored', cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } },
-      falseMastery: { observedValue: null, counts: { checkedClaims: 0, failedClaims: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1, evidence_unavailable: 0 } } },
-      gain: { observedValue: -20, counts: { comparablePairs: 5, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 6, evidence_unavailable: 0 } } },
+      falseMastery: { observedValue: null, counts: { checkedClaims: 0, failedClaims: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1, evidence_unavailable: 0 } },
+        attritionByStartingBand: { from40To80: { population: 1, accepted: 1, validScored: 1, paired: 0 } } },
+      gain: { observedValue: -20, counts: { validColdScores: 6, validDelayedScores: 6, comparablePairs: 5, scoredEvidenceExcluded: 1,
+        distinctLearners: { validColdScores: 6, validDelayedScores: 6, comparablePairs: 5 }, dispositions: { valid_scored: 6, evidence_unavailable: 0 } },
+        attritionByStartingBand: { from40To80: { population: 6, accepted: 6, validScored: 6, paired: 5 } } },
     })
     expect(rebuiltMetrics.firstSlot).not.toHaveProperty('closureDisposition')
     expect(rebuiltMetrics.episode).not.toHaveProperty('closureDisposition')
@@ -1097,7 +1100,8 @@ describe('viewer grants and current revocation', () => {
     const cell = (await computedCells(f, next.reportRunId)).find(value => value.horizonDays === 7 && value.stratum.startingBand === 'all' && value.weighting === 'capability_episode')!
     // Four pairs go 60 -> 40; the excluded delayed score leaves cold 60, so bounds are (4*-20 - 60)/5 and (4*-20 + 40)/5.
     expect(cell).toMatchObject({ observedValue: -20, allEligibleValue: null, missingOutcomeBounds: { lower: -28, upper: -8 }, counts: {
-      comparablePairs: 4, validColdScores: 5, validDelayedScores: 4, dispositions: { valid_scored: offset < 0 ? 4 : 5, evidence_unavailable: offset < 0 ? 1 : 0 },
+      comparablePairs: 4, validColdScores: 5, validDelayedScores: offset < 0 ? 4 : 5,
+      dispositions: { valid_scored: offset < 0 ? 4 : 5, evidence_unavailable: offset < 0 ? 1 : 0 },
     } })
     expect(cell.counts.scoredEvidenceExcluded ?? 0).toBe(offset < 0 ? 0 : 1)
   })

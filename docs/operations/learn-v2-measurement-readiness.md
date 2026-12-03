@@ -160,6 +160,15 @@ An accepted in-window cancellation withholds the check immediately and removes i
 
 The historical validity and separate exclusion count apply to pilot checks. Ordinary report rebuilds use their stored integrity facts and count purged scores as `evidence_unavailable`.
 
+| Report counters | Basis |
+| --- | --- |
+| `considered`, `notAdmitted`, horizon and window counts, `maturedEpisodes`, `maturedClaims`, `operationallyEligible`, and accepted submissions and claims | Historical assignment, eligibility and acceptance facts. |
+| `validColdScores`, `validDelayedScores`, dispositions, and starting-band population, acceptance and `validScored` | Historical validity and the original cold score's band. A late exclusion keeps these counts and the corresponding distinct learners. |
+| Allocations, instrumentation, legacy Independent audit, and source accounting coverage | Historical assignment, acceptance, instrumentation and source facts. The source purge tally includes later removals across all horizons. |
+| Original, linked, accepted and valid replacement counts, and estimate populations | Historical populations, including the assigned starting band, replacement link and recorded instrumentation used for each subset. |
+| `comparablePairs`, `checkedClaims`, `failedClaims`, their distinct learners, starting-band `paired`, `withComparableReplacement`, `primaryIncludedPairs`, and each estimate's observed and contributing learner counts | Estimate counts after exclusion. Both weightings and the replacement and instrumentation sensitivity estimates use the permitted scores. |
+| `scoredEvidenceExcluded` | Counts historically valid episode pairs and first checks withheld from the primary estimates. |
+
 Canvas-native preparation and Today or session deep-link binding record readiness once the delivery surface is playable. Today enrollment records readiness for an existing lesson, and pilot publication supplies it when the enrolled lesson becomes ready later. Delayed work records it when the bound check becomes eligible. A successful grant supplies a missing witness from the verified prompt authority, including a Today check whose lesson is still planned. Surface deletion is recorded for the check bound to the surface, even if a readiness witness is absent.
 
 Delayed pilot Canvas checks use the assignment's frozen configuration and current entitlement to bind their own session, content, thread and activity. Day 7 and a linked first check can open after deletion of the cold thread. Verify the new surface and readiness witness against the delayed check's own pins.
