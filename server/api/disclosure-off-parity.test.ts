@@ -97,16 +97,16 @@ beforeEach(async () => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
-function measureRequestCost() {
+function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> = s.owner) {
   const cost = { ranges: 0, rows: 0, writes: 0 }
-  query.mockImplementation((reference: FunctionReference<'query'>, args: never) => s.owner.query(async ctx => {
+  query.mockImplementation((reference: FunctionReference<'query'>, args: never) => caller.query(async ctx => {
     const result = await ctx.runQuery(reference, args)
     const metrics = await ctx.meta.getTransactionMetrics()
     cost.ranges += metrics.databaseQueries.used
     cost.rows += metrics.documentsRead.used
     return result
   }))
-  mutation.mockImplementation((reference: FunctionReference<'mutation'>, args: never) => s.owner.mutation(async ctx => {
+  mutation.mockImplementation((reference: FunctionReference<'mutation'>, args: never) => caller.mutation(async ctx => {
     const result = await ctx.runMutation(reference, args)
     const metrics = await ctx.meta.getTransactionMetrics()
     cost.ranges += metrics.databaseQueries.used
@@ -369,7 +369,8 @@ test.each(['outline', 'section'] as const)('real %s handler supports the dev 65-
 })
 
 test('off-state course generation completes the section task with one compact range', async () => {
-  const { taskId } = await s.owner.mutation(api.tasks.create, { folderId: s.f.folderId, type: 'course-section-generation', title: 'Generate section' })
+  await s.t.run(ctx => ctx.db.patch(r.sectionId, { status: 'locked' }))
+  const { taskId } = await s.owner.mutation(api.courses.startCourse, { courseId: r.courseId })
   vi.mocked(readBody).mockResolvedValue({ courseId: r.courseId, sectionId: r.sectionId, taskId })
   const cost = measureRequestCost()
   await expect(section(event)).resolves.toMatchObject({ sectionId: r.sectionId, status: 'ready', blockCount: 3 })
@@ -501,17 +502,97 @@ test('off-state audio interjection reserves, scripts and renders with dev read c
   expectRequestCost('audioInterjection', cost, 1)
 })
 
-test('real audio step handler retains the existing workflow plan without new admission RPC', async () => {
+async function audioWorkerCapability() {
   const { hashAudioOverviewJobCapability } = await import('../utils/audio-overview-job-auth')
   const capability = 'a'.repeat(43)
   const capabilityHash = await hashAudioOverviewJobCapability(capability)
   await s.t.run(ctx => ctx.db.patch(r.jobId, { capabilityHash }))
   vi.mocked(getRequestHeader).mockReturnValue(capability)
+}
+
+test('real audio step handler retains the existing workflow plan without new admission RPC', async () => {
+  await audioWorkerCapability()
   vi.mocked(readBody).mockResolvedValue({ jobId: r.jobId, stage: 'prepare', legacyWorkerField: true })
-  const cost = measureRequestCost()
+  const cost = measureRequestCost(s.t)
   const result = await outcome(() => audioStep(event))
   expect(result).toHaveProperty('value.ok', true)
   expectDev('nitro.audio.step.existing', result)
   expectRequestCost('audio.step.existing', cost, 1)
   expect(generateCompletion).not.toHaveBeenCalled()
+})
+
+type AudioReplayStage = 'scene-context' | 'claim-render' | 'commit-scene' | 'publish' | 'align' | 'fail'
+
+async function audioReplay(stage: AudioReplayStage) {
+  await audioWorkerCapability()
+  const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
+  const format = { model: profile.model, audioProfileId: profile.id, audioProfileVersion: String(profile.version), format: profile.format }
+  const { sceneId, sceneArtifact, finalArtifact, alignmentId } = await s.t.run(async ctx => {
+    const job = (await ctx.db.get(r.jobId))!
+    const scene = (await ctx.db.query('audioOverviewScenes').withIndex('by_jobId_and_order', q => q.eq('jobId', job._id).eq('order', 0)).unique())!
+    const { _id, _creationTime, ...final } = (await ctx.db.get(r.artifactId))!
+    const sceneArtifact = { r2Key: `audio-overviews/jobs/${job._id}/scenes/0/attempts/1.pcm`, sha256: 'b'.repeat(64),
+      sceneId: scene._id, sceneOrder: 0, attempt: 1, contentType: 'audio/L16;codec=pcm;rate=24000', byteLength: 48000, durationMs: 1000, ...format }
+    const finalArtifact = { r2Key: `audio-overviews/jobs/${job._id}/final/episode.wav`, sha256: final.checksumSha256,
+      contentType: 'audio/wav', byteLength: 48044, pcmByteLength: 48000, sceneCount: 1, manifestSha256: 'c'.repeat(64), durationMs: 1000, ...format }
+    if (stage === 'scene-context' || stage === 'claim-render' || stage === 'commit-scene') {
+      await ctx.db.patch(job._id, { status: 'running', stage: 'synthesizing', budgetDebitKeys: ['script', 'scene:0:1'] })
+      await ctx.db.patch(job.taskId, { status: 'running' })
+    }
+    if (stage === 'commit-scene') {
+      const artifactId = await ctx.db.insert('audioOverviewAudioArtifacts', { ...final, kind: 'scene', sceneId: scene._id,
+        objectKey: sceneArtifact.r2Key, checksumSha256: sceneArtifact.sha256, container: 'pcm', byteLength: sceneArtifact.byteLength, contentType: sceneArtifact.contentType })
+      await ctx.db.patch(scene._id, { audioArtifactId: artifactId, durationMs: sceneArtifact.durationMs })
+    }
+    let alignmentId
+    if (stage === 'publish' || stage === 'align') {
+      await ctx.db.patch(r.artifactId, { objectKey: finalArtifact.r2Key })
+      alignmentId = await ctx.db.insert('audioOverviewAlignments', { userId: job.userId, jobId: job._id, episodeId: final.episodeId,
+        artifactId: r.artifactId, status: 'ready', segmentCount: 0, createdAt: Date.now(), updatedAt: Date.now() })
+      await ctx.db.patch(final.episodeId, { alignmentId })
+    }
+    return { sceneId: scene._id, sceneArtifact, finalArtifact, alignmentId }
+  })
+  const common = { jobId: r.jobId, stage }
+  if (stage === 'scene-context') return { body: { ...common, sceneOrder: 0 }, expected: { cancelled: false, scene: { sceneId } } }
+  if (stage === 'claim-render') return { body: { ...common, sceneOrder: 0, attempt: 1 }, expected: { allowed: true, duplicate: true } }
+  if (stage === 'commit-scene') return { body: { ...common, sceneOrder: 0, artifact: sceneArtifact, qualityGate: {
+    version: 'audio-overview-quality-gate.v2', decision: 'accepted', checks: [], metrics: { durationMs: 1000, expectedDurationMs: 1000,
+      silenceRatio: 0, clippingRatio: 0, spokenDirections: [], transcriptDivergence: 0, transcriptDivergenceThreshold: 0.2 },
+  } }, expected: { duplicate: true, cancelled: false } }
+  if (stage === 'publish') return { body: { ...common, artifact: finalArtifact }, expected: { duplicate: true, cancelled: false, artifactId: r.artifactId, alignmentId } }
+  if (stage === 'align') return { body: common, expected: { skipped: true } }
+  return { body: { ...common, error: 'Replay of a failure notification' }, expected: { changed: false } }
+}
+
+test.each<AudioReplayStage>(['scene-context', 'claim-render', 'commit-scene', 'publish', 'align', 'fail'])(
+  'ordinary audio %s replay stays within the pinned request budget', async (stage) => {
+    const { body, expected } = await audioReplay(stage)
+    vi.mocked(readBody).mockResolvedValue(body)
+    const cost = measureRequestCost(s.t)
+    const result = await audioStep(event)
+    expect(result).toMatchObject({ ok: true, ...expected })
+    expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioReplaySha256[stage])
+    const combined = stage === 'scene-context' || stage === 'commit-scene'
+    expectRequestCost(`audio.step.${stage}`, cost, combined ? 0 : 1)
+    if (combined) expect(query).toHaveBeenCalledOnce()
+    expect(generateCompletion).not.toHaveBeenCalled()
+    expect(fetchMedia).not.toHaveBeenCalled()
+  },
+)
+
+test('duplicate scene commit refuses an indexed pilot scene using the job owner', async () => {
+  const { body } = await audioReplay('commit-scene')
+  const sceneId = body.artifact && 'sceneId' in body.artifact ? body.artifact.sceneId : undefined
+  expect(sceneId).toBeDefined()
+  await s.t.run(async ctx => {
+    const userId = HELP_OWNER.tokenIdentifier
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot folder', documentCount: 0 })
+    const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId })
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'audioOverviewScenes', rowId: sceneId!, deleted: false })
+  })
+  vi.mocked(readBody).mockResolvedValue(body)
+  measureRequestCost(s.t)
+  await expect(audioStep(event)).resolves.toMatchObject({ ok: false, retryable: false, status: 'denied', reasonCode: 'pilot_space_generation_off' })
+  expect(mutation).not.toHaveBeenCalled()
 })

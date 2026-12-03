@@ -1,4 +1,4 @@
-import { definePilotRoute } from '../../utils/pilot-space-route'
+import { createPilotInputGuard, definePilotRoute } from '../../utils/pilot-space-route'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { isPilotGenerationError } from '../../../shared/learn-v2-pilot-space'
 import { assertTeachingCommand, createTeachingHelpGuard } from '../../utils/teaching-source-scope'
@@ -100,6 +100,9 @@ export default definePilotRoute(async (event) => {
 
     const sections = await convexClient.query(api.courseSections.listByCourse, { courseId })
     const section = sections.find((candidate: Doc<'courseSections'>) => candidate._id === sectionId)
+    if (!LEARN_MEASUREMENT_CAPABILITIES.responses && (!section || taskId && taskId !== section.taskId)) {
+      await createPilotInputGuard(convexClient, { courseSections: section ? undefined : sectionId, tasks: taskId })()
+    }
     if (!section) {
       throw createError({ statusCode: 404, message: 'Section not found' })
     }

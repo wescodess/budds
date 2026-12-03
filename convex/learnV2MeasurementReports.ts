@@ -286,7 +286,7 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     const scope = snapshot.kind === 'episode' ? snapshot.learningVoidId : learningVoidId
     const marker = scope ? await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: scope }) : null
     if (marker?.retirement) throw new Error('source_invalidated')
-    const writer = marker ? pilotWriteContext(ctx, marker._id) : ctx
+    const writer = marker ? pilotWriteContext(ctx, { markerId: marker._id, userId: row.userId }) : ctx
     await writer.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),
       reportRunId: run._id, sequence: sequence + index, sourceWatermark: row.sourceWatermark, sourceVersion, rowKind: snapshot.kind, snapshot,
       ...(snapshot.kind === 'episode' ? { learningVoidId: snapshot.learningVoidId, assignmentId: snapshot.assignmentId, horizonDays: snapshot.horizonDays }

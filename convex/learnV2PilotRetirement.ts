@@ -13,7 +13,6 @@ import { interjectionAudioObjectKey } from './lib/audioOverviewPolicy'
 import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from './lib/learnV2MeasurementRetention'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
-import { inspectStoredMessageProof } from './lib/learnV2MessageProvenance'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
@@ -53,51 +52,30 @@ const inventoryLinksPerRow = 4096
 const inventoryReadBytes = 10 * 1024 * 1024
 const inventorySliceSize = 64
 const inventoryCursor = v.object({ markerId: v.id('learnPilotFolderTombstones'), tableIndex: v.number(), pageCursor: v.union(v.string(), v.null()),
-  rowId: v.string(), fingerprint: v.string(), offset: v.number(), sliceSize: v.number(), linked: v.boolean(), unresolved: v.boolean(), ignoredMissing: v.boolean() })
+  rowId: v.string(), fingerprint: v.string(), offset: v.number(), sliceSize: v.number(), linked: v.boolean(), unresolved: v.boolean() })
 class InventoryReadLimit extends Error {}
 
-type InventoryTarget = PilotTarget & { requiredId?: true, owner?: string, ordinary?: true }
+type InventoryTarget = PilotTarget & { requiredId?: true }
 type InventoryScope = { userId: string, learningVoidId?: Id<'learningVoids'> }
 type InventoryClock = { anchorKind: string, anchorEventId: string } | null
 
-async function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): Promise<InventoryTarget[]> {
+function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
   const references: InventoryTarget[] = [...retirementReferences(table, row)]
-  if (table === 'messages') {
-    const message = row as Doc<'messages'>
-    if (message.role === 'assistant' && message.helpScope?.signature) {
-      const proof = await inspectStoredMessageProof(message.userId, message)
-      if (proof.state === 'known') {
-        const signed = new Set(proof.references.map(({ kind, id }) => `${kind === 'folder' ? 'folders' : 'documents'}:${id}`))
-        for (const target of references) if (signed.has(`${target.table}:${target.id}`)) target.ordinary = true
-      }
-    }
-  }
   if (includeSavedScope && table === 'folders') {
-    const { referenceScope, userId, pilotSpaceId } = row as Doc<'folders'>
-    const provenance = pilotSpaceId ? { owner: userId } : { owner: userId, ordinary: true as const }
-    references.push(...(referenceScope?.folderIds ?? []).map(id => ({ table: 'folders', id, ...provenance })),
-      ...(referenceScope?.fileIds ?? []).map(id => ({ table: 'documents', id, ...provenance })))
-  }
-  if (table === 'documents') {
-    const { taskId, userId, pilotScoped } = row as Doc<'documents'>
-    const ingestionTask = references.find(target => target.table === 'tasks' && target.id === taskId)
-    if (ingestionTask) {
-      ingestionTask.owner = userId
-      if (!pilotScoped) ingestionTask.ordinary = true
-    }
+    const { referenceScope } = row as Doc<'folders'>
+    references.push(...(referenceScope?.folderIds ?? []).map(id => ({ table: 'folders', id })),
+      ...(referenceScope?.fileIds ?? []).map(id => ({ table: 'documents', id })))
   }
   if (table === 'pendingCleanup') {
-    const { documentId, userId, ordinaryDocument, pilotRetirementId } = row as Doc<'pendingCleanup'>
     const encoded = pendingCleanupReference(row)
-    for (const target of references) {
-      if (encoded && target.table === encoded.table && target.id === encoded.id) target.requiredId = true
-      if (!encoded && !pilotRetirementId && target.table === 'documents' && target.id === documentId) {
-        target.owner = userId
-        target.ordinary = ordinaryDocument
-      }
-    }
+    if (encoded) for (const target of references)
+      if (target.table === encoded.table && target.id === encoded.id) target.requiredId = true
   }
   return references
+}
+
+async function pilotContentId(ctx: QueryCtx, rowId: string) {
+  return await ctx.db.query('learnPilotContentIds').withIndex('by_rowId', q => q.eq('rowId', rowId)).unique()
 }
 
 function membershipTarget(ctx: QueryCtx | MutationCtx, { table, rowId }: Doc<'learnPilotRetirementRows'>) {
@@ -107,8 +85,7 @@ function membershipTarget(ctx: QueryCtx | MutationCtx, { table, rowId }: Doc<'le
 
 function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, rows: Doc<TableNames>[]) {
   const stored = new Map<string, Doc<TableNames> | null>(rows.map(row => [row._id, row]))
-  const scope = new Map<string, true | InventoryTarget[] | null>()
-  const ownerMarkers = new Map<string, boolean>()
+  const scope = new Map<string, 'pilot' | 'missing_pilot' | InventoryTarget[]>()
   let remaining = inventoryLinkReads
   const charge = async () => {
     if (remaining-- <= 0 || (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) throw new InventoryReadLimit()
@@ -127,13 +104,15 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     await charge()
     const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
       q.eq('markerId', markerId).eq('table', table).eq('rowId', id)).first()
-    if (member) { scope.set(id, true); return true as const }
-    const row = await readStoredTarget(id, table)
-    let result = row ? await inventoryReferences(table, row) : null
-    if (result === null) {
-      await charge()
-      const otherMember = await ctx.db.query('learnPilotRetirementRows').withIndex('by_rowId', q => q.eq('rowId', id)).first()
-      if (otherMember?.table === table) result = []
+    let result: 'pilot' | 'missing_pilot' | InventoryTarget[]
+    if (member) result = 'pilot'
+    else {
+      const row = await readStoredTarget(id, table)
+      if (row) result = inventoryReferences(table, row)
+      else {
+        await charge()
+        result = await pilotContentId(ctx, id) ? 'missing_pilot' : []
+      }
     }
     scope.set(id, result)
     return result
@@ -151,16 +130,8 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     }
     return true
   }
-  const ordinaryOwner = async (owner: string) => {
-    const prior = ownerMarkers.get(owner)
-    if (prior !== undefined) return !prior
-    await charge()
-    const marker = await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', owner)).first()
-    ownerMarkers.set(owner, marker !== null)
-    return marker === null
-  }
   const resolve = async (targets: InventoryTarget[]) => {
-    const queued = new Map<Id<TableNames>, { table: TableNames, owner?: string, ordinary?: true }>()
+    const queued = new Map<Id<TableNames>, TableNames>()
     let linked = false
     let complete = true
     const enqueue = (references: InventoryTarget[]) => {
@@ -170,30 +141,19 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
         const id = ctx.db.normalizeId(table, target.id)
         if (!id) { if (target.requiredId) complete = false; continue }
         if (roots.has(id)) { linked = true; continue }
-        const pending = queued.get(id)
-        if (pending) {
-          if (pending.owner !== target.owner) pending.owner = undefined
-          if (!target.ordinary) pending.ordinary = undefined
-          continue
-        }
+        if (queued.has(id)) continue
         if (queued.size >= inventoryLinksPerRow) { complete = false; continue }
-        queued.set(id, { table, owner: target.owner, ordinary: target.ordinary })
+        queued.set(id, table)
       }
     }
     enqueue(targets)
-    const missing: Id<TableNames>[] = []
-    for (const [id, { table }] of queued) {
+    for (const [id, table] of queued) {
       const references = await readScopeTarget(id, table)
-      if (references === true) linked = true
-      else if (references === null) missing.push(id)
+      if (references === 'pilot') linked = true
+      else if (references === 'missing_pilot') complete = false
       else enqueue(references)
     }
-    for (const id of missing) {
-      const { owner, ordinary } = queued.get(id)!
-      if (ordinary) continue
-      if (linked || !owner || !await ordinaryOwner(owner)) { complete = false; break }
-    }
-    return { linked, complete, ignoredMissing: complete && missing.some(id => !queued.get(id)?.ordinary) }
+    return { linked, complete }
   }
   const readAssignment = async (id: Id<'learnMeasurementAssignments'>) =>
     await readStoredTarget(id, 'learnMeasurementAssignments') as Doc<'learnMeasurementAssignments'> | null | undefined
@@ -283,6 +243,7 @@ export const readActivationInventoryPage = internalQuery({
       if ((await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) throw new Error('Pilot inventory roots exceed read budget')
       const rows = await membership(id).take(2)
       if (rows.length !== 1 || rows[0]!.table !== table || rows[0]!.deleted) throw new Error('Pilot inventory root membership incomplete')
+      if (!owner.hasPilotContentIds || (await pilotContentId(ctx, id))?.userId !== marker.userId) throw new Error('Pilot inventory root content registry incomplete')
     }
 
     const resume = cursor && typeof cursor === 'object' ? cursor : null
@@ -307,7 +268,7 @@ export const readActivationInventoryPage = internalQuery({
     let slicesRead = 0
     for (const row of membershipPage ? [] : page.page.slice(first)) {
       const root = roots.has(row._id)
-      const references = await inventoryReferences(table, row, true)
+      const references = inventoryReferences(table, row, true)
       const saved = resume?.rowId === row._id ? resume : null
       if (saved && (saved.fingerprint !== await privacyDigest(references) || saved.offset > references.length))
         throw new Error('Pilot inventory continuation references changed')
@@ -317,9 +278,8 @@ export const readActivationInventoryPage = internalQuery({
       let sliceSize = saved?.sliceSize ?? inventorySliceSize
       let linked = saved?.linked ?? false
       let unresolved = saved?.unresolved ?? false
-      let ignoredMissing = saved?.ignoredMissing ?? false
       const pause = async () => result({ tableIndex, cursor: { markerId, tableIndex, pageCursor, rowId: row._id,
-        fingerprint: saved?.fingerprint ?? await privacyDigest(references), offset, sliceSize, linked, unresolved, ignoredMissing } })
+        fingerprint: saved?.fingerprint ?? await privacyDigest(references), offset, sliceSize, linked, unresolved } })
       if (!root && (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) {
         if (saved && slicesRead === 0) throw new Error('Pilot inventory page exceeds read budget')
         return await pause()
@@ -329,6 +289,7 @@ export const readActivationInventoryPage = internalQuery({
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
       const native = root || table !== 'learnObjectives' && owned && allowedPilotTable && verified
+      if (native && !root && (await pilotContentId(ctx, row._id))?.userId !== marker.userId) unresolved = true
       if (references.length > inventoryLinksPerRow) unresolved = true
       else {
         while (offset < references.length) {
@@ -340,7 +301,6 @@ export const readActivationInventoryPage = internalQuery({
               const outcome = await resolve(slice)
               linked ||= outcome.linked
               unresolved ||= !outcome.complete
-              ignoredMissing ||= outcome.ignoredMissing
             }
           } catch (error) {
             if (!(error instanceof InventoryReadLimit)) throw error
@@ -365,7 +325,7 @@ export const readActivationInventoryPage = internalQuery({
           }
         }
       }
-      if (unresolved || linked && ignoredMissing) unresolvedRows++
+      if (unresolved) unresolvedRows++
       else rowsChecked++
       if (native) {
         if (extraObjective) matches.extraObjectives++

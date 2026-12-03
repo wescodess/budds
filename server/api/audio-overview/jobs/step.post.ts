@@ -139,8 +139,8 @@ function requireCompleteJsonContent(
   return content
 }
 
-async function activeContext(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string) {
-  const context = await client.query(api.audioOverviewJobs.getStepContext, { jobId, capability })
+async function activeContext(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string, options?: { includeWorkflow?: true, sceneId?: string }) {
+  const context = await client.query(api.audioOverviewJobs.getStepContext, { jobId, capability, ...options })
   const terminal = ['completed', 'failed', 'cancelled'].includes(context.job.status)
   return { active: !context.cancelled && !terminal, context }
 }
@@ -714,9 +714,9 @@ async function prepare(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>,
 }
 
 async function sceneContext(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string, sceneOrder: number) {
-  const checked = await activeContext(client, jobId, capability)
+  const checked = await activeContext(client, jobId, capability, { includeWorkflow: true })
   if (!checked.active) return { cancelled: true }
-  const context = await client.query(api.audioOverviewV2.getForWorkflow, { jobId, capability })
+  const context = checked.context.workflow
   const scene = context?.scenes.find(row => row.order === sceneOrder)
   if (!context || !scene) throw createError({ statusCode: 404, message: 'Audio overview Scene not found' })
   const utterances = context.utterances
@@ -760,9 +760,11 @@ function accepted(gate: QualityGate, code: string): boolean {
 }
 
 async function commitScene(client: ConvexHttpClient, jobId: Id<'audioOverviewJobs'>, capability: string, sceneOrder: number, artifact: SceneArtifact, gate: QualityGate) {
-  const checked = await activeContext(client, jobId, capability)
+  const checked = await activeContext(client, jobId, capability, { includeWorkflow: true,
+    sceneId: typeof artifact.sceneId === 'string' ? artifact.sceneId : undefined })
+  await authorizeJobHelp(client, jobId, capability)
   if (!checked.active) return { cancelled: true }
-  const context = await client.query(api.audioOverviewV2.getForWorkflow, { jobId, capability })
+  const context = checked.context.workflow
   const scene = context?.scenes.find(row => row.order === sceneOrder)
   if (!context || !scene || artifact.sceneId !== String(scene._id) || artifact.sceneOrder !== sceneOrder) {
     throw createError({ statusCode: 400, message: 'Scene artifact does not match the frozen Dialogue Script' })
@@ -945,8 +947,16 @@ export default definePilotRoute(async (event) => {
   const client = makeJobClient(event)
   const jobId = body.jobId as Id<'audioOverviewJobs'>
   try {
-    if (body.stage === 'commit-scene' && body.artifact && 'sceneId' in body.artifact && typeof body.artifact.sceneId === 'string') {
-      await client.query(api.audioOverviewJobs.getStepContext, { jobId, capability, sceneId: body.artifact.sceneId })
+    if (body.stage === 'commit-scene') {
+      const { sceneOrder, artifact, qualityGate } = body
+      if (Number.isInteger(sceneOrder) && sceneOrder! >= 0 && artifact && 'sceneId' in artifact && qualityGate) {
+        return { ok: true, ...await commitScene(client, jobId, capability, sceneOrder!, artifact, qualityGate) }
+      }
+      if (artifact && 'sceneId' in artifact && typeof artifact.sceneId === 'string') {
+        await activeContext(client, jobId, capability, { sceneId: artifact.sceneId })
+      }
+      await authorizeJobHelp(client, jobId, capability)
+      throw createError({ statusCode: 400, message: 'Scene artifact and Quality Gate are required' })
     }
     if (body.stage !== 'fail') await authorizeJobHelp(client, jobId, capability)
     if (body.stage === 'prepare') return { ok: true, ...await prepare(client, jobId, capability) }
@@ -963,12 +973,6 @@ export default definePilotRoute(async (event) => {
         ok: true,
         ...await claimRenderBudget(client, jobId, capability, body.sceneOrder!, body.attempt!),
       }
-    }
-    if (body.stage === 'commit-scene') {
-      if (!Number.isInteger(body.sceneOrder) || body.sceneOrder! < 0 || !body.artifact || !body.qualityGate || !('sceneId' in body.artifact)) {
-        throw createError({ statusCode: 400, message: 'Scene artifact and Quality Gate are required' })
-      }
-      return { ok: true, ...await commitScene(client, jobId, capability, body.sceneOrder!, body.artifact, body.qualityGate) }
     }
     if (body.stage === 'publish') {
       if (!body.artifact || !('sceneCount' in body.artifact)) throw createError({ statusCode: 400, message: 'Final Audio Artifact is required' })

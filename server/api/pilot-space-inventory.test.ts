@@ -24,6 +24,7 @@ const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
   audioOverviewInterjectionsV2: ['expireStaleAttempt', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish',
     'fail', 'getForOwner', 'getForOwnerDelivery', 'getStatusForOwner'],
+  audioOverviewJobs: ['getStepContext'],
   audioOverviewV2: ['appendAlignmentSegments'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
@@ -379,7 +380,7 @@ async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, 
   const folderId = await ctx.db.insert('folders', { userId, name: 'Pilot', documentCount: 0 })
   const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Pilot Void', pilotScoped: true, status: 'draft', revision: 1, createdAt: now, updatedAt: now })
   await ctx.db.patch(folderId, { pilotSpaceId: learningVoidId })
-  const ownerId = await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true })
+  const ownerId = await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true, hasPilotContentIds: true })
   const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: now })
   const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId, learningVoidId, blueprintId,
     revision: 1, recordRevision: 1, status: 'draft', createdAt: now, updatedAt: now })
@@ -389,6 +390,7 @@ async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, 
   for (const [table, rowId] of [['folders', folderId], ['learningVoids', learningVoidId], ['learnBlueprints', blueprintId],
     ['learnBlueprintRevisions', blueprintRevisionId], ['learnObjectives', objectiveId]] as const) {
     rootMembers.push(await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
+    await ctx.db.insert('learnPilotContentIds', { userId, rowId })
   }
   return { folderId, learningVoidId, blueprintId, blueprintRevisionId, objectiveId, markerId, rootMembers, ownerId }
 }
@@ -396,7 +398,7 @@ async function seedInventoryRoots(ctx: Pick<MutationCtx, 'db'>, userId: string, 
 test('activation validates the active revision against every pilot root and its live membership', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const userId = 'https://inventory.example|current-revision'
-  const { markerId, revisionId, membershipId, fields, otherVoidId, otherBlueprintId, ownerId } = await t.run(async ctx => {
+  const { markerId, revisionId, membershipId, registeredId, fields, otherVoidId, otherBlueprintId, ownerId } = await t.run(async ctx => {
     const now = Date.now()
     const roots = await seedInventoryRoots(ctx, userId, now)
     const other = await seedInventoryRoots(ctx, 'https://inventory.example|foreign-revision', now)
@@ -405,7 +407,8 @@ test('activation validates the active revision against every pilot root and its 
     const revisionId = await ctx.db.insert('learnBlueprintRevisions', fields)
     await ctx.db.patch(roots.learningVoidId, { activeBlueprintRevisionId: revisionId })
     const membershipId = await ctx.db.insert('learnPilotRetirementRows', { markerId: roots.markerId, table: 'learnBlueprintRevisions', rowId: revisionId, deleted: false })
-    return { markerId: roots.markerId, revisionId, membershipId, fields, otherVoidId: other.learningVoidId, otherBlueprintId: other.blueprintId, ownerId: roots.ownerId }
+    const registeredId = await ctx.db.insert('learnPilotContentIds', { userId, rowId: revisionId })
+    return { markerId: roots.markerId, revisionId, membershipId, registeredId, fields, otherVoidId: other.learningVoidId, otherBlueprintId: other.blueprintId, ownerId: roots.ownerId }
   })
   const read = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex: 0, cursor: null })
   expect(await read()).toMatchObject({ unresolvedRows: 0 })
@@ -423,6 +426,11 @@ test('activation validates the active revision against every pilot root and its 
   await expect(read()).rejects.toThrow('Pilot inventory root membership incomplete')
   await t.run(ctx => ctx.db.delete(membershipId))
   await expect(read()).rejects.toThrow('Pilot inventory root membership incomplete')
+  await t.run(async ctx => {
+    await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'learnBlueprintRevisions', rowId: revisionId, deleted: false })
+    await ctx.db.delete(registeredId)
+  })
+  await expect(read()).rejects.toThrow('Pilot inventory root content registry incomplete')
 })
 
 test('activation validates sealed responses and enrollment keys on assignments and delayed clocks', async () => {
@@ -436,7 +444,7 @@ test('activation validates sealed responses and enrollment keys on assignments a
     const { blueprintId } = (await ctx.db.get(blueprintRevisionId))!
     await ctx.db.patch(fixture.folderId, { pilotSpaceId: learningVoidId })
     await ctx.db.patch(learningVoidId, { pilotScoped: true })
-    await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true })
+    await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Pilot owner', hasPilotAuthority: true, hasPilotContentIds: true })
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId: fixture.folderId, learningVoidId, objectiveId, creationKey: 'inventory-anchor' })
     const assignmentId = fixture.rows[table]
     const assignment = (await ctx.db.get(assignmentId))!
@@ -447,6 +455,7 @@ test('activation validates sealed responses and enrollment keys on assignments a
       ['learnBlueprintRevisions', blueprintRevisionId], ['learnBlueprints', blueprintId], [table, assignmentId], [target, responseId],
       ['learnAssessmentOpportunities', opportunityId], ['learnMeasurementReportFacts', factId]]) {
       await ctx.db.insert('learnPilotRetirementRows', { markerId, table: kind!, rowId: rowId!, deleted: false })
+      await ctx.db.insert('learnPilotContentIds', { userId, rowId: rowId! })
     }
     await ctx.db.patch(assignmentId, { ...values, [path]: responseId, anchorAt: fixture.base.createdAt })
     return { markerId, assignmentId, assignmentKey: assignment.assignmentKey, opportunityId, factId, responseId, anchorAt: fixture.base.createdAt }
@@ -518,6 +527,74 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
   finally { vi.useRealTimers() }
 })
 
+test('activation accepts the retained source ID of an ordinary quiz after document deletion', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|quiz-source-pilot', Date.now()))
+    const userId = 'https://inventory.example|quiz-source-owner'
+    const owner = t.withIdentity({ tokenIdentifier: userId })
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Quiz sources' })
+    const documentId = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Lesson.md', text: 'Ordinary source' })
+    await t.mutation(internal.documents.updateDocumentStatus, { id: documentId, status: 'success' })
+    const { quizId } = await owner.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Ordinary quiz', questions: [{
+      order: 0, question: 'What does the source cover?', type: 'free-response', correctAnswer: 'An ordinary lesson', sourceDocumentId: documentId,
+    }] })
+    await owner.mutation(api.documents.deleteDocument, { id: documentId })
+    await t.mutation(internal.learnV2Retention.purgeFolderDocumentSources, { userId, documentId })
+    expect(await t.run(ctx => ctx.db.get(documentId))).toBeNull()
+    expect((await owner.query(api.quizzes.getWithQuestions, { id: quizId }))?.questions).toMatchObject([{ sourceDocumentId: documentId }])
+    const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([table]) => table === 'quizQuestions')
+    await expect(t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
+      .resolves.toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0 } })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('activation uses the content registry for every independently classified missing reference shape', async () => {
+  const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+  const pilotOwner = 'https://inventory.example|registry-pilot'
+  const userId = 'https://inventory.example|registry-ordinary'
+  const shapes: Array<Input & { table: TableNames, prefix?: string, fields?: Record<string, Value> }> = [
+    ...Object.entries(retirementFixtures).map(([table, [path, target]]) => ({ table: table as TableNames, path, target })),
+    ...Object.entries(secondaryRetirementFixtures).flatMap(([table, shapes]) => shapes.map(shape => ({ table: table as TableNames, ...shape }))),
+    { table: 'folders', path: 'parentId', target: 'folders' },
+    { table: 'folders', path: 'referenceScope.folderIds', target: 'folders' },
+    { table: 'folders', path: 'referenceScope.fileIds', target: 'documents' },
+    { table: 'learningVoids', path: 'folderId', target: 'folders' },
+  ]
+  const rootTables = new Set(['folders', 'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives'])
+  const { markerId, counts } = await t.run(async ctx => {
+    const roots = await seedInventoryRoots(ctx, pilotOwner, Date.now())
+    const counts = new Map<TableNames, number>()
+    for (const { table, prefix = '', fields, ...shape } of shapes) {
+      const id = prefix + fixtureId(shape.target, true)
+      const used = new Set<string>()
+      const row = testArguments(schema.tables[table].validator.json as ArgValidator, { ...shape, id }, used, '', true) as Record<string, Value>
+      expect(used.has(shape.path), `${table}.${shape.path}`).toBe(true)
+      if (table !== 'attemptAnswers') row.userId = userId
+      await ctx.db.insert(table, { ...row, ...fields } as never)
+      counts.set(table, (counts.get(table) ?? 0) + 1)
+    }
+    return { markerId: roots.markerId, counts: [...counts] }
+  })
+  const tables = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table)
+  const read = (table: TableNames) => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+    markerId, tableIndex: tables.indexOf(table), cursor: null,
+  })
+  for (const [table, count] of counts) {
+    expect(await read(table), table).toMatchObject({ rowsChecked: count + Number(rootTables.has(table)), unresolvedRows: 0 })
+  }
+  await t.run(async ctx => {
+    for (const target of new Set(shapes.map(shape => shape.target)))
+      await ctx.db.insert('learnPilotContentIds', { userId: pilotOwner, rowId: fixtureId(target, true) })
+  })
+  for (const [table, count] of counts) {
+    expect(await read(table), table).toMatchObject({ rowsChecked: Number(rootTables.has(table)), unresolvedRows: count })
+  }
+})
+
 test('activation checks pending document cleanup after deletion and failed ingestion', async () => {
   vi.useFakeTimers()
   try {
@@ -534,8 +611,8 @@ test('activation checks pending document cleanup after deletion and failed inges
       await t.run(async ctx => {
         expect(await ctx.db.get(id)).toBeNull()
         const rows = await ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', userId)).take(3)
-        expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({ documentId: id, kind: 'r2', ordinaryDocument: true })]))
-        if (userId === otherOwner) for (const row of rows) await ctx.db.patch(row._id, { ordinaryDocument: undefined })
+        expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({ documentId: id, kind: 'r2' })]))
+        for (const row of rows) expect(row).not.toHaveProperty('ordinaryDocument')
       })
     }
     const owner = t.withIdentity({ tokenIdentifier: pilotOwner })
@@ -613,7 +690,10 @@ test.each(['studySessions', 'learnObjectiveSources', 'sessionContentBlocks'] as 
       const targetId = ctx.db.normalizeId(target, String((row as Record<string, unknown>)[path]))!
       expect(targetId).toBe(members[target])
       const memberships = new Map<string, Id<'learnPilotRetirementRows'>>()
-      for (const [table, rowId] of Object.entries(members)) memberships.set(table, await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
+      for (const [table, rowId] of Object.entries(members)) {
+        memberships.set(table, await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false }))
+        await ctx.db.insert('learnPilotContentIds', { userId, rowId })
+      }
       return { markerId, targetId, targetMembershipId: memberships.get(target)! }
     })
     const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
@@ -678,6 +758,7 @@ test('activation inventory covers every table and detects stored links across ow
     await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studyPlans', rowId: studyPlanId, deleted: false })
     await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studyPlanRevisions', rowId: studyPlanRevisionId, deleted: false })
     const membership = await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'studySessions', rowId: session, deleted: false })
+    for (const rowId of [studyPlanId, studyPlanRevisionId, session]) await ctx.db.insert('learnPilotContentIds', { userId, rowId })
     return { session, membership }
   })
   expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
@@ -701,7 +782,7 @@ test('activation inventory covers every table and detects stored links across ow
   expect(await readObjectives()).toMatchObject({ unresolvedRows: 0, matches: { extraObjectives: 1 } })
   await t.run(ctx => ctx.db.delete(secondObjective.objectiveId))
 
-  const retiredTargetMembership = await t.run(async ctx => {
+  const { retiredTargetMembership, deletedTarget } = await t.run(async ctx => {
     const conversationId = await ctx.db.insert('conversations', { userId: foreign, folderId: ordinaryFolderId, title: 'Legacy chat' })
     const documentId = await ctx.db.insert('documents', { userId: foreign, folderId, filename: 'Foreign attachment', status: 'failed', fileSize: 1 })
     const messageId = await ctx.db.insert('messages', { userId: foreign, conversationId, role: 'assistant', content: 'Legacy answer',
@@ -742,14 +823,17 @@ test('activation inventory covers every table and detects stored links across ow
     await ctx.db.insert('pendingCleanup', { userId: foreign, kind: 'r2', documentId: `audio-interjection:${deletedTarget}`,
       r2Key: 'inventory/retired-interjection.wav', attempts: 0 })
     await ctx.db.patch(ordinaryFolderId, { referenceScope: { folderIds: [folderId] } })
-    return member
+    return { retiredTargetMembership: member, deletedTarget }
   })
   const dirty = await scan()
   expect(dirty.matches).toEqual({ classicOrForeignRows: 3, chatSources: 1, contributionSources: 1, cleanupReferences: 2, savedScopes: 1, extraObjectives: 0 })
   await t.run(ctx => ctx.db.delete(retiredTargetMembership))
-  expect(await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
+  const readCleanup = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
     markerId, tableIndex: [...dirty.rows.keys()].indexOf('pendingCleanup'), cursor: null,
-  })).toMatchObject({ table: 'pendingCleanup', rowsChecked: 1, unresolvedRows: 1, matches: { cleanupReferences: 1 } })
+  })
+  expect(await readCleanup()).toMatchObject({ table: 'pendingCleanup', rowsChecked: 2, unresolvedRows: 0, matches: { cleanupReferences: 1 } })
+  await t.run(ctx => ctx.db.insert('learnPilotContentIds', { userId, rowId: deletedTarget }))
+  expect(await readCleanup()).toMatchObject({ table: 'pendingCleanup', rowsChecked: 1, unresolvedRows: 1, matches: { cleanupReferences: 1 } })
   await t.run(async ctx => {
     const fileIds: Id<'documents'>[] = []
     for (let i = 0; i < 513; i++) fileIds.push(await ctx.db.insert('documents', {
@@ -824,6 +908,8 @@ test.each(['note', 'document', 'folder', 'other account'] as const)('activation 
         await ctx.db.delete(membership)
         await ctx.db.patch(messageId, { helpScope: { ...provenance!, signature: '0'.repeat(64) } })
       })
+      await expect(scan()).resolves.toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { chatSources: 0 } })
+      await t.run(ctx => ctx.db.insert('learnPilotContentIds', { userId: pilotOwner, rowId: documentId }))
       await expect(scan()).resolves.toMatchObject({ unresolvedRows: 1, matches: { chatSources: 0 } })
     }
   } finally {

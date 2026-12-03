@@ -124,7 +124,7 @@ export const getDeletionTombstone = internalQuery({
 
 async function ensureStorageCleanup(
   ctx: MutationCtx,
-  args: { userId: string, documentId: string, fileId: Id<'_storage'>, ordinaryDocument?: true },
+  args: { userId: string, documentId: string, fileId: Id<'_storage'> },
 ): Promise<boolean> {
   const existing = await ctx.db
     .query('pendingCleanup')
@@ -140,7 +140,6 @@ async function ensureStorageCleanup(
     userId: args.userId,
     documentId: args.documentId,
     fileId: args.fileId,
-    ordinaryDocument: args.ordinaryDocument,
     kind: 'convex-storage',
     attempts: 0,
   })
@@ -155,7 +154,6 @@ export async function enqueueDocumentCleanup(
     status: Doc<'documents'>['status']
     r2Key?: string
     fileId?: Id<'_storage'>
-    ordinaryDocument?: true
   },
 ): Promise<{ r2Enqueued: boolean, aiSearchEnqueued: boolean, convexStorageEnqueued: boolean }> {
   let r2Enqueued = false
@@ -166,7 +164,6 @@ export async function enqueueDocumentCleanup(
     await ctx.db.insert('pendingCleanup', {
       userId: args.userId,
       documentId: args.documentId,
-      ordinaryDocument: args.ordinaryDocument,
       r2Key: args.r2Key,
       kind: 'r2',
       attempts: 0,
@@ -178,7 +175,6 @@ export async function enqueueDocumentCleanup(
     await ctx.db.insert('pendingCleanup', {
       userId: args.userId,
       documentId: args.documentId,
-      ordinaryDocument: args.ordinaryDocument,
       r2Key: args.r2Key,
       kind: 'ai-search',
       attempts: 0,
@@ -191,7 +187,6 @@ export async function enqueueDocumentCleanup(
       userId: args.userId,
       documentId: args.documentId,
       fileId: args.fileId,
-      ordinaryDocument: args.ordinaryDocument,
     })
   }
 
@@ -657,6 +652,14 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
     .query('users')
     .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', job.userId))
     .unique()
+  if (userRow?.hasPilotContentIds) {
+    const rows = await ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', job.userId)).take(DELETE_BATCH_SIZE)
+    await deleteRows(ctx, rows)
+    if (rows.length === DELETE_BATCH_SIZE) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
   if (userRow) await ctx.db.delete(userRow._id)
   await updatePhase(ctx, job, 'waitingExternal')
 }

@@ -14,7 +14,7 @@ export const PILOT_SCOPE_READ_LIMIT = 512
 
 type ReadCtx = Pick<QueryCtx, 'db'>
 type Root = { folderId: Id<'folders'> } | { learningVoidId: Id<'learningVoids'> }
-type CleanupAuthority = { markerId: Id<'learnPilotFolderTombstones'>, userId: string }
+type OwnedPilot = { markerId: Id<'learnPilotFolderTombstones'>, userId: string }
 type PilotMarker = Doc<'learnPilotFolderTombstones'>
 const ownerMarkers = Symbol('ownerPilotMarkers')
 const observedOwners = Symbol('pilotAuthorityObserved')
@@ -143,14 +143,19 @@ function normalizeTarget(ctx: ReadCtx, { table, id }: PilotTarget) {
   return table !== 'pendingCleanup' && isPilotScopedTable(table) ? ctx.db.normalizeId(table as TableNames, id) : null
 }
 
-export async function registerPilotMember(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, table: TableNames, id: string) {
+async function insertPilotMember(db: MutationCtx['db'], { markerId, userId }: OwnedPilot, table: TableNames, rowId: string) {
+  await db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
+  await db.insert('learnPilotContentIds', { userId, rowId })
+}
+
+export async function registerPilotMember(ctx: MutationCtx, pilot: OwnedPilot, table: TableNames, id: string) {
   const prior = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
-    q.eq('markerId', markerId).eq('rowId', id)).unique()
+    q.eq('markerId', pilot.markerId).eq('rowId', id)).unique()
   if (prior) {
     if (prior.table !== table || prior.deleted) throw new Error('Pilot membership conflicts')
     return
   }
-  await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
+  await insertPilotMember(ctx.db, pilot, table, id)
 }
 
 const membershipWriter = Symbol('pilotMembershipWriter')
@@ -164,8 +169,8 @@ export function storesPilotScope(table: string): table is TableNames {
     || pilotPartitionTables.has(table as TableNames)
 }
 
-export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>): MutationCtx {
-  if (Reflect.get(ctx, membershipWriter) === markerId) return ctx
+export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): MutationCtx {
+  if (Reflect.get(ctx, membershipWriter) === pilot.markerId) return ctx
   const db = new Proxy(ctx.db, {
     get(target, key) {
       if (key === 'insert') return async (table: TableNames, row: never) => {
@@ -173,20 +178,20 @@ export function pilotWriteContext(ctx: MutationCtx, markerId: Id<'learnPilotFold
         const id = await target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
         if (table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
           && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))) {
-          await target.insert('learnPilotRetirementRows', { markerId, table, rowId: id, deleted: false })
+          await insertPilotMember(target, pilot, table, id)
         }
         return id
       }
       return Reflect.get(target, key)
     },
   })
-  return new Proxy(ctx, { get: (target, key) => key === membershipWriter ? markerId : key === 'db' ? db : Reflect.get(target, key) })
+  return new Proxy(ctx, { get: (target, key) => key === membershipWriter ? pilot.markerId : key === 'db' ? db : Reflect.get(target, key) })
 }
 
 export async function withPilotMembership(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId })
   if (marker?.retirement) throw new Error('Pilot space is retiring')
-  return marker ? pilotWriteContext(ctx, marker._id) : ctx
+  return marker ? pilotWriteContext(ctx, { markerId: marker._id, userId }) : ctx
 }
 
 async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>,
@@ -310,7 +315,7 @@ export async function assertInternalPilotGenerationAllowed(ctx: GuardCtx, target
   }
 }
 
-export async function assertPilotCleanupAuthority(ctx: ReadCtx, cleanup: CleanupAuthority) {
+export async function assertPilotCleanupAuthority(ctx: ReadCtx, cleanup: OwnedPilot) {
   const marker = await ownerPilotMarker(ctx, cleanup.userId)
   if (marker?._id !== cleanup.markerId || !marker.retirement) throw new Error('Pilot cleanup authority unavailable')
 }

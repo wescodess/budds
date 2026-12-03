@@ -1,7 +1,7 @@
 import { assertAudioJobSources, teachingDocuments } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, internalQuery, mutation, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, internalQuery, mutation, pilotQuery, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
@@ -19,7 +19,8 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
-import { assertPilotGenerationAllowed, isRetiringPilot, isRetiringPilotTarget } from './lib/learnV2PilotBoundary'
+import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, isRetiringPilot, isRetiringPilotTarget } from './lib/learnV2PilotBoundary'
+import { readAudioOverviewWorkflow } from './audioOverviewV2'
 
 const voiceValidator = v.union(
   v.literal('asteria'), v.literal('luna'), v.literal('stella'),
@@ -477,22 +478,35 @@ export const claimProviderBudget = mutation({
   },
 })
 
-export const getStepContext = query({
-  args: { jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()), sceneId: v.optional(v.string()) },
+export const getStepContext = pilotQuery({
+  args: {
+    jobId: v.id('audioOverviewJobs'), capability: v.string(), turnOrder: v.optional(v.number()),
+    sceneId: v.optional(v.string()), includeWorkflow: v.optional(v.literal(true)),
+  },
   handler: async (ctx, args) => {
     const job = await requireCapability(ctx, args.jobId, args.capability)
+    await assertNoPilotMembership(ctx, job.userId, [{ table: 'audioOverviewJobs', id: job._id }])
+    if (args.sceneId !== undefined)
+      await assertPilotGenerationAllowed(ctx, [{ table: 'audioOverviewScenes', id: args.sceneId }], job.userId)
     const task = await ctx.db.get(job.taskId)
     await assertAudioJobSources(ctx, job, { task })
     if (!task || task.userId !== job.userId || task.folderId !== job.folderId || !task.audioOverviewRequest) {
       throw new Error('Audio overview task is unavailable')
     }
+    assertStoredOrdinaryScope(task)
     const turn = args.turnOrder === undefined
       ? null
       : await ctx.db
           .query('audioOverviewJobTurns')
           .withIndex('by_jobId_and_order', q => q.eq('jobId', job._id).eq('order', args.turnOrder!))
           .unique()
-    return { job, task, request: task.audioOverviewRequest, turn, cancelled: task.status === 'cancelled' || job.status === 'cancelled' }
+    const cancelled = task.status === 'cancelled' || job.status === 'cancelled'
+    const workflow = args.includeWorkflow && !cancelled && job.status !== 'completed' && job.status !== 'failed'
+      ? await readAudioOverviewWorkflow(ctx, job._id)
+      : undefined
+    if (workflow?.scenes.length)
+      await assertNoPilotMembership(ctx, job.userId, workflow.scenes.map(scene => ({ table: 'audioOverviewScenes', id: scene._id })))
+    return { job, task, request: task.audioOverviewRequest, turn, cancelled, ...(workflow === undefined ? {} : { workflow }) }
   },
 })
 

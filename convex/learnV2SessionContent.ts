@@ -837,7 +837,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       }
     }
     if (inPilot && (!pilot || !input || input.session.primaryObjectiveId !== pilot.objectiveId)) await assertPilotGenerationAllowed(ctx, pilotTargets, args.tokenIdentifier);
-    if (pilot) ctx = pilotWriteContext(ctx, pilot.markerId);
+    if (pilot) ctx = pilotWriteContext(ctx, { markerId: pilot.markerId, userId: job.userId });
     if (input?.assessment) {
       const sessionId = input.session._id;
       const existing = await ctx.db.query("sessionContent")
@@ -1092,16 +1092,17 @@ export const publishPilotLesson = pilotInternalMutation({
       q.eq('userId', userId).eq('studySessionId', session._id)).take(2);
     const publishedLesson = existing.length === 1 && existing[0]!.inputDigest === inputDigest && await readSeparationSession(ctx, userId, existing[0]!) ? existing[0] : undefined;
     if (!publishedLesson && (existing.length || session.status !== 'planned' || session.revision !== args.expectedSessionRevision)) requireSeparation(false);
-    await registerPilotMember(ctx, pilot.markerId, 'studySessions', session._id);
+    const pilotScope = { markerId: pilot.markerId, userId };
+    await registerPilotMember(ctx, pilotScope, 'studySessions', session._id);
     if (!session.pilotScoped) await ctx.db.patch(session._id, { pilotScoped: true });
-    await registerPilotMember(ctx, pilot.markerId, 'studyPlans', plan.studyPlanId);
-    await registerPilotMember(ctx, pilot.markerId, 'studyPlanRevisions', plan._id);
-    await registerPilotMember(ctx, pilot.markerId, 'learnObjectiveSources', links[0]!._id);
-    await registerPilotMember(ctx, pilot.markerId, 'learnSourceIdentities', source.snapshot.sourceIdentityId);
-    await registerPilotMember(ctx, pilot.markerId, 'learnSourceSnapshots', source.snapshot._id);
-    await registerPilotMember(ctx, pilot.markerId, 'learnSourceExcerpts', source.excerpt._id);
+    await registerPilotMember(ctx, pilotScope, 'studyPlans', plan.studyPlanId);
+    await registerPilotMember(ctx, pilotScope, 'studyPlanRevisions', plan._id);
+    await registerPilotMember(ctx, pilotScope, 'learnObjectiveSources', links[0]!._id);
+    await registerPilotMember(ctx, pilotScope, 'learnSourceIdentities', source.snapshot.sourceIdentityId);
+    await registerPilotMember(ctx, pilotScope, 'learnSourceSnapshots', source.snapshot._id);
+    await registerPilotMember(ctx, pilotScope, 'learnSourceExcerpts', source.excerpt._id);
     if (publishedLesson) return { status: 'ready', sessionContentId: publishedLesson._id };
-    ctx = pilotWriteContext(ctx, pilot.markerId);
+    ctx = pilotWriteContext(ctx, pilotScope);
     const leaseToken = crypto.randomUUID();
     const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: pilot.space._id, blueprintRevisionId: scope.blueprintRevisionId,
       studyPlanRevisionId: plan._id, studySessionId: session._id, type: TYPE, status: 'running', revision: 1, attempts: 1,

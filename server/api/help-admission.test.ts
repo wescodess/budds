@@ -11,6 +11,7 @@ import { artifactManifestDigest, prepareAndRegisterInstructionalArtifacts } from
 import { searchDocuments as indexedSearch } from '../utils/ai-search'
 import { buildQuizPrompt, parseQuizResponse } from '../utils/quiz-prompt'
 import { buildFlashcardPrompt, parseFlashcardResponse } from '../utils/flashcard-prompt'
+import { hashAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 import { authorizeExport } from '../../tests/fixtures/learn-v2-personal-export'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 
@@ -27,7 +28,7 @@ vi.stubGlobal('defineEventHandler', (handler: unknown) => handler)
 vi.stubGlobal('createError', (options: { statusCode: number, message: string, data?: unknown }) => Object.assign(new Error(options.message), options))
 vi.stubGlobal('getConvexTokenIdentifier', () => HELP_OWNER.tokenIdentifier)
 vi.stubGlobal('useRuntimeConfig', vi.fn(() => ({ public: { convex: { url: 'https://test.convex.cloud' } } })))
-vi.stubGlobal('getRequestHeader', () => 'route-replay-key')
+vi.stubGlobal('getRequestHeader', vi.fn(() => 'route-replay-key'))
 vi.stubGlobal('readBody', vi.fn())
 vi.stubGlobal('searchDocuments', vi.fn())
 vi.stubGlobal('fetchFolderDocs', vi.fn())
@@ -207,15 +208,21 @@ describe.each([false, true])('secondary pilot inputs with responses %s', respons
 test.each([false, true])('audio workflow refuses a pilot scene for an ordinary job with responses %s', async responses => {
   policy.responses = responses
   const pilot = await seedPilotRouteRows()
+  const capability = 'a'.repeat(43)
+  const capabilityHash = await hashAudioOverviewJobCapability(capability)
   const { jobId, sceneId } = await s.t.run(async ctx => {
     const userId = HELP_OWNER.tokenIdentifier
     const fileId = await ctx.storage.store(new Blob(['audio']))
     await ctx.db.patch(pilot.documentId, { sourceRevision: 'fixture.r1', contentHash: 'a'.repeat(64) })
     const ordinary = await seedTeachingReads(ctx, userId, s.f.folderId, s.f.documentId, fileId)
+    await ctx.db.patch(ordinary.jobId, { capabilityHash })
     const held = await seedTeachingReads(ctx, userId, pilot.folderId, pilot.documentId, fileId)
     const scene = (await ctx.db.query('audioOverviewScenes').withIndex('by_jobId_and_order', q => q.eq('jobId', held.jobId)).first())!
     return { jobId: ordinary.jobId, sceneId: scene._id }
   })
+  vi.mocked(globalThis.getRequestHeader).mockReturnValueOnce(capability)
+  query.mockImplementation((reference: FunctionReference<'query'>, args: never) => s.t.query(reference, args))
+  mutation.mockImplementation((reference: FunctionReference<'mutation'>, args: never) => s.t.mutation(reference, args))
   vi.mocked(globalThis.readBody).mockResolvedValue({ jobId, stage: 'commit-scene', sceneOrder: 0, artifact: { sceneId }, qualityGate: {} })
   await expect(audioStep(event)).resolves.toMatchObject({ ok: false, retryable: false, reasonCode: 'pilot_space_generation_off' })
   expect(globalThis.generateCompletion).not.toHaveBeenCalled()

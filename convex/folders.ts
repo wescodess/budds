@@ -339,7 +339,6 @@ export const deleteFolder = pilotMutation({
 
     const descendants = await collectDescendants(ctx, userId, args.id)
     const folderIds: Id<'folders'>[] = [...descendants.map((d) => d._id), args.id]
-    const pilotFolders = new Set([...descendants, folder].filter(hasStoredPilotScope).map(row => row._id))
     const reportRevokedAt = await revokeMeasurementReports(ctx, userId)
 
     await cancelActiveAudioOverviewTasksForFolders(
@@ -365,7 +364,6 @@ export const deleteFolder = pilotMutation({
           documentId: String(doc._id),
           status: doc.status,
           r2Key: doc.r2Key,
-          ordinaryDocument: !pilotFolders.has(folderId) && !hasStoredPilotScope(doc) ? true : undefined,
         })
         if (r2Enqueued || aiSearchEnqueued) anyCleanupEnqueued = true
 

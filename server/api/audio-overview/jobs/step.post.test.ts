@@ -758,15 +758,16 @@ describe('POST /api/audio-overview/jobs/step v2', () => {
 
   test('[P0] returns normalized Scene context without rendering audio in Pages', async () => {
     mockReadBody.mockResolvedValueOnce({ jobId: 'job_1', stage: 'scene-context', sceneOrder: 0 })
-    mockQuery
-      .mockResolvedValueOnce(activeJobContext())
-      .mockResolvedValueOnce({
+    mockQuery.mockResolvedValueOnce({
+      ...activeJobContext(),
+      workflow: {
         scenes: [{ _id: 'scene_db_1', order: 0, title: 'Cells', narrativePurpose: 'Open warmly.', targetDurationMs: 60_000 }],
         utterances: [
           { sceneId: 'scene_db_1', sceneOrder: 0, speaker: 'host_a', text: 'A', emotionalIntent: 'warm', deliveryIntent: 'clear' },
           { sceneId: 'scene_db_1', sceneOrder: 1, speaker: 'host_b', text: 'B', emotionalIntent: 'curious', deliveryIntent: 'natural' },
         ],
-      })
+      },
+    })
 
     const result = await handler({ context: {} })
 
@@ -849,10 +850,9 @@ describe('POST /api/audio-overview/jobs/step v2', () => {
         },
       },
     })
-    mockQuery
-      .mockResolvedValueOnce(activeJobContext())
-      .mockResolvedValueOnce(activeJobContext())
-      .mockResolvedValueOnce({
+    mockQuery.mockResolvedValueOnce({
+      ...activeJobContext(),
+      workflow: {
         episode: { sceneCount: 2 },
         scenes: [{ _id: 'scene_db_1', order: 0, status: 'failed', currentAttempt: 1 }],
         utterances: [
@@ -862,13 +862,14 @@ describe('POST /api/audio-overview/jobs/step v2', () => {
         claims: [],
         utteranceClaims: [],
         artifacts: [],
-      })
+      },
+    })
     mockMutation.mockResolvedValueOnce({ duplicate: false, artifactId: 'artifact_2', qualityGateId: 'gate_2' }).mockResolvedValueOnce({})
 
     await expect(handler({ context: {} })).resolves.toEqual(expect.objectContaining({ ok: true, duplicate: false }))
 
-    expect(mockQuery).toHaveBeenNthCalledWith(1, expect.anything(), {
-      jobId: 'job_1', capability: 'valid-job-capability', sceneId: 'scene_db_1',
+    expect(mockQuery).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+      jobId: 'job_1', capability: 'valid-job-capability', sceneId: 'scene_db_1', includeWorkflow: true,
     })
     expect(mockMutation).toHaveBeenNthCalledWith(1, expect.anything(), expect.objectContaining({
       sceneId: 'scene_db_1',

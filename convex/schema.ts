@@ -38,6 +38,7 @@ export default defineSchema({
     hasRetiringPilot: v.optional(v.literal(true)),
     hasPilotProofs: v.optional(v.literal(true)),
     hasPilotStimulusHistory: v.optional(v.literal(true)),
+    hasPilotContentIds: v.optional(v.literal(true)),
   }).index('by_tokenIdentifier', ['tokenIdentifier']),
 
   learnPilotFolderTombstones: defineTable({
@@ -77,6 +78,12 @@ export default defineSchema({
     .index('by_markerId_and_deleted', ['markerId', 'deleted'])
     .index('by_table', ['table'])
     .index('by_rowId', ['rowId']),
+
+  learnPilotContentIds: defineTable({
+    userId: v.string(),
+    rowId: v.string(),
+  }).index('by_rowId', ['rowId'])
+    .index('by_userId', ['userId']),
 
   learnPilotStimulusExposures: defineTable({
     userId: v.string(),

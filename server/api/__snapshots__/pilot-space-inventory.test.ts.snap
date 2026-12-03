@@ -71,7 +71,7 @@ audioOverviewJobs
   fail [shared guard]: jobId -> audioOverviewJobs
   finalize [shared guard]: jobId -> audioOverviewJobs
   getAlignmentContext [shared guard]: jobId -> audioOverviewJobs
-  getStepContext [shared guard]: jobId -> audioOverviewJobs, sceneId -> audioOverviewScenes
+  getStepContext [specific authority]: jobId -> audioOverviewJobs, sceneId -> audioOverviewScenes
   getTurnUploadContext [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
   prepareTurnUpload [shared guard]: jobId -> audioOverviewJobs
   reconcileStale [shared guard]

@@ -73,13 +73,14 @@ export const create = internalMutation({
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
     const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!user) throw new Error('Pilot owner unavailable')
-    await ctx.db.patch(user._id, { hasPilotAuthority: true })
+    await ctx.db.patch(user._id, { hasPilotAuthority: true, hasPilotContentIds: true })
     forgetOwnerPilotMarker(ctx, userId)
-    await registerPilotMember(ctx, markerId, 'folders', folderId)
-    await registerPilotMember(ctx, markerId, 'learningVoids', learningVoidId)
-    await registerPilotMember(ctx, markerId, 'learnBlueprints', blueprintId)
-    await registerPilotMember(ctx, markerId, 'learnBlueprintRevisions', blueprintRevisionId)
-    await registerPilotMember(ctx, markerId, 'learnObjectives', objectiveId)
+    const scope = { markerId, userId }
+    await registerPilotMember(ctx, scope, 'folders', folderId)
+    await registerPilotMember(ctx, scope, 'learningVoids', learningVoidId)
+    await registerPilotMember(ctx, scope, 'learnBlueprints', blueprintId)
+    await registerPilotMember(ctx, scope, 'learnBlueprintRevisions', blueprintRevisionId)
+    await registerPilotMember(ctx, scope, 'learnObjectives', objectiveId)
     return learningVoidId
   },
 })

@@ -1232,7 +1232,7 @@ test('direct lesson delivery requires the current publication and all pairs, inc
   expect(fetch).not.toHaveBeenCalled()
 })
 
-test('the registered pilot journey indexes its scoped writes through delayed scoring and retirement', async () => {
+test('the registered pilot journey preserves scoped IDs through retirement and clears them on account deletion', async () => {
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'test-only-lesson-delivery-signing')
   const f = await pilot(false, 'ABCD')
   await f.reserve()
@@ -1276,10 +1276,14 @@ test('the registered pilot journey indexes its scoped writes through delayed sco
     'sessionContentBlocks', 'learnClaimSupports', 'learnJobs', 'learnSeparationProofs', 'learnArtifactLineages', 'learnMeasurementAssignments', 'learnAssessmentOpportunities',
     'learnAssessmentExposures', 'learnScoringExecutions', 'learnResponses', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseCommandReceipts', 'learnResponseIntegrityEvents',
     'learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnMeasurementReportFacts', 'learnMeasurementDueWork', 'masteryAttempts']
-  const seen = await f.t.run(async ctx => {
+  const { counts, registeredIds } = await f.t.run(async ctx => {
     const db: GenericDatabaseReader<GenericDataModel> = ctx.db
     const counts: Record<string, number> = {}
     const missing: string[] = []
+    const registeredIds = await ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', userId)).take(513)
+    expect(registeredIds.length).toBeLessThan(513)
+    const origins = new Set(registeredIds.map(row => row.rowId))
+    expect(origins.size).toBe(registeredIds.length)
     for (const [table, policy] of Object.entries(retirementTablePolicy)) {
       if (policy.kind !== 'owner') continue
       const rows = await db.query(table).withIndex(policy.index, q => q.eq('userId', userId)).take(257)
@@ -1288,21 +1292,29 @@ test('the registered pilot journey indexes its scoped writes through delayed sco
         if (table === 'learnMeasurementDueWork' && row.kind === 'owner') continue
         const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q =>
           q.eq('markerId', marker._id).eq('rowId', String(row._id))).unique()
-        if (member?.table !== table || member.deleted) missing.push(table)
+        if (member?.table !== table || member.deleted || !origins.has(String(row._id))) missing.push(table)
         counts[table] = (counts[table] ?? 0) + 1
       }
     }
     expect(missing).toEqual([])
-    return counts
+    return { counts, registeredIds }
   })
-  expect(Object.keys(seen)).toEqual(expect.arrayContaining(expectedTables))
-  expect(seen.learnAssessmentOpportunities).toBe(3)
-  expect(seen.learnScoringExecutions).toBe(2)
+  expect(Object.keys(counts)).toEqual(expect.arrayContaining(expectedTables))
+  expect(counts.learnAssessmentOpportunities).toBe(3)
+  expect(counts.learnScoringExecutions).toBe(2)
   await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
   await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
   expect(await f.t.run(ctx => ctx.db.get(marker._id))).toBeNull()
   expect(await f.t.run(ctx => ctx.db.get(check._id))).toBeNull()
   expect(await f.t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).first())).toBeNull()
+  const registry = () => f.t.run(ctx => ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', userId)).take(513))
+  expect(await registry()).toEqual(registeredIds)
+  await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
+  const user = () => f.t.run(ctx => ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())
+  for (let batch = 0; batch < 300 && await user(); batch++)
+    await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+  expect(await user()).toBeNull()
+  expect(await registry()).toEqual([])
 }, 30_000)
 
 test('retirement leaves dispatched delayed work and its opportunity facts unchanged', async () => {
