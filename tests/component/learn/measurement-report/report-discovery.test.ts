@@ -332,7 +332,7 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
   })
 
-  it.each(['report_access_denied', 'report_account_deletion'])('regression: a %s refusal from Download hides the sidebar link through the shared gate', async (code) => {
+  it.each(['report_access_denied', 'report_account_deletion', 'report_unauthenticated'])('regression: a %s refusal from Download hides the sidebar link through the shared gate', async (code) => {
     const user = nextUser()
     signIn(user)
     server.discover = async () => grantFor()
@@ -348,7 +348,35 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     await settle()
     expect(page.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
     expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
-    if (code === 'report_account_deletion') expect(auth.session.fetchSession).toHaveBeenCalledWith({ force: true })
+    if (code === 'report_access_denied') expect(auth.session.fetchSession).not.toHaveBeenCalled()
+    else expect(auth.session.fetchSession).toHaveBeenCalledWith({ force: true })
+  })
+
+  it('regression: after a refusal, leaving the dashboard and a re-grant, a fresh sidebar discovery reopens the link', async () => {
+    const user = nextUser()
+    signIn(user)
+    server.discover = async () => grantFor()
+    const { page, sidebar } = await mountPage()
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
+    server.discover = async () => empty()
+    server.deny = true
+    await page.get('[data-testid="baseline-refresh"]').trigger('click')
+    await settle()
+    await settle()
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(false)
+    page.unmount()
+    mounted.splice(mounted.indexOf(page), 1)
+    server.deny = false
+    server.discover = async () => grantFor()
+    const before = calls(user, 'discoverReports').length
+    const reads = calls(user, 'readReportManifest').length
+    token(user, Date.now() + 2 * TOKEN_LIFETIME)
+    await settle()
+    await settle()
+    expect(calls(user, 'discoverReports').length).toBeGreaterThan(before)
+    expect(calls(user, 'readReportManifest')).toHaveLength(reads)
+    expect(sidebar.find('[data-testid="sidebar-baseline-report"]').exists()).toBe(true)
   })
 
   it.each(['report_account_deletion', 'report_unauthenticated'])('regression: a %s refusal from a superseded renewal discovery still hides the report and the sidebar link', async (code) => {

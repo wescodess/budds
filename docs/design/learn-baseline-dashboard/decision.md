@@ -807,6 +807,17 @@ Resolve these against the real report API before building:
   - the model times refusals by delivery, and drops a pending request when the session restarts.
 - **Tests:** the discovery suite mocks `fetchSession` and asserts the forced refresh. It reproduces both ending codes from a superseded renewal discovery.
 - **Contract docs:** the docs now state the exact disabled discovery envelope and the uncoded errors while reports are off.
+- **Reopening:** a controller without a report transport, such as the sidebar, completes its attempt on a successful discovery. So a discovery that started after the refusal reopens the sidebar, while the dashboard still needs its full read cycle.
+- **Applied everywhere:** the shared gate carries the refusal reason, and every live controller applies a newer gate itself:
+  - account deletion and unauthenticated end its session;
+  - access denied hides it and starts a discovery, unless one has already started since the refusal.
+
+  This covers a refusal that arrives at a session that has already ended.
+- **Harness:** `refuse_superseded` now also holds and supersedes Refresh and Export. Coverage asserts that every RPC kind was refused while superseded.
+- **Tests:**
+  - the Download refusal test covers `report_unauthenticated`;
+  - the disabled-error loop covers `exportReportPage`;
+  - the reports-off shell test compares the full payload key set with dev's fixture for `/app/learn`, under an explicit timeout.
 - **Tests:**
   - the route test compares the reports-off rule table and page list against dev's;
   - the Convex tests check dev's envelope and uncoded errors on every disabled branch;

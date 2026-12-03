@@ -27,7 +27,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
   const enabled = options.enabled ?? LEARN_MEASUREMENT_CAPABILITIES.reports
   const session = shallowRef<ReportSession | null>(null)
   const deniedAccount = useState<string | null>('learn-report-denied-account', () => null)
-  const refused = useState<{ account: string, at: number } | null>('learn-report-refused-account', () => null)
+  const refused = useState<{ account: string, at: number, reason: 'denied' | 'unauthorized' } | null>('learn-report-refused-account', () => null)
   const discoveries = useState('learn-report-discovery-clock', () => 0)
   const invalidation = useState('learn-report-grant-invalidation', () => ({ epoch: 0, origin: 0 }))
   const active = enabled && import.meta.client
@@ -72,9 +72,9 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
       owns: principal => viewer.current()?.principal === principal,
       onNoGrant: () => { invalidation.value = { epoch: invalidation.value.epoch + 1, origin: id } },
       stamp: () => ++discoveries.value,
-      onGrantRefused: () => {
+      onGrantRefused: (reason) => {
         const at = ++discoveries.value
-        refused.value = { account: viewer.account.value ?? '', at }
+        refused.value = { account: viewer.account.value ?? '', at, reason }
         return at
       },
       onGrantConfirmed: (listedFrom) => {
@@ -101,6 +101,9 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     })
     watch(viewer.account, (account) => {
       if (account && deniedAccount.value && deniedAccount.value !== account) deniedAccount.value = null
+    })
+    watch(refused, (next, previous) => {
+      if (next && next.at !== previous?.at && next.account === (viewer.account.value ?? '')) session.value?.refusedElsewhere(next.at, next.reason)
     })
     watch(denied, (value) => {
       if (value) session.value?.destroy('denied')

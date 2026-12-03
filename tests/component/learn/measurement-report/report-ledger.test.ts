@@ -48,6 +48,8 @@ type Entry = {
 }
 
 const effective = new Set<Action>()
+const SUPERSEDABLE = ['discover', 'ordinary', 'exact', 'cells', 'request', 'download'] as const
+const supersededKinds = new Set<typeof SUPERSEDABLE[number]>()
 let elapsed = 0
 function advance(ms: number) {
   elapsed += ms
@@ -802,14 +804,29 @@ describe('Baseline report: model-based ledger', () => {
         case 'refuse_superseded': {
           const session = wrapper.session()
           if (!session?.state.facts.discovery) break
-          const kind = (['discover', 'ordinary', 'exact', 'cells'] as const)[pick(4)]!
+          const drawn = SUPERSEDABLE[pick(4)]!
+          let kind = step % 5 === 4 ? SUPERSEDABLE[4 + (seed % 2)]! : step % 5 === 2 ? SUPERSEDABLE[5 - (seed % 2)]! : drawn
+          if (kind === 'request' && !enabled('baseline-refresh') && enabled('baseline-export')) kind = 'download'
+          else if (kind === 'download' && !enabled('baseline-export') && enabled('baseline-refresh')) kind = 'request'
+          if ((kind === 'request' && !enabled('baseline-refresh')) || (kind === 'download' && !enabled('baseline-export'))) break
           ledger.arm(kind, 'hold')
+          if (kind === 'request') await find('baseline-refresh').trigger('click')
+          if (kind === 'download') {
+            await find('baseline-export').trigger('keydown', { key: 'Enter' })
+            await flushPromises()
+            ;(document.querySelector('[data-testid="baseline-export-json"]') as HTMLElement).click()
+          }
+          await flushPromises()
           wrapper.renew()
           await flushPromises()
           wrapper.renew()
           await flushPromises()
           const older = ledger.held.find(entry => !entry.done && entry.kind === kind)
-          if (!older) break
+          if (!older) {
+            ledger.disarm()
+            break
+          }
+          supersededKinds.add(kind)
           const code = ENDING[pick(ENDING.length)]!
           ledger.step(`seed ${seed}, step ${step} (refuse_superseded: refusal)`)
           older.superseded = true
@@ -934,6 +951,7 @@ describe('Baseline report: model-based ledger', () => {
 
   it('takes effect with every action and reaches every transition across the seeds', () => {
     expect([...effective].sort()).toEqual([...ACTIONS].sort())
+    expect(SUPERSEDABLE.filter(kind => !supersededKinds.has(kind))).toEqual([])
     expect(TRANSITIONS.filter(name => !reached.has(name))).toEqual([])
   })
 })

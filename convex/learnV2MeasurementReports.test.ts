@@ -712,6 +712,7 @@ describe('viewer grants and current revocation', () => {
         caller.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId }),
         caller.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId, cursor: null }),
         caller.mutation(api.learnV2MeasurementReports.downloadReportPage, { version, reportRunId, cursor: null }),
+        caller.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId, cursor: null }),
         caller.mutation(api.learnV2MeasurementReports.requestReport, f.request),
       ].map(shapeOf))
       for (const shape of shapes) {

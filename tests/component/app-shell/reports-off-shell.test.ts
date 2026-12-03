@@ -14,15 +14,20 @@ mockNuxtImport('useFolders', () => () => ({
 }))
 mockNuxtImport('useRoute', () => () => route.value)
 
+const DEV_LEARN_PAYLOAD = {
+  before: ['$sauth:hydration-reconcile-queued', '$sauth:prerender-ready-reset-queued', '$sauth:ready', '$sauth:session', '$sauth:user'],
+  added: ['$sapp-theme-mode', '$sfolder-theme-enabled'],
+}
+
 describe('Ordinary shell while reports are off', () => {
-  it('keeps dev\'s head and payload on /app/learn: no report title, controller or state', async () => {
+  it('keeps dev\'s head and payload on /app/learn: the same payload keys, no report title or controller', { timeout: 60_000 }, async () => {
     expect(LEARN_MEASUREMENT_CAPABILITIES.reports).toBe(false)
     const before = Object.keys(useNuxtApp().payload.state)
     const DefaultLayout = await import('~/layouts/default.vue')
     const wrapper = await mountSuspended(DefaultLayout.default)
     await flushPromises()
     const added = Object.keys(useNuxtApp().payload.state).filter(key => !before.includes(key))
-    expect(added.filter(key => key.includes('learn-report'))).toEqual([])
+    expect({ before: [...before].sort(), added: [...added].sort() }).toEqual(DEV_LEARN_PAYLOAD)
     expect(wrapper.find('[data-testid="sidebar-baseline-report-group"]').exists()).toBe(false)
     expect(document.title).not.toBe('Budds')
     wrapper.unmount()

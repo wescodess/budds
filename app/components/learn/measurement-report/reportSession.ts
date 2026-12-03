@@ -40,7 +40,7 @@ export type ReportSessionDeps = {
   installed?: () => ReportAuthority | null
   onEnd: (session: ReportSession, reason: SessionEnd) => void
   onNoGrant?: () => void
-  onGrantRefused?: () => number
+  onGrantRefused?: (reason: 'denied' | 'unauthorized') => number
   onGrantConfirmed?: (listedFrom: number) => void
   stamp?: () => number
   runRefusals?: Map<string, 'refused' | 'closed'>
@@ -497,7 +497,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const reason = refusalOf(error)
     if (!reason) return false
     if (!deps.owns(principal)) return true
-    const refusedAt = deps.onGrantRefused?.() || ++localStamps
+    const refusedAt = deps.onGrantRefused?.(reason) || ++localStamps
     heldView.value = null
     if (!alive) return true
     state.grantRefused = true
@@ -536,6 +536,18 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (request && (request.id === run.id || request.replacedBy === run.id)) commit(() => dispatch({ type: 'request', request: null, at: ++issued }))
     })
     return true
+  }
+  function refusedElsewhere(at: number, reason: 'denied' | 'unauthorized') {
+    if (!alive || !deps.owns(principal) || lastDiscoveryStart > at) return
+    heldView.value = null
+    if (reason === 'unauthorized') {
+      destroy('unauthorized')
+      return
+    }
+    state.grantRefused = true
+    refusedOrder = ++issued
+    invalidate()
+    void verification({}, attempt => rediscover(attempt))
   }
   function scopeNow(seal: string | null = shownSeal.value, refusal: number | null = null, action: ReportAction | null = null): Scope {
     return { target: target.value, seal, building: building.value !== null, view: viewKey.value, refusal, action }
@@ -1018,7 +1030,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (selection === undefined || !alive || state.discoveryErrored || state.facts.discoveryAt < at || state.facts.phase !== 'ready' || !grant.value || suspended(state.facts)) return false
     if (refusedOrder > at || (failedAt.get(null) ?? 0) > at) return false
     const current = target.value
-    if (!current) return true
+    if (!current || !deps.transport) return true
     return (failedAt.get(current) ?? 0) <= selection && (state.facts.runs[current]?.settled ?? 0) > selection
   }
   let gates = 0
@@ -1299,6 +1311,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     collectExport,
     copyReference,
     verify,
+    refusedElsewhere,
     select,
     announce,
     renew,
