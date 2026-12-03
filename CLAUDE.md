@@ -51,3 +51,8 @@ The repository uses the default Matt Pocock triage-label vocabulary. See `docs/a
 ### Domain docs
 
 The repository uses a single-context domain-doc layout. See `docs/agents/domain.md`.
+
+### Learn standards and review briefs
+
+- [Learn standards](docs/agents/learn-standards.md) for implementing or reviewing Learn measurement and the Void. Cite rules by number.
+- [Stage A review brief template](docs/agents/review-brief-template.md) for dispatching a review.
