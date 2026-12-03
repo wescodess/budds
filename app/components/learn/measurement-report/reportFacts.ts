@@ -313,7 +313,8 @@ export function deriveRead(facts: ReportFacts, target: string | null, context: D
   const run = facts.runs[target]
   const confirmedAt = Math.max(run?.ordinary && run.ordinary.kind !== 'seal' ? run.ordinary.at : 0, run?.exact?.status === 'unavailable' ? run.exact.at : 0, run?.endedAt ?? 0)
   if (value.seal && (value.state === 'seal' || value.state === 'fallback_ended')) {
-    if (value.state === 'seal' || confirmedAt <= since) return { ...value, state: 'fallback_unknown' }
+    const verified = facts.seals[value.seal.reportRunId]?.verified ?? 0
+    if (value.state === 'seal' || confirmedAt <= since || verified <= since) return { ...value, state: 'fallback_unknown' }
   }
   if ((value.state === 'unavailable' || value.state === 'protocol') && confirmedAt < since) return { ...NO_READ, target, state: 'reading' }
   return value

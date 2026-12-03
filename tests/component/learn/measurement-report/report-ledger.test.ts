@@ -315,6 +315,11 @@ describe('Baseline report: model-based ledger', () => {
         reached.add('pending_kept_restriction')
       }
       else pendingFrom = null
+      const banners = wrapper.findAll('[data-testid^="baseline-banner-"]')
+      if (banners.some(banner => /Refresh (to build|builds)/.test(banner.text()))) expect(enabled('baseline-refresh')).toBe(true)
+      if (!session?.state.rechecking && banners.some(banner => banner.attributes('data-testid') !== 'baseline-banner-notice' && banner.text().includes('Try again'))) {
+        expect(RETRIES.some(id => enabled(id))).toBe(true)
+      }
       lastView = viewNow
       const request = session?.state.request
       const live = find('baseline-live').text()

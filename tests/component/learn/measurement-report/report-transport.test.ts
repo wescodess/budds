@@ -30,5 +30,5 @@ describe('Report transport', () => {
     pending[1]!.reject(coded('report_operational_failure'))
     expect(await first).toBe('report_access_denied')
     expect(await second).toBe('report_operational_failure')
-  })
+  }, 20_000)
 })

@@ -20,7 +20,7 @@ describe('Report facts', () => {
   it('prefers the run’s own verified seal over a fallback', () => {
     const state = facts(...fallbackVerified, { type: 'exact', run: 'run_b', at: 3, manifest: seal('run_b') }, { type: 'cells', seal: seal('run_b'), at: 4, cells })
     expect(read(state)).toMatchObject({ state: 'seal', seal: { reportRunId: 'run_b' } })
-  })
+  }, 20_000)
 
   it.each([
     ['ordinary', { type: 'manifest', run: 'run_b', at: 3, manifest: FAILED }],

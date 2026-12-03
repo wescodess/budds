@@ -4749,6 +4749,96 @@ describe('Baseline report: round 33b regressions', () => {
   })
 })
 
+describe('Baseline report: round 33a regressions', () => {
+  const blurDisabled = () => {
+    if (!(document.activeElement as HTMLButtonElement | null)?.disabled) return
+    const spare = document.createElement('button')
+    document.body.append(spare)
+    spare.focus()
+    spare.remove()
+    expect([null, document.body]).toContain(document.activeElement)
+  }
+
+  it('regression: Refresh stays off and sends nothing while a Try again’s follow-up manifest read is pending', async () => {
+    const { wrapper, api, reports } = await mount(discovery(sealedRun()), sealedRuns())
+    const session = reports().session.value!
+    const manifest = api.readManifest.getMockImplementation()!
+    const held = deferred()
+    api.readManifest.mockImplementation(async (id, exactRun) => {
+      await held.promise
+      return manifest(id, exactRun)
+    })
+    const retry = session.retryList()
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBeNull()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await session.refresh()
+    await flushPromises()
+    expect(api.request).not.toHaveBeenCalled()
+    held.resolve()
+    await retry
+    await flushPromises()
+    expect(session.state.facts.attempt?.ok).toBe(true)
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: a renewal whose fallback cell read fails marks the fallback unconfirmed with Try again and never points at a disabled Refresh', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: previous, exact: failedReceipt() } }
+    const { wrapper, api, authority, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    expect(text(wrapper, 'baseline-banner-latest-unavailable')).toContain('Refresh to build a new one.')
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockRejectedValue(refused('report_operational_failure'))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    expect(reports().session.value!.state.facts.attempt?.ok).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unavailable"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-report"]').text()).not.toMatch(/Refresh (to build|builds)/)
+    api.readCells.mockImplementation(cells)
+    wrapper.unmount()
+  })
+
+  it('regression: returns focus to Try again when a retry it started fails', async () => {
+    const api = transport(sealedRuns())
+    const manifest = api.readManifest.getMockImplementation()!
+    api.readManifest.mockRejectedValueOnce(new Error('network'))
+    const { wrapper } = await mount(discovery(sealedRun()), api)
+    const retry = wrapper.get('[data-testid="baseline-error-retry"]')
+    ;(retry.element as HTMLElement).focus()
+    const held = deferred<Awaited<ReturnType<Api['readManifest']>>>()
+    api.readManifest.mockImplementationOnce(() => held.promise)
+    await retry.trigger('click')
+    await flushPromises()
+    blurDisabled()
+    held.reject(new Error('network'))
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-error-retry"]').element)
+    api.readManifest.mockImplementation(manifest)
+    wrapper.unmount()
+  })
+
+  it('regression: returns focus to Refresh when a Refresh it started doesn’t start', async () => {
+    const { wrapper, api } = await mount(discovery(sealedRun()), sealedRuns())
+    const refresh = wrapper.get('[data-testid="baseline-refresh"]')
+    ;(refresh.element as HTMLElement).focus()
+    const request = deferred<never>()
+    api.request.mockImplementationOnce(() => request.promise)
+    await refresh.trigger('click')
+    await flushPromises()
+    blurDisabled()
+    request.reject(new Error('network'))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-refresh"]').element)
+    wrapper.unmount()
+  })
+})
+
 describe('Baseline report: round 31a regressions', () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })

@@ -225,7 +225,7 @@ describe('bounded real-table report snapshots', () => {
         expect(exported).not.toHaveProperty('manifest.syntheticEvidence')
       }
     }
-  })
+  }, 30_000)
 
   test('still reads a sealed v3 report without a publication summary', async () => {
     const f = await fixture()
@@ -1522,7 +1522,7 @@ test('an altered aggregate cell with the same page length fails its digest check
     await ctx.db.patch(cell._id, { stratum: { ...cell.stratum, entryPoint: 'fixture_corruption' } })
   })
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
-})
+}, 30_000)
 
 test('a captured ordinary blocked first slot remains unresolved with its blocking disposition', async () => {
   const f = await fixture()

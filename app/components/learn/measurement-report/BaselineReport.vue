@@ -42,16 +42,31 @@ const visible = (element: HTMLElement | null | undefined): element is HTMLElemen
 const returnFocus = () => visible(opener.value) ? opener.value : heading.value
 const exportTrigger = useTemplateRef<{ $el: HTMLButtonElement }>('exportTrigger')
 const refreshButton = useTemplateRef<{ $el: HTMLButtonElement }>('refreshButton')
-function keepFocus(button: () => HTMLElement | undefined, enabled: () => boolean) {
-  watch(enabled, async (now) => {
-    const element = button()
-    if (now || !element || document.activeElement !== element) return
-    await nextTick()
-    heading.value?.focus()
-  }, { flush: 'pre' })
+const root = useTemplateRef<HTMLElement>('root')
+const RETRY_BUTTONS = ['baseline-error-retry', 'baseline-list-retry', 'baseline-unconfirmed-retry', 'baseline-recover-retry']
+const ACTION_BUTTONS = ['baseline-refresh', 'baseline-export', ...RETRY_BUTTONS]
+const settled = computed(() => !rechecking.value && !requesting.value && !exporting.value)
+const usableButton = (id: string) => {
+  const button = root.value?.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)
+  return button && !button.disabled ? button : null
 }
-keepFocus(() => refreshButton.value?.$el, () => canRefresh.value)
-keepFocus(() => exportTrigger.value?.$el, () => canExport.value)
+let stranded: string | null = null
+watch([canRefresh, canExport, rechecking, requesting, exporting], async () => {
+  const active = document.activeElement as HTMLElement | null
+  if (active?.dataset.testid && ACTION_BUTTONS.includes(active.dataset.testid) && root.value?.contains(active)) stranded = active.dataset.testid
+  await nextTick()
+  if (!stranded) return
+  const now = document.activeElement as HTMLButtonElement | null
+  const lost = !now || now === document.body || (now.dataset.testid === stranded && now.disabled)
+  if (!settled.value) {
+    if (lost && !usableButton(stranded)) heading.value?.focus()
+    return
+  }
+  const id = stranded
+  stranded = null
+  if (!lost && now !== heading.value) return
+  ;(usableButton(id) ?? RETRY_BUTTONS.map(usableButton).find(Boolean) ?? heading.value)?.focus()
+}, { flush: 'pre' })
 const exportMenuOpen = ref(false)
 watch(canExport, (now) => { if (!now) exportMenuOpen.value = false }, { flush: 'pre' })
 function exportMenuClosed(event: Event) {
@@ -93,7 +108,7 @@ const banners = computed<Banner[]>(() => {
   }
   if (current.kind === 'sealed' && current.latestUnavailable) {
     list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-latest-unavailable', title: BANNER_TITLES.latestUnavailable,
-      body: 'An earlier sealed report for this range is shown instead. Refresh to build a new one.' })
+      body: `An earlier sealed report for this range is shown instead.${canRefresh.value ? ' Refresh to build a new one.' : ''}` })
   }
   if (current.kind === 'denied') {
     list.push({ tone: 'destructive', icon: Lock, testid: 'baseline-banner-denied', title: BANNER_TITLES.denied,
@@ -106,11 +121,11 @@ const banners = computed<Banner[]>(() => {
     if (current.placeholder === 'protocol_not_frozen') list.push({ tone: 'muted', icon: Lock, testid: 'baseline-banner-protocol', title: BANNER_TITLES.protocol,
       body: 'Reports stay off until the owner freezes the baseline protocol in #362. No learner has been measured, so there are no results to show.' })
     if (current.placeholder === 'failed') list.push({ tone: 'destructive', icon: TriangleAlert, testid: 'baseline-banner-failed', title: BANNER_TITLES.failed,
-      body: `Nothing from this run can be shown, and the server doesn’t give a reason.${refreshBlock.value ? '' : ' Refresh to build a new report.'}` })
+      body: `Nothing from this run can be shown, and the server doesn’t give a reason.${canRefresh.value ? ' Refresh to build a new report.' : ''}` })
     if (current.placeholder === 'no_report' && !building.value) {
       const range = session?.refreshRange.value ?? null
       list.push({ tone: 'muted', icon: Clock, testid: 'baseline-banner-no-report', title: BANNER_TITLES.noReport,
-        body: `Nothing has sealed for this cohort.${range && !refreshBlock.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
+        body: `Nothing has sealed for this cohort.${range && canRefresh.value ? ` Refresh builds the first report for enrollment from ${formatDateTime(range.start)} to ${formatDateTime(range.end)}.` : ''}` })
     }
     if (listIncomplete.value) list.push({ tone: 'muted', icon: Info, testid: 'baseline-banner-list-incomplete', title: BANNER_TITLES.listIncomplete,
       body: 'A report may exist that isn’t listed here. Try again in a moment.' })
@@ -155,17 +170,8 @@ async function downloadJson() {
   URL.revokeObjectURL(url)
   await result.delivered()
 }
-async function retryFrom(event: Event) {
-  const button = event.currentTarget as HTMLElement
-  const refocus = () => {
-    if (!button.isConnected && (!document.activeElement || document.activeElement === document.body)) heading.value?.focus()
-  }
-  const retry = session?.retryList()
-  await nextTick()
-  refocus()
-  await retry
-  await nextTick()
-  refocus()
+function retryFrom() {
+  void session?.retryList()
 }
 async function copyReference() {
   await session?.copyReference(text => navigator.clipboard.writeText(text))
@@ -173,7 +179,7 @@ async function copyReference() {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report" :data-view="view.kind" :data-placeholder="placeholderView?.placeholder">
+  <div ref="root" class="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:py-8" data-testid="baseline-report" :data-view="view.kind" :data-placeholder="placeholderView?.placeholder">
     <p class="sr-only" role="status" aria-live="polite" data-testid="baseline-live">{{ announcement }}</p>
     <header class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
       <div class="min-w-0">

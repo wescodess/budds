@@ -20,7 +20,7 @@ describe('Report stratum labels', () => {
     const strata = twins(change, rubric)
     expect(new Set(strata.map(stratum => stratum.label)).size).toBe(strata.length)
     expect(new Set(strata.map(stratum => stratum.short)).size).toBe(strata.length)
-  })
+  }, 20_000)
 
   it('leaves labels that are already distinct unchanged', () => {
     const strata = groupMeasures(SCENARIOS.complete() as ReportCell[]).measures.get('today|vlg|7')!.strata

@@ -511,4 +511,16 @@ Resolve these against the real report API before building:
 - Three earlier regressions started Export, Refresh or a second "Try again" while a "Try again" was pending. They now check that those actions wait, and keep their original checks: a late read never restores an invalidated seal, the listed target is read, and server-time samples are ordered by issue.
 - The model-based harness checks this whenever any attempt is pending: nothing new is shown as current, no seal appears where none was shown, and Refresh, Export and Copy are off.
 
+### 2026-12-03: unverified fallbacks, no pointers to disabled controls, and focus after a disabled action (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording: banner text only drops an existing sentence while its control is off.
+
+**Change:**
+- After a failed attempt, a fallback whose cells weren't verified during that attempt shows as unconfirmed with "Try again", even when the latest run's end was confirmed during it.
+- Banner text never points at a disabled control. "Refresh to build a new one.", "Refresh to build a new report." and "Refresh builds the first report…" appear only while Refresh is enabled; otherwise the banner ends at the sentence before. The model-based harness checks that any banner pointing at Refresh comes with an enabled Refresh, and that outside a pending attempt any banner saying "Try again" comes with an enabled "Try again".
+- Focus recovery covers every action button that disables itself while focused: Refresh, Export and each "Try again".
+  - While the action runs, focus moves to the report heading if it would otherwise be lost.
+  - When the action settles, if focus is still on the page body or on that heading, it returns to the same button if it's enabled, otherwise to an enabled "Try again", otherwise it stays on the heading.
+  - This replaces the earlier rule that left focus on the heading after Refresh or Export was disabled.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.
