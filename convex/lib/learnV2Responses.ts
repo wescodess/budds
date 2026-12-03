@@ -687,7 +687,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return disabledLearnV2Result()
   const unavailable = (reason: string): LearnV2Terminalization => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: [reason] })
   if (!await liveResponseAggregate(ctx, userId, row)) return unavailable('unavailable')
-  if ('assessmentPins' in row) {
+  if ('assessmentPins' in row && Date.now() < row.closeAt) {
     const separation = await pilotCheckSeparationStatus(ctx, userId, row)
     if (separation === 'incomplete') return unavailable(SEPARATION_VERIFICATION_INCOMPLETE)
     if (separation === 'unavailable') {
@@ -718,7 +718,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
       await ctx.db.patch(row._id, { pilotLearnerCancelledAt: now, revision })
       reason = 'cancelled'
     } else {
-      const settled = await settlePilotCheck(ctx, assignment, row, { kind: 'terminalization_request', separation: 'available' })
+      const settled = await settlePilotCheck(ctx, assignment, row, { kind: 'terminalization_request' })
       if (settled?.kind === 'retry') return unavailable(settled.reasonCode)
       if (!settled) return unavailable('unavailable')
       reason = settled.phase === 'abandoned' ? 'abandoned' : 'cancelled'

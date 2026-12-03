@@ -82,9 +82,13 @@ export default defineSchema({
   learnPilotInventoryFrontiers: defineTable({
     markerId: v.id('learnPilotFolderTombstones'), walkId: v.string(), depth: v.number(),
     targetKey: v.optional(v.string()), previousId: v.optional(v.id('learnPilotInventoryFrontiers')),
-    ancestorFilter: v.optional(v.bytes()), data: v.string(),
+    ancestorFilter: v.optional(v.bytes()), expiresAt: v.optional(v.number()), data: v.string(),
   }).index('by_markerId_and_walkId_and_depth', ['markerId', 'walkId', 'depth'])
     .index('by_markerId_and_walkId_and_targetKey', ['markerId', 'walkId', 'targetKey']),
+
+  learnPilotInventoryWalkOwners: defineTable({
+    userId: v.string(), markerId: v.id('learnPilotFolderTombstones'), walkId: v.string(),
+  }).index('by_userId', ['userId']).index('by_markerId_and_walkId_and_userId', ['markerId', 'walkId', 'userId']),
 
   learnPilotContentIds: defineTable({
     userId: v.string(),

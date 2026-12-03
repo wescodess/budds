@@ -430,14 +430,18 @@ test.each([
     const row = (await ctx.db.get(id))!
     const assignment = (await ctx.db.get(row.assignmentId!))!
     if (assignment.status !== 'admitted') throw new Error('Expected admitted assignment')
-    await settlePilotCheck(ctx, assignment, row, { kind: reasonCode === 'system_check_capacity' ? 'capacity_exhausted' : 'withdrawn' })
+    await settlePilotCheck(ctx, assignment, row, reasonCode === 'system_check_capacity' ? { kind: 'capacity_exhausted' }
+      : { kind: 'withdrawn', effectiveAt: Date.now() })
   })
   if (kind === 'cold') await close(cold._id)
   if (kind === 'first check') await seedIndependentBasis(f, cold._id)
   await materialize()
   const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
-  if (kind !== 'cold') await close(delayed._id)
+  if (kind !== 'cold') {
+    vi.setSystemTime(delayed.openAt)
+    await close(delayed._id)
+  }
   vi.setSystemTime(delayed.closeAt)
   await materialize()
   expect(await f.t.run(ctx => ctx.db.get(kind === 'cold' ? cold._id : delayed._id))).toMatchObject({ phase: 'cancelled', reasonCode })
@@ -1023,7 +1027,7 @@ test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Ca
   await expectCheckClosureReport(f, cold.assignmentId!, disposition, disposition, null)
 })
 
-const deliveryBoundaries = (['thread deletion', 'entitlement revocation', 'thread revision', 'activity blocked', 'delivery denial', 'learner cancellation'] as const)
+const deliveryBoundaries = (['thread deletion', 'entitlement revocation', 'thread revision', 'activity blocked', 'delivery denial', 'learner cancellation', 'proof withdrawal'] as const)
   .flatMap(event => [-1, 0, 1].map(offset => ({ event, offset })))
 
 test.each(deliveryBoundaries)('Canvas expiry uses the effective time of $event at close plus $offset ms', async ({ event, offset }) => {
@@ -1032,6 +1036,7 @@ test.each(deliveryBoundaries)('Canvas expiry uses the effective time of $event a
   if (cold.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected a bound Canvas check')
   const canvas = cold.contextPins.canvas
   vi.setSystemTime(cold.closeAt + offset)
+  let withdrawnProof: Id<'learnSeparationProofs'> | undefined
   if (event === 'thread deletion') {
     const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })
     for (let batch = 0; batch < 12 && await f.t.run(ctx => ctx.db.get(attached.threadId)); batch++)
@@ -1039,6 +1044,8 @@ test.each(deliveryBoundaries)('Canvas expiry uses the effective time of $event a
     expect(await f.t.run(ctx => ctx.db.get(attached.threadId))).toBeNull()
   } else if (event === 'entitlement revocation') {
     await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+  } else if (event === 'proof withdrawal') {
+    withdrawnProof = await withdrawPilotPair(f)
   } else if (event === 'learner cancellation') {
     await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
       version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: cold._id }, expectedRevision: cold.revision,
@@ -1054,9 +1061,20 @@ test.each(deliveryBoundaries)('Canvas expiry uses the effective time of $event a
   }
   vi.setSystemTime(cold.closeAt + 2)
   await f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(offset >= 0 ? { phase: 'abandoned', reasonCode: 'missing_cold' }
-    : event === 'learner cancellation' ? { phase: 'abandoned', reasonCode: 'abandoned' } : { phase: 'cancelled', reasonCode: 'evidence_unavailable' })
-})
+  const expected = offset >= 0 ? { phase: 'abandoned', reasonCode: 'missing_cold' }
+    : event === 'learner cancellation' ? { phase: 'abandoned', reasonCode: 'abandoned' } : { phase: 'cancelled', reasonCode: 'evidence_unavailable' }
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(expected)
+  if (withdrawnProof) {
+    await f.t.mutation(internal.learnV2PilotSpaces.closeWithdrawnChecks, { proofId: withdrawnProof })
+    expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject(expected)
+    const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+      q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+    vi.setSystemTime(delayed.closeAt)
+    await f.t.mutation(makeFunctionReference<'mutation', { userId: string }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+    const report = await checkReportDispositions(f, cold.assignmentId!)
+    expect(report.episode).toMatchObject({ coldClosureReason: expected.reasonCode })
+  }
+}, 30_000)
 
 test.each([
   { order: 'cancel only', reason: 'abandoned', phase: 'abandoned' },
@@ -1230,6 +1248,40 @@ async function withdrawPilotPair(f: Pilot) {
   await f.t.mutation(internal.learnV2PilotSpaces.withdrawProof, { proofId: proof._id })
   return proof._id
 }
+
+test.each([-1, 0, 1])('delayed settlement and first-check reporting use proof withdrawal at close plus %i ms', async offset => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  const { assessmentOpportunityId } = await openTodayCold(f)
+  await seedIndependentBasis(f, assessmentOpportunityId)
+  const cold = (await f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))!
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  await materialize()
+  const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  vi.setSystemTime(day7.openAt)
+  await materialize()
+  const ready = (await f.t.run(ctx => ctx.db.get(day7._id)))!
+  expect(ready).toMatchObject({ phase: 'ready', pilotDeliveryWitness: { effectiveAt: day7.openAt } })
+  vi.setSystemTime(day7.closeAt + offset)
+  const proofId = await withdrawPilotPair(f)
+  vi.setSystemTime(day7.closeAt + 2)
+  await f.t.mutation(internal.learnV2PilotSpaces.closeWithdrawnChecks, { proofId })
+  if (offset === 0) {
+    await expect(f.owner.mutation(api.learnV2Responses.terminalizeResponse, {
+      version: LEARN_V2_PUBLIC_API_VERSION, target: { assessmentOpportunityId: day7._id }, expectedRevision: ready.revision,
+      idempotencyKey: 'terminalize_after_boundary_withdrawal', reason: 'cancelled',
+    })).resolves.toMatchObject({ status: 'terminal', reason: 'abandoned' })
+  }
+  await materialize()
+  const reason = offset < 0 ? 'evidence_unavailable' : 'missed_window'
+  const disposition = offset < 0 ? 'evidence_unavailable' : 'abandoned'
+  expect(await f.t.run(ctx => ctx.db.get(day7._id))).toMatchObject({ phase: offset < 0 ? 'cancelled' : 'abandoned', reasonCode: reason })
+  await expectCheckClosureReport(f, cold.assignmentId!, reason, disposition, disposition)
+}, 30_000)
 
 test('Canvas refuses a grant after withdrawal from a prepared lesson', async () => {
   const { f, prepared } = await preparePilotCanvas()

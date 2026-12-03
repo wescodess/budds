@@ -14,6 +14,7 @@ import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from 
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
 import { retireLearnReportFact } from './lib/learnV2MeasurementFacts'
+import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 
 type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
@@ -37,7 +38,8 @@ type TablePolicy = { kind: 'authority' | 'attempt' } | { kind: 'owner', index: s
 export const retirementTablePolicy: Record<string, TablePolicy> = Object.fromEntries(Object.keys(schema.tables)
   .filter(isPilotScopedTable)
   .map(table => {
-    if (table === 'learnPilotFolderTombstones' || table === 'learnPilotRetirementRows' || table === 'learnPilotInventoryFrontiers') return [table, { kind: 'authority' }]
+    if (['learnPilotFolderTombstones', 'learnPilotRetirementRows', 'learnPilotInventoryFrontiers', 'learnPilotInventoryWalkOwners'].includes(table))
+      return [table, { kind: 'authority' }]
     if (table === 'attemptAnswers') return [table, { kind: 'attempt' }]
     return [table, { kind: 'owner', index: ownerIndexes[table as TableNames] ?? 'by_userId' }]
   }))
@@ -55,7 +57,7 @@ const inventoryCursorFrames = 64
 const inventoryFrontierLifetimeMs = 24 * 60 * 60 * 1000
 const inventoryFilterBytes = 32 * 1024
 const inventoryLink = v.object({ table: v.string(), id: v.string(), ingestionTask: v.optional(v.literal(true)) })
-const inventoryFrame = v.object({ ...inventoryLink.fields, offset: v.number(), fingerprint: v.optional(v.string()) })
+const inventoryFrame = v.object({ ...inventoryLink.fields, offset: v.number(), fingerprint: v.optional(v.string()), ownerId: v.optional(v.string()) })
 const inventoryTraversal = v.object({ native: v.boolean(), offset: v.number(), path: v.array(inventoryFrame), linked: v.boolean(), unresolved: v.boolean(),
   spill: v.optional(v.object({ walkId: v.string(), depth: v.number(), topId: v.optional(v.id('learnPilotInventoryFrontiers')) })) })
 const inventoryCursor = v.object({ markerId: v.id('learnPilotFolderTombstones'), tableIndex: v.number(), pageCursor: v.union(v.string(), v.null()),
@@ -68,6 +70,7 @@ type InventoryTarget = InventoryLink & { requiredId?: true }
 type InventoryTraversal = Infer<typeof inventoryTraversal>
 type InventoryCursor = string | null | Infer<typeof inventoryCursor>
 type InventoryPage = { markerId: Id<'learnPilotFolderTombstones'>, table: TableNames, tableIndex: number, tableCount: number, rowsChecked: number,
+  status?: 'restart_required', reasonCode?: 'walk_expired' | 'walk_unavailable',
   unresolvedRows: number, matches: Record<'classicOrForeignRows' | 'chatSources' | 'contributionSources' | 'cleanupReferences' | 'savedScopes' | 'extraObjectives', number>,
   next: { tableIndex: number, cursor: InventoryCursor } | null }
 type InventoryCheckpoint = { request: string, next: string | null, page: InventoryPage }
@@ -121,12 +124,26 @@ function inventoryDepth(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombston
     q.eq('markerId', markerId).eq('walkId', walkId).eq('depth', depth)).unique()
 }
 
+function inventoryOwners(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, walkId?: string) {
+  return ctx.db.query('learnPilotInventoryWalkOwners').withIndex('by_markerId_and_walkId_and_userId', q =>
+    walkId === undefined ? q.eq('markerId', markerId) : q.eq('markerId', markerId).eq('walkId', walkId))
+}
+
+function inventoryRowOwner(row: Doc<TableNames> | null | undefined) {
+  if (!row) return undefined
+  if ('userId' in row && typeof row.userId === 'string') return row.userId
+  if ('tokenIdentifier' in row && typeof row.tokenIdentifier === 'string') return row.tokenIdentifier
+  return undefined
+}
+
 function inventoryResolver(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, rows: Doc<TableNames>[],
   savedFilter?: ArrayBuffer) {
   const stored = new Map<string, Doc<TableNames> | null>(rows.map(row => [row._id, row]))
   const scope = new Map<string, 'pilot' | 'missing_pilot' | InventoryTarget[]>()
   const registered = new Map<string, boolean>()
   const fingerprints = new Map<string, string>()
+  const deadlines = new Map<string, number>()
+  const spilledOwners = new Map<string, Set<string>>()
   let ancestorFilter = savedFilter ? new Uint8Array(savedFilter) : undefined
   let remaining = inventoryLinkReads
   let steps = inventoryStepsPerPage
@@ -175,12 +192,19 @@ function inventoryResolver(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombs
   const spillOldestFrame = async (state: InventoryTraversal) => {
     if (!state.spill) {
       const walkId = crypto.randomUUID()
-      await ctx.scheduler.runAfter(inventoryFrontierLifetimeMs, internal.learnV2PilotRetirement.clearInventoryFrontier, { markerId, walkId })
+      const expiresAt = Date.now() + inventoryFrontierLifetimeMs
+      deadlines.set(walkId, expiresAt)
+      await ctx.scheduler.runAt(expiresAt, internal.learnV2PilotRetirement.clearInventoryFrontier, { markerId, walkId })
       state.spill = { walkId, depth: 0 }
       ancestorFilter = new Uint8Array(inventoryFilterBytes)
     }
     const frame = state.path.shift()!
     await rememberReferences(frame)
+    if (frame.ownerId) {
+      const owners = spilledOwners.get(state.spill.walkId) ?? new Set<string>()
+      owners.add(frame.ownerId)
+      spilledOwners.set(state.spill.walkId, owners)
+    }
     const targetKey = inventoryLinkKey(frame)
     const filter = ancestorFilter!
     for (const bit of ancestorFilterBits(targetKey)) filter[bit >>> 3] = filter[bit >>> 3]! | (1 << (bit & 7))
@@ -233,6 +257,10 @@ function inventoryResolver(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombs
         if (!await readStoredTarget(id, table)) state.unresolved = true
       } else {
         const references = await readScopeTarget(id, table, frame)
+        const row = stored.get(id)
+        frame.ownerId ??= inventoryRowOwner(row)
+        if (!frame.ownerId && table === 'attemptAnswers' && row && 'attemptId' in row)
+          frame.ownerId = inventoryRowOwner(await readStoredTarget(row.attemptId as Id<'quizAttempts'>, 'quizAttempts'))
         if (references === 'pilot') state.linked = true
         else if (references === 'missing_pilot') state.unresolved = true
         else {
@@ -253,6 +281,13 @@ function inventoryResolver(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombs
     }
   }
   const checkpoint = async (state: InventoryTraversal) => {
+    const tail = state.path.at(-1)
+    if (tail && tail.offset === 0 && !tail.ownerId) {
+      state.path.pop()
+      const parent = state.path.at(-1)
+      if (parent) parent.offset--
+      else state.offset--
+    }
     for (const frame of state.path) await rememberReferences(frame)
   }
   const readAssignment = async (id: Id<'learnMeasurementAssignments'>) =>
@@ -306,17 +341,25 @@ function inventoryResolver(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombs
     }
     return true
   }
-  return { follow, checkpoint, enrollmentAnchorsMatch, get ancestorFilter() { return ancestorFilter?.buffer } }
+  return { follow, checkpoint, enrollmentAnchorsMatch, deadlines, spilledOwners, get ancestorFilter() { return ancestorFilter?.buffer } }
+}
+
+export async function drainPilotInventoryWalk(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, walkId: string) {
+  const frames = await ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
+    q.eq('markerId', markerId).eq('walkId', walkId)).take(128)
+  for (const frame of frames) await ctx.db.delete(frame._id)
+  if (frames.length === 128) return false
+  const owners = await inventoryOwners(ctx, markerId, walkId).take(128)
+  for (const owner of owners) await ctx.db.delete(owner._id)
+  return owners.length < 128
 }
 
 export const clearInventoryFrontier = internalMutation({
   args: { markerId: v.id('learnPilotFolderTombstones'), walkId: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const rows = await ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
-      q.eq('markerId', args.markerId).eq('walkId', args.walkId)).take(128)
-    for (const row of rows) await ctx.db.delete(row._id)
-    if (rows.length === 128) await ctx.scheduler.runAfter(0, internal.learnV2PilotRetirement.clearInventoryFrontier, args)
+    if (!await drainPilotInventoryWalk(ctx, args.markerId, args.walkId))
+      await ctx.scheduler.runAfter(0, internal.learnV2PilotRetirement.clearInventoryFrontier, args)
     return null
   },
 })
@@ -368,12 +411,20 @@ export const readActivationInventoryPage = internalMutation({
       throw new Error('Pilot inventory continuation unavailable')
     const walkId = traversal?.spill?.walkId
     const request = await privacyDigest(cursor)
+    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
+    const restart = (reasonCode: NonNullable<InventoryPage['reasonCode']>): InventoryPage => ({ markerId, table, tableIndex,
+      tableCount: inventoryTables.length, status: 'restart_required', reasonCode, rowsChecked: 0, unresolvedRows: 1, matches, next: null })
     let savedFilter: ArrayBuffer | undefined
     if (walkId) {
       const row = await inventoryDepth(ctx, markerId, walkId, 0)
-      if (!row) throw new Error('Pilot inventory continuation expired')
+      if (!row) return restart('walk_unavailable')
+      if (row.expiresAt === undefined || Date.now() >= row.expiresAt) return restart('walk_expired')
       const previous = JSON.parse(row.data) as InventoryCheckpoint
-      if (previous.request === request) return previous.page
+      if (previous.request === request) {
+        const next = previous.page.next?.cursor
+        if (next && typeof next === 'object' && resume) next.pageCursor = resume.pageCursor
+        return previous.page
+      }
       if (previous.next !== request) throw new Error('Pilot inventory continuation changed')
       savedFilter = row.ancestorFilter
       if (savedFilter?.byteLength !== inventoryFilterBytes) throw new Error('Pilot inventory continuation unavailable')
@@ -383,9 +434,9 @@ export const readActivationInventoryPage = internalMutation({
     const membershipPage = table === 'learnPilotRetirementRows'
       ? await ctx.db.query(table).withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).paginate(bounds) : null
     const page = membershipPage ?? await ctx.db.query(table).paginate(bounds)
+    const inventoryRows = new Map(page.page.map(row => [String(row._id), row]))
     const resolver = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page, savedFilter)
     const { follow, checkpoint, enrollmentAnchorsMatch } = resolver
-    const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = table === 'learnPilotAccessLosses'
       || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
@@ -396,14 +447,32 @@ export const readActivationInventoryPage = internalMutation({
     }
     const result = async (next: InventoryPage['next']): Promise<InventoryPage> => {
       const page = { markerId, table, tableIndex, tableCount: inventoryTables.length, rowsChecked, unresolvedRows, matches, next }
-      const nextWalk = typeof next?.cursor === 'object' ? next.cursor?.traversal?.spill?.walkId : undefined
+      const nextCursor = typeof next?.cursor === 'object' ? next.cursor : null
+      const nextWalk = nextCursor?.traversal?.spill?.walkId
+      if (!walkId && !nextWalk) return page
+      const cursorRow = nextCursor ? inventoryRows.get(nextCursor.rowId)
+        : typeof next?.cursor === 'string' ? [...inventoryRows.values()].at(-1) : undefined
+      const cursorOwner = inventoryRowOwner(cursorRow) ?? (table === 'attemptAnswers' && cursorRow
+        ? inventoryRowOwner(await ctx.db.get('quizAttempts', (cursorRow as Doc<'attemptAnswers'>).attemptId)) : undefined)
+      const cursorOwners = [cursorOwner,
+        ...(nextCursor?.traversal?.path ?? []).map(frame => frame.ownerId)]
+      const savedNext = nextCursor && next ? { ...next, cursor: { ...nextCursor, pageCursor: null } } : next
       for (const key of new Set([walkId, nextWalk])) {
         if (!key) continue
+        const owners = new Set([marker.userId, ...cursorOwners, ...(resolver.spilledOwners.get(key) ?? [])])
+        for (const userId of owners) {
+          if (!userId) continue
+          if (await hasAccountDeletionTombstone(ctx, userId)) throw new Error('Pilot inventory references an account under deletion')
+          const linked = await ctx.db.query('learnPilotInventoryWalkOwners').withIndex('by_markerId_and_walkId_and_userId', q =>
+            q.eq('markerId', markerId).eq('walkId', key).eq('userId', userId)).unique()
+          if (!linked) await ctx.db.insert('learnPilotInventoryWalkOwners', { markerId, walkId: key, userId })
+        }
         const existing = await inventoryDepth(ctx, markerId, key, 0)
-        const data = JSON.stringify({ request, next: key === nextWalk ? await privacyDigest(next?.cursor) : null, page } satisfies InventoryCheckpoint)
+        const data = JSON.stringify({ request, next: key === nextWalk ? await privacyDigest(next?.cursor) : null,
+          page: { ...page, next: savedNext } } satisfies InventoryCheckpoint)
         const ancestorFilter = key === nextWalk ? resolver.ancestorFilter : undefined
         if (existing) await ctx.db.patch(existing._id, { data, ancestorFilter })
-        else await ctx.db.insert('learnPilotInventoryFrontiers', { markerId, walkId: key, depth: 0, data, ancestorFilter })
+        else await ctx.db.insert('learnPilotInventoryFrontiers', { markerId, walkId: key, depth: 0, data, ancestorFilter, expiresAt: resolver.deadlines.get(key)! })
       }
       return page
     }
@@ -437,8 +506,8 @@ export const readActivationInventoryPage = internalMutation({
         if (native && !await enrollmentAnchorsMatch(table, row)) state.unresolved = true
       } catch (error) {
         if (!(error instanceof InventoryReadLimit)) throw error
-        if (startPosition === JSON.stringify(state)) throw new Error('Pilot inventory page exceeds read budget', { cause: error })
         await checkpoint(state)
+        if (startPosition === JSON.stringify(state)) throw new Error('Pilot inventory page exceeds read budget', { cause: error })
         return await pause(state)
       }
       if (state.unresolved) unresolvedRows++
@@ -692,8 +761,9 @@ export const runBatch = internalMutation({
         if (result === 'done') {
           const frontier = await ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
             q.eq('markerId', marker._id)).take(128)
-          if (frontier.length) {
-            for (const row of frontier) await ctx.db.delete(row._id)
+          const inventory = frontier.length ? frontier : await inventoryOwners(ctx, marker._id).take(128)
+          if (inventory.length) {
+            for (const row of inventory) await ctx.db.delete(row._id)
             await schedule(ctx, owned)
             return
           }

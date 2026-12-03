@@ -741,7 +741,7 @@ test.each([[4094, 8], [4094, 5906]])('activation covers %i selected ordinary fol
   expect(typeof next?.cursor).toBe('string')
 }, 60000)
 
-test('activation walks a 10,001-revision ordinary plan history with a bounded continuation', async () => {
+async function inventoryPlanHistory(revisions: number, sessionOwner = 'https://inventory.example|long-plan-history', precedingSessions = 0) {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })
   const userId = 'https://inventory.example|long-plan-history'
   const now = Date.now()
@@ -757,26 +757,39 @@ test('activation walks a 10,001-revision ordinary plan history with a bounded co
     return { markerId, learningVoidId, studyPlanId, objectiveId }
   })
   let parentRevisionId: Id<'studyPlanRevisions'> | undefined
-  for (let start = 1; start <= 10_001; start += 500) {
+  for (let start = 1; start <= revisions; start += 500) {
     parentRevisionId = await t.run(async ctx => {
       let previous = parentRevisionId
-      for (let revision = start; revision < Math.min(start + 500, 10_002); revision++) previous = await ctx.db.insert('studyPlanRevisions', {
+      for (let revision = start; revision <= Math.min(start + 499, revisions); revision++) previous = await ctx.db.insert('studyPlanRevisions', {
         userId, studyPlanId, learningVoidId, revision, status: 'superseded', createdAt: now, parentRevisionId: previous,
       })
       return previous
     })
   }
-  await t.run(ctx => ctx.db.insert('studySessions', { userId, studyPlanRevisionId: parentRevisionId!, primaryObjectiveId: objectiveId,
-    status: 'planned', revision: 1, scheduledStartAt: now, placementKind: 'learning' }))
+  await t.run(async ctx => {
+    const fields = { userId: sessionOwner, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: now, placementKind: 'learning' } as const
+    const oldest = (await ctx.db.query('studyPlanRevisions').withIndex('by_userId_and_studyPlanId_and_revision', q =>
+      q.eq('userId', userId).eq('studyPlanId', studyPlanId)).first())!
+    for (let i = 0; i < precedingSessions; i++) await ctx.db.insert('studySessions', { ...fields, studyPlanRevisionId: oldest._id })
+    await ctx.db.insert('studySessions', { ...fields, studyPlanRevisionId: parentRevisionId! })
+  })
   const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === 'studySessions')
+  const read = (position: InventoryNext = { tableIndex, cursor: null }) => t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...position })
+  const frames = () => t.run(ctx => ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
+    q.eq('markerId', markerId)).take(128))
+  return { t, read, frames, tableIndex, userId }
+}
+
+test('activation walks a 10,001-revision ordinary plan history with a bounded continuation', async () => {
+  const { read, frames, tableIndex } = await inventoryPlanHistory(10_001)
   let next: InventoryNext = { tableIndex, cursor: null }
   let checked = 0, replayed = false
   for (let page = 0; page < 250 && next?.tableIndex === tableIndex; page++) {
-    const result = await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+    const result = await read(next)
     expect(result).toMatchObject({ table: 'studySessions', unresolvedRows: 0, matches: { classicOrForeignRows: 0 } })
     expect(JSON.stringify(result.next).length).toBeLessThan(64 * 1024)
     if (!replayed && typeof next.cursor === 'object' && next.cursor?.traversal?.spill) {
-      expect(await t.mutation(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })).toEqual(result)
+      expect(await read(next)).toEqual(result)
       replayed = true
     }
     checked += result.rowsChecked
@@ -785,10 +798,69 @@ test('activation walks a 10,001-revision ordinary plan history with a bounded co
   expect(checked).toBe(1)
   expect(replayed).toBe(true)
   expect(next?.tableIndex).toBe(tableIndex + 1)
-  const frontier = await t.run(ctx => ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
-    q.eq('markerId', markerId)).take(2))
-  expect(frontier).toMatchObject([{ depth: 0 }])
+  expect(await frames()).toMatchObject([{ depth: 0 }])
 }, 180_000)
+
+test.each([false, true])('a spilled inventory expires at its absolute deadline before cleanup, cached=%s', async cached => {
+  vi.useFakeTimers()
+  try {
+    const startedAt = Date.now()
+    const { read, frames } = await inventoryPlanHistory(700, undefined, 8)
+    const prior = await read()
+    expect(prior.next?.cursor).toEqual(expect.any(String))
+    const first = await read(prior.next!)
+    if (!first.next || typeof first.next.cursor !== 'object' || !first.next.cursor?.traversal?.spill) throw new Error('Expected a spilled inventory walk')
+    let replay = first.next
+    if (cached) {
+      vi.setSystemTime(startedAt + 86_400_000 - 1)
+      let last = await read(replay)
+      expect(last.next).not.toBeNull()
+      expect(await read(replay)).toEqual(last)
+      for (let page = 0; page < 10 && last.next?.tableIndex === first.next.tableIndex; page++) {
+        replay = last.next
+        last = await read(replay)
+      }
+      expect(last).toMatchObject({ rowsChecked: 1, unresolvedRows: 0, next: { tableIndex: first.next.tableIndex + 1 } })
+      expect(await read(replay)).toEqual(last)
+    }
+    vi.setSystemTime(startedAt + 86_400_000)
+    expect(await frames()).toEqual(expect.arrayContaining([expect.objectContaining({ depth: 0 })]))
+    expect(await read(replay)).toMatchObject({ status: 'restart_required', reasonCode: 'walk_expired', rowsChecked: 0, unresolvedRows: 1, next: null })
+  } finally { vi.useRealTimers() }
+}, 30_000)
+
+test('deleting the owner of spilled references drains the cross-account walk before completion', async () => {
+  vi.useFakeTimers()
+  for (const key of ['CF_ACCOUNT_ID', 'CLOUDFLARE_AI_SEARCH_INSTANCE', 'CLOUDFLARE_AI_SEARCH_TOKEN', 'R2_BUCKET_NAME']) vi.stubEnv(key, 'inventory-test')
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: true, result: [] })))
+  try {
+    const sessionOwner = 'https://inventory.example|cross-account-session'
+    const { t, read, frames, userId } = await inventoryPlanHistory(700, sessionOwner)
+    const first = await read()
+    expect(first.next).not.toBeNull()
+    const spilled = (await frames()).filter(frame => frame.depth > 0)
+    expect(spilled.some(frame => frame.targetKey?.startsWith('studyPlanRevisions:'))).toBe(true)
+    const references = () => t.run(ctx => ctx.db.query('learnPilotInventoryWalkOwners').take(8))
+    expect((await references()).map(row => row.userId)).toEqual(expect.arrayContaining([userId, sessionOwner]))
+    await t.mutation(internal.accountDeletion.beginAccountDeletionForAuthUser, { userId })
+    await t.action(internal.accountDeletion.drainPendingCleanup, { userId })
+    let sawInvalidation = false
+    for (let batch = 0; batch < 400; batch++) {
+      const state = await t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+      if (state?.phase === 'complete') break
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+      if (state?.phase === 'waitingExternal' && !sawInvalidation && (await frames()).length) {
+        expect(await read(first.next!)).toMatchObject({ status: 'restart_required', reasonCode: 'walk_unavailable' })
+        sawInvalidation = true
+      }
+    }
+    expect(await t.query(internal.accountDeletion.getDeletionTombstone, { userId })).toMatchObject({ phase: 'complete' })
+    expect(sawInvalidation).toBe(true)
+    expect(await frames()).toEqual([])
+    expect(await references()).toEqual([])
+    expect(await read(first.next!)).toMatchObject({ status: 'restart_required', rowsChecked: 0, unresolvedRows: 1, next: null })
+  } finally { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.useRealTimers() }
+}, 30_000)
 
 test('activation holds a missing or foreign content registration for any membership', async () => {
   const t = convexTest({ schema, modules: registrations, transactionLimits: true })

@@ -273,10 +273,22 @@ export function separationProofMatches(row: Proof, catalog: Catalogue, pilotSpac
     && new Set(row.inventory.lineages).size === row.inventory.lineages.length && new Set(row.inventory.items).size === row.inventory.items.length
 }
 
-export async function hasRevokedPilotEvidence(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>,
+export async function pilotEvidenceWithdrawnAt(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>,
   marker?: Pick<Doc<'learnPilotFolderTombstones'>, 'evidenceWithdrawnAt'>) {
   const scope = marker ?? await pilotMarkerForOwner(ctx, userId, { learningVoidId: pilotSpaceId })
-  if (scope?.evidenceWithdrawnAt !== undefined) return true
-  return !!await ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_pilotSpaceId_and_withdrawnAt', q =>
+  if (scope?.evidenceWithdrawnAt !== undefined) return scope.evidenceWithdrawnAt
+  const proof = await ctx.db.query('learnSeparationProofs').withIndex('by_userId_and_pilotSpaceId_and_withdrawnAt', q =>
     q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId).gt('withdrawnAt', undefined)).first()
+  return proof?.withdrawnAt
+}
+
+export async function hasRevokedPilotEvidence(ctx: ReadCtx, userId: string, pilotSpaceId: Id<'learningVoids'>,
+  marker?: Pick<Doc<'learnPilotFolderTombstones'>, 'evidenceWithdrawnAt'>) {
+  return await pilotEvidenceWithdrawnAt(ctx, userId, pilotSpaceId, marker) !== undefined
+}
+
+export function pilotWithdrawalAffectsWindow(window: { openAt: number, closeAt: number }, withdrawnAt: number | undefined, cutoff: number) {
+  if (withdrawnAt === undefined) return false
+  const effectiveAt = Math.max(window.openAt, withdrawnAt)
+  return effectiveAt < window.closeAt && effectiveAt <= cutoff
 }

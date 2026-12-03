@@ -104,16 +104,17 @@ export const closeWithdrawnChecks = internalMutation({
     const marker = args.markerId ? await ctx.db.get(args.markerId)
       : proof?.withdrawnAt !== undefined && proof?.withdrawal ? await pilotMarkerForOwner(ctx, proof.userId, { learningVoidId: proof.pilotSpaceId }) : null
     const work = proof ? proof.withdrawal : marker?.evidenceWithdrawal
+    const effectiveAt = marker?.evidenceWithdrawnAt ?? proof?.withdrawnAt
     const userId = marker?.userId
     const learningVoidId = marker?.learningVoidId ?? proof?.pilotSpaceId
-    if (!marker || !userId || !learningVoidId || marker.retirement || !work) return
+    if (!marker || !userId || !learningVoidId || marker.retirement || !work || effectiveAt === undefined) return
     const page = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
       q.eq('userId', userId).eq('learningVoidId', learningVoidId)).paginate({ cursor: work.cursor, numItems: 4 })
     for (const row of page.page) {
       if (row.assessmentPins.kind !== 'measurement' || !row.assignmentId) continue
       const assignment = await ctx.db.get(row.assignmentId)
       if (assignment?.status === 'admitted' && assignment.userId === userId
-        && assignment.learningVoidId === learningVoidId) await closePilotCheckForSeparation(ctx, assignment, row)
+        && assignment.learningVoidId === learningVoidId) await closePilotCheckForSeparation(ctx, assignment, row, effectiveAt)
     }
     const next = page.isDone ? undefined : { cursor: page.continueCursor, updatedAt: Date.now() }
     if (proof) await ctx.db.patch(proof._id, { withdrawal: next })

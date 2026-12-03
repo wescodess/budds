@@ -170,6 +170,7 @@ export const learnReportEpisodeSnapshotSchema = z.strictObject({
   replacementAcceptance: learnReportAcceptanceSnapshotSchema.nullable(), replacement: learnReportResultSnapshotSchema.nullable(),
   replacementPolicy: learnReportReplacementPolicySchema.nullable(), operationalEligibility: z.enum(['pending', 'eligible', 'blocked']),
   disposition: learnReportDispositionSchema, closureDisposition: closureDispositionSchema.optional(),
+  evidenceExcludedByWithdrawal: z.literal(true).optional(),
   reasonCodes: learnReasonCodesSchema, mixedFlow: z.boolean(), treatmentEpochChanged: z.boolean(),
 }).refine(value => (value.cold === null || value.cold.kind === 'measurement_cold')
   && (value.delayed === null || value.delayed.kind === 'measurement_delayed')
@@ -210,6 +211,7 @@ export const learnReportFirstClaimSnapshotSchema = z.strictObject({
   result: learnReportResultSnapshotSchema.nullable(),
   unresolvedReason: learnCodeSchema.nullable(),
   closureDisposition: closureDispositionSchema.optional(),
+  evidenceExcludedByWithdrawal: z.literal(true).optional(),
   inventoryLossReason: z.literal('novel_item_unavailable').optional(),
 }).refine(value => acceptedResultMatches(value.acceptance, value.result)
   && ((value.acceptance === null) === (value.stateAtAcceptance === null)), 'First-slot results and state require their accepted submission')
@@ -393,6 +395,7 @@ const linkedFirstSlotSnapshot = learnReportLinkedFirstSlotSchema.safeExtend({
   stateAtEligibility: z.union([masteryState, z.literal('unknown')]), stateAtAcceptance: z.union([masteryState, z.literal('unknown')]).nullable(),
   acceptance: learnReportAcceptanceSnapshotSchema.nullable(), result: learnReportResultSnapshotSchema.nullable(), unresolvedReason: learnCodeSchema.nullable(),
   closureDisposition: closureDispositionSchema.optional(),
+  evidenceExcludedByWithdrawal: z.literal(true).optional(),
   inventoryLossReason: z.literal('novel_item_unavailable').optional(),
 }).refine(value => acceptedResultMatches(value.acceptance, value.result)
   && ((value.acceptance === null) === (value.stateAtAcceptance === null)), 'First-slot results and state require their accepted submission')
@@ -500,6 +503,7 @@ export const learnReportPopulationCountsSchema = z.strictObject({
   considered: count, notAdmitted: count, horizonNotAssigned: count, anchorNotStarted: count, notYetDue: count, windowOpen: count,
   maturedEpisodes: count, operationallyEligible: count, acceptedSubmissions: count, validDelayedScores: count, validColdScores: count, comparablePairs: count,
   maturedClaims: count, checkedClaims: count, failedClaims: count,
+  scoredEvidenceExcluded: count.optional(),
   acceptedColdSubmissions: count, acceptedClaims: count, dispositions: learnReportDispositionCountsSchema,
   distinctLearners: z.strictObject({ maturedEpisodes: count, operationallyEligible: count, acceptedSubmissions: count,
     validDelayedScores: count, validColdScores: count, comparablePairs: count, maturedClaims: count, checkedClaims: count, failedClaims: count }),
@@ -597,6 +601,7 @@ export const learnReportMetricSchema = z.strictObject({
   const learners = gain ? value.counts.distinctLearners.comparablePairs : value.counts.distinctLearners.checkedClaims
   const accepted = gain ? value.counts.acceptedSubmissions : value.counts.acceptedClaims
   const scored = gain ? value.counts.validDelayedScores : value.counts.checkedClaims
+  const excludedScores = value.counts.scoredEvidenceExcluded ?? 0
   refineEstimate({ ...value, population, observed, contributingLearners: learners }, ctx)
   const estimates = [value, value.replacements.secondary, value.sensitivity.excludingFlagged]
   const validityStates = {
@@ -617,7 +622,8 @@ export const learnReportMetricSchema = z.strictObject({
   const sum = (counts: Record<string, number>) => Object.values(counts).reduce((total, number) => total + number, 0)
   const bands = Object.values(value.attritionByStartingBand)
   const selectedBand = { '0_40': 'below40', '40_80': 'from40To80', '80_100': 'from80To100', unknown: 'unknown' } as const
-  if (sum(value.counts.dispositions) !== population || value.counts.dispositions.valid_scored > scored
+  if (sum(value.counts.dispositions) !== population || value.counts.dispositions.valid_scored > scored + excludedScores
+    || excludedScores > value.counts.dispositions.valid_scored || scored + excludedScores > accepted
     || value.replacements.originalPopulation !== population || value.replacements.primaryIncludedPairs > observed
     || (!gain && value.replacements.primaryIncludedPairs !== 0)
     || value.replacements.secondary.observed !== (gain ? value.replacements.withComparableReplacement : value.replacements.withValidReplacement)
@@ -719,6 +725,7 @@ type ReportBand = Exclude<LearnReportMetric['stratum']['startingBand'], 'all'>
 type ReportStage = 'matured' | 'anchor_not_started' | 'not_yet_due' | 'window_open' | 'not_assigned' | 'unknown'
 type ComputedReportRow = {
   learnerKey: string, band: ReportBand, stage: ReportStage, known: boolean, reasons: string[],
+  evidenceExcludedByWithdrawal?: true,
   observation: ReportObservation, secondary: ReportObservation | null, disposition: z.infer<typeof learnReportDispositionSchema>,
   eligible: boolean, acceptedCold: boolean, accepted: boolean, validCold: boolean, validDelayed: boolean,
   replacementAccepted: boolean, replacementValid: boolean, primaryIncluded: boolean,
@@ -926,15 +933,20 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
     && (row.replacementOpportunityId !== null || secondaryDelayed?.formLabel === delayedForm)
   const secondaryPair = linked && secondaryColdValid && secondaryDelayedValid && !row.mixedFlow && !row.treatmentEpochChanged
     && comparableReportPair(secondaryCold, secondaryDelayed)
-  return { learnerKey: row.learnerKey, band: reportBand(originalCold), stage,
-    known: assignment.sourceCoverage === 'complete' && assignment.historyStatus !== 'unknown' && stage !== 'unknown', reasons: [...new Set(reasons)],
-    observation: reportObservation(row.learnerKey, cold, delayed, pair),
-    secondary: linked ? reportObservation(row.learnerKey, secondaryColdValid ? secondaryCold : null, secondaryDelayedValid ? secondaryDelayed : null, secondaryPair) : null,
+  const excluded = row.evidenceExcludedByWithdrawal === true
+  return { learnerKey: row.learnerKey, band: reportBand(excluded ? null : originalCold), stage,
+    ...(excluded ? { evidenceExcludedByWithdrawal: true } : {}),
+    known: assignment.sourceCoverage === 'complete' && assignment.historyStatus !== 'unknown' && stage !== 'unknown',
+    reasons: [...new Set([...reasons, ...(excluded ? ['pilot_evidence_withdrawn'] : [])])],
+    observation: reportObservation(row.learnerKey, excluded ? null : cold, excluded ? null : delayed, !excluded && pair),
+    secondary: linked ? reportObservation(row.learnerKey, !excluded && secondaryColdValid ? secondaryCold : null,
+      !excluded && secondaryDelayedValid ? secondaryDelayed : null, !excluded && secondaryPair) : null,
     disposition: closureDisposition ?? reportDisposition(reasons, pair), eligible: row.operationalEligibility === 'eligible',
-    acceptedCold: acceptedBy(selectedColdAcceptance, cutoff), accepted: acceptedBy(selectedDelayedAcceptance, cutoff), validCold: cold !== null, validDelayed: delayed !== null,
+    acceptedCold: acceptedBy(selectedColdAcceptance, cutoff), accepted: acceptedBy(selectedDelayedAcceptance, cutoff),
+    validCold: !excluded && cold !== null, validDelayed: !excluded && delayed !== null,
     replacementAccepted: acceptedBy(coldReplacement?.acceptance ?? null, cutoff) || acceptedBy(row.replacementAcceptance, cutoff),
-    replacementValid: (coldReplacement !== null && secondaryColdValid) || (row.replacementOpportunityId !== null && secondaryDelayedValid),
-    primaryIncluded: pair && (useColdReplacement || useDelayedReplacement),
+    replacementValid: !excluded && ((coldReplacement !== null && secondaryColdValid) || (row.replacementOpportunityId !== null && secondaryDelayedValid)),
+    primaryIncluded: !excluded && pair && (useColdReplacement || useDelayedReplacement),
     paste: reportFlags([resultBy(selectedCold, cutoff), resultBy(selectedDelayed, cutoff)], 'pasteObserved'),
     focus: reportFlags([resultBy(selectedCold, cutoff), resultBy(selectedDelayed, cutoff)], 'focusLossObserved'),
     order, observedOrder: coldPinConflicts.length || delayedPinConflicts.length ? 'unknown' : order, coldForm, delayedForm,
@@ -989,11 +1001,14 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
   }
   if (row.closureDisposition) reasons.push(row.closureDisposition)
   else if (!valid && !row.acceptance) reasons.push('missing_delayed')
-  const value = valid && result ? (result.scorePercent < result.thresholdPercent ? 1 : 0) : null
-  return { learnerKey: row.learnerKey, band: reportBand(cold), stage: slotStage(row.clock, row.claim.firstIndependentAt, cutoff), known: stateKnown,
-    reasons: [...new Set(reasons)], observation: { learnerKey: row.learnerKey, value, lower: value ?? 0, upper: value ?? 1 }, secondary: null,
+  const excluded = row.evidenceExcludedByWithdrawal === true
+  const value = !excluded && valid && result ? (result.scorePercent < result.thresholdPercent ? 1 : 0) : null
+  return { learnerKey: row.learnerKey, band: reportBand(excluded ? null : cold), stage: slotStage(row.clock, row.claim.firstIndependentAt, cutoff), known: stateKnown,
+    ...(excluded ? { evidenceExcludedByWithdrawal: true } : {}),
+    reasons: [...new Set([...reasons, ...(excluded ? ['pilot_evidence_withdrawn'] : [])])],
+    observation: { learnerKey: row.learnerKey, value, lower: value ?? 0, upper: value ?? 1 }, secondary: null,
     disposition: row.closureDisposition ?? reportDisposition(reasons, valid), eligible: stateEligible && !systemLate && !inventoryLoss, acceptedCold: false, accepted: acceptedBy(row.acceptance, cutoff),
-    validCold: false, validDelayed: valid, replacementAccepted: false, replacementValid: false, primaryIncluded: false,
+    validCold: false, validDelayed: !excluded && valid, replacementAccepted: false, replacementValid: false, primaryIncluded: false,
     paste: result?.pasteObserved ?? 'unknown', focus: result?.focusLossObserved ?? 'unknown', order: 'unknown', observedOrder: 'unknown', coldForm: 'unknown',
     delayedForm: 'unknown', observedColdForm: null, observedDelayedForm: acceptedBy(row.acceptance, cutoff) ? result?.formLabel ?? 'unknown' : null }
 }
@@ -1073,6 +1088,8 @@ function reportCell(input: {
     unknownUnflagged: 0, knownUnflagged: 0, pasteUnknown: 0, focusUnknown: 0, unknownInstrumentation: 0, flaggedWithUnknownInstrumentation: 0 }
   for (const row of matured) {
     counts.dispositions[row.disposition]++
+    if (row.evidenceExcludedByWithdrawal && row.disposition === 'valid_scored')
+      counts.scoredEvidenceExcluded = (counts.scoredEvidenceExcluded ?? 0) + 1
     if (gain) {
       add('maturedEpisodes', row)
       if (row.eligible) add('operationallyEligible', row)
@@ -1237,7 +1254,7 @@ async function computeLearningMeasurementReport(input: LearnReportBuildInput, pu
   for (const row of admitted) {
     assignmentRows.set(row.assignmentId, [...(assignmentRows.get(row.assignmentId) ?? []), row])
     const configuration = row.assignment.scorerConfiguration!
-    const cold = validReportResult(row.cold, metadata.query.cutoff, configuration, null)
+    const cold = !row.evidenceExcludedByWithdrawal && validReportResult(row.cold, metadata.query.cutoff, configuration, null)
       && !reportPinConflicts(row.cold, row.assignment.allocationOrder![0]!, row.assignment.familyRevision).length ? row.cold : null
     if (row.originalOpportunityId) sharedCold.set(row.originalOpportunityId, cold)
     if (row.replacementOpportunityId) sharedCold.set(row.replacementOpportunityId, cold)

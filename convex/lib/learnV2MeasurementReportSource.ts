@@ -1,4 +1,4 @@
-import { hasRevokedPilotEvidence } from './learnV2SeparationEvidence'
+import { pilotEvidenceWithdrawnAt, pilotWithdrawalAffectsWindow } from './learnV2SeparationEvidence'
 import { pilotMarkerForOwner } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
@@ -106,7 +106,8 @@ export async function normalizeLearnReportSnapshotEvidence(snapshot: LearnReport
   }
 }
 
-async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'> | null, through: number, cutoff: number, epoch: string, separationLost = false) {
+async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAssessmentOpportunities'> | null, through: number, cutoff: number, epoch: string,
+  separationLost = false, withdrawnAt?: number) {
   const empty = { acceptance: null, result: null, validitySnapshot: null, stateAtAcceptance: null, assistanceState: null, flow: null, epoch: null } as const
   if (!opportunity) return empty
   const responses = await ctx.db.query('learnResponses')
@@ -147,8 +148,11 @@ async function outcome(ctx: QueryCtx, userId: string, opportunity: Doc<'learnAss
     if (execution.observedIdentity.status !== result.identityStatus
       || (execution.observedIdentity.status !== 'deterministic' && (execution.observedIdentity.returnedScorerModel !== result.observedModel
         || execution.observedIdentity.servingProvider !== result.observedUpstream))) incomplete('invalid_scorer_identity')
-    const integrity = pinned.some(row => row.fact.kind === 'integrity' && (row.fact.currentEligibility !== 'eligible' || !row.fact.evidenceAvailable))
-    result = { ...result, evidenceAvailable: !separationLost && result.evidenceAvailable && currentResponseEvidence(response) && execution.evidenceStatus === 'available' && !integrity }
+    const historical = withdrawnAt !== undefined && withdrawnAt >= opportunity.closeAt
+    const integrity = pinned.some(row => row.fact.kind === 'integrity' && (!historical || row.occurredAt < opportunity.closeAt)
+      && (row.fact.currentEligibility !== 'eligible' || !row.fact.evidenceAvailable))
+    result = { ...result, evidenceAvailable: !separationLost && result.evidenceAvailable && !integrity
+      && (historical || currentResponseEvidence(response) && execution.evidenceStatus === 'available') }
   }
   let flow = 'flow' in response ? (['today', 'v2_today'].includes(response.flow) ? 'v2_today' as const : 'v2_canvas' as const) : null
   const binding = 'contextPins' in response && response.contextPins.kind !== 'calibration' ? response.contextPins.checkSurface : undefined
@@ -192,15 +196,18 @@ async function scopeAvailable(ctx: QueryCtx, userId: string, row: { learningVoid
   if (folder?.userId !== userId) incomplete('source_invalidated')
   const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId: row.learningVoidId })
   if (marker?.retirement) incomplete('source_invalidated')
-  return { pilot: !!marker, withdrawn: !!marker && await hasRevokedPilotEvidence(ctx, userId, row.learningVoidId, marker) }
+  return { pilot: !!marker, withdrawnAt: marker ? await pilotEvidenceWithdrawnAt(ctx, userId, row.learningVoidId, marker) : undefined }
 }
 
-function pilotDispositionFromFacts(scope: { pilot: boolean, withdrawn: boolean }, kind: string, facts?: Fact[]) {
-  if (!scope.pilot || !facts) return null
+function pilotDispositionFromFacts(scope: { pilot: boolean, withdrawnAt: number | undefined }, cutoff: number,
+  slot?: { opportunity: Doc<'learnAssessmentOpportunities'>, facts: Fact[] }) {
+  if (!scope.pilot || !slot) return null
+  const { opportunity, facts } = slot
   const latest = facts.at(-1)?.fact
-  const reason = scope.withdrawn ? 'evidence_unavailable' : latest?.kind === 'opportunity' ? latest.reasonCode : null
-  if (reason === 'evidence_unavailable' && !scope.withdrawn && latest?.kind === 'opportunity' && !['cancelled', 'invalid'].includes(latest.status)) return null
-  const disposition = pilotCheckDisposition(reason, kind)
+  const withdrawalInWindow = pilotWithdrawalAffectsWindow(opportunity, scope.withdrawnAt, cutoff)
+  const reason = withdrawalInWindow ? 'evidence_unavailable' : latest?.kind === 'opportunity' ? latest.reasonCode : null
+  if (reason === 'evidence_unavailable' && !withdrawalInWindow && latest?.kind === 'opportunity' && !['cancelled', 'invalid'].includes(latest.status)) return null
+  const disposition = pilotCheckDisposition(reason, opportunity.purpose.kind)
   return disposition?.kind === 'closed' ? disposition : null
 }
 
@@ -226,6 +233,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
       coldOpportunityId: null, originalOpportunityId: null, replacementOpportunityId: null, coldAcceptance: null, delayedAcceptance: null,
       cold: null, delayed: null, coldReplacement: null, replacementClock: null, replacementAcceptance: null, replacement: null,
       replacementPolicy: null, operationalEligibility: 'pending' as const, disposition: 'missing_cold' as const,
+      ...(scope.withdrawnAt !== undefined ? { evidenceExcludedByWithdrawal: true as const } : {}),
       reasonCodes: [], mixedFlow: false, treatmentEpochChanged: false }
     if (fact.status !== 'admitted') return [learnReportEpisodeSnapshotSchema.parse({ ...common, horizonDays: 7, clock: null })]
     if (assignment.status !== 'admitted' || approval.frozenAt > enrollmentAt || assignment.protocolVersion !== run.protocolVersion) incomplete('conflicting_protocol_pins')
@@ -244,10 +252,12 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     const coldReplacement = coldSlots.find(row => !row.opportunity.originalSlot)
     if (coldSlots.length > (cold ? 1 : 0) + (coldReplacement ? 1 : 0)) incomplete('conflicting_cold_slot')
     if (coldReplacement && coldReplacement.opportunity.replacesOpportunityId !== cold?.opportunity._id) incomplete('invalid_replacement_link')
-    const coldDisposition = pilotDispositionFromFacts(scope, 'measurement_cold', cold?.facts)
-    const coldReplacementDisposition = pilotDispositionFromFacts(scope, 'measurement_cold', coldReplacement?.facts)
-    const coldOutcome = await outcome(ctx, userId, cold?.opportunity ?? null, through, run.cutoff, run.epoch, coldDisposition?.reasonCode === 'evidence_unavailable')
-    const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch, coldReplacementDisposition?.reasonCode === 'evidence_unavailable')
+    const coldDisposition = pilotDispositionFromFacts(scope, run.cutoff, cold)
+    const coldReplacementDisposition = pilotDispositionFromFacts(scope, run.cutoff, coldReplacement)
+    const coldOutcome = await outcome(ctx, userId, cold?.opportunity ?? null, through, run.cutoff, run.epoch,
+      coldDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+    const replacementOutcome = await outcome(ctx, userId, coldReplacement?.opportunity ?? null, through, run.cutoff, run.epoch,
+      coldReplacementDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
     const rows: LearnReportInputSnapshot[] = []
     for (const horizon of [7, 30] as const) {
       if (!(horizon === 7 ? fact.snapshot.assignedDay7 : fact.snapshot.assignedDay30)) continue
@@ -256,10 +266,12 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
       const replacement = delayedSlots.find(row => !row.opportunity.originalSlot)
       if (delayedSlots.length > (delayed ? 1 : 0) + (replacement ? 1 : 0)
         || (replacement && replacement.opportunity.replacesOpportunityId !== delayed?.opportunity._id)) incomplete('invalid_replacement_link')
-      const delayedDisposition = pilotDispositionFromFacts(scope, 'measurement_delayed', delayed?.facts)
-      const replacementDisposition = pilotDispositionFromFacts(scope, 'measurement_delayed', replacement?.facts)
-      const delayedOutcome = await outcome(ctx, userId, delayed?.opportunity ?? null, through, run.cutoff, run.epoch, delayedDisposition?.reasonCode === 'evidence_unavailable')
-      const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch, replacementDisposition?.reasonCode === 'evidence_unavailable')
+      const delayedDisposition = pilotDispositionFromFacts(scope, run.cutoff, delayed)
+      const replacementDisposition = pilotDispositionFromFacts(scope, run.cutoff, replacement)
+      const delayedOutcome = await outcome(ctx, userId, delayed?.opportunity ?? null, through, run.cutoff, run.epoch,
+        delayedDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
+      const replacedOutcome = await outcome(ctx, userId, replacement?.opportunity ?? null, through, run.cutoff, run.epoch,
+        replacementDisposition?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
       const delayedFact = delayed?.facts.at(-1)?.fact
       const closure = [coldDisposition, delayedDisposition].find(decision => decision?.reasonCode === 'evidence_unavailable')
         ?? [coldDisposition, delayedDisposition].find(decision => decision?.reasonCode === 'novel_item_unavailable')
@@ -327,7 +339,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
       kind: 'first_check_claim_v2', version: resolved.version,
       ...await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...resolved }),
       claim: learnFirstCheckClaimSchema.strip().parse(resolved), stratum: resolved.stratum, policyPins: resolved.policyPins,
-      firstSlot: claimScope.withdrawn ? { kind: 'unresolved', reason: 'evidence_unavailable' } : resolved.firstSlot,
+      firstSlot: resolved.firstSlot,
     })]
   }
   const slot = resolved?.firstSlot.kind === 'linked' ? resolved.firstSlot : fact.kind === 'independent_claim' ? fact : null
@@ -343,14 +355,14 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     kind: 'first_check_claim_v2', version: resolved.version,
     ...await deriveLearnReportComputationKeys({ reportRunId: run._id, ownerTokenIdentifier: userId, ...resolved }),
     claim, stratum: resolved.stratum, policyPins: resolved.policyPins,
-    firstSlot: { kind: 'unresolved', reason: scope.withdrawn ? 'evidence_unavailable' : 'first_slot_claim_missing' },
+    firstSlot: { kind: 'unresolved', reason: 'first_slot_claim_missing' },
   })]
   if (JSON.stringify(learnFirstCheckClaimSchema.parse(opportunity.firstCheckClaim)) !== JSON.stringify(learnFirstCheckClaimSchema.parse(claim))) incomplete('conflicting_first_slot')
   const facts = await opportunityFacts(ctx, userId, opportunity._id, through)
   const clock = savedClock(facts)
   if (!clock) incomplete('missing_first_slot_clock')
-  const closure = pilotDispositionFromFacts(scope, opportunity.purpose.kind, facts)
-  const accepted = await outcome(ctx, userId, opportunity, through, run.cutoff, run.epoch, closure?.reasonCode === 'evidence_unavailable')
+  const closure = pilotDispositionFromFacts(scope, run.cutoff, { opportunity, facts })
+  const accepted = await outcome(ctx, userId, opportunity, through, run.cutoff, run.epoch, closure?.reasonCode === 'evidence_unavailable', scope.withdrawnAt)
   const eligibility = facts.find(row => row.fact.kind === 'opportunity' && row.fact.stateAtEligibility !== undefined)?.fact
   const disposition = closure?.reportDisposition ?? slotDisposition(facts, accepted)
   const latest = facts.at(-1)?.fact
@@ -358,6 +370,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     firstCheckOpportunityId: opportunity._id, checkSequence: slot.checkSequence, clock,
     stateAtEligibility: eligibility?.kind === 'opportunity' ? eligibility.stateAtEligibility ?? 'unknown' : 'unknown',
     stateAtAcceptance: accepted.stateAtAcceptance, acceptance: accepted.acceptance, result: accepted.result,
+    ...(scope.withdrawnAt !== undefined ? { evidenceExcludedByWithdrawal: true as const } : {}),
     ...(closure ? { closureDisposition: closure.reportDisposition } : {}),
     ...(closure?.reasonCode === 'novel_item_unavailable' ? { inventoryLossReason: closure.reasonCode } : {}),
     unresolvedReason: latest?.kind === 'opportunity' && isLearnSystemMissingReason(latest.reasonCode) && closure?.reasonCode !== 'evidence_unavailable'

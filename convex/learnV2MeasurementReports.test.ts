@@ -887,11 +887,15 @@ describe('viewer grants and current revocation', () => {
     expect(await f.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { version, reportRunId: original, cursor: null })).toEqual(failedReceipt)
     const rebuilt = await f.begin({ idempotencyKey: 'report-after-evidence-revocation', cutoff: REPORT_NOW + 1 })
     expect(await f.complete(rebuilt)).toMatchObject({ status: 'sealed' })
-    expect(await metrics(rebuilt)).toMatchObject({
-      firstSlot: { unresolvedReason: 'evidence_unavailable', result: { evidenceAvailable: false } },
-      episode: { reasonCodes: ['evidence_unavailable'], cold: { evidenceAvailable: false }, delayed: { evidenceAvailable: false } },
-      falseMastery: { counts: { checkedClaims: 0, failedClaims: 0 } }, gain: { counts: { comparablePairs: 5 } },
+    const rebuiltMetrics = await metrics(rebuilt)
+    expect(rebuiltMetrics).toMatchObject({
+      firstSlot: { evidenceExcludedByWithdrawal: true, unresolvedReason: null, result: { evidenceAvailable: true } },
+      episode: { evidenceExcludedByWithdrawal: true, disposition: 'valid_scored', cold: { evidenceAvailable: true }, delayed: { evidenceAvailable: true } },
+      falseMastery: { counts: { checkedClaims: 0, failedClaims: 0, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 1, evidence_unavailable: 0 } } },
+      gain: { counts: { comparablePairs: 5, scoredEvidenceExcluded: 1, dispositions: { valid_scored: 6, evidence_unavailable: 0 } } },
     })
+    expect(rebuiltMetrics.firstSlot).not.toHaveProperty('closureDisposition')
+    expect(rebuiltMetrics.episode).not.toHaveProperty('closureDisposition')
     expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
     if (kind !== 'family') expect(await f.t.run(ctx => ctx.db.get(proofId))).toMatchObject({ withdrawal: { cursor: null } })
     await f.t.run(async ctx => {
@@ -904,7 +908,7 @@ describe('viewer grants and current revocation', () => {
     })
     if (kind === 'family') {
       await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
-      expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'invalid', reasonCode: 'evidence_unavailable' })
+      expect(await f.t.run(ctx => ctx.db.get(pilot.delayedId))).toMatchObject({ phase: 'scored_fail' })
       expect(await f.t.run(ctx => ctx.db.get(markerId))).not.toHaveProperty('evidenceWithdrawal')
     }
   })

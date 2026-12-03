@@ -1,4 +1,4 @@
-import { startNextAccountPilotRetirement } from './learnV2PilotRetirement'
+import { drainPilotInventoryWalk, startNextAccountPilotRetirement } from './learnV2PilotRetirement'
 import { v } from 'convex/values'
 import {
   internalAction,
@@ -665,6 +665,12 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
 }
 
 async function waitForExternalCleanup(ctx: MutationCtx, job: AccountDeletionJob) {
+  const inventory = await ctx.db.query('learnPilotInventoryWalkOwners').withIndex('by_userId', q => q.eq('userId', job.userId)).first()
+  if (inventory) {
+    await drainPilotInventoryWalk(ctx, inventory.markerId, inventory.walkId)
+    await continuePhase(ctx, job)
+    return
+  }
   const [pending, overview, episode, uploadClaim] = await Promise.all([
     ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', job.userId)).first(),
     ctx.db.query('audioOverviews').withIndex('by_userId', q => q.eq('userId', job.userId)).first(),

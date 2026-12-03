@@ -1,5 +1,6 @@
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
+import { pilotEvidenceWithdrawnAt, pilotWithdrawalAffectsWindow } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, readPilotCheckDisposition, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
 import { isCheckFailurePhase, patchLearnCheckProgress, patchOrdinaryLearnCheckClosure, recordPilotDeliveryDenial, writePilotCheckDisposition, type PilotCheckFact } from './learnV2PilotCheckDisposition'
@@ -82,22 +83,29 @@ export async function closeUnplayableLearnCheck(ctx: MutationCtx, assignment: Ad
 }
 
 type ReportScope = Pick<AdmittedAssignment, 'userId' | 'learningVoidId' | 'epoch'>
-type CheckSettlement = { kind: 'expiry' | 'terminalization_request' | 'unplayable' | 'replace', separation?: SeparationStatus }
-  | { kind: 'withdrawn' | 'capacity_exhausted' | 'scoring_exhausted' }
+type CheckSettlement = { kind: 'expiry' | 'terminalization_request' } | { kind: 'unplayable' | 'replace', separation?: SeparationStatus }
+  | { kind: 'withdrawn', effectiveAt: number } | { kind: 'capacity_exhausted' | 'scoring_exhausted' }
 
-export async function closePilotCheckForSeparation(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>) {
-  await settlePilotCheck(ctx, assignment, row, { kind: 'withdrawn' })
+export async function closePilotCheckForSeparation(ctx: MutationCtx, assignment: AdmittedAssignment, row: Doc<'learnAssessmentOpportunities'>,
+  effectiveAt = Date.now()) {
+  await settlePilotCheck(ctx, assignment, row, { kind: 'withdrawn', effectiveAt })
 }
 
 async function settlementFact(ctx: MutationCtx, row: Doc<'learnAssessmentOpportunities'>, event: CheckSettlement): Promise<PilotCheckFact | null> {
-  if (event.kind === 'withdrawn') return 'evidence_lost'
+  if (event.kind === 'withdrawn') return pilotWithdrawalAffectsWindow(row, event.effectiveAt, Date.now()) ? 'evidence_lost' : null
   if (event.kind === 'scoring_exhausted' || event.kind === 'capacity_exhausted') return event.kind
   const now = Date.now()
   const expired = now >= row.closeAt
-  if ((event.kind === 'expiry' || event.kind === 'terminalization_request') && !expired) return null
-  const separation = ('separation' in event ? event.separation : undefined) ?? await pilotCheckSeparationStatus(ctx, row.userId, row)
-  if (separation === 'incomplete') return 'verification_pending'
-  if (separation === 'unavailable') return 'evidence_lost'
+  if (event.kind === 'unplayable' || event.kind === 'replace') {
+    if (expired) return null
+    const separation = event.separation ?? await pilotCheckSeparationStatus(ctx, row.userId, row)
+    if (separation === 'incomplete') return 'verification_pending'
+    if (separation === 'unavailable') return 'evidence_lost'
+  } else {
+    if (!expired) return null
+    const withdrawnAt = await pilotEvidenceWithdrawnAt(ctx, row.userId, row.learningVoidId)
+    if (pilotWithdrawalAffectsWindow(row, withdrawnAt, now)) return 'evidence_lost'
+  }
   const cancelledAt = row.pilotLearnerCancelledAt
   if (cancelledAt !== undefined && row.openAt <= cancelledAt && cancelledAt < row.closeAt) {
     if (row.reasonCode === 'novel_item_unavailable' || row.reasonCode === 'evidence_unavailable'
@@ -197,7 +205,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   ctx = measurementReadContext(ctx, assignment.userId)
   const observedAt = Date.now()
   if (await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return
-  const separation = await pilotCheckSeparationStatus(ctx, assignment.userId, row)
+  const separation = observedAt < row.closeAt ? await pilotCheckSeparationStatus(ctx, assignment.userId, row) : 'available'
   if (separation === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
   if (separation === 'unavailable') {
     await closePilotCheckForSeparation(ctx, assignment, row)
@@ -211,7 +219,7 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   if (through < row.openAt || observedAt < row.openAt) return
   if (observedAt >= row.closeAt) {
     if (hasStoredPilotScope(row)) {
-      const result = await settlePilotCheck(ctx, assignment, row, { kind: 'expiry', separation })
+      const result = await settlePilotCheck(ctx, assignment, row, { kind: 'expiry' })
       return result?.kind === 'retry' ? result.reasonCode : undefined
     }
     const playable = !LEARN_MEASUREMENT_CAPABILITIES.responses || row.deliveryGrantId !== undefined || row.eligibleAt !== undefined && row.eligibleAt < row.closeAt
@@ -335,7 +343,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   if (assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
     || assignment.baselineSha !== protocol.baselineSha || assignment.cohortVersion !== protocol.cohortVersion
     || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)) return 'protocol_pins_mismatch'
-  const separation = await pilotCheckSeparationStatus(ctx, assignment.userId, cold)
+  const separation = Date.now() < cold.closeAt ? await pilotCheckSeparationStatus(ctx, assignment.userId, cold) : 'available'
   if (separation === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
   if (separation === 'unavailable') {
     await closePilotCheckForSeparation(ctx, assignment, cold)
@@ -346,7 +354,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
   let coldClosed = pilot && !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === cold.phase)
   if (Date.now() >= cold.closeAt && !cold.submissionId && !coldClosed) {
     if (pilot) {
-      const result = await settlePilotCheck(ctx, assignment, cold, { kind: 'expiry', separation })
+      const result = await settlePilotCheck(ctx, assignment, cold, { kind: 'expiry' })
       if (result?.kind === 'retry') return result.reasonCode
       coldClosed = result?.kind === 'closed'
     } else if (assignment.anchorKind === 'enrollment') {

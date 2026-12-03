@@ -636,7 +636,7 @@ learnV2MeasurementReports
 learnV2PilotRetirement
   clearInventoryFrontier [specific authority]: markerId -> learnPilotFolderTombstones, walkId -> identifier or key
   deleteVoid [specific authority]: learningVoidId -> learningVoids
-  readActivationInventoryPage [specific authority]: cursor.markerId -> learnPilotFolderTombstones, cursor.rowId -> identifier or key, cursor.traversal.path.id -> table-discriminated scope, cursor.traversal.spill.topId -> learnPilotInventoryFrontiers, cursor.traversal.spill.walkId -> identifier or key, markerId -> learnPilotFolderTombstones
+  readActivationInventoryPage [specific authority]: cursor.markerId -> learnPilotFolderTombstones, cursor.rowId -> identifier or key, cursor.traversal.path.id -> table-discriminated scope, cursor.traversal.path.ownerId -> identifier or key, cursor.traversal.spill.topId -> learnPilotInventoryFrontiers, cursor.traversal.spill.walkId -> identifier or key, markerId -> learnPilotFolderTombstones
   resumeStale [specific authority]
   runBatch [specific authority]: markerId -> learnPilotFolderTombstones, userId -> identifier or key
 
@@ -1354,6 +1354,8 @@ learnPilotFolderTombstones [authority]
 learnPilotInventoryFrontiers [authority]
   markerId -> learnPilotFolderTombstones
   previousId -> learnPilotInventoryFrontiers
+learnPilotInventoryWalkOwners [authority]
+  markerId -> learnPilotFolderTombstones
 learnPilotRetirementRows [authority]
   markerId -> learnPilotFolderTombstones
 learnPlanAuditEvents [owner]
