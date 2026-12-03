@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { createHash } from 'node:crypto'
 import { convexTest } from 'convex-test'
 import { getDocumentSize, v } from 'convex/values'
 import { makeFunctionReference, type FunctionArgs } from 'convex/server'
@@ -20,6 +21,7 @@ import { REPORT_NOW, REPORT_START, REPORT_END, seedReportSource, seedOrdinaryRep
 import { sealedMeasurementReportInput } from '../tests/fixtures/learn-v2-measurement-report-run'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { tracePrivacyReads } from '../tests/fixtures/learn-v2-privacy-reads'
+import { reportPages as devReportPages } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { seedSeparationProof, STORAGE_CANARIES } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_V2_PUBLIC_API_VERSION, reportPopulationAdmissionValidator, type LearnV2ReportCells } from './lib/learnV2PublicContract'
@@ -814,6 +816,8 @@ describe('viewer grants and current revocation', () => {
     await learner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
     expect(await f.t.run(ctx => ctx.db.get(owner.watermarkId))).toMatchObject({ reportRevokedAt: REPORT_NOW + 1, pilotEvidenceRevision: 1 })
     expect(await f.t.run(ctx => ctx.db.get(reportRunId))).toMatchObject({ status: 'sealed' })
+    for (const after of [0, f.sources.length])
+      await expect(f.t.query(internal.learnV2MeasurementReports.readSourcePage, { reportRunId, after, count: 1 })).rejects.toThrow('source_invalidated')
     expect((await reportFailureReceipts(f, reportRunId)).map(receipt => JSON.parse(receipt))).toEqual(Array(4).fill(failedReceipt))
 
     await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
@@ -828,6 +832,7 @@ describe('viewer grants and current revocation', () => {
     const f = await fixture(6, 'scored', {}, true)
     const pilot = f.sources[0]!
     const { proofId, markerId } = await f.t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
       const { claim, slot } = await seedOrdinaryReportClaim(ctx, pilot)
       const claimFact = await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_claimKey_and_fact_claimSequence', q =>
         q.eq('userId', OWNER).eq('fact.claimKey', claim.claimKey).eq('fact.claimSequence', 1)).unique()
@@ -1339,6 +1344,7 @@ describe('snapshot failure controls', () => {
     const f = await fixture(1, 'missing')
     const sample = f.sources[0]!
     const factId = await f.t.run(async ctx => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER, name: 'Pilot learner', hasPilotAuthority: true })
       const { folderId } = (await ctx.db.get(sample.learningVoidId))!
       await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId, learningVoidId: sample.learningVoidId })
       const id = sample.rows.learnAssessmentOpportunities
@@ -1513,6 +1519,22 @@ test('a lost live watermark invalidates cached output and internal reads enforce
   await expect(f.t.query(internal.learnV2MeasurementReports.readSourcePage, { reportRunId: runId, after: 0, count: 9 })).rejects.toThrow('invalid_source_page')
   await f.t.run(ctx => ctx.db.delete(f.sources[0]!.watermarkId))
   expect(await f.viewer.mutation(api.learnV2MeasurementReports.readReportCells, { version, reportRunId: runId, cursor: null })).toEqual(failedReceipt)
+})
+
+test('registered multi-owner report pages stay within the pinned ordinary read budget', async () => {
+  const f = await fixture(5, 'scored', {}, true)
+  const reportRunId = await f.begin()
+  await f.extract(reportRunId)
+  const read = (after: number, count: number) => f.t.query(async ctx => {
+    const rows = await ctx.runQuery(internal.learnV2MeasurementReports.readSourcePage, { reportRunId, after, count })
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { rows, ranges: metrics.databaseQueries.used, documents: metrics.documentsRead.used }
+  })
+  for (const [name, after, count, kind] of [['watermarks', 0, 5, 'owner_watermark'], ['content', 5, 8, 'episode']] as const) {
+    const { rows, ...cost } = await read(after, count)
+    expect(rows.map(row => row.snapshot.kind)).toEqual(Array(5).fill(kind))
+    expect({ ...cost, sha256: createHash('sha256').update(JSON.stringify(rows)).digest('hex') }).toEqual(devReportPages[name])
+  }
 })
 
 test('a source purge rebuilds excluded outcomes while the older report cache is still draining', async () => {

@@ -73,7 +73,7 @@ export const create = internalMutation({
     const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId, objectiveId, creationKey: idempotencyKey })
     const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!user) throw new Error('Pilot owner unavailable')
-    await ctx.db.patch(user._id, { hasPilotAuthority: true, hasPilotContentIds: true })
+    await ctx.db.patch(user._id, { hasPilotAuthority: true })
     forgetOwnerPilotMarker(ctx, userId)
     const scope = { markerId, userId }
     await registerPilotMember(ctx, scope, 'folders', folderId)

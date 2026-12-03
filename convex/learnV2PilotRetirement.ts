@@ -1,4 +1,4 @@
-import { v } from 'convex/values'
+import { v, type Infer } from 'convex/values'
 import type { GenericDatabaseReader, GenericDataModel } from 'convex/server'
 import { pilotInternalMutation as internalMutation, pilotInternalQuery as internalQuery, pilotMutation as mutation } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
@@ -6,7 +6,7 @@ import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
 import { assertPilotCleanupAuthority, forgetOwnerPilotMarker, hasStoredPilotScope, pilotMarkerForOwner, recordPilotEvidenceChange, taggableLegacyPilotTables } from './lib/learnV2PilotBoundary'
-import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields, type PilotTarget } from './lib/learnV2PilotReferences'
+import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
 import { interjectionAudioObjectKey } from './lib/audioOverviewPolicy'
@@ -50,17 +50,28 @@ const inventoryPageBytes = 512 * 1024
 const inventoryLinkReads = 512
 const inventoryLinksPerRow = 4096
 const inventoryReadBytes = 10 * 1024 * 1024
-const inventorySliceSize = 64
+const inventoryLink = v.object({ table: v.string(), id: v.string(), ingestionTask: v.optional(v.literal(true)) })
+const inventoryTraversal = v.object({ native: v.boolean(), offset: v.number(), frontier: v.array(inventoryLink), linked: v.boolean(), unresolved: v.boolean() })
 const inventoryCursor = v.object({ markerId: v.id('learnPilotFolderTombstones'), tableIndex: v.number(), pageCursor: v.union(v.string(), v.null()),
-  rowId: v.string(), fingerprint: v.string(), offset: v.number(), sliceSize: v.number(), linked: v.boolean(), unresolved: v.boolean() })
+  rowId: v.string(), fingerprint: v.string(), traversal: v.union(v.null(), inventoryTraversal) })
 class InventoryReadLimit extends Error {}
 
-type InventoryTarget = PilotTarget & { requiredId?: true }
+type InventoryLink = Infer<typeof inventoryLink>
+type InventoryTarget = InventoryLink & { requiredId?: true }
+type InventoryTraversal = Infer<typeof inventoryTraversal>
 type InventoryScope = { userId: string, learningVoidId?: Id<'learningVoids'> }
 type InventoryClock = { anchorKind: string, anchorEventId: string } | null
 
+function inventoryLinkKey({ table, id, ingestionTask }: InventoryLink) {
+  return `${table}:${id}:${ingestionTask ? 'ingestion' : 'scope'}`
+}
+
 function inventoryReferences(table: TableNames, row: Doc<TableNames>, includeSavedScope = false): InventoryTarget[] {
   const references: InventoryTarget[] = [...retirementReferences(table, row)]
+  if (table === 'documents') {
+    const { taskId } = row as Doc<'documents'>
+    for (const target of references) if (target.table === 'tasks' && target.id === taskId) target.ingestionTask = true
+  }
   if (includeSavedScope && table === 'folders') {
     const { referenceScope } = row as Doc<'folders'>
     references.push(...(referenceScope?.folderIds ?? []).map(id => ({ table: 'folders', id })),
@@ -86,6 +97,7 @@ function membershipTarget(ctx: QueryCtx | MutationCtx, { table, rowId }: Doc<'le
 function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombstones'>, roots: ReadonlySet<string>, rows: Doc<TableNames>[]) {
   const stored = new Map<string, Doc<TableNames> | null>(rows.map(row => [row._id, row]))
   const scope = new Map<string, 'pilot' | 'missing_pilot' | InventoryTarget[]>()
+  const registered = new Map<string, boolean>()
   let remaining = inventoryLinkReads
   const charge = async () => {
     if (remaining-- <= 0 || (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) throw new InventoryReadLimit()
@@ -98,8 +110,17 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     stored.set(id, row)
     return row
   }
-  const readScopeTarget = async (id: Id<TableNames>, table: TableNames) => {
-    const prior = scope.get(id)
+  const hasRegisteredTarget = async (id: string) => {
+    const prior = registered.get(id)
+    if (prior !== undefined) return prior
+    await charge()
+    const found = !!await pilotContentId(ctx, id)
+    registered.set(id, found)
+    return found
+  }
+  const readScopeTarget = async (id: Id<TableNames>, table: TableNames, link: InventoryLink) => {
+    const key = inventoryLinkKey(link)
+    const prior = scope.get(key)
     if (prior !== undefined) return prior
     await charge()
     const member = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_table_and_rowId', q =>
@@ -107,53 +128,51 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     let result: 'pilot' | 'missing_pilot' | InventoryTarget[]
     if (member) result = 'pilot'
     else {
-      const row = await readStoredTarget(id, table)
+      // The task's own inventory page checks its outgoing scope. Document ingestion only needs indexed pilot provenance here.
+      const row = !link.ingestionTask || await hasRegisteredTarget(id) ? await readStoredTarget(id, table) : null
       if (row) result = inventoryReferences(table, row)
-      else {
-        await charge()
-        result = await pilotContentId(ctx, id) ? 'missing_pilot' : []
-      }
+      else result = await hasRegisteredTarget(id) ? 'missing_pilot' : []
     }
-    scope.set(id, result)
+    scope.set(key, result)
     return result
   }
-  const referencesExist = async (targets: InventoryTarget[]) => {
-    const visited = new Set<string>()
+  const enqueue = (state: InventoryTraversal, visited: Set<string>, targets: InventoryTarget[]) => {
     for (const target of targets) {
-      if (!Object.hasOwn(schema.tables, target.table)) continue
+      if (!(state.native ? Object.hasOwn(schema.tables, target.table) : isPilotScopedTable(target.table))) continue
       const table = target.table as TableNames
       const id = ctx.db.normalizeId(table, target.id)
-      if (!id) { if (target.requiredId) return false; continue }
-      if (roots.has(id) || visited.has(id)) continue
-      if (visited.size >= inventoryLinksPerRow || !await readStoredTarget(id, table)) return false
-      visited.add(id)
+      if (!id) { if (target.requiredId) state.unresolved = true; continue }
+      if (roots.has(id)) { state.linked = true; continue }
+      const link = { table, id, ...(!state.native && target.ingestionTask ? { ingestionTask: true as const } : {}) }
+      const key = inventoryLinkKey(link)
+      if (visited.has(key)) continue
+      if (state.frontier.length >= inventoryLinksPerRow) { state.unresolved = true; continue }
+      visited.add(key)
+      state.frontier.push(link)
     }
-    return true
   }
-  const resolve = async (targets: InventoryTarget[]) => {
-    const queued = new Map<Id<TableNames>, TableNames>()
-    let linked = false
-    let complete = true
-    const enqueue = (references: InventoryTarget[]) => {
-      for (const target of references) {
-        if (!isPilotScopedTable(target.table)) continue
-        const table = target.table as TableNames
-        const id = ctx.db.normalizeId(table, target.id)
-        if (!id) { if (target.requiredId) complete = false; continue }
-        if (roots.has(id)) { linked = true; continue }
-        if (queued.has(id)) continue
-        if (queued.size >= inventoryLinksPerRow) { complete = false; continue }
-        queued.set(id, table)
+  const start = (targets: InventoryTarget[], native: boolean): InventoryTraversal => {
+    const state: InventoryTraversal = { native, offset: 0, frontier: [], linked: false, unresolved: false }
+    enqueue(state, new Set(), targets)
+    return state
+  }
+  const follow = async (state: InventoryTraversal) => {
+    const visited = new Set(state.frontier.map(inventoryLinkKey))
+    while (state.offset < state.frontier.length) {
+      const link = state.frontier[state.offset]!
+      const table = link.table as TableNames
+      const id = Object.hasOwn(schema.tables, table) ? ctx.db.normalizeId(table, link.id) : null
+      if (!id || link.ingestionTask && table !== 'tasks') throw new Error('Pilot inventory continuation target unavailable')
+      if (state.native) {
+        if (!await readStoredTarget(id, table)) state.unresolved = true
+      } else {
+        const references = await readScopeTarget(id, table, link)
+        if (references === 'pilot') state.linked = true
+        else if (references === 'missing_pilot') state.unresolved = true
+        else enqueue(state, visited, references)
       }
+      state.offset++
     }
-    enqueue(targets)
-    for (const [id, table] of queued) {
-      const references = await readScopeTarget(id, table)
-      if (references === 'pilot') linked = true
-      else if (references === 'missing_pilot') complete = false
-      else enqueue(references)
-    }
-    return { linked, complete }
   }
   const readAssignment = async (id: Id<'learnMeasurementAssignments'>) =>
     await readStoredTarget(id, 'learnMeasurementAssignments') as Doc<'learnMeasurementAssignments'> | null | undefined
@@ -206,7 +225,7 @@ function inventoryResolver(ctx: QueryCtx, markerId: Id<'learnPilotFolderTombston
     }
     return true
   }
-  return { referencesExist, enrollmentAnchorsMatch, resolve }
+  return { start, follow, enrollmentAnchorsMatch }
 }
 
 export const readActivationInventoryPage = internalQuery({
@@ -247,92 +266,69 @@ export const readActivationInventoryPage = internalQuery({
     }
 
     const resume = cursor && typeof cursor === 'object' ? cursor : null
-    if (resume && (resume.markerId !== markerId || resume.tableIndex !== tableIndex || table === 'learnPilotRetirementRows'
-      || !Number.isSafeInteger(resume.offset) || resume.offset < 0 || !Number.isSafeInteger(resume.sliceSize)
-      || resume.sliceSize < 1 || resume.sliceSize > inventorySliceSize)) throw new Error('Pilot inventory continuation unavailable')
+    if (resume && (resume.markerId !== markerId || resume.tableIndex !== tableIndex || table === 'learnPilotRetirementRows'))
+      throw new Error('Pilot inventory continuation unavailable')
+    const traversal = resume?.traversal
+    if (traversal && (!Number.isSafeInteger(traversal.offset) || traversal.offset < 0 || traversal.offset > traversal.frontier.length
+      || traversal.frontier.length > inventoryLinksPerRow)) throw new Error('Pilot inventory continuation unavailable')
     const pageCursor = resume ? resume.pageCursor : typeof cursor === 'string' ? cursor : null
     const bounds = { cursor: pageCursor, numItems: inventoryPageRows, maximumRowsRead: inventoryPageRows + 1, maximumBytesRead: inventoryPageBytes }
     const membershipPage = table === 'learnPilotRetirementRows'
       ? await ctx.db.query(table).withIndex('by_markerId_and_rowId', q => q.eq('markerId', markerId)).paginate(bounds) : null
     const page = membershipPage ?? await ctx.db.query(table).paginate(bounds)
-    const { referencesExist, enrollmentAnchorsMatch, resolve } = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page)
+    const { start, follow, enrollmentAnchorsMatch } = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
     const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
-    let unresolvedRows = membershipPage?.page.filter(entry => !membershipTarget(ctx, entry)).length ?? 0
-    let rowsChecked = membershipPage ? membershipPage.page.length - unresolvedRows : 0
+    let unresolvedRows = 0, rowsChecked = 0
+    for (const entry of membershipPage?.page ?? []) {
+      const id = membershipTarget(ctx, entry)
+      if (!id || !roots.has(id) && (await pilotContentId(ctx, id))?.userId !== marker.userId) unresolvedRows++
+      else rowsChecked++
+    }
     const result = (next: { tableIndex: number, cursor: typeof cursor } | null) => ({
       markerId, table, tableIndex, tableCount: inventoryTables.length, rowsChecked, unresolvedRows, matches, next,
     })
     const first = resume ? page.page.findIndex(row => row._id === resume.rowId) : 0
     if (first < 0) throw new Error('Pilot inventory continuation row changed')
-    let slicesRead = 0
     for (const row of membershipPage ? [] : page.page.slice(first)) {
       const root = roots.has(row._id)
       const references = inventoryReferences(table, row, true)
       const saved = resume?.rowId === row._id ? resume : null
-      if (saved && (saved.fingerprint !== await privacyDigest(references) || saved.offset > references.length))
-        throw new Error('Pilot inventory continuation references changed')
+      const fingerprint = () => privacyDigest(references)
+      if (saved && saved.fingerprint !== await fingerprint()) throw new Error('Pilot inventory continuation references changed')
+      const pause = async (traversal: InventoryTraversal | null) => result({ tableIndex, cursor: { markerId, tableIndex, pageCursor, rowId: row._id,
+        fingerprint: saved?.fingerprint ?? await fingerprint(), traversal } })
       const extraObjective = references.some(target => target.table === 'learnObjectives' && target.id !== marker.objectiveId
         && ctx.db.normalizeId('learnObjectives', target.id) !== null)
-      let offset = saved?.offset ?? 0
-      let sliceSize = saved?.sliceSize ?? inventorySliceSize
-      let linked = saved?.linked ?? false
-      let unresolved = saved?.unresolved ?? false
-      const pause = async () => result({ tableIndex, cursor: { markerId, tableIndex, pageCursor, rowId: row._id,
-        fingerprint: saved?.fingerprint ?? await privacyDigest(references), offset, sliceSize, linked, unresolved } })
       if (!root && (await ctx.meta.getTransactionMetrics()).bytesRead.used >= inventoryReadBytes) {
-        if (saved && slicesRead === 0) throw new Error('Pilot inventory page exceeds read budget')
-        return await pause()
+        if (saved || rowsChecked + unresolvedRows === 0) throw new Error('Pilot inventory page exceeds read budget')
+        return await pause(null)
       }
       const entries = root ? [] : await membership(row._id).take(2)
       const member = root || entries.length > 0
       const verified = root || entries.length === 1 && entries[0]!.table === table && !entries[0]!.deleted
       const owned = 'userId' in row && row.userId === marker.userId
       const native = root || table !== 'learnObjectives' && owned && allowedPilotTable && verified
-      if (native && !root && (await pilotContentId(ctx, row._id))?.userId !== marker.userId) unresolved = true
-      if (references.length > inventoryLinksPerRow) unresolved = true
-      else {
-        while (offset < references.length) {
-          const count = Math.min(sliceSize, references.length - offset)
-          const slice = references.slice(offset, offset + count)
-          try {
-            if (native) unresolved ||= !await referencesExist(slice)
-            else {
-              const outcome = await resolve(slice)
-              linked ||= outcome.linked
-              unresolved ||= !outcome.complete
-            }
-          } catch (error) {
-            if (!(error instanceof InventoryReadLimit)) throw error
-            if (!(count === 1 && saved?.offset === offset && saved.sliceSize === 1 && slicesRead === 0)) {
-              sliceSize = Math.max(1, Math.floor(count / 2))
-              return await pause()
-            }
-            unresolved = true
-            offset++
-            return await pause()
-          }
-          offset += count
-          slicesRead++
-          sliceSize = inventorySliceSize
-        }
-        if (native && !unresolved) {
-          try { unresolved = !await enrollmentAnchorsMatch(table, row) }
-          catch (error) {
-            if (!(error instanceof InventoryReadLimit)) throw error
-            if (!(saved?.offset === offset && slicesRead === 0)) return await pause()
-            unresolved = true
-          }
-        }
+      const state = saved?.traversal ?? start(references, native)
+      if (state.native !== native) throw new Error('Pilot inventory continuation scope changed')
+      const startOffset = state.offset
+      if (native && !root && (await pilotContentId(ctx, row._id))?.userId !== marker.userId) state.unresolved = true
+      try {
+        await follow(state)
+        if (native && !await enrollmentAnchorsMatch(table, row)) state.unresolved = true
+      } catch (error) {
+        if (!(error instanceof InventoryReadLimit)) throw error
+        if (saved?.traversal && state.offset === startOffset) throw new Error('Pilot inventory page exceeds read budget', { cause: error })
+        return await pause(state)
       }
-      if (unresolved) unresolvedRows++
+      if (state.unresolved) unresolvedRows++
       else rowsChecked++
       if (native) {
         if (extraObjective) matches.extraObjectives++
         if (table === 'folders' && (row as Doc<'folders'>).referenceScope) matches.savedScopes++
         continue
       }
-      if (!member && !linked) continue
+      if (!member && !state.linked) continue
       if (table === 'learnObjectives' || extraObjective) matches.extraObjectives++
       if (table === 'learnObjectives') continue
       if (table === 'messages') matches.chatSources++

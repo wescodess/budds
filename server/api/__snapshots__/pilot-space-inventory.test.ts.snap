@@ -634,7 +634,7 @@ learnV2MeasurementReports
 
 learnV2PilotRetirement
   deleteVoid [specific authority]: learningVoidId -> learningVoids
-  readActivationInventoryPage [specific authority]: cursor.markerId -> learnPilotFolderTombstones, cursor.rowId -> identifier or key, markerId -> learnPilotFolderTombstones
+  readActivationInventoryPage [specific authority]: cursor.markerId -> learnPilotFolderTombstones, cursor.rowId -> identifier or key, cursor.traversal.frontier.id -> table-discriminated scope, markerId -> learnPilotFolderTombstones
   resumeStale [specific authority]
   runBatch [specific authority]: markerId -> learnPilotFolderTombstones, userId -> identifier or key
 

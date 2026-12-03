@@ -18,6 +18,7 @@ type OwnedPilot = { markerId: Id<'learnPilotFolderTombstones'>, userId: string }
 type PilotMarker = Doc<'learnPilotFolderTombstones'>
 const ownerMarkers = Symbol('ownerPilotMarkers')
 const observedOwners = Symbol('pilotAuthorityObserved')
+const contentOwners = Symbol('pilotContentOwners')
 type OwnerPilotState = 'ordinary' | 'active' | 'retiring'
 type ObservedPilotScope = { state: OwnerPilotState, hasProofs: boolean }
 
@@ -29,7 +30,9 @@ export function pilotMarkerReadContext<T extends ReadCtx>(ctx: T): T {
   if (markerReads(ctx)) return ctx
   const reads = new Map<string, Promise<PilotMarker | null>>()
   const observed = new Map<string, ObservedPilotScope>()
-  return new Proxy(ctx, { get: (target, key) => key === ownerMarkers ? reads : key === observedOwners ? observed : Reflect.get(target, key) })
+  const registryOwners = new Map<string, Promise<void>>()
+  return new Proxy(ctx, { get: (target, key) => key === ownerMarkers ? reads : key === observedOwners ? observed
+    : key === contentOwners ? registryOwners : Reflect.get(target, key) })
 }
 
 function observedOwnerScopes(ctx: ReadCtx) {
@@ -143,9 +146,22 @@ function normalizeTarget(ctx: ReadCtx, { table, id }: PilotTarget) {
   return table !== 'pendingCleanup' && isPilotScopedTable(table) ? ctx.db.normalizeId(table as TableNames, id) : null
 }
 
-async function insertPilotMember(db: MutationCtx['db'], { markerId, userId }: OwnedPilot, table: TableNames, rowId: string) {
-  await db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
-  await db.insert('learnPilotContentIds', { userId, rowId })
+async function markPilotContentOwner(ctx: MutationCtx, userId: string) {
+  const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  if (!owner) throw new Error('Pilot content owner unavailable')
+  if (!owner.hasPilotContentIds) await ctx.db.patch(owner._id, { hasPilotContentIds: true })
+}
+
+async function insertPilotMember<RowId extends string>(ctx: MutationCtx, { markerId, userId }: OwnedPilot, table: TableNames,
+  row: RowId | (() => Promise<RowId>)) {
+  const owners = Reflect.get(ctx, contentOwners) as Map<string, Promise<void>> | undefined
+  const ready = owners?.get(userId) ?? markPilotContentOwner(ctx, userId)
+  owners?.set(userId, ready)
+  await ready
+  const rowId = typeof row === 'function' ? await row() : row
+  await ctx.db.insert('learnPilotRetirementRows', { markerId, table, rowId, deleted: false })
+  await ctx.db.insert('learnPilotContentIds', { userId, rowId })
+  return rowId
 }
 
 export async function registerPilotMember(ctx: MutationCtx, pilot: OwnedPilot, table: TableNames, id: string) {
@@ -155,7 +171,7 @@ export async function registerPilotMember(ctx: MutationCtx, pilot: OwnedPilot, t
     if (prior.table !== table || prior.deleted) throw new Error('Pilot membership conflicts')
     return
   }
-  await insertPilotMember(ctx.db, pilot, table, id)
+  await insertPilotMember(ctx, pilot, table, id)
 }
 
 const membershipWriter = Symbol('pilotMembershipWriter')
@@ -175,12 +191,12 @@ export function pilotWriteContext(ctx: MutationCtx, pilot: OwnedPilot): Mutation
     get(target, key) {
       if (key === 'insert') return async (table: TableNames, row: never) => {
         const partition = pilotPartitionTables.has(table) || table === 'learnResponses' && 'assessmentOpportunityId' in row
-        const id = await target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
+        const insert = () => target.insert(table, partition ? Object.assign({}, row, { pilotScoped: true }) : row)
         if (table !== 'learnPilotRetirementRows' && table !== 'learnPilotFolderTombstones' && isPilotScopedTable(table)
           && [...retirementReferences(table, row)].some(reference => normalizeTarget(ctx, reference))) {
-          await insertPilotMember(target, pilot, table, id)
+          return await insertPilotMember(ctx, pilot, table, insert)
         }
-        return id
+        return await insert()
       }
       return Reflect.get(target, key)
     },

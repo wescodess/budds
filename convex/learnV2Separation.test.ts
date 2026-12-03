@@ -1357,7 +1357,11 @@ test('direct lesson delivery requires the current publication and all pairs, inc
 test('the registered pilot journey preserves scoped IDs through retirement and clears them on account deletion', async () => {
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'test-only-lesson-delivery-signing')
   const f = await pilot(false, 'ABCD')
+  const user = () => f.t.run(ctx => ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())
+  const ownerId = (await user())!._id
+  await f.t.run(ctx => ctx.db.patch(ownerId, { hasPilotContentIds: undefined }))
   await f.reserve()
+  expect(await user()).toMatchObject({ hasPilotContentIds: true })
   await f.publish()
   const cold = await openTodayCold(f)
   const score = async (assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, idempotencyKey: string) => {
@@ -1432,7 +1436,6 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   const registry = () => f.t.run(ctx => ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', userId)).take(513))
   expect(await registry()).toEqual(registeredIds)
   await f.owner.mutation(internal.accountDeletion.deleteCurrentUser, {})
-  const user = () => f.t.run(ctx => ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique())
   for (let batch = 0; batch < 300 && await user(); batch++)
     await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
   expect(await user()).toBeNull()

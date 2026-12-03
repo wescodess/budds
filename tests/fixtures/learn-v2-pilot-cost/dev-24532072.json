@@ -138,5 +138,17 @@
       "ranges": 335,
       "rows": 308
     }
+  },
+  "reportPages": {
+    "watermarks": {
+      "documents": 12,
+      "ranges": 9,
+      "sha256": "d2ed6c6f38093e9bc74d0e8a2c0429f6f1b25996b82f9ebc3aca2426904bbbb4"
+    },
+    "content": {
+      "documents": 12,
+      "ranges": 9,
+      "sha256": "7f3c725c7d48c77b273afd23fe3623a45e818daf4963bd487eb17b60b13e6d88"
+    }
   }
 }

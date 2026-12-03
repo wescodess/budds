@@ -349,8 +349,13 @@ export const readSourcePage = internalQuery({
       .withIndex('by_reportRunId_and_sequence', q => q.eq('reportRunId', run._id).gt('sequence', args.after)).take(args.count ?? 8)
     learnSerializedBytes(rows.map(row => row.snapshot), limits.maxReportPageBytes)
     if (rows.some(row => row.invalidatedAt !== undefined)) throw new Error('source_invalidated')
-    for (const userId of new Set(rows.map(row => row.userId))) await requireLiveReportWatermark(ctx, run, userId)
-    if ((await outsidePilotSpace(ctx, 'learnMeasurementReportRows', rows, true)).length !== rows.length) throw new Error('source_invalidated')
+    const ownersWithPilotEvidenceChanges = new Set<string>()
+    for (const userId of new Set(rows.map(row => row.userId))) {
+      const watermark = await requireLiveReportWatermark(ctx, run, userId)
+      if (watermark.pilotEvidenceRevision) ownersWithPilotEvidenceChanges.add(userId)
+    }
+    const scoped = rows.filter(row => row.rowKind !== 'owner_watermark' && ownersWithPilotEvidenceChanges.has(row.userId))
+    if ((await outsidePilotSpace(ctx, 'learnMeasurementReportRows', scoped, true)).length !== scoped.length) throw new Error('source_invalidated')
     return rows.map(row => ({ userId: row.userId, sourceWatermark: row.sourceWatermark, snapshot: row.snapshot }))
   },
 })
