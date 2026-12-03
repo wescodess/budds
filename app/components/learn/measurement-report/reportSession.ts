@@ -178,10 +178,11 @@ export function createReportSession(deps: ReportSessionDeps) {
     openingTimer = at(current.refresh.opensAt, () => { void load() })
   }
 
-  async function readRest(report: NonNullable<ReadyView['report']>): Promise<ReportCell[] | 'refused'> {
+  async function readRest(report: NonNullable<ReadyView['report']>, order: number): Promise<ReportCell[] | 'refused'> {
     const cells = [...report.cells]
     let cursor = report.cursor
     for (let page = 0; cursor !== null; page++) {
+      if (order !== issued) throw new Superseded()
       if (page >= reportPageLimit()) throw new Error('Report pages did not finish')
       const next = await bounded(guarded(deps.transport!.readCells(report.manifest.reportRunId, cursor), { seal: report.manifest.reportRunId }))
       if ('status' in next) return 'refused'
@@ -208,7 +209,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (value.status !== 'ready') return 'no_grant'
     let cells = value.report?.cells ?? null
     if (value.report?.cursor) {
-      const rest = await readRest(value.report)
+      const rest = await readRest(value.report, order)
       if (order !== issued) throw new Superseded()
       if (rest === 'refused') {
         if (!firstRefusal(value.report.manifest.reportRunId)) throw new Error('Report page refused again')
@@ -407,7 +408,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       const now = serverNow()
       return now !== null && !state.expired && now < credential.expiresAt && (state.grantExpiresAt === null || now < state.grantExpiresAt)
     }
-    const live = () => owns() && view.value.kind === 'sealed' && view.value.manifest.reportRunId === seal.reportRunId && !!result.value?.exportable
+    const active = () => owns() && generation === refreshes && !state.expired
+    const live = () => active() && view.value.kind === 'sealed' && view.value.manifest.reportRunId === seal.reportRunId && !!result.value?.exportable
       && !state.loading && !state.requesting && generation === refreshes && unexpired()
     const done = (outcome: { text?: string, notice?: RefreshNotice }, check: () => boolean = () => true) => {
       pending = false
@@ -422,7 +424,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         if (!live()) return null
         const page: Awaited<ReturnType<ReportTransport['download']>> = await bounded(guarded(deps.transport.download(seal.reportRunId, cursor)))
         if (page.status !== 'aggregate_page') {
-          if (!owns()) return null
+          if (!active()) return null
           await done({ notice: { tone: 'warning', title: 'Export stopped', body: `${reasonText(page.reasonCodes[0] ?? page.status)}.`, recovery: 'refresh' } })
           void load()
           return null
@@ -443,7 +445,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         abandon: () => done({}),
       }
     } catch (error) {
-      if (!owns() || refusalOf(error)) return null
+      if (!active() || refusalOf(error)) return null
       await done({ notice: { tone: 'destructive', title: 'Export failed', body: 'Nothing was downloaded.' } })
       return null
     } finally {
@@ -493,7 +495,9 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!owns() || authority.principal !== principal || credentialOf(authority) === credentialOf(credential)) return
     credential = authority
     if (expire()) return
-    void load()
+    if (!state.expired) return void load()
+    state.expired = false
+    resetForRecovery()
   }
   function select(id: string | null) {
     if (alive) state.selected = id

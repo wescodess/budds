@@ -1078,3 +1078,117 @@ describe('Baseline report: two controllers', () => {
     expect(api.view).toHaveBeenCalledTimes(3)
   })
 })
+
+describe('Baseline report: renewal after expiry', () => {
+  async function expired() {
+    const now = clock()
+    const mounted = await mount(sealedSpec(), { now, authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 5_000 } })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(attr(mounted.wrapper, 'baseline-report', 'data-view')).toBe('loading')
+    const renew = async () => {
+      mounted.authority.value = { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 3_600_000 }
+      await flushPromises()
+    }
+    return { ...mounted, renew }
+  }
+
+  it('shows the retryable failure, not Reload, when the renewed read fails', async () => {
+    const { wrapper, api, renew } = await expired()
+    api.view.mockRejectedValueOnce(new Error('network'))
+    await renew()
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS)
+    expect(status(wrapper)).toBe('failed')
+    expect(wrapper.find('[data-testid="baseline-discovery-retry"]').exists()).toBe(true)
+    await click(wrapper, 'baseline-discovery-retry')
+    expect(status(wrapper)).toBe('active')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+  })
+
+  it('reaches not found, not Reload, when the renewed read finds no grant', async () => {
+    const { wrapper, set, renew } = await expired()
+    set(noGrantView())
+    await renew()
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS)
+    expect(status(wrapper)).toBe('not_found')
+  })
+
+  it('waits for a slow renewed read past the handshake deadline without offering Reload', async () => {
+    const { wrapper, api, renew } = await expired()
+    const read = deferred<LearnV2ReportView>()
+    api.view.mockImplementationOnce(() => read.promise)
+    await renew()
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS + 1_000)
+    expect(status(wrapper)).toBe('waiting')
+    read.resolve(reportView({ inline: 8, now: Date.now(), ...sealedSpec() }))
+    await flushPromises()
+    expect(status(wrapper)).toBe('active')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+  })
+})
+
+describe('Baseline report: a grant that expired before the response arrived', () => {
+  const stale = () => reportView({ inline: 8, ...sealedSpec(), expiresAt: FIXTURE_NOW - 1 })
+
+  it('hides the report, rereads once and recovers', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    api.view.mockResolvedValueOnce(stale())
+    await reports().session.value!.load()
+    await flushPromises()
+    expect(api.view).toHaveBeenCalledTimes(3)
+    expect(status(wrapper)).toBe('active')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+  })
+
+  it('fails closed after a second stale grant instead of looping', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    api.view.mockResolvedValue(stale())
+    await reports().session.value!.load()
+    await flushPromises()
+    expect(api.view).toHaveBeenCalledTimes(3)
+    expect(status(wrapper)).toBe('failed')
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    await flushPromises()
+    expect(api.view).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('Baseline report: superseded and cancelled work stays quiet', () => {
+  it('stops paging a superseded read', async () => {
+    const { api, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const page = deferred<LearnV2ReportCells>()
+    const original = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementationOnce(async (id, cursor) => {
+      await page.promise
+      return original(id, cursor)
+    })
+    void session.load()
+    await flushPromises()
+    const before = api.readCells.mock.calls.length
+    await session.load()
+    const after = api.readCells.mock.calls.length
+    page.resolve()
+    await flushPromises()
+    expect(api.readCells.mock.calls.length).toBe(after)
+    expect(after).toBeGreaterThan(before)
+  })
+
+  it('a cancelled export neither raises a notice nor rereads when its page fails', async () => {
+    const { created } = exportSpies()
+    const { wrapper, api } = await mount(sealedSpec())
+    const page = deferred<never>()
+    api.download.mockImplementationOnce(() => page.promise)
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await startExport(wrapper)
+    await click(wrapper, 'baseline-refresh')
+    const reads = api.view.mock.calls.length
+    page.reject(new Error('network'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+    expect(api.view).toHaveBeenCalledTimes(reads)
+    expect(created).toHaveLength(0)
+    request.resolve({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    await flushPromises()
+  })
+})

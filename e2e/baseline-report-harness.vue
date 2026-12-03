@@ -68,6 +68,7 @@ const reports = useReportSessions({
   viewer: { authority, account: computed(() => authority.value.principal), current: () => authority.value, mismatch: computed(() => false) },
   discover: async () => discovery({ reportRunId: 'run_sealed' }),
 })
+const screen = state === 'loading' ? { ...reports, status: computed(() => 'active' as const) } : reports
 
 async function until(selector: string) {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -98,7 +99,7 @@ onMounted(async () => {
   <div data-testid="baseline-report-harness" :data-state="state" :data-ready="ready" :data-error="failed ?? undefined" class="min-h-full bg-background text-foreground">
     <ClientOnly>
       <div data-testid="baseline-report-frame">
-        <ReportScreen :reports="reports" />
+        <ReportScreen :reports="screen" />
       </div>
     </ClientOnly>
   </div>
