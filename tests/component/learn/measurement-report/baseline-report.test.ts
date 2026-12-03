@@ -5712,6 +5712,75 @@ describe('Baseline report: round 38b regressions', () => {
   })
 })
 
+describe('Baseline report: round 39a regressions', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  const own = () => sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })
+  const listen = (wrapper: Awaited<ReturnType<typeof mount>>['wrapper']) => {
+    const live = wrapper.get('[data-testid="baseline-live"]').element
+    const updates: string[] = []
+    const observer = new MutationObserver(() => { updates.push(live.textContent ?? '') })
+    observer.observe(live, { childList: true, characterData: true, subtree: true })
+    return { updates, stop: () => observer.disconnect() }
+  }
+
+  it('regression: a renewal renders the replacement announcement before marking the Refresh outcome used', async () => {
+    const other = sealedManifest('run_other', { populationAdmission: FULL, cutoff: FIXTURE_NOW + 60_000 })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own(), exact: own(), cells: SCENARIOS.complete() } }
+    const { wrapper, setFound, authority } = await mount(discovery(sealedRun()), runs)
+    setFound({ ...discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), isComplete: false })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const { updates, stop } = listen(wrapper)
+    runs.run_other = { manifest: other, exact: other, cells: SCENARIOS.complete() }
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW + 60_000 }))
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    await flushPromises()
+    stop()
+    expect(updates).toContain('A newer report replaced this refresh.')
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: a newer failed run whose fallback is the Refresh’s own seal settles the outcome and re-enables Refresh', async () => {
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own(), exact: own(), cells: SCENARIOS.complete() } }
+    const { wrapper, setFound, reports } = await mount(discovery(sealedRun()), runs)
+    setFound({ ...discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), isComplete: false })
+    await wrapper.get('[data-testid="baseline-refresh"]').trigger('click')
+    await flushPromises()
+    const { updates, stop } = listen(wrapper)
+    runs.run_other = { manifest: own(), exact: failedReceipt() }
+    setFound(discovery({ reportRunId: 'run_other', cutoff: FIXTURE_NOW + 60_000 }))
+    await reports().session.value!.retryList()
+    await flushPromises()
+    await flushPromises()
+    stop()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(updates.filter(update => ['The new report sealed and is now shown.', 'The refresh didn’t finish.', 'A newer report replaced this refresh.'].includes(update))).toHaveLength(1)
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('regression: an earlier sealed exact read never counts as confirming a withdrawal', async () => {
+    const previous = sealedManifest('run_sealed', { populationAdmission: FULL })
+    const runs: Record<string, Run> = { ...sealedRuns(), run_next: { manifest: own(), exact: own(), cells: SCENARIOS.complete() } }
+    const { wrapper, api, authority, reports } = await mount(discovery({ reportRunId: 'run_next', cutoff: FIXTURE_NOW }), runs)
+    const cells = api.readCells.getMockImplementation()!
+    api.readCells.mockImplementationOnce(async () => { throw refused('report_operational_failure') })
+    authority.value = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER - 1 }
+    await flushPromises()
+    api.readCells.mockImplementation(cells)
+    runs.run_next = { manifest: previous, exact: failedReceipt() }
+    await reports().session.value!.retryList()
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 24 Nov 2026, 06:00 UTC')
+    expect(wrapper.find('[data-testid="baseline-banner-latest-unconfirmed"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="baseline-export"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="baseline-refresh"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+})
+
 describe('Baseline report: round 31a regressions', () => {
   it('regression: a later incomplete listing never announces that a settled, successful Refresh failed', async () => {
     const own = sealedManifest('run_next', { populationAdmission: FULL, cutoff: FIXTURE_NOW })

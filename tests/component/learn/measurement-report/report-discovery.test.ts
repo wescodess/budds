@@ -274,6 +274,32 @@ describe('Baseline report sessions follow the confirmed Convex principal', () =>
     vi.useRealTimers()
   })
 
+  it('regression: an account switch during a stalled handshake gives the new account the full wait', async () => {
+    server.discover = async () => grantFor()
+    const first = nextUser()
+    convex.authenticated.value = false
+    convex.ready.value = false
+    const { page } = await mountPage()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    session(first)
+    install(first)
+    await settle()
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS - 1_000)
+    await settle()
+    expect(status(page)).toBe('waiting')
+    const second = nextUser()
+    session(second)
+    install(second)
+    await settle()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await settle()
+    expect(status(page)).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS)
+    await settle()
+    expect(status(page)).toBe('auth_failed')
+    vi.useRealTimers()
+  })
+
   it('regression: runs discovery once a rotated token is installed after the profile write left Convex unauthenticated', async () => {
     server.discover = async () => grantFor()
     const user = nextUser()

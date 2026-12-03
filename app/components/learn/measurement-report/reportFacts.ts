@@ -19,7 +19,7 @@ export type ReportEvent = { text: string, after: string | null } & NoticeScope
 
 type ExactFact = { status: DecisionRequested, receipt: UnavailableManifest | null, at: number }
 type OrdinaryFact = { kind: 'seal', seal: string, at: number } | { kind: 'building' | 'unavailable' | 'protocol', receipt: UnavailableManifest, at: number }
-type RunFacts = { exact: ExactFact | null, exactPrevAt: number, exactFailed: number, ordinary: OrdinaryFact | null, buildSeen: number, sealedAt: number, endedAt: number, resolvedAt: number, failed: number, settled: number }
+type RunFacts = { exact: ExactFact | null, exactEndedAt: number, exactEndedPrevAt: number, exactFailed: number, ordinary: OrdinaryFact | null, buildSeen: number, sealedAt: number, endedAt: number, resolvedAt: number, failed: number, settled: number }
 type SealFacts = { manifest: SealedManifest, cells: ReportCell[] | null, verified: number }
 export type Carry = { read: TargetRead, build: BuildingRun | null }
 
@@ -77,7 +77,7 @@ export const EMPTY_FACTS: ReportFacts = {
   runs: {}, seals: {}, refusals: {}, request: null, requestAt: 0, discoveryAt: 0, discoveredAt: 0, disabledAt: 0, enabledAt: 0, attempt: null, unverifiedAt: 0, held: null, failures: 0, carry: null, since: 0, expired: false, tokenUnconfirmed: false,
   phase: 'discovering', discovery: null, discoveryErrored: false, requesting: 0, exporting: 0, notice: null, event: null,
 }
-const NO_RUN: RunFacts = { exact: null, exactPrevAt: 0, exactFailed: 0, ordinary: null, buildSeen: 0, sealedAt: 0, endedAt: 0, resolvedAt: 0, failed: 0, settled: 0 }
+const NO_RUN: RunFacts = { exact: null, exactEndedAt: 0, exactEndedPrevAt: 0, exactFailed: 0, ordinary: null, buildSeen: 0, sealedAt: 0, endedAt: 0, resolvedAt: 0, failed: 0, settled: 0 }
 const earliest = (current: number, at: number) => current ? Math.min(current, at) : at
 export const inFlight = (status: DecisionRequested) => status === 'building' || status === 'unknown'
 
@@ -122,7 +122,8 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       const next = withRun(facts, event.run, current => ({
         ...current,
         exact: current.exact && current.exact.at > event.at ? current.exact : { status, receipt, at: event.at },
-        exactPrevAt: Math.max(current.exactPrevAt, Math.min(current.exact?.at ?? 0, event.at)),
+        exactEndedAt: status === 'unavailable' ? Math.max(current.exactEndedAt, event.at) : current.exactEndedAt,
+        exactEndedPrevAt: status === 'unavailable' ? Math.max(current.exactEndedPrevAt, Math.min(current.exactEndedAt, event.at)) : current.exactEndedPrevAt,
         buildSeen: status === 'building' ? Math.max(current.buildSeen, event.at) : current.buildSeen,
         sealedAt: status === 'sealed' ? Math.max(current.sealedAt, event.at) : current.sealedAt,
         endedAt: status === 'unavailable' ? Math.max(current.endedAt, event.at) : current.endedAt,
@@ -334,7 +335,7 @@ function withdrawalOf(facts: ReportFacts, target: string) {
   const selectedElsewhere = ordinary?.kind === 'seal' && ordinary.seal !== target && ordinary.at > Math.max(run?.sealedAt ?? 0, candidate?.verified ?? 0)
   const withdrawn = !!candidate && (selectedElsewhere || (!!ordinary && ordinary.kind !== 'seal' && ordinary.kind !== 'building' && ordinary.at > candidate.verified)
     || (exact?.status === 'unavailable' && exact.at > candidate.verified))
-  const pending = withdrawn && (run?.exactPrevAt ?? 0) <= candidate!.verified
+  const pending = withdrawn && (run?.exactEndedPrevAt ?? 0) <= candidate!.verified
   return { candidate, selectedElsewhere, withdrawn, pending }
 }
 export const withdrawalPending = (facts: ReportFacts, target: string | null) => !!target && withdrawalOf(facts, target).pending

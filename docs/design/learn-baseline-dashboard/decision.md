@@ -652,4 +652,18 @@ Resolve these against the real report API before building:
 
   Its own model of withdrawal now also covers a newer ordinary selection.
 
+### 2026-12-03: open Refresh outcomes always close, render before use, and one credential deadline (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- A Refresh outcome is marked used only after the live region has rendered its text. Every attempt kind (renewal, "Try again", the recheck, polling) uses the same announcement path, so a renewal that verifies a replacement announces "A newer report replaced this refresh." before Refresh comes back.
+- Every open Refresh outcome has a way to close. Once the listing is complete, verification has succeeded and nothing is building, it is announced once with existing wording:
+  - "The new report sealed and is now shown." when the Refresh's own seal is displayed, including as the fallback for a newer run that failed;
+  - "The refresh didn't finish." when the Refresh ended;
+  - otherwise "A newer report replaced this refresh."
+- A withdrawal is confirmed only by two exact reads that both report the run as unavailable after the seal's verification. An earlier "sealed" exact result never counts.
+- There is one credential-readiness deadline, held by the session and keyed by account. The viewer no longer runs its own timer, so a direct account switch gives the new account the full 15 seconds.
+- The model-based harness checks that once the listing is complete, verification has succeeded and nothing is pending, no Refresh outcome stays open.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

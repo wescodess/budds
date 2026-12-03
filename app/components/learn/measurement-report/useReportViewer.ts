@@ -39,23 +39,8 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     window.addEventListener('online', probe)
     document.addEventListener('visibilitychange', probe)
   }
-  const handshakeLate = ref(false)
-  let handshakeTimer: ReturnType<typeof setTimeout> | undefined
-  watch(() => !!account.value && !convexReady.value, (waiting) => {
-    clearTimeout(handshakeTimer)
-    handshakeLate.value = false
-    if (!waiting) return
-    const started = performance.now()
-    const check = () => {
-      const left = HANDSHAKE_MS - (performance.now() - started)
-      if (left <= 0) handshakeLate.value = true
-      else handshakeTimer = setTimeout(check, left)
-    }
-    handshakeTimer = setTimeout(check, HANDSHAKE_MS)
-  }, { immediate: true })
   if (getCurrentScope()) {
     onScopeDispose(() => {
-      clearTimeout(handshakeTimer)
       clearInterval(timer)
       if (typeof window === 'undefined') return
       window.removeEventListener('online', probe)
@@ -77,7 +62,7 @@ export function useReportViewer(client: ConvexAuthSource): ReportViewer {
     return !!id && convexReady.value && convexAuthenticated.value && !!token && token.subject !== id
   })
 
-  const stalled = computed(() => (unauthenticated.value && !installed.value) || handshakeLate.value)
+  const stalled = computed(() => unauthenticated.value && !installed.value)
 
   function current() {
     const expected = authority.value

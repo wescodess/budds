@@ -350,18 +350,25 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (outcome(decision.value.announcement) && request && settledRefreshes.value.has(request)) return null
       return decision.value.announcement
     })
+    const outcomeShowing = shallowRef<string | null>(null)
     const openOutcome = computed(() => {
       const current = request.value
-      if (!current || settledRefreshes.value.has(current.id) || building.value || inFlight(current.exact) || state.rechecking) return null
+      if (!current || (settledRefreshes.value.has(current.id) && outcomeShowing.value !== current.id)) return null
+      if (building.value || inFlight(current.exact) || state.rechecking || attemptFailed(state.facts) || unresolvedListing.value) return null
       if (outcome(decision.value.announcement)) return null
       const shown = reportView.value
-      if (shown.kind !== 'sealed' || shown.latestUnconfirmed || shown.latestUnavailable) return null
-      return shown.manifest.reportRunId === current.id ? ANNOUNCEMENTS.sealed : ANNOUNCEMENTS.displaced
+      if (shown.kind === 'loading' || shown.kind === 'error' || shown.kind === 'denied' || (shown.kind === 'sealed' && shown.latestUnconfirmed)) return null
+      if (shown.kind === 'placeholder' && shown.placeholder === 'list_incomplete') return null
+      if (shown.kind === 'sealed' && shown.manifest.reportRunId === current.id) return ANNOUNCEMENTS.sealed
+      return current.exact === 'unavailable' ? ANNOUNCEMENTS.ended : ANNOUNCEMENTS.displaced
     })
     const announcement = computed(() => visibleEvent.value?.text ?? decisionText.value ?? openOutcome.value ?? '')
     watch(announcement, (text) => {
       const request = state.facts.request?.id
-      if (text && request && outcome(text) && !settledRefreshes.value.has(request)) settledRefreshes.value = new Set([...settledRefreshes.value, request])
+      outcomeShowing.value = text && request && outcome(text) ? request : null
+      if (outcomeShowing.value && !settledRefreshes.value.has(outcomeShowing.value)) settledRefreshes.value = new Set([...settledRefreshes.value, outcomeShowing.value])
+    }, { flush: 'post' })
+    watch(announcement, (text) => {
       const key = decisionKey.value
       if (!text || !key || text !== decision.value.announcement) {
         showing.value = null
@@ -418,12 +425,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     }, { flush: 'sync' })
     return {
       grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
-      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome,
+      refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome, refreshOutcomeOpen,
     }
   })!
   const {
     grant, latestRun, target, targetRange, inputs, decision, announcement, notice, visibleEvent, reportView, read, liveRead, building,
-    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome,
+    refreshRange, refreshBlock, canRefresh, settledSeal, canExport, shownSeal, viewKey, freshDecision, openOutcome, refreshOutcomeOpen,
   } = derived
 
   const skewed = () => Math.abs((now() - anchor.wall) - (monotonic() - anchor.mono)) > MAX_CLOCK_SKEW_MS
@@ -1200,6 +1207,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     get busy() { return running !== null || activeDiscovery !== 0 || state.requesting || replacedRead !== null },
     get polling() { return pollTimer !== undefined },
     get blocked() { return blockedRun.value !== null && blockedRun.value === target.value },
+    get outcomeOpen() { return refreshOutcomeOpen.value },
     grant: grant as ComputedRef<DiscoveredGrant | null>,
     latestRun,
     target,
