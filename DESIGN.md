@@ -255,7 +255,8 @@ All buttons use `--radius-lg` (12px). Hover states darken/lighten by ~10%.
 
 - Background: `--card`
 - Border: 1px `--input`, at least 3:1 against the page, cards, `--muted`, `--secondary` and every folder-tinted surface in both themes (WCAG 1.4.11). The [input border contrast test](tests/component/global/input-border-contrast.test.ts) enforces it, including the folder palette in `app/utils/folder-theme.ts`
-- Fills use `dark:bg-input/12` and `dark:hover:bg-input/20`, not `/30` and `/50`, so the stronger token keeps the dark field fill unchanged
+- Folder-tinted dark `--input` is translucent like the global token: white tinted toward the folder colour at 41% alpha (`rgb(r g b / 0.41)`)
+- Dark fills use `dark:bg-input/8` and `dark:hover:bg-input/12`, so placeholder `--muted-foreground` stays at 4.5:1 or above on filled fields on the page, cards and every folder colour
 - Focus: 2px ring in `--ring` (amber)
 - Radius: `--radius-lg`
 - Placeholder text: `--muted-foreground`
