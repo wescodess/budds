@@ -59,9 +59,10 @@ export type FactEvent =
   | { type: 'cycle', run: string, at: number, ok: boolean, confirmed: boolean }
   | { type: 'target', at: number, carry: Carry | null }
   | { type: 'request', request: RequestRecord | null, at: number }
-  | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number }
+  | { type: 'listed', requestId: string | null, latest: string | null, discovery: ReportDiscovery | null, at: number, late?: boolean }
   | { type: 'discovered', phase: SessionPhase, discovery: ReportDiscovery | null, at: number }
   | { type: 'retry', at: number }
+  | { type: 'unstall' }
   | { type: 'verify', at: number, seal: string | null, state: DecisionManifest }
   | { type: 'verified', at: number, ok: boolean }
   | { type: 'expired' }
@@ -176,7 +177,7 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       if (!event.discovery) return { ...listed, request: { ...request, listed: true } }
       const resolvedBy = (id: string | null) => {
         const run = id ? listed.runs[id] : undefined
-        return !!run && run.resolvedAt > 0 && run.resolvedAt < event.at
+        return !!run && run.resolvedAt > 0 && (event.late || run.resolvedAt < event.at)
       }
       const open = !resolvedBy(request.id) && !resolvedBy(request.replacedBy)
       const replacedBy = open && freshest && event.latest && event.latest !== request.id ? event.latest : request.replacedBy
@@ -189,6 +190,8 @@ export function reduce(facts: ReportFacts, event: FactEvent): ReportFacts {
       if (!event.discovery || event.at < enabled.discoveredAt) return { ...enabled, phase: event.phase, discoveryAt: event.at }
       return { ...enabled, phase: event.phase, discovery: event.discovery, discoveryAt: event.at, discoveredAt: event.at, discoveryErrored: false }
     }
+    case 'unstall':
+      return facts.failures ? { ...facts, failures: 0 } : facts
     case 'retry':
       return { ...facts, failures: 0, notice: null, event: null, since: Math.max(facts.since, event.at) }
     case 'verify': {

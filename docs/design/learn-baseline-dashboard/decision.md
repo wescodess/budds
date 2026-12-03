@@ -567,4 +567,23 @@ Resolve these against the real report API before building:
 - Only the attempt's own discovery, and reads issued after it for the selected target (including the exact read of a Refresh that target replaced), decide whether the attempt succeeds. Reads still in flight from before the attempt, and reads for other targets, don't count. Within that scope the 35b rule still holds: any failure is sticky.
 - The model-based harness checks that an attempt issues no manifest, exact or cell read before its own discovery is delivered (unless that discovery timed out), and that every manifest or exact read is for a run that a discovery listed or a Refresh request returned.
 
+### 2026-12-03: one common attempt path (provisional)
+
+**Status:** provisional, auto-accepted under the owner’s standing instruction. No new wording.
+
+**Change:**
+- Every attempt (startup, "Try again", the recheck, renewal and refusal recovery) runs the same path:
+  1. Capture the view.
+  2. Reset the stall count. "Try again" also clears notices.
+  3. Close the attempt's own selection gate.
+  4. Run discovery.
+  5. Open that gate.
+  6. Drop any earlier load and read the selected target fresh.
+- Gates belong to one attempt. A discovery opens only its own attempt's gate, and a newer attempt supersedes an older one, which can then no longer succeed.
+- An attempt succeeds only if a fresh, successful read cycle of its target finished after its own selection, and nothing failed or was refused in its scope.
+- Within a read cycle, the requested run's seal is paged only from a fresh exact "sealed" result in that cycle, never from a cached manifest.
+- Any access refusal that arrives during an attempt fails that attempt, before anything can clear a latch.
+- A listing whose discovery timed out and that arrives after a Refresh has resolved no longer records a replacement for it, so a settled Refresh is never reclaimed. Listings delivered within the deadline still follow the issue-order rule.
+- The model-based harness adds a "Try again" whose read is denied, and checks that any refusal during an attempt makes it fail. Its renewal check now covers only reads in that attempt's scope.
+
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

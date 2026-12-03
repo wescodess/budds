@@ -138,8 +138,9 @@ export function createReportSession(deps: ReportSessionDeps) {
   let issued = 0
   const failedAt = new Map<string | null, number>()
   const markReadFailure = (order: number, tag: string | null) => { failedAt.set(tag, Math.max(failedAt.get(tag) ?? 0, order)) }
-  let selecting = false
-  let selectedAt = 0
+  let selectingFor: number | null = null
+  const selections = new Map<number, number>()
+  let refusedOrder = 0
   let discoverySequence = 0
   let refreshToken = 0
   let exportToken = 0
@@ -440,18 +441,19 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function issuing(at: number) {
     guard(at)
-    if (selecting) throw new Stopped()
+    if (selectingFor !== null) throw new Stopped()
   }
   function refuse(error: unknown, run?: { id: string, at: number }, grantScoped = false) {
     const reason = refusalOf(error)
     if (!reason) return false
     if (!authorized()) return true
+    refusedOrder = ++issued
     if (reason === 'denied' && grantScoped) {
       const grantIn = grant.value?.viewerGrantId
       const blocked = target.value
       invalidate()
-      void verification({}, async () => {
-        const result = await rediscover()
+      void verification({}, async (attempt) => {
+        const result = await rediscover(attempt)
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
           blockedRun.value = blocked
@@ -465,8 +467,8 @@ export function createReportSession(deps: ReportSessionDeps) {
       deniedRuns.add(run.id)
       dispatch({ type: 'refused', seal: run.id, at: ++issued })
       invalidate()
-      void verification({}, async () => {
-        const result = await rediscover()
+      void verification({}, async (attempt) => {
+        const result = await rediscover(attempt)
         if (result !== 'current' || !authorized()) return
         if (state.discoveryErrored) {
           blockedRun.value = run.id
@@ -606,10 +608,10 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function schedulePoll() {
     stopPoll()
-    if (!alive || !decision.value.poll || running || suspended(state.facts) || selecting) return
+    if (!alive || !decision.value.poll || running || suspended(state.facts) || selectingFor !== null) return
     pollTimer = setTimeout(async () => {
       pollTimer = undefined
-      if (selecting) return
+      if (selectingFor !== null) return
       if (await rediscover() === 'current') await load()
     }, POLL_MS)
   }
@@ -665,23 +667,23 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   async function start() {
     if (!commit(() => {})) return
-    await verification({}, async () => {
+    await verification({}, async (attempt) => {
       const order = ++issued
       let found: ReportDiscovery
       try {
         found = await discoverBounded(order, (late) => { if (state.phase === 'failed') enter(late, order) })
       } catch (error) {
         if (!refuse(error)) commit(() => dispatch({ type: 'discovered', phase: 'failed', discovery: null, at: order }))
-        selected()
+        selected(attempt)
         return
       }
       const entered = enter(found, order)
-      selected()
+      selected(attempt)
       if (entered) await load()
     })
   }
 
-  function list(found: ReportDiscovery, requestId: string | null, order: number): 'current' | 'ended' {
+  function list(found: ReportDiscovery, requestId: string | null, order: number, late = false): 'current' | 'ended' {
     const next = currentDiscovery(found, serverLatest())
     const received = firstGrant(next)
     if (!received) {
@@ -702,12 +704,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     }
     if (!commit(() => {
       grantExpiresAt = earliestExpiry(next)
-      dispatch({ type: 'listed', requestId, latest: received.latestRun?.reportRunId ?? null, discovery: next, at: order })
+      dispatch({ type: 'listed', requestId, latest: received.latestRun?.reportRunId ?? null, discovery: next, at: order, late })
     })) return 'ended'
     armExpiry()
     return 'current'
   }
-  async function rediscover(): Promise<'current' | 'superseded' | 'ended'> {
+  async function rediscover(owner?: number): Promise<'current' | 'superseded' | 'ended'> {
     if (!commit(() => {})) return 'ended'
     const ordinal = ++discoverySequence
     const order = ++issued
@@ -715,12 +717,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     activeDiscovery = ordinal
     let found: ReportDiscovery
     try {
-      found = await discoverBounded(order, (late) => { if (ordinal === discoverySequence) list(late, requestId, order) })
+      found = await discoverBounded(order, (late) => { if (ordinal === discoverySequence) list(late, requestId, order, true) })
     } catch (error) {
       if (!alive) return 'ended'
       if (ordinal !== discoverySequence) return 'superseded'
       if (!refuse(error)) commit(() => dispatch({ type: 'listed', requestId, latest: null, discovery: null, at: order }))
-      if (selecting) selected()
+      if (owner !== undefined) selected(owner)
       return alive ? 'current' : 'ended'
     } finally {
       if (activeDiscovery === ordinal) activeDiscovery = 0
@@ -728,14 +730,15 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!alive) return 'ended'
     if (ordinal !== discoverySequence) return 'superseded'
     const result = list(found, requestId, order)
-    if (selecting) selected()
+    if (owner !== undefined) selected(owner)
     return result
   }
-  function selected() {
-    selecting = false
-    selectedAt = issued
+  function selected(owner: number) {
+    if (selectingFor !== owner) return
+    selectingFor = null
+    selections.set(owner, issued)
     if (running) invalidate()
-    drive()
+    void load()
   }
 
   async function pageChain(manifest: SealedManifest, at: number): Promise<ReportCell[] | 'refused'> {
@@ -794,7 +797,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     guard(at)
     return result
   }
-  async function readExact(reportRunId: string, at: number): Promise<DecisionRequested> {
+  type ExactRead = { status: DecisionRequested, seal: SealedManifest | null }
+  async function readExact(reportRunId: string, at: number): Promise<ExactRead> {
     issuing(at)
     const order = ++issued
     const failed = ((tag: string | null) => () => markReadFailure(order, tag))(target.value)
@@ -808,11 +812,12 @@ export function createReportSession(deps: ReportSessionDeps) {
     try {
       const manifest = await bounded(call, true, failed)
       guard(at)
-      return exactStatus(manifest, reportRunId)
+      const status = exactStatus(manifest, reportRunId)
+      return { status, seal: status === 'sealed' ? manifest as SealedManifest : null }
     } catch (error) {
       if (error instanceof Stopped || refusalOf(error)) throw error
       if (error instanceof TimedOut && owns()) dispatch({ type: 'exact', run: reportRunId, at: order, manifest: null })
-      return 'unknown'
+      return { status: 'unknown', seal: null }
     }
   }
 
@@ -849,18 +854,17 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (pending && reportRunId !== current.id) readReplacedExact(current.id, at)
       const ownExact = pending && reportRunId === current.id
       const exact = ownExact ? await readExact(reportRunId, at) : null
-      if (exact === 'building') confirmed = true
-      const exactSeal = exact === 'sealed' ? state.facts.seals[reportRunId]?.manifest : undefined
-      if (exactSeal && await readCells(exactSeal, at) !== 'refused') return finish(true)
+      if (exact?.status === 'building') confirmed = true
+      if (exact?.seal && await readCells(exact.seal, at) !== 'refused') return finish(true)
       let manifest = await readManifest(reportRunId, at)
       if (manifest.status === 'building') confirmed = true
       for (let attempt = 0; manifest.status === 'sealed'; attempt++) {
         if (attempt === 3) throw new Error('Report page unavailable')
         let page: SealedManifest = manifest
         if (manifest.reportRunId !== reportRunId) {
-          if (!ownExact && await readExact(reportRunId, at) === 'building') confirmed = true
-          const own = state.facts.seals[reportRunId]
-          if (own && !sealRefused(state.facts, reportRunId)) page = own.manifest
+          const fresh = ownExact ? exact : await readExact(reportRunId, at)
+          if (fresh?.status === 'building') confirmed = true
+          if (fresh?.seal && !sealRefused(state.facts, reportRunId)) page = fresh.seal
           else if (targetRange.value && !inRange(page, targetRange.value)) throw new Error('Report outside the enrollment range')
         }
         if (await readCells(page, at) !== 'refused') break
@@ -878,7 +882,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   function load(): Promise<void> {
-    if (!deps.transport || !alive || !grant.value || suspended(state.facts) || selecting) return Promise.resolve()
+    if (!deps.transport || !alive || !grant.value || suspended(state.facts) || selectingFor !== null) return Promise.resolve()
     if (running) {
       if (cycle !== generation) again = true
       return running
@@ -901,32 +905,38 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
 
   function attemptSucceeded(at: number) {
-    if (!alive || state.discoveryErrored || state.facts.discoveryAt < at || state.facts.phase !== 'ready' || !grant.value || suspended(state.facts)) return false
-    if ((failedAt.get(null) ?? 0) > at) return false
-    return !target.value || (failedAt.get(target.value) ?? 0) <= Math.max(at, selectedAt)
+    const selection = selections.get(at)
+    if (selection === undefined || !alive || state.discoveryErrored || state.facts.discoveryAt < at || state.facts.phase !== 'ready' || !grant.value || suspended(state.facts)) return false
+    if (refusedOrder > at || (failedAt.get(null) ?? 0) > at) return false
+    const current = target.value
+    if (!current) return true
+    return (failedAt.get(current) ?? 0) <= selection && (state.facts.runs[current]?.settled ?? 0) > selection
   }
   let gates = 0
   let deferredOutcome: 'retry' | 'recheck' | null = null
-  async function verification(options: { action?: 'retry' | 'recheck', prepare?: () => void }, body: () => Promise<unknown>) {
+  async function verification(options: { action?: 'retry' | 'recheck', prepare?: () => void }, body: (attempt: number) => Promise<unknown>) {
     if (!alive) return false
     const at = ++issued
     if (state.facts.phase === 'ready') heldView.value ??= { view: reportView.value, building: building.value }
     dispatch({ type: 'verify', at, seal: shownSeal.value, state: read.value.state })
-    selecting = true
+    selectingFor = at
     stopPoll()
+    dispatch({ type: 'unstall' })
     options.prepare?.()
     state.rechecking = ++gates > 0
     if (options.action) begin(options.action, null)
     let ok = false
     try {
-      await body()
+      await body(at)
       await settle()
       ok = attemptSucceeded(at)
+      selections.delete(at)
     } finally {
       if (alive) {
         dispatch({ type: 'verified', at, ok })
         if (state.facts.attempt?.ok !== null) heldView.value = null
-        if (selecting) selected()
+        if (selectingFor === at) selected(at)
+        selections.delete(at)
         if (ok) {
           blockedRun.value = null
           deniedRuns.clear()
@@ -945,12 +955,12 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   async function retryList() {
     if (state.rechecking || !commit(() => {})) return
-    await verification({ action: 'retry', prepare: () => dispatch({ type: 'retry', at: ++issued }) }, async () => {
-      if (await rediscover() === 'current') await load()
+    await verification({ action: 'retry', prepare: () => dispatch({ type: 'retry', at: ++issued }) }, async (attempt) => {
+      if (await rediscover(attempt) === 'current') await load()
     })
   }
   async function recheck() {
-    await verification({ action: 'recheck' }, () => rediscover())
+    await verification({ action: 'recheck' }, attempt => rediscover(attempt))
   }
 
   async function refresh() {
@@ -1130,8 +1140,8 @@ export function createReportSession(deps: ReportSessionDeps) {
     credential = authority
     syncToken()
     armExpiry()
-    void verification({}, async () => {
-      if (await rediscover() === 'current' && alive) await load()
+    void verification({}, async (attempt) => {
+      if (await rediscover(attempt) === 'current' && alive) await load()
     })
   }
 

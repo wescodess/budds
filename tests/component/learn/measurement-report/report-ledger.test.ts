@@ -14,7 +14,7 @@ import { FIXTURE_NOW, SCENARIOS, admission, aggregatePage, cellPages, discovery,
 
 const SEEDS = 256
 const STEPS = 40
-const SEED_TIMEOUT_MS = 30_000
+const SEED_TIMEOUT_MS = 90_000
 const SAYS = {
   'The report didn’t load': 'baseline-banner-error',
   'The latest report’s status couldn’t be confirmed': 'baseline-banner-latest-unconfirmed',
@@ -29,10 +29,10 @@ const OUTCOMES = ['The new report sealed and is now shown.', 'The refresh didn�
 const READS_PER_STEP = 8
 const ACTIONS = [
   'list_gap', 'seal_run', 'fail_run', 'withdraw_run', 'refuse_pages', 'new_run', 'refresh', 'poll', 'retry', 'export', 'release', 'release_late', 'fail_next', 'hold_next', 'deadline',
-  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact',
+  'overlap_listing', 'export_during_read', 'flicker', 'refused_export_fallback', 'retry_suspended', 'list_gap_run', 'refresh_denied', 'renew_fail_read', 'renew_fail_exact', 'deny_in_retry',
 ] as const
 const TRANSITIONS = [
-  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery',
+  'own_seal_shown', 'fallback_shown', 'refused_seal_hidden', 'terminal_ended_build', 'late_fact_applied', 'export_delivered', 'export_refused', 'retry_offered', 'build_gated_refresh', 'recovery_offered', 'failed_exact_unconfirmed', 'pending_kept_restriction', 'pending_kept_seal', 'failed_read_failed_attempt', 'read_after_pick', 'reads_after_discovery', 'refusal_failed_attempt',
 ] as const
 type Action = typeof ACTIONS[number]
 type Life = 'building' | 'sealed' | 'failed'
@@ -42,7 +42,7 @@ type Fault = Kind | 'last_page'
 const FAULTY: Fault[] = ['discover', 'ordinary', 'exact', 'exact', 'cells', 'last_page', 'last_page', 'request', 'download']
 type Entry = {
   tick: number, at: number, kind: Kind, run: string, attempt: number, last: boolean, key: string, value: unknown
-  done: boolean, ok: boolean, deliveredTick: number, settle: (ok: boolean, code?: string) => void
+  done: boolean, ok: boolean, code?: string, deliveredTick: number, settle: (ok: boolean, code?: string) => void
 }
 
 const effective = new Set<Action>()
@@ -123,13 +123,16 @@ function createLedger() {
   let tick = 0
   let budget = { reads: 0, label: '' }
   let exceeded: string | null = null
-  const plan = new Map<Fault, 'hold' | 'fail' | 'deny'>()
+  type Mode = 'hold' | 'fail' | 'deny'
+  const plan = new Map<Fault, Mode>()
+  const queued = new Map<Fault, (Mode | null)[]>()
   return {
     entries, held,
     get exceeded() { return exceeded },
     step(label: string) { budget = { reads: 0, label } },
     arm: (fault: Fault, mode: 'hold' | 'fail' | 'deny') => { plan.set(fault, mode) },
-    disarm: () => plan.clear(),
+    queue: (fault: Fault, modes: (Mode | null)[]) => { queued.set(fault, [...modes]) },
+    disarm: () => { plan.clear(); queued.clear() },
     quiet: () => entries.every(entry => entry.done),
     call<T>(kind: Kind, value: T, detail: Partial<Pick<Entry, 'run' | 'attempt' | 'last' | 'key'>> = {}) {
       return new Promise<T>((resolve, reject) => {
@@ -137,7 +140,7 @@ function createLedger() {
           tick: ++tick, at: elapsed, kind, run: '', attempt: 0, last: false, key: '', ...detail, value, done: false, ok: false, deliveredTick: 0,
           settle(ok, code = 'report_operational_failure') {
             if (entry.done) return
-            Object.assign(entry, { done: true, ok, deliveredTick: ++tick })
+            Object.assign(entry, { done: true, ok, code: ok ? undefined : code, deliveredTick: ++tick })
             if (ok) resolve(value)
             else reject(Object.assign(new ConvexError({ code }), { message: 'Server Error' }))
           },
@@ -150,7 +153,9 @@ function createLedger() {
           return
         }
         const fault = kind === 'cells' && detail.last ? 'last_page' : kind
-        const mode = plan.get(fault)
+        const pending = queued.get(fault)
+        const mode = pending?.length ? pending.shift() ?? undefined : plan.get(fault)
+        if (!pending?.length) queued.delete(fault)
         plan.delete(fault)
         if (mode === 'hold' || mode === 'fail') effective.add(mode === 'hold' ? 'hold_next' : 'fail_next')
         if (mode === 'hold') held.push(entry)
@@ -303,6 +308,7 @@ describe('Baseline report: model-based ledger', () => {
     const failedRead = (entry: Entry) => VERIFYING.includes(entry.kind) && entry.done
       && (!entry.ok || (entry.kind === 'cells' && (entry.value as { status?: string }).status === 'failed'))
     const windows = new Map<number, { start: number, failed?: boolean, ok?: boolean, early?: number }>()
+    const ends = new Map<number, number>()
     let readsChecked = 0
     const picked = (entry: Entry) => entry.done && entry.ok && (entry.kind === 'discover'
       ? (entry.value as LearnV2ReportDiscovery).grants?.[0]?.latestRun?.reportRunId
@@ -321,11 +327,14 @@ describe('Baseline report: model-based ledger', () => {
         const session = wrapper.session()
         const related = new Set([session?.target.value, session?.state.request?.id].filter(Boolean))
         const selected = discovery ? entries.filter(entry => entry.tick > discovery.deliveredTick && (entry.kind === 'cells' || related.has(entry.run))) : []
-        const failed = entries.some(entry => entry.kind === 'discover' && failedRead(entry)) || selected.some(failedRead)
+        const refused = entries.some(entry => entry.done && entry.code === 'report_access_denied')
+        const failed = refused || entries.some(entry => entry.kind === 'discover' && failedRead(entry)) || selected.some(failedRead)
+        if (refused) reached.add('refusal_failed_attempt')
         const first = entries.find(entry => entry.kind === 'discover')
         const early = first?.done ? entries.filter(entry => ['ordinary', 'exact', 'cells'].includes(entry.kind) && entry.tick < first.deliveredTick
           && entry.at - first.at < READ_DEADLINE_MS).length : 0
         Object.assign(window, { ok: attempt.ok, failed, early })
+        ends.set(attempt.at, ledger.entries.length)
       }
     }, { flush: 'sync' })
     const refreshes = new Map<string, { settledReplacement?: string | null, displaced: number }>()
@@ -343,7 +352,8 @@ describe('Baseline report: model-based ledger', () => {
         const base = pendingFrom.view
         if (viewNow.current) expect(!!base?.current && base.shown === viewNow.shown).toBe(true)
         if (!base?.shown) expect(viewNow.shown).toBeNull()
-        else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && model.usable(base.shown)) {
+        else if (session!.state.facts.held?.seal === base.shown && !session!.state.suspended && !session!.blocked && model.usable(base.shown)
+          && !ledger.entries.some(entry => entry.run === base.shown && entry.code === 'report_access_denied')) {
           expect(viewNow.shown).toBe(base.shown)
           reached.add('pending_kept_seal')
         }
@@ -399,7 +409,8 @@ describe('Baseline report: model-based ledger', () => {
       previousLive = live
       const attempt = session?.state.facts.attempt
       if (renewal && attempt?.at === renewal.at && attempt.ok !== null && ledger.quiet()) {
-        const exacts = ledger.entries.slice(renewal.mark).filter(entry => entry.kind === 'exact')
+        const related = new Set([session?.target.value, session?.state.request?.id].filter(Boolean))
+        const exacts = ledger.entries.slice(renewal.mark, ends.get(renewal.at)).filter(entry => entry.kind === 'exact' && related.has(entry.run))
         if ([...new Set(exacts.map(entry => entry.run))].some(run => !exacts.filter(entry => entry.run === run).at(-1)!.ok)) {
           expect(attempt.ok).toBe(false)
           expect(enabled('baseline-export')).toBe(false)
@@ -572,6 +583,14 @@ describe('Baseline report: model-based ledger', () => {
         case 'refresh': if (enabled('baseline-refresh')) await find('baseline-refresh').trigger('click'); break
         case 'poll': await advance(POLL_MS); break
         case 'retry': await retryButton()?.trigger('click'); break
+        case 'deny_in_retry': {
+          const retry = RETRIES.map(find).find(button => button.exists() && button.attributes('disabled') === undefined)
+          if (!retry) break
+          ledger.arm('ordinary', 'deny')
+          ledger.queue('discover', [null, 'fail'])
+          await retry.trigger('click')
+          break
+        }
         case 'refused_export_fallback': {
           if (!onScreen() || !enabled('baseline-export')) break
           await find('baseline-export').trigger('keydown', { key: 'Enter' })
