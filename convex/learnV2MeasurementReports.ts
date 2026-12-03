@@ -770,7 +770,8 @@ async function resolveView(ctx: MutationCtx, refresh: Id<'learnMeasurementReport
   if (!scope) return { userId, audits: [], result: { version, status: 'no_grant', serverTime } }
   const { entry, approval, scopeDigest, latestRun } = scope
   const requested = refresh ? await ctx.db.get(refresh) : null
-  const request = requested && approvedReportRunControl(requested, approval, scopeDigest) ? requested : null
+  const own = requested && requested.userId === userId && requested.cohortVersion === approval.cohortVersion && requested.epoch === approval.epoch ? requested : null
+  const request = own && approvedReportRunControl(own, approval, scopeDigest) ? own : null
   const target = request && (!latestRun || request._id === latestRun._id || request.createdAt > latestRun.createdAt) ? request : latestRun
   const budget = { ranges: 0, bytes: 0 }
   let status: 'sealed' | 'building' | 'ended' = 'ended'
@@ -792,8 +793,8 @@ async function resolveView(ctx: MutationCtx, refresh: Id<'learnMeasurementReport
     if (result.isDone) break
   }
   const decision = decideReportView({
-    now: serverTime, enrollableFrom: entry.enrollableFrom, complete: isComplete, pagesFailed, request: request?._id ?? null,
-    target: target && { id: target._id, start: target.enrollmentStartAt, end: target.enrollmentEndAt, cutoff: target.cutoff, status },
+    now: serverTime, enrollableFrom: entry.enrollableFrom, complete: isComplete, pagesFailed, request: own && { id: own._id, createdAt: own.createdAt },
+    target: target && { id: target._id, start: target.enrollmentStartAt, end: target.enrollmentEndAt, cutoff: target.cutoff, createdAt: target.createdAt, status },
     shown: shown && { id: shown.run._id, start: shown.run.enrollmentStartAt, end: shown.run.enrollmentEndAt },
   })
   const audits: ReportViewAudit[] = [{ reportRunId: shown?.run._id ?? target?._id ?? null, action: 'manifest',

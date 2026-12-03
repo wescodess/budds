@@ -57,12 +57,12 @@ const shown = () => {
 const cellsOf = () => state === 'complete' || state === 'unreported' || state === 'refresh-declined' ? SCENARIOS.complete() : state === 'three-populations' ? SCENARIOS.threePopulations() : SCENARIOS.partial()
 const pageAt = (cursor: string | null) => cellPages('run_sealed', cellsOf())[cursor === null ? 0 : Number(cursor) / 8]!
 const transport: ReportTransport = {
-  view: async () => state === 'loading' ? new Promise(() => {}) : fixture.view(),
+  view: async () => fixture.view(),
   readCells: async (_id, cursor) => pageAt(cursor),
   request: async () => ({ version: 'learn-v2.measurement-report.v3', status: 'unavailable', reasonCodes: ['protocol_not_frozen'] }),
   download: async (_id, cursor) => aggregatePage(shown(), pageAt(cursor)),
 }
-const authority = computed(() => ({ principal: 'fixture-viewer', expiresAt: Number.MAX_SAFE_INTEGER }))
+const authority = computed(() => ({ principal: 'fixture-viewer', expiresAt: state === 'loading' ? FIXTURE_NOW : Number.MAX_SAFE_INTEGER }))
 const reports = useReportSessions({
   full: true, enabled: true, transport,
   viewer: { authority, account: computed(() => authority.value.principal), current: () => authority.value, mismatch: computed(() => false) },

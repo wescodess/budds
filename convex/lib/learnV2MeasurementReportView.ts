@@ -9,10 +9,10 @@ export type ReportViewFacts = {
   now: number
   enrollableFrom: number
   complete: boolean
-  target: Range & { id: RunId, cutoff: number, status: 'sealed' | 'building' | 'ended' } | null
+  target: Range & { id: RunId, cutoff: number, createdAt: number, status: 'sealed' | 'building' | 'ended' } | null
   shown: Range & { id: RunId } | null
   pagesFailed: boolean
-  request: RunId | null
+  request: { id: RunId, createdAt: number } | null
 }
 
 export const REPORT_MAX_RANGE_MS = 90 * 86_400_000
@@ -32,10 +32,13 @@ function viewOf(facts: ReportViewFacts): Ready['view'] {
 function outcomeOf(facts: ReportViewFacts, building: boolean): Pick<Ready, 'outcome' | 'announcement'> {
   const { request, target, shown } = facts
   if (!request) return { outcome: null, announcement: null }
+  if (facts.pagesFailed) return { outcome: 'open', announcement: null }
+  if (facts.complete && shown?.id === request.id) return { outcome: 'sealed', announcement: 'sealed' }
   if (building) return { outcome: 'open', announcement: shown ? 'building' : 'building_first' }
-  if (!facts.complete || facts.pagesFailed) return { outcome: 'open', announcement: null }
-  if (shown?.id === request) return { outcome: 'sealed', announcement: 'sealed' }
-  if (target && target.id !== request && target.status === 'sealed' && shown?.id === target.id) return { outcome: 'displaced', announcement: 'displaced' }
+  if (!facts.complete) return { outcome: 'open', announcement: null }
+  if (target && target.id !== request.id && target.status === 'sealed' && shown?.id === target.id && target.createdAt > request.createdAt) {
+    return { outcome: 'displaced', announcement: 'displaced' }
+  }
   return { outcome: 'ended', announcement: 'ended' }
 }
 

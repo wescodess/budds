@@ -7,12 +7,13 @@ import ReportScreen from '~/components/learn/measurement-report/ReportScreen.vue
 import { formatDateTime, type ReportTransport, type RequestArgs } from '~/components/learn/measurement-report/model'
 import { useReportSessions, type ReportSessions } from '~/components/learn/measurement-report/useReportSessions'
 import { POLL_MS, STALL_AFTER } from '~/components/learn/measurement-report/reportSession'
-import type { ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
-import type { LearnV2ReportCells, LearnV2ReportRequest, LearnV2ReportView } from '~~/convex/lib/learnV2PublicContract'
+import { reportPageLimit } from '~/components/learn/measurement-report/reportPages'
+import { HANDSHAKE_MS, type ReportAuthority } from '~/components/learn/measurement-report/useReportViewer'
+import type { LearnV2ReportCells, LearnV2ReportDiscovery, LearnV2ReportRequest, LearnV2ReportView } from '~~/convex/lib/learnV2PublicContract'
 import type { LearnPublishedReportMetric } from '~~/shared/learn-v2-measurement-report'
 import {
   FIXTURE_CUTOFF, FIXTURE_END, FIXTURE_FROZEN_AT, FIXTURE_NOW, FIXTURE_START, SCENARIOS, admission, aggregatePage, cellPages,
-  failedReceipt, noGrantView, reportView, sealedManifest, type ViewSpec,
+  discovery, failedReceipt, noGrantView, reportView, sealedManifest, type ViewSpec,
 } from '~~/tests/fixtures/learn-v2-baseline-dashboard'
 
 type Seal = NonNullable<ViewSpec['seal']>
@@ -39,6 +40,7 @@ function transport(initial: Server, clock: () => number) {
       const spec = typeof server === 'function' ? server(refresh) : server
       if (isView(spec)) return spec
       if (spec.seal?.manifest.status === 'sealed') seals[spec.seal.manifest.reportRunId] = spec.seal
+      if (spec.expiresAt !== undefined && spec.expiresAt <= clock()) return noGrantView(clock())
       return reportView({ inline: 8, now: clock(), request: refresh, ...spec })
     }),
     readCells: vi.fn(async (id: string, cursor: string | null): Promise<LearnV2ReportCells> => pageAt(id, cursor)),
@@ -48,11 +50,13 @@ function transport(initial: Server, clock: () => number) {
   return { api: api as typeof api & ReportTransport, set: (next: Server) => { server = next } }
 }
 
+type Api = ReturnType<typeof transport>['api']
 const hosts: { unmount: () => void }[] = []
 const VIEWER: ReportAuthority = { principal: 'viewer-a', expiresAt: Number.MAX_SAFE_INTEGER }
 
-async function mount(initial: Server, options: { now?: () => number, authority?: ReportAuthority | null } = {}) {
+async function mount(initial: Server, options: { now?: () => number, authority?: ReportAuthority | null, setup?: (api: Api) => void } = {}) {
   const { api, set } = transport(initial, options.now ?? (() => FIXTURE_NOW))
+  options.setup?.(api)
   const authority = ref<ReportAuthority | null>(options.authority === undefined ? VIEWER : options.authority)
   const mismatch = ref(false)
   const reload = vi.fn()
@@ -99,8 +103,20 @@ const clock = (at = FIXTURE_NOW) => {
 }
 function deferred<T = void>() {
   let resolve: (value: T) => void = () => {}
-  const promise = new Promise<T>((done) => { resolve = done })
-  return { promise, resolve }
+  let reject: (error: unknown) => void = () => {}
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+function clipboard(write: (text: string) => Promise<void> = async () => {}) {
+  const writeText = vi.fn(write)
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+  return writeText
+}
+async function copy(wrapper: Wrapper) {
+  await wrapper.get('[data-testid="baseline-export"]').trigger('keydown', { key: 'Enter' })
+  await flushPromises()
+  ;(document.querySelector('[data-testid="baseline-export-reference"]') as HTMLElement).click()
+  await flushPromises()
 }
 function exportSpies() {
   const created: Blob[] = []
@@ -771,5 +787,294 @@ describe('Baseline report: refusals fail closed', () => {
     expect(status(wrapper)).toBe('active')
     expect(attr(wrapper, 'baseline-report', 'data-view')).toBe('sealed')
     expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(false)
+  })
+})
+
+describe('Baseline report: copy reference', () => {
+  it('copies the shown seal and announces each copy', async () => {
+    const writeText = clipboard()
+    const { wrapper } = await mount(sealedSpec())
+    await copy(wrapper)
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Report run_sealed · cutoff 2026-11-24T06:00:00.000Z'))
+    expect(text(wrapper, 'baseline-live')).toMatch(/^Copied report reference /)
+    const first = text(wrapper, 'baseline-live')
+    await copy(wrapper)
+    expect(writeText).toHaveBeenCalledTimes(2)
+    expect(text(wrapper, 'baseline-live')).toBe(first)
+  })
+
+  it('announces a clipboard failure', async () => {
+    clipboard(async () => { throw new Error('denied') })
+    const { wrapper } = await mount(sealedSpec())
+    await copy(wrapper)
+    expect(text(wrapper, 'baseline-live')).toBe('Couldn’t copy the report reference.')
+  })
+
+  it('keeps Export and Copy off while a Refresh command is pending', async () => {
+    const writeText = clipboard()
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await click(wrapper, 'baseline-refresh')
+    expect(attr(wrapper, 'baseline-export', 'disabled')).toBeDefined()
+    expect(await reports().session.value!.copyReference(text => navigator.clipboard.writeText(text))).toBe(false)
+    expect(writeText).not.toHaveBeenCalled()
+    request.resolve({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    await flushPromises()
+    expect(attr(wrapper, 'baseline-export', 'disabled')).toBeUndefined()
+  })
+})
+
+describe('Baseline report: export stops', () => {
+  it('reports a failed export page and downloads nothing', async () => {
+    const { created } = exportSpies()
+    const { wrapper, api } = await mount(sealedSpec())
+    api.download.mockRejectedValueOnce(new Error('network'))
+    await startExport(wrapper)
+    expect(created).toHaveLength(0)
+    expect(text(wrapper, 'baseline-banner-notice')).toBe('Export failedNothing was downloaded.')
+  })
+
+  it('stops before the next page when the grant expires mid-export', async () => {
+    const now = clock()
+    const { created, clicks } = exportSpies()
+    const { wrapper, api } = await mount(sealedSpec(seal(), { expiresAt: FIXTURE_NOW + 60_000 }), { now })
+    const original = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (id, cursor) => {
+      vi.advanceTimersByTime(60_000)
+      return original(id, cursor)
+    })
+    await startExport(wrapper)
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+    expect(clicks).not.toHaveBeenCalled()
+  })
+
+  it('cancels an export in progress as soon as Refresh starts, even if the seal stays the same', async () => {
+    const { created } = exportSpies()
+    const { wrapper, api } = await mount(sealedSpec())
+    const page = deferred()
+    const original = api.download.getMockImplementation()!
+    api.download.mockImplementation(async (id, cursor) => {
+      await page.promise
+      return original(id, cursor)
+    })
+    const request = deferred<LearnV2ReportRequest>()
+    api.request.mockReturnValueOnce(request.promise)
+    await startExport(wrapper)
+    await click(wrapper, 'baseline-refresh')
+    page.resolve()
+    await flushPromises()
+    request.resolve({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledTimes(1)
+    expect(created).toHaveLength(0)
+  })
+})
+
+describe('Baseline report: continuation pages', () => {
+  it('rereads the view once when a continuation page returns a receipt', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    api.readCells.mockResolvedValueOnce(failedReceipt() as never)
+    await reports().session.value!.load()
+    expect(api.view).toHaveBeenCalledTimes(3)
+    expect(attr(wrapper, 'baseline-report', 'data-view')).toBe('sealed')
+    api.readCells.mockResolvedValueOnce(failedReceipt() as never)
+    await reports().session.value!.load()
+    expect(attr(wrapper, 'baseline-report', 'data-view')).toBe('sealed')
+    expect(status(wrapper)).toBe('active')
+  })
+
+  it('keeps the shown seal unconfirmed when a continuation page fails', async () => {
+    const { wrapper, api, reports } = await mount(sealedSpec())
+    api.readCells.mockRejectedValueOnce(new Error('network'))
+    await reports().session.value!.load()
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    expect(attr(wrapper, 'baseline-export', 'disabled')).toBeDefined()
+  })
+
+  it('fails the read instead of paging forever', async () => {
+    const page = cellPages('run_sealed', SCENARIOS.complete())[1]!
+    const { wrapper, api } = await mount(sealedSpec(), { setup: api => api.readCells.mockImplementation(async () => ({ ...page, isDone: false, cursor: '8' })) })
+    expect(api.readCells).toHaveBeenCalledTimes(reportPageLimit())
+    expect(status(wrapper)).toBe('failed')
+  })
+})
+
+describe('Baseline report: reads settle in order', () => {
+  it('drops an older view that arrives after a newer one', async () => {
+    const { wrapper, api, set, reports } = await mount(sealedSpec())
+    const session = reports().session.value!
+    const older = deferred<LearnV2ReportView>()
+    api.view.mockImplementationOnce(() => older.promise)
+    void session.load()
+    set(sealedSpec(seal('run_next', SCENARIOS.complete(), { cutoff: FIXTURE_NOW })))
+    await session.load()
+    older.resolve(reportView({ inline: 8, ...sealedSpec(seal('run_old', SCENARIOS.partial())) }))
+    await flushPromises()
+    expect(text(wrapper, 'baseline-meta')).toContain('Cutoff 1 Dec 2026, 09:00 UTC')
+    expect(api.readCells.mock.calls.every(([id]) => id === 'run_sealed' || id === 'run_next')).toBe(true)
+  })
+
+  it('keeps one polite live region while notices and banners show', async () => {
+    const { wrapper, api } = await mount(sealedSpec())
+    api.request.mockResolvedValueOnce({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    await click(wrapper, 'baseline-refresh')
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(true)
+    expect(wrapper.findAll('[aria-live]')).toHaveLength(1)
+    expect(wrapper.findAll('[role="status"]')).toHaveLength(1)
+  })
+
+  it('clears a notice when another viewer’s build starts over the same seal', async () => {
+    const { wrapper, api, set, reports } = await mount(sealedSpec())
+    api.request.mockResolvedValueOnce({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    await click(wrapper, 'baseline-refresh')
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(true)
+    set({ ...BUILDING, seal: seal() })
+    await reports().session.value!.load()
+    expect(wrapper.find('[data-testid="baseline-banner-building"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+  })
+})
+
+describe('Baseline report: Refresh recovery', () => {
+  it('keeps polling after a failed read right after Refresh is accepted, then lends focus to Try again when reads stall', async () => {
+    clock()
+    const { wrapper, api, set } = await mount(sealedSpec())
+    const original = api.view.getMockImplementation()!
+    api.view.mockRejectedValue(new Error('network'))
+    const refresh = wrapper.get('[data-testid="baseline-refresh"]').element as HTMLButtonElement
+    refresh.focus()
+    await click(wrapper, 'baseline-refresh')
+    expect(api.request).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="baseline-unconfirmed-retry"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(api.view).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(POLL_MS * STALL_AFTER)
+    expect(api.view).toHaveBeenCalledTimes(1 + STALL_AFTER)
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-unconfirmed-retry"]').element)
+    api.view.mockImplementation(original)
+    set(sealedSpec(seal('run_next', SCENARIOS.complete(), { cutoff: FIXTURE_NOW })))
+    await click(wrapper, 'baseline-unconfirmed-retry')
+    expect(api.view).toHaveBeenLastCalledWith('run_next')
+    expect(text(wrapper, 'baseline-live')).toBe('The new report sealed and is now shown.')
+  })
+
+  it('moves focus from Try again to Refresh once the error clears', async () => {
+    const { wrapper, set } = await mount({ ...sealedSpec(), pagesFailed: true })
+    const retry = wrapper.get('[data-testid="baseline-error-retry"]').element as HTMLButtonElement
+    retry.focus()
+    set(sealedSpec())
+    await click(wrapper, 'baseline-error-retry')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="baseline-refresh"]').element)
+  })
+
+  it('keeps focus on Refresh when the server declines it', async () => {
+    const { wrapper, api } = await mount(sealedSpec())
+    api.request.mockResolvedValueOnce({ version: VERSION, status: 'unavailable', reasonCodes: ['protocol_not_frozen'] })
+    const refresh = wrapper.get('[data-testid="baseline-refresh"]').element as HTMLButtonElement
+    refresh.focus()
+    await click(wrapper, 'baseline-refresh')
+    await flushPromises()
+    expect(document.activeElement).toBe(refresh)
+  })
+
+  it('rereads the view on a disabled Refresh receipt instead of showing a notice', async () => {
+    const { wrapper, api, set } = await mount(sealedSpec())
+    api.request.mockResolvedValueOnce({ version: VERSION, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] })
+    set({ version: VERSION, status: 'disabled' })
+    await click(wrapper, 'baseline-refresh')
+    expect(wrapper.find('[data-testid="baseline-banner-notice"]').exists()).toBe(false)
+    expect(status(wrapper)).toBe('not_found')
+  })
+})
+
+describe('Baseline report: credentials', () => {
+  it('offers Reload when an expired token is not renewed', async () => {
+    const now = clock()
+    const { wrapper } = await mount(sealedSpec(), { now, authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 5_000 } })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(attr(wrapper, 'baseline-report', 'data-view')).toBe('loading')
+    await vi.advanceTimersByTimeAsync(HANDSHAKE_MS)
+    expect(status(wrapper)).toBe('auth_failed')
+    expect(wrapper.find('[data-testid="baseline-auth-reload"]').exists()).toBe(true)
+  })
+
+  it('keeps the report hidden after renewal until the new read commits', async () => {
+    const now = clock()
+    const { wrapper, api, authority } = await mount(sealedSpec(), { now, authority: { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 5_000 } })
+    await vi.advanceTimersByTimeAsync(5_000)
+    const read = deferred<LearnV2ReportView>()
+    api.view.mockImplementationOnce(() => read.promise)
+    authority.value = { principal: 'viewer-a', expiresAt: FIXTURE_NOW + 3_600_000 }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(false)
+    read.resolve(reportView({ inline: 8, now: Date.now(), ...sealedSpec() }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="baseline-tile-today-vlg-7"]').exists()).toBe(true)
+  })
+
+  it('records a refusal that arrives after its session ended', async () => {
+    const { api, reports } = await mount(sealedSpec())
+    const page = deferred<LearnV2ReportCells>()
+    api.readCells.mockImplementationOnce(() => page.promise)
+    void reports().session.value!.load()
+    await flushPromises()
+    window.dispatchEvent(new Event('pagehide'))
+    await flushPromises()
+    page.reject(refused('report_access_denied'))
+    await flushPromises()
+    expect(useState<{ account: string } | null>('learn-report-refused-account').value?.account).toBe('viewer-a')
+  })
+})
+
+describe('Baseline report: two controllers', () => {
+  async function mountPair(found: () => LearnV2ReportDiscovery, initial: Server) {
+    const { api, set } = transport(initial, () => FIXTURE_NOW)
+    const discover = vi.fn(async () => found())
+    const authority = computed<ReportAuthority>(() => VIEWER)
+    const viewer = { authority, account: computed(() => VIEWER.principal), current: () => VIEWER, mismatch: computed(() => false), refresh: vi.fn() }
+    useState('learn-report-denied-account').value = null
+    useState('learn-report-refused-account').value = null
+    let page: ReportSessions | null = null
+    let sidebar: ReportSessions | null = null
+    const Host = defineComponent({
+      setup() {
+        page = useReportSessions({ full: true, enabled: true, viewer, transport: api, reload: vi.fn() })
+        sidebar = useReportSessions({ full: false, enabled: true, viewer, discover, reload: vi.fn() })
+        return () => h(ReportScreen, { reports: page! })
+      },
+    })
+    const wrapper = await mountSuspended(Host, { attachTo: document.body })
+    hosts.push(wrapper)
+    await flushPromises()
+    return { wrapper, api, set, discover, page: () => page!, sidebar: () => sidebar! }
+  }
+
+  it('settles when neither controller has a grant', async () => {
+    const { api, discover, page, sidebar } = await mountPair(() => ({ ...discovery(), grants: [] }), noGrantView())
+    await flushPromises()
+    expect(api.view).toHaveBeenCalledTimes(1)
+    expect(discover).toHaveBeenCalledTimes(1)
+    expect(page().status.value).toBe('not_found')
+    expect(sidebar().status.value).toBe('not_found')
+  })
+
+  it('stops rereading once both controllers have lost a shown grant', async () => {
+    const { api, set, discover, page, sidebar } = await mountPair(() => discovery({ reportRunId: 'run_sealed' }), sealedSpec())
+    expect(sidebar().status.value).toBe('active')
+    set(noGrantView())
+    discover.mockResolvedValue({ ...discovery(), grants: [] })
+    await page().session.value!.load()
+    await flushPromises()
+    expect(page().status.value).toBe('not_found')
+    expect(sidebar().status.value).toBe('not_found')
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(api.view).toHaveBeenCalledTimes(3)
+    await flushPromises()
+    expect(discover).toHaveBeenCalledTimes(2)
+    expect(api.view).toHaveBeenCalledTimes(3)
   })
 })

@@ -840,5 +840,21 @@ Resolve these against the real report API before building:
 - **Clocks:** the server time in each response anchors the session clock at the moment the response arrives, so a cutoff can't run ahead of the server. Grant expiry hides the report at once while the next read runs. A token that is already expired hides the report without a read.
 - **Grant loss:** only a session that loses a grant it was showing tells the other controller to reread. Two controllers that both have no grant no longer reread each other.
 - **#676:** with reports off, the default layout loads the sidebar item lazily, and the page limit is computed on first use, so ordinary pages don’t load the report controller or schemas.
+- **Stage A round 1:**
+  - **Refresh outcomes:**
+    - a Refresh whose run left the approval still settles as not finished;
+    - its own seal settles as sealed even while a newer run builds;
+    - unverified pages never announce a build;
+    - a replacement needs a run created after the Refresh.
+  - **Expiry:**
+    - an expired token that isn’t renewed offers Reload after the handshake deadline;
+    - a renewal keeps the report hidden until the new read commits;
+    - a read whose grant has already expired rereads once, then shows the retry state.
+  - **Polling and focus:** a failed read right after Refresh is accepted keeps polling. When reads stall, focus moves to Try again.
+  - **Try again:** it announces the server’s outcome for an open Refresh.
+  - **Refresh receipts:** a disabled Refresh receipt rereads the view.
+  - **Export:** it stops when Refresh starts or the grant or token expires.
+  - **Notices:** a notice clears when a build starts.
+  - **Refusals:** one that arrives after its session ended still sets the shared gate.
 
 Contrast of muted labels, including the versions panel, is tracked in [#633](https://github.com/wescodess/budds/issues/633) and is unchanged here.

@@ -79,6 +79,8 @@ export function createReportSession(deps: ReportSessionDeps) {
   let startedAt = 0
   let failures = 0
   let refusedSeal: string | null = null
+  let refreshes = 0
+  let staleGrant = false
   let ownRefusal: number | null = null
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined
@@ -97,7 +99,7 @@ export function createReportSession(deps: ReportSessionDeps) {
   function guarded<T>(call: Promise<T>, source: { seal?: string, discovery?: boolean } = {}): Promise<T> {
     call.catch((error: unknown) => {
       const reason = refusalOf(error)
-      if (reason && owns()) refuse(reason, source)
+      if (reason && deps.owns(principal)) refuse(reason, source)
     })
     return call
   }
@@ -118,12 +120,13 @@ export function createReportSession(deps: ReportSessionDeps) {
       if (state.unconfirmed || decided.kind !== 'placeholder') return { kind: 'error' }
       return { kind: 'placeholder', placeholder: decided.placeholder, run: current.run }
     })
+    const building = computed(() => result.value?.building ?? null)
     const viewKey = computed(() => {
       const value = view.value
-      if (value.kind === 'sealed') return `sealed:${value.manifest.reportRunId}:${value.latestUnconfirmed ? 'unconfirmed' : value.latestUnavailable ? 'unavailable' : 'current'}`
-      return value.kind === 'placeholder' ? `placeholder:${value.placeholder}` : value.kind
+      const build = building.value?.reportRunId ?? ''
+      if (value.kind === 'sealed') return `sealed:${value.manifest.reportRunId}:${value.latestUnconfirmed ? 'unconfirmed' : value.latestUnavailable ? 'unavailable' : 'current'}:${build}`
+      return value.kind === 'placeholder' ? `placeholder:${value.placeholder}:${build}` : value.kind
     })
-    const building = computed(() => result.value?.building ?? null)
     const settled = computed(() => !!result.value && !state.unconfirmed && !state.loading)
     const canRefresh = computed(() => settled.value && !state.requesting && !state.refresh && result.value!.refresh.enabled && view.value.kind !== 'loading')
     const canExport = computed(() => settled.value && !state.requesting && !state.exporting && result.value!.exportable && view.value.kind === 'sealed')
@@ -165,12 +168,13 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function schedule() {
     stopTimers()
-    if (!alive || state.phase !== 'ready') return
+    if (!alive || state.phase !== 'ready' || state.expired) return
     const current = state.result
     const deadline = Math.min(state.grantExpiresAt ?? Infinity, credential.expiresAt)
     if (Number.isFinite(deadline)) deadlineTimer = at(deadline, () => { void verify() })
     if (!current) return
-    if (current.poll && failures < STALL_AFTER) pollTimer = setTimeout(() => { void load() }, POLL_MS)
+    const stranded = state.unconfirmed && state.refresh !== null && current.view.kind !== 'error'
+    if ((current.poll || stranded) && failures < STALL_AFTER) pollTimer = setTimeout(() => { void load() }, POLL_MS)
     openingTimer = at(current.refresh.opensAt, () => { void load() })
   }
 
@@ -226,6 +230,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const attempt = (async () => {
       try {
         const fetched = await fetchView(order)
+        if (order !== issued) return
         if (!owns()) { if (alive && !deps.owns(principal)) destroy('authority'); return }
         if (fetched === 'no_grant') {
           const lost = state.phase === 'ready'
@@ -237,13 +242,26 @@ export function createReportSession(deps: ReportSessionDeps) {
           return
         }
         anchor = fetched.value ? { at: fetched.value.serverTime, mono: fetched.received } : anchor
+        const now = serverNow()
+        if (now !== null && fetched.grantExpiresAt !== null && fetched.grantExpiresAt <= now) {
+          if (!staleGrant) {
+            staleGrant = true
+            return resetForRecovery()
+          }
+          stopTimers()
+          Object.assign(state, { phase: 'failed', result: null, cells: null })
+          return
+        }
+        staleGrant = false
         const previous = viewKey.value
         state.result = fetched.value
         state.cells = fetched.cells
         state.grantExpiresAt = fetched.grantExpiresAt
         state.unconfirmed = false
+        state.expired = now !== null && credential.expiresAt <= now
         state.phase = 'ready'
         failures = 0
+        refusedSeal = null
         if (fetched.value?.outcome !== 'open') state.refresh = null
         if (previous !== viewKey.value && state.notice) state.notice = null
         deps.onConfirmed?.(stamp)
@@ -311,7 +329,8 @@ export function createReportSession(deps: ReportSessionDeps) {
   }
   function settledOutcome(): { text?: string } {
     const current = view.value
-    const spoken = announcement.value && !visibleEvent.value ? announcement.value : null
+    const key = !state.unconfirmed && !state.loading ? result.value?.announcement : null
+    const spoken = key ? ANNOUNCEMENTS[key] : null
     if (current.kind === 'error') return { text: BANNER_TITLES.error }
     if (current.kind === 'sealed' && current.latestUnconfirmed) return { text: BANNER_TITLES.latestUnconfirmed }
     if (current.kind === 'placeholder' && current.placeholder === 'list_incomplete') return { text: BANNER_TITLES.listIncomplete }
@@ -342,6 +361,7 @@ export function createReportSession(deps: ReportSessionDeps) {
     const cutoff = serverNow()
     if (!current || !range || cutoff === null || !canRefresh.value || !deps.transport) return
     if (cutoff < range.end) return void load()
+    refreshes++
     state.requesting = true
     begin('refresh')
     let outcome: { notice?: RefreshNotice } = {}
@@ -351,6 +371,7 @@ export function createReportSession(deps: ReportSessionDeps) {
         enrollmentStartAt: range.start, enrollmentEndAt: range.end, cutoff,
       })))
       if (!owns()) return
+      if (response.status === 'disabled') return resetForRecovery()
       if (response.status === 'requested') {
         state.refresh = response.reportRunId
         state.requesting = false
@@ -381,7 +402,13 @@ export function createReportSession(deps: ReportSessionDeps) {
     state.exporting = true
     begin('export')
     let pending = true
-    const live = () => owns() && view.value.kind === 'sealed' && view.value.manifest.reportRunId === seal.reportRunId && !!result.value?.exportable && !state.loading
+    const generation = refreshes
+    const unexpired = () => {
+      const now = serverNow()
+      return now !== null && !state.expired && now < credential.expiresAt && (state.grantExpiresAt === null || now < state.grantExpiresAt)
+    }
+    const live = () => owns() && view.value.kind === 'sealed' && view.value.manifest.reportRunId === seal.reportRunId && !!result.value?.exportable
+      && !state.loading && !state.requesting && generation === refreshes && unexpired()
     const done = (outcome: { text?: string, notice?: RefreshNotice }, check: () => boolean = () => true) => {
       pending = false
       return check() ? finish('export', outcome) : finish('export', {})
@@ -466,7 +493,6 @@ export function createReportSession(deps: ReportSessionDeps) {
     if (!owns() || authority.principal !== principal || credentialOf(authority) === credentialOf(credential)) return
     credential = authority
     if (expire()) return
-    state.expired = false
     void load()
   }
   function select(id: string | null) {

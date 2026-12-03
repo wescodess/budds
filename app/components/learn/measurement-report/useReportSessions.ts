@@ -132,7 +132,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     })
   }
 
-  const waitingForCredential = computed(() => !!account() && !session.value && !signedOut.value && !mismatch.value && !denied.value && !hidden.value)
+  const waitingForCredential = computed(() => !!account() && (!session.value || session.value.state.expired) && !signedOut.value && !mismatch.value && !denied.value && !hidden.value)
   const credentialLate = ref(false)
   let credentialTimer: ReturnType<typeof setTimeout> | undefined
   if (viewer) {
@@ -155,7 +155,7 @@ export function useReportSessions(options: ReportSessionOptions): ReportSessions
     if (!enabled) return 'off'
     const current = session.value
     if (!current && signedOut.value && !mismatch.value) return 'signed_out'
-    if (!current && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
+    if ((!current || current.state.expired) && (viewer?.stalled?.value || credentialLate.value) && !mismatch.value && !denied.value) return 'auth_failed'
     if (mismatch.value) return 'mismatch'
     if (denied.value) return 'denied'
     if (!current) return 'waiting'

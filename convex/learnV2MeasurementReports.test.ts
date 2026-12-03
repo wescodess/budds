@@ -1945,7 +1945,7 @@ describe('server-decided report view', () => {
     await expect(f0.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, { version, reportRunId: building })).rejects.toThrow()
     expect(await ready(building)).toMatchObject({
       view: { kind: 'sealed', fallback: false }, report: { manifest: { reportRunId: first } }, run: { reportRunId: first },
-      building: null, outcome: null, announcement: null, poll: false, exportable: true, refresh: { enabled: true, block: null },
+      building: null, outcome: 'ended', announcement: 'ended', poll: false, exportable: true, refresh: { enabled: true, block: null },
     })
   })
 

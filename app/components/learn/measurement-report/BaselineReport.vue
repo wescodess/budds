@@ -61,7 +61,7 @@ function recoverFocus() {
   const working = view.value.kind === 'loading' || (stranded === 'baseline-refresh' && (!!building.value || refreshOpen.value || !!session?.outcomeOpen))
   const waiting = !settled.value || (!usableButton(stranded) && working)
   const recovery = RETRY_BUTTONS.map(usableButton).find(Boolean)
-  const holdTarget = stranded === 'baseline-refresh' && !!session?.outcomeOpen && view.value.kind !== 'error'
+  const holdTarget = stranded === 'baseline-refresh' && !!session?.outcomeOpen && view.value.kind !== 'error' && !!session?.polling
   if (settled.value && waiting && recovery && !usableButton(stranded) && !holdTarget) {
     if (lost || now === heading.value) {
       recovery.focus()

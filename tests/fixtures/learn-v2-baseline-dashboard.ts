@@ -202,11 +202,12 @@ export function discovery(latestRun: RunRef | null = null, grants = 1, enrollabl
 }
 
 export type ViewSpec = {
-  target?: { id: string, status: 'sealed' | 'building' | 'ended', cutoff?: number, start?: number, end?: number } | null
+  target?: { id: string, status: 'sealed' | 'building' | 'ended', cutoff?: number, start?: number, end?: number, createdAt?: number } | null
   seal?: { manifest: LearnV2Report, cells: LearnPublishedReportMetric[] } | null
   complete?: boolean
   pagesFailed?: boolean
   request?: string | null
+  requestCreatedAt?: number
   now?: number
   enrollableFrom?: number
   expiresAt?: number
@@ -216,11 +217,11 @@ export function reportView(spec: ViewSpec = {}): LearnV2ReportView {
   const now = spec.now ?? FIXTURE_NOW
   const enrollableFrom = spec.enrollableFrom ?? FIXTURE_FROZEN_AT
   const target = spec.target ? { id: spec.target.id as never, status: spec.target.status, cutoff: spec.target.cutoff ?? FIXTURE_CUTOFF,
-    start: spec.target.start ?? FIXTURE_START, end: spec.target.end ?? FIXTURE_END } : null
+    start: spec.target.start ?? FIXTURE_START, end: spec.target.end ?? FIXTURE_END, createdAt: spec.target.createdAt ?? 1 } : null
   const manifest = spec.seal?.manifest.status === 'sealed' ? spec.seal.manifest : null
   const shown = manifest ? { id: manifest.reportRunId, start: manifest.query.enrollmentStartAt, end: manifest.query.enrollmentEndAt } : null
   const decision = decideReportView({ now, enrollableFrom, complete: spec.complete ?? true, pagesFailed: spec.pagesFailed ?? false,
-    request: (spec.request ?? null) as never, target, shown })
+    request: spec.request ? { id: spec.request as never, createdAt: spec.request === target?.id ? target.createdAt : spec.requestCreatedAt ?? 0 } : null, target, shown })
   const cells = spec.seal?.cells ?? []
   const inline = Math.min(spec.inline ?? cells.length, cells.length)
   return {
