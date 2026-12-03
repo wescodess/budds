@@ -1,6 +1,7 @@
 import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
+import { convexTest } from 'convex-test'
 import { api, internal } from './_generated/api'
 import { makeFunctionReference } from 'convex/server'
 import type { Doc, Id } from './_generated/dataModel'
@@ -25,6 +26,7 @@ import { learnAssessmentBoundSurface, LEARN_CHECK_SURFACE_VERSION } from '../sha
 import { learnReportCheckSurface } from '../shared/learn-v2-measurement-report'
 import { seedFixedCheckPlan, seedPreDeferralReflow } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
+import { restoreDevState } from '../tests/fixtures/c4-off-parity/pre-upgrade-state'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import * as postSealTeaching from './lib/learnV2PostSealTeaching'
@@ -62,7 +64,7 @@ afterEach(() => {
 })
 
 type TeachingOptions = { blocks?: DeliveryTeachingShape['blockContents'], pass?: boolean }
-async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 'near', lineage?: 'sibling' | 'unknown', options: TeachingOptions = {}) {
+async function configureFixtureScorer(canvas: boolean) {
   const definition = { configurationId: 'post-seal.synthetic', configurationVersion: 'post-seal.synthetic.v1',
     kind: canvas ? 'measurement_rubric' as const : 'legacy_baseline' as const, requestedModel: 'synthetic/model', endpoint: null,
     identity: { mappingVersion: 'synthetic.identity.v1', canonicalModel: 'synthetic/model', family: 'synthetic',
@@ -75,6 +77,15 @@ async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 
   legacyAllowlist: [canvas ? baseline.configurationId : definition.configurationId], prospectiveConfigurationId: null })
   policy.scorer = { registry, saved, legacy }
   if (canvas) policy.protocol = { ...syntheticDeliveryProtocol(Date.now(), true), scoringBinding: saved.binding }
+  return saved
+}
+
+function stubScoringRuntime() {
+  for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+}
+
+async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 'near', lineage?: 'sibling' | 'unknown', options: TeachingOptions = {}) {
+  const saved = await configureFixtureScorer(canvas)
   const f = canvas ? await canvasFamilyFixture(saved.binding, { rubric: true, transactionLimits: true })
     : await assessmentDeliveryFixture({ transactionLimits: true })
   const legacyPrompt = 'TEACHING-CANARY-independent_application: Seven parcels contain eleven spare parts apiece. Determine the shipment inventory.'
@@ -102,7 +113,7 @@ async function fixture(canvas = false, collision?: 'identical' | 'normalized' | 
       origins: [{ reference: origin, transformation: 'rewrite' }], sources: [],
     }] }))
   }
-  for (const name of ['OPENROUTER_API_KEY', 'CF_ACCOUNT_ID', 'CLOUDFLARE_AI_GATEWAY_ID']) vi.stubEnv(name, 'synthetic-unused')
+  stubScoringRuntime()
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ id: 'post-seal-synthetic-execution', model: 'synthetic/model',
     choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({
       criterionResults: [{ key: canvas ? 'private-criterion' : 'accuracy', awarded: options.pass !== false }], misconceptionTags: [] }) } }],
@@ -647,9 +658,7 @@ test('Canvas scoring preserves its sealed check and teaching authority', async (
   expect(await f.t.run(ctx => ctx.db.get(receipt.submissionId))).toEqual(response)
 })
 
-async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = false) {
-  policy.todayCanvas = entryPoint === 'today'
-  const f = await fixture(true, undefined, undefined, { pass })
+async function configureCanvasPilotFixture() {
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, { pilotApproved: true, startsAt: new Date(Date.now() - 86_400_000).toISOString(),
     endsAt: new Date(Date.now() + 40 * 86_400_000).toISOString(),
     cohort: { ...originalManifest.cohort, subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', deliveryIdentity.tokenIdentifier])] },
@@ -657,6 +666,12 @@ async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = fals
     productControls: { ...originalManifest.productControls, maxDispatchesPerHour: 4, maxDispatchesPerDay: 8, maxConcurrent: 2, maxReservedMicroUsdPerDay: 100_000 },
     rollback: { ...originalManifest.rollback, ownerSubjectHash: await privacyDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', deliveryIdentity.tokenIdentifier]) } })
   vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+}
+
+async function canvasTeachingFixture(entryPoint: 'today' | 'canvas', pass = false) {
+  policy.todayCanvas = entryPoint === 'today'
+  const f = await fixture(true, undefined, undefined, { pass })
+  await configureCanvasPilotFixture()
   await f.t.run(async ctx => {
     const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', deliveryIdentity.tokenIdentifier)).unique())!
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: { enabled: true, updatedAt: Date.now() } })
@@ -2133,43 +2148,144 @@ async function startedCarry() {
   })
   const request = { studySessionId: f.graph.studySessionId, expectedSessionRevision: 2, expectedContentRevision: 1,
     idempotencyKey: 'started_carry_boundary_12345' }
-  expect(await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, request)).toMatchObject({ kind: 'attached' })
+  const applicationCanvas = await f.owner.mutation(api.learnAdaptiveCanvas.startCanvasSession, request)
+  if (applicationCanvas.kind !== 'attached') throw new Error('Expected a Canvas application')
   const planId = await f.t.run(ctx => seedPreDeferralReflow(ctx, f.graph.studyPlanRevisionId, Date.now(), [futureId]))
   const planned = (await f.t.run(ctx => ctx.db.query('studySessions')
     .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
       q.eq('userId', deliveryIdentity.tokenIdentifier).eq('studyPlanRevisionId', planId)).take(3))).find(row => row.status === 'planned')!
   const session = (await f.t.run(ctx => getLearnSession(ctx, request.studySessionId)))!
   const application = (await f.t.run(ctx => ctx.db.get(session.assessmentOpportunityId!)))!
-  return { ...f, session, application, planned, planId }
+  return { ...f, session, application, applicationCanvas, planned, planId }
 }
 
-test('both expiry commands leave a carried application and its facts intact after source withdrawal', async () => {
+async function restoreCapturedDevCanvasCarry() {
+  const t = convexTest({ schema, modules: import.meta.glob('./**/*.ts'), transactionLimits: true })
+  const owner = t.withIdentity(deliveryIdentity)
+  const state = await restoreDevState(t.run, 'canvas.dev-carry')
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  stubScoringRuntime()
+  await configureFixtureScorer(true)
+  await configureCanvasPilotFixture()
+  const studyPlanId = state.studyPlanId as Id<'studyPlans'>
+  const studyPlanRevisionId = state.studyPlanRevisionId as Id<'studyPlanRevisions'>
+  const studySessionId = state.studySessionId as Id<'studySessions'>
+  const threadId = state.threadId as Id<'learningThreads'>
+  const activityId = state.activityId as Id<'learningThreadActivities'>
+  const read = () => owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId })
+  const answer = async () => {
+    const canvas = await read()
+    expect(canvas).toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
+    return await owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { studySessionId, threadId, activityId,
+      expectedRevision: canvas!.thread.revision, expectedSessionRevision: canvas!.session.revision,
+      response: 'A supported Canvas response.', confidence: 3, idempotencyKey: 'captured_legacy_carry_answer_12345' })
+  }
+  return { t, owner, studyPlanId, studyPlanRevisionId, studySessionId, read, answer }
+}
+
+test.each([true, false])('reflow defers a live Canvas carry captured on dev with responses enabled=%s', async responses => {
+  const f = await restoreCapturedDevCanvasCarry()
+  const snapshot = () => f.t.run(async ctx => ({ root: await ctx.db.get(f.studyPlanId), plan: await ctx.db.get(f.studyPlanRevisionId),
+    session: await ctx.db.get(f.studySessionId) }))
+  const initial = await snapshot()
+  expect(initial.root?.hasCarriedApplications).toBeUndefined()
+  expect(initial.root?.hasWorkPlanPins).toBeUndefined()
+  expect(initial.session).toMatchObject({ status: 'in_progress', carriedPlanRevisionId: f.studyPlanRevisionId })
+  const prompt = await f.read()
+  expect(prompt?.status).toBe('started')
+  policy.responses = responses
+  const { result, metrics } = await f.owner.mutation(async ctx => ({
+    result: await ctx.runMutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.studyPlanRevisionId,
+      expectedPlanRecordRevision: 1, idempotencyKey: 'captured_legacy_carry_reflow_12345' }),
+    metrics: await ctx.meta.getTransactionMetrics(),
+  }))
+  expect(result).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
+  expect(metrics.documentsWritten.used).toBe(0)
+  expect(metrics.functionsScheduled.used).toBe(0)
+  expect(await snapshot()).toEqual(initial)
+  policy.responses = true
+  expect(await f.read()).toEqual(prompt)
+  expect(await f.answer()).toMatchObject({ kind: 'accepted' })
+})
+
+test('Canvas can resume and answer a captured dev carry after dev already advanced its head during rollback', async () => {
+  const f = await restoreCapturedDevCanvasCarry()
+  const prompt = await f.read()
+  expect(prompt?.status).toBe('started')
+  const advanced = await restoreDevState(f.t.run, 'canvas.dev-carry.rollback')
+  expect(await f.t.run(ctx => ctx.db.get(f.studyPlanId))).toMatchObject({ activeRevisionId: advanced.studyPlanRevisionId })
+  const restored = await f.read()
+  expect(restored?.status).toBe('started')
+  expect(restored?.responsePrompt).toEqual(prompt?.responsePrompt)
+  expect(await f.answer()).toMatchObject({ kind: 'accepted' })
+})
+
+test('addressed and bulk expiry leave a withdrawn pre-upgrade Canvas carry unchanged', async () => {
+  const f = await restoreCapturedDevCanvasCarry()
+  const session = (await f.t.run(ctx => ctx.db.get(f.studySessionId)))!
+  const row = (await f.t.run(ctx => ctx.db.get(session.assessmentOpportunityId!)))!
+  const userId = deliveryIdentity.tokenIdentifier
+  const source = (await f.t.run(ctx => ctx.db.query('learnSourceSnapshots').withIndex('by_userId', q => q.eq('userId', userId)).unique()))!
+  await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
+    idempotencyKey: 'captured_legacy_carry_source_loss_12345', reason: 'access_lost' })
+  vi.setSystemTime(row.closeAt)
+  const state = () => f.t.run(async ctx => ({ session: await ctx.db.get(session._id), application: await ctx.db.get(row._id),
+    facts: await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('fact.assessmentOpportunityId', row._id)).take(16) }))
+  const before = await state()
+  expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: session._id,
+    expectedSessionRevision: session.revision, idempotencyKey: 'captured_legacy_carry_expire_12345' }))
+    .toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await state()).toEqual(before)
+  const bulkExpiry = () => f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: row.learningVoidId,
+    idempotencyKey: 'captured_legacy_carry_bulk_expire_12345' })
+  expect(await bulkExpiry()).toMatchObject({ status: 'unavailable' })
+  const promoted = { ...before, session: { ...before.session, hasCompactState: true } }
+  expect(await state()).toEqual(promoted)
+  expect((await bulkExpiry()).missedSessionIds).not.toContain(session._id)
+  expect(await state()).toEqual(promoted)
+})
+
+test('source withdrawal and purge release a sealed Canvas application pin while preserving its expiry state and facts', async () => {
   const f = await startedCarry()
-  await f.t.run(async ctx => {
-    await ctx.db.patch(f.application._id, { workPlanPinId: undefined })
-    await ctx.db.delete(f.application.workPlanPinId!)
-    await patchLearnSession(ctx, f.session._id, { carriedPlanRevisionId: f.planId })
-  })
+  const { threadId, activityId } = f.applicationCanvas
+  const canvas = (await f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId }))!
+  expect(canvas.status).toBe('started')
+  const sealed = await f.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, { studySessionId: f.session._id,
+    threadId, activityId, expectedRevision: canvas.thread.revision, expectedSessionRevision: canvas.session.revision,
+    response: 'A supported response before source withdrawal.', confidence: 3, idempotencyKey: 'seal_carried_application_before_withdrawal' })
+  if (sealed.kind !== 'accepted') throw new Error('Expected a sealed Canvas application')
+  const readPin = () => f.t.run(ctx => ctx.db.get(f.application.workPlanPinId!))
+  expect(await readPin()).toMatchObject({ assessmentOpportunityId: f.application._id })
+  expect((await readPin())?.releasedAt).toBeUndefined()
   const source = (await f.t.run(ctx => ctx.db.get(f.graph.sourceSnapshotId)))!
   const userId = deliveryIdentity.tokenIdentifier
   await f.owner.mutation(api.learnV2Sources.markUnavailable, { sourceSnapshotId: source._id, expectedRevision: source.recordRevision!,
     idempotencyKey: 'expired_carry_source_unavailable_12345', reason: 'access_lost' })
-  vi.setSystemTime(f.session.scheduledEndAt! + 1)
+  await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+  expect(await f.t.run(ctx => ctx.db.get(sealed.submissionId))).toMatchObject({ bodyAvailability: 'purged' })
   const state = () => f.t.run(async ctx => ({
     originalSession: await ctx.db.get(f.session._id), session: await getLearnSession(ctx, f.session._id),
     application: await ctx.db.get(f.application._id),
+    response: await ctx.db.get(sealed.submissionId),
     facts: await ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId_and_fact_assessmentOpportunityId', q =>
       q.eq('userId', userId).eq('fact.assessmentOpportunityId', f.application._id)).take(16),
   }))
   const before = await state()
+  await runLearnDueCron(f.t)
+  expect(await readPin()).toMatchObject({ releasedAt: Date.now() })
+  expect(await state()).toEqual(before)
+  vi.setSystemTime(f.application.closeAt)
   const bulk = await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: f.graph.learningVoidId,
     idempotencyKey: 'expired_broken_carry_bulk_12345' })
   expect(bulk.missedSessionIds).not.toContain(f.session._id)
   expect(await state()).toEqual(before)
   expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: f.session._id,
-    expectedSessionRevision: f.session.revision, idempotencyKey: 'expired_broken_carry_addressed_12345' }))
+    expectedSessionRevision: before.session!.revision, idempotencyKey: 'expired_broken_carry_addressed_12345' }))
     .toEqual({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
   expect(await state()).toEqual(before)
+  expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId, expectedPlanRecordRevision: 1,
+    idempotencyKey: 'reflow_after_withdrawn_canvas_pin' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
 })
 
 test.each([true, false])('Hub reserves legacy reads for a carry when its binding is valid=%s', async valid => {

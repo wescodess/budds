@@ -350,6 +350,7 @@ During rollback, Today, Hub and Mission resolve compact state only for marked se
 
 - **Disabled due sweep exception.** With all measurement capabilities off and no due rollback work, the existing sweep checks one indexed range. It reads and writes zero documents and schedules no follow-up work. With reports enabled, the sweep can also look for due Today retries.
 - **Disabled coverage observer.** With all measurement capabilities off, the minute observer checks three bounded retention ranges and writes no samples. With nothing expired it reads and writes zero documents. The static schedule preserves coverage across runtime configuration changes.
+- **Pre-upgrade Canvas reflow exception.** Auto-accepted under the owner's 2026-12-01 standing instruction. With responses off, reflow may check one owner- and revision-scoped carry index range when the learner has a stored Canvas entitlement and the pre-upgrade reflow snapshot lists preserved sessions. An empty range adds zero documents or bytes. The captured `dev` parity case measures ten ranges instead of nine, with 9 documents, 5,610 bytes and one scheduled job in both runs.
 
 | Ordinary deletion fixture | Documents read | Index ranges | Scheduled functions |
 | --- | ---: | ---: | ---: |
@@ -420,7 +421,7 @@ Ending a thread releases only the session pin owned by that thread. An assessmen
 
 Opening work only counts as processed if it finished before the check's exclusive deadline. The close reason is the same when opening work dispatched in the window runs at the deadline before or after close.
 
-The off-state parity corpus replays registered mutations captured at `dev` head `24532072`, including plan previews, successive reflow and expiry, Today starts, Canvas attachment and submission, assistance, account deletion and source purge. Each measured continuation starts from the captured pre-upgrade state. The second ordinary reflow with preserved work matches `dev` at nine index ranges, nine documents and one scheduled job.
+The off-state parity corpus replays registered mutations captured at `dev` head `24532072`, including plan previews, successive reflow and expiry, Today starts, Canvas attachment and submission, assistance, account deletion and source purge. Each measured continuation starts from the captured pre-upgrade state. On `dev`, the second ordinary reflow with preserved work uses nine index ranges, nine documents and one scheduled job.
 
 ### Pinned measurement work defers reflow
 
@@ -432,4 +433,4 @@ New pins have a release deadline 24 hours after the work's window or session end
 
 The pin and its due-work entry are written atomically. Maintenance entries do not affect report watermarks. The deployed pre-upgrade code has no work-pin rows and the measurement capabilities ship off, so this change requires no backfill. Ordinary session start, including with responses enabled for a learner without measurement authority, creates neither a pin nor a maintenance entry.
 
-Reflow schedules ordinary work after all active pins release. It uses the existing schedule path for pre-upgrade ordinary work. The parity corpus includes ended Canvas state captured from `dev` and three successive ordinary reflows for an owner with Canvas entitlement.
+Reflow schedules ordinary work after all active pins release. A pre-upgrade Canvas carry with verified original plan, activity and evidence also defers reflow while the work is live. A carry whose saved destination is an earlier ancestor remains playable through its original binding. The parity corpus includes ended Canvas state captured from `dev` and three successive ordinary reflows for an owner with Canvas entitlement.

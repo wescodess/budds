@@ -649,7 +649,10 @@ test.each(['elapsed', 'future', 'preserved', 'preserved with Canvas entitlement'
     }))
     expect(value).toEqual(devReflows[`reflow.${mode}.${index}`])
     expect(await f.t.run(ctx => ctx.db.get(future))).toMatchObject({ status: 'needs_reschedule', revision: 2 })
-    expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used]).toEqual(dev[index])
+    const [bytes, documents, ranges, scheduled] = dev[index]!
+    const legacyCarryLookup = canvasEntitled && index === 1 ? 1 : 0
+    expect([metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used, metrics.functionsScheduled.used])
+      .toEqual([bytes, documents, ranges + legacyCarryLookup, scheduled])
   }
 }, 30_000)
 

@@ -63,6 +63,17 @@ const schedulingResult = schedulingResultSummary.extend({
 }) satisfies z.ZodType<StudyPlanScheduleResult>
 const reflowResult = z.object({ version: z.literal('learn-v2.session-reflow.v1'), replacements: z.array(placement),
   replacedSessionIds: z.array(z.string()), preservedSessionIds: z.array(z.string()) }) satisfies z.ZodType<StudySessionReflowResult>
+const preservedReflowSessions = reflowResult.pick({ version: true, preservedSessionIds: true })
+
+export function readPreservedReflowSessionIds(snapshot: string | undefined) {
+  if (!snapshot) return undefined
+  try {
+    return preservedReflowSessions.safeParse(JSON.parse(snapshot)).data?.preservedSessionIds
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    return undefined
+  }
+}
 
 function storedOrder(raw: unknown, safe: unknown): unknown {
   if (Array.isArray(raw) && Array.isArray(safe)) return safe.map((value, index) => storedOrder(raw[index], value))

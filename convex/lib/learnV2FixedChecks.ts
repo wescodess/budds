@@ -369,7 +369,7 @@ export async function readLearnStartedSessionBinding(ctx: ReadCtx, userId: strin
       || plan.studyPlanId !== lineage.studyPlanId || plan.blueprintRevisionId !== lineage.blueprintRevisionId
       || plan.blueprintRecordRevision !== lineage.blueprintRecordRevision || plan.revision !== pins.planRevision
       || acceptedPlanRecordRevision(plan) !== pins.planRecordRevision) return null
-    return { coldPlanRevisionId }
+    return { coldPlanRevisionId, closeAt: opportunity.closeAt, submitted: opportunity.submissionId !== undefined }
   })
 }
 
@@ -377,7 +377,7 @@ export async function hasLearnCarriedSessionAuthority(ctx: ReadCtx, userId: stri
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !isStoredLearnApplication(session) || !session.carriedPlanRevisionId || plan._id !== session.studyPlanRevisionId) return false
   const reflow = await readReflowPlanAuthority(ctx, userId, plan, pinnedRecordRevision)
   if (!reflow) return false
-  if (session.carriedPlanRevisionId !== reflow.active._id && (session.status !== 'completed'
+  if (session.carriedPlanRevisionId !== reflow.active._id && (!session.canvasColdCheckId && session.status !== 'completed'
     || (reflow.lineage.revisions.get(session.carriedPlanRevisionId)?.revision ?? 0) <= plan.revision)) return false
   const legacy = legacyLearnSessionReads(ctx)
   const incomplete = legacy.incomplete
@@ -438,6 +438,27 @@ export async function hasLiveLegacyCarry(ctx: ReadCtx, userId: string, plan: Pla
       && !['invalid', 'cancelled', 'abandoned'].includes(row.phase) && row.contextPins.kind === 'session'
       && row.contextPins.studySessionId === session._id && row.contextPins.studyPlanRevisionId === session.studyPlanRevisionId
       && row.contextPins.studyPlanId === plan.studyPlanId) return true
+  }
+  if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
+  return false
+}
+
+export async function hasLivePreUpgradeCanvasCarry(ctx: ReadCtx, root: PlanRoot, plan: Plan, preservedIds: ReadonlySet<string>, now: number) {
+  ctx = learnReadContext(ctx)
+  const legacy = legacyLearnSessionReads(ctx)
+  const incomplete = legacy.incomplete
+  const candidates = ctx.db.query('studySessions').withIndex('by_userId_and_carriedPlanRevisionId_and_canvasColdCheckId', q =>
+    q.eq('userId', root.userId).eq('carriedPlanRevisionId', plan._id).gt('canvasColdCheckId', undefined))
+  for await (const original of readLegacyLearnSessionRange(ctx, candidates, legacy)) {
+    if (!preservedIds.has(original._id) || original.status !== 'in_progress') continue
+    const session = await readLearnSessionFromOriginal(ctx, original)
+    if (!session?.canvasColdCheckId || session.status !== 'in_progress' || !isStoredLearnApplication(session)
+      || session.carriedPlanRevisionId !== plan._id || session.studyPlanRevisionId === plan._id) continue
+    const lineage = await readLearnPlanLineage(ctx, root, plan)
+    if (!lineage) continue
+    const binding = await readLearnStartedSessionBinding(ctx, root.userId, session, lineage, undefined, legacy)
+    if (binding && (binding.submitted || now < binding.closeAt)) return true
+    if (!binding && lineage.legacyParentRevisionId) throwLearnReadBudgetExceeded()
   }
   if (legacy.incomplete !== incomplete) throwLearnReadBudgetExceeded()
   return false

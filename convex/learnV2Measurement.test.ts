@@ -139,12 +139,20 @@ async function fixture(coreCount: 2 | 3 = 3, reserve = false) {
       const row = (await ctx.db.get(assessmentOpportunityId))!
       if (row.assessmentPins.kind !== 'measurement') throw new Error('Expected Measurement Item')
       const pins = row.assessmentPins.itemPins
+      // The synthetic delayed grant uses the pre-upgrade delivery shape.
+      const legacyGrant = row.purpose.kind === 'measurement_delayed' && row.contextPins.kind === 'planned_measurement'
+      if (legacyGrant && row.workPlanPinId) {
+        const pin = await ctx.db.get(row.workPlanPinId)
+        if (pin?.releasedAt === undefined) throw new Error('Expected an inactive pre-window pin')
+        await ctx.db.delete(pin._id)
+      }
       const exposureId = await ctx.db.insert('learnAssessmentExposures', { ...f.base, serverTime: Date.now(), createdAt: Date.now(),
         caseId: pins.caseId, itemId: pins.itemId, itemRevision: pins.itemRevision, familyId: pins.familyId, formLabel: pins.formLabel,
         learningVoidId: row.learningVoidId, blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId,
         assignmentId: row.assignmentId, assessmentOpportunityId: row._id, purpose: row.horizonDays ? 'delayed_measurement' : 'cold_measurement',
         status: 'granted', projectionDigest: pins.promptDigest, deliveryReceiptHash: await privacyDigest(['grant', row._id]), policyVersion: 'synthetic.disclosure.v1', provenanceVersion: 'synthetic.grant.v1' })
       await ctx.db.patch(row._id, { deliveryGrantId: exposureId, phase: 'test_open', revision: row.revision + 1,
+        ...(legacyGrant ? { workPlanPinId: undefined } : {}),
         deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
       return row.revision + 1
     })

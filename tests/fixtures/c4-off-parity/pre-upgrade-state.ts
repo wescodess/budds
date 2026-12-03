@@ -8,14 +8,19 @@ type DevAction = { table: string, value: Record<string, JSONValue>, id: string }
   | { patch: string, value: Record<string, JSONValue> }
   | { remove: string }
   | { schedule: string, at: number, args: Record<string, JSONValue>, id: string }
+  | { reserve: number }
 
-export async function restoreDevState(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: keyof typeof states) {
-  const { now, actions } = states[key] as unknown as { now: number, actions: DevAction[] }
+export async function restoreDevState<Key extends keyof typeof states>(run: (apply: (ctx: MutationCtx) => Promise<void>) => Promise<void>, key: Key) {
+  const state = states[key]
+  const { now, actions } = state as unknown as { now: number, actions: DevAction[] }
   vi.setSystemTime(now)
   await run(async ctx => {
     const db = ctx.db as GenericDatabaseWriter<GenericDataModel>
     for (const action of actions) {
-      if ('schedule' in action) {
+      if ('reserve' in action) {
+        for (let slot = 0; slot < action.reserve; slot++)
+          await ctx.db.delete(await ctx.db.insert('users', { tokenIdentifier: 'omitted-snapshot-record', name: 'Omitted snapshot record' }))
+      } else if ('schedule' in action) {
         expect(await ctx.scheduler.runAt(action.at, makeFunctionReference<'mutation'>(action.schedule),
           jsonToConvex(action.args) as Record<string, Value>)).toBe(action.id)
       } else if ('table' in action) {
@@ -29,4 +34,5 @@ export async function restoreDevState(run: (apply: (ctx: MutationCtx) => Promise
       }
     }
   })
+  return state
 }

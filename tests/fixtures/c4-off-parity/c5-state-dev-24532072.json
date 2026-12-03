@@ -2362,6 +2362,1425 @@
           "id": "000000010030_scheduled_functions"
         }
       ]
+    },
+    "canvas.dev-carry": {
+      "now": 1804431600000,
+      "actions": [
+        {
+          "table": "users",
+          "value": {
+            "name": "Unknown",
+            "tokenIdentifier": "https://auth.example|measurement-publisher",
+            "learnV2Entitlement": {
+              "enabled": true,
+              "updatedAt": 1804431600000
+            },
+            "learnAdaptiveExperienceEntitlement": {
+              "enabled": true,
+              "updatedAt": 1804431600000
+            }
+          },
+          "id": "000000000000000000000010000users"
+        },
+        {
+          "table": "folders",
+          "value": {
+            "documentCount": 0,
+            "name": "Synthetic rules",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "0000000000000000000010001folders"
+        },
+        {
+          "table": "learningVoids",
+          "value": {
+            "createdAt": 1804431600000,
+            "folderId": "0000000000000000000010001folders",
+            "revision": 2,
+            "status": "scheduled",
+            "title": "Synthetic capability",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher",
+            "activeBlueprintRevisionId": "000010004learnBlueprintRevisions"
+          },
+          "id": "0000000000000010002learningVoids"
+        },
+        {
+          "reserve": 1
+        },
+        {
+          "table": "learnBlueprintRevisions",
+          "value": {
+            "acceptedAt": 1804431600000,
+            "blueprintId": "00000000000010003learnBlueprints",
+            "createdAt": 1804431600000,
+            "learningVoidId": "0000000000000010002learningVoids",
+            "recordRevision": 1,
+            "revision": 1,
+            "status": "accepted",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000010004learnBlueprintRevisions"
+        },
+        {
+          "table": "learnObjectives",
+          "value": {
+            "assessmentContract": {
+              "criteria": [
+                {
+                  "description": "PRIVATE-ORDINARY-RUBRIC",
+                  "key": "accuracy",
+                  "weightPercent": 100
+                }
+              ],
+              "instructions": "Apply the source rule.",
+              "kind": "machine_checkable",
+              "passingScorePercent": 80,
+              "responseFormat": "short_text",
+              "version": "learn-v2.assessment.v1"
+            },
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "depth": "working",
+            "order": 0,
+            "title": "Apply a rule",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00000000000010005learnObjectives"
+        },
+        {
+          "table": "studyPlans",
+          "value": {
+            "createdAt": 1804431600000,
+            "learningVoidId": "0000000000000010002learningVoids",
+            "revision": 1,
+            "userId": "https://auth.example|measurement-publisher",
+            "activeRevisionId": "00000000010205studyPlanRevisions",
+            "updatedAt": 1804431600000
+          },
+          "id": "0000000000000000010006studyPlans"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1804431600000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1804431600000,
+            "learningVoidId": "0000000000000010002learningVoids",
+            "recordRevision": 2,
+            "revision": 1,
+            "status": "superseded",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher",
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1804431600000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-03-07\",\"targetLocalDate\":\"2027-03-21\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "resultSnapshot": "{\"version\":\"learn-v2.scheduler.v1\",\"status\":\"feasible\",\"timezone\":\"UTC\",\"placements\":[{\"id\":\"learning:00000000000010005learnObjectives:1\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1804431600000,\"endUtcMs\":1804433400000,\"localDate\":\"2027-03-07\",\"offsetMinutes\":0,\"priority\":\"new_learning\"},{\"id\":\"learning:00000000000010005learnObjectives:2\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1804433400000,\"endUtcMs\":1804435200000,\"localDate\":\"2027-03-07\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"bufferBlocks\":[{\"localDate\":\"2027-03-07\",\"startUtcMs\":1804443120000,\"endUtcMs\":1804449600000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-08\",\"startUtcMs\":1804529520000,\"endUtcMs\":1804536000000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-09\",\"startUtcMs\":1804615920000,\"endUtcMs\":1804622400000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-10\",\"startUtcMs\":1804702320000,\"endUtcMs\":1804708800000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-11\",\"startUtcMs\":1804788720000,\"endUtcMs\":1804795200000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-12\",\"startUtcMs\":1804875120000,\"endUtcMs\":1804881600000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-13\",\"startUtcMs\":1804961520000,\"endUtcMs\":1804968000000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-14\",\"startUtcMs\":1805047920000,\"endUtcMs\":1805054400000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-15\",\"startUtcMs\":1805134320000,\"endUtcMs\":1805140800000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-16\",\"startUtcMs\":1805220720000,\"endUtcMs\":1805227200000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-17\",\"startUtcMs\":1805307120000,\"endUtcMs\":1805313600000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-18\",\"startUtcMs\":1805393520000,\"endUtcMs\":1805400000000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-19\",\"startUtcMs\":1805479920000,\"endUtcMs\":1805486400000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-20\",\"startUtcMs\":1805566320000,\"endUtcMs\":1805572800000,\"offsetMinutes\":0},{\"localDate\":\"2027-03-21\",\"startUtcMs\":1805652720000,\"endUtcMs\":1805659200000,\"offsetMinutes\":0}],\"earliestCompletionLocalDate\":\"2027-03-07\",\"capacity\":{\"requiredMinutes\":60,\"totalAvailableMinutes\":10800,\"usableMinutesAfterBuffer\":9180,\"reservedBufferMinutes\":1620,\"unallocatedMinutes\":10740},\"reasonCodes\":[\"capacity_available\",\"prerequisites_ordered\",\"reviews_spaced\",\"buffer_reserved\"],\"alternatives\":[]}",
+            "schedulerVersion": "learn-v2.scheduler.v1"
+          },
+          "id": "00000000010007studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 3,
+            "scheduledStartAt": 1804431600000,
+            "status": "in_progress",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "userId": "https://auth.example|measurement-publisher",
+            "placementId": "ordinary-past",
+            "placementKind": "learning",
+            "scheduledEndAt": 1804433400000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "timezone": "UTC",
+            "canvasColdCheckId": "10163learnAssessmentOpportunities",
+            "startedSessionContentId": "000000000000010081sessionContent",
+            "startedSessionContentRevision": 1,
+            "assessmentOpportunityId": "10196learnAssessmentOpportunities",
+            "assessmentPurpose": "independent_application",
+            "assistanceRevision": 0,
+            "carriedPlanRevisionId": "00000000010205studyPlanRevisions"
+          },
+          "id": "0000000000000010008studySessions"
+        },
+        {
+          "table": "learnSourceIdentities",
+          "value": {
+            "externalKey": "synthetic-rule.v1",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "origin": "user_url",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00000010009learnSourceIdentities"
+        },
+        {
+          "table": "learnSourceSnapshots",
+          "value": {
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "conflictStatus": "clear",
+            "contentHash": "sha256:0bfa880f775550b578ca5e03d56d8e0db7ede71df9fb535f107b05c4780c6233",
+            "createdAt": 1804431600000,
+            "effectiveStatus": "user_accepted",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "recordRevision": 1,
+            "revision": 1,
+            "rightsStatus": "permitted",
+            "sourceIdentityId": "00000010009learnSourceIdentities",
+            "sourceRevision": "source.v1",
+            "status": "user_accepted",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010010learnSourceSnapshots"
+        },
+        {
+          "table": "learnSourceExcerpts",
+          "value": {
+            "excerpt": "Synthetic rule: total equals groups multiplied by members per group. Source worked example: 2 groups of 3 yield 6.",
+            "locator": "rule:1",
+            "rightsStatus": "permitted",
+            "sourceSnapshotId": "000000010010learnSourceSnapshots",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "0000000010011learnSourceExcerpts"
+        },
+        {
+          "table": "learnObjectiveSources",
+          "value": {
+            "coverage": "strong",
+            "objectiveId": "00000000000010005learnObjectives",
+            "sourceSnapshotId": "000000010010learnSourceSnapshots",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00000010012learnObjectiveSources"
+        },
+        {
+          "table": "learnAssessmentCatalogs",
+          "value": {
+            "catalogRevision": 4,
+            "createdAt": 1804431600000,
+            "historyBasisVersion": "synthetic.history.v1",
+            "historyCompleteness": "prospective_complete",
+            "historyCoverageWatermark": "synthetic.coverage.v1",
+            "instrumentationEpoch": "synthetic.epoch.v1",
+            "measurementCapability": {
+              "enabled": true
+            },
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000010013learnAssessmentCatalogs"
+        },
+        {
+          "reserve": 55
+        },
+        {
+          "table": "learnAssessmentCases",
+          "value": {
+            "caseKey": "measurement:sha256:0d96118429f8d8baa4ed8f5d95a6712816f83416b898fca176c0a6d3b8513e46",
+            "createdAt": 1804431600000,
+            "identityPolicyVersion": "learn-v2.instructional-case.v1",
+            "scenarioFingerprint": "110ad6683bd2db47f87359f2c2e45b4749dbc0b33da5e2c7be682dea11133775",
+            "solutionFingerprint": "110ad6683bd2db47f87359f2c2e45b4749dbc0b33da5e2c7be682dea11133775",
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "usageClass": "instructional",
+            "userId": "https://auth.example|measurement-publisher",
+            "identityValidationId": "10070learnMeasurementValidations"
+          },
+          "id": "000000010069learnAssessmentCases"
+        },
+        {
+          "reserve": 11
+        },
+        {
+          "table": "sessionContent",
+          "value": {
+            "assessmentRubricSnapshot": "{\"version\":\"learn-v2.assessment.v1\",\"kind\":\"machine_checkable\",\"responseFormat\":\"short_text\",\"instructions\":\"Apply the source rule.\",\"passingScorePercent\":80,\"criteria\":[{\"key\":\"accuracy\",\"description\":\"PRIVATE-ORDINARY-RUBRIC\",\"weightPercent\":100}]}",
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "candidateDigest": "sha256:5b03d466ff98e4db5627ad5a257174e16abda651ad78dae79062a3c72878be67",
+            "createdAt": 1804431600000,
+            "generatorVersion": "synthetic.teaching.v1",
+            "inputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "objectiveId": "00000000000010005learnObjectives",
+            "providerModel": "synthetic/model",
+            "publishedAt": 1804431600000,
+            "revision": 1,
+            "status": "published",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "studySessionId": "0000000000000010008studySessions",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000000000010081sessionContent"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-retrieval: a separate practice case.",
+            "kind": "retrieval",
+            "order": 0,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010082sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-objective: a separate practice case.",
+            "kind": "objective",
+            "order": 1,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010083sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-cold_attempt: a separate practice case.",
+            "kind": "cold_attempt",
+            "order": 2,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010084sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-explanation: a separate practice case.",
+            "kind": "explanation",
+            "order": 3,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010085sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-worked_example: a separate practice case.",
+            "kind": "worked_example",
+            "order": 4,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010086sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-faded_example: A workshop has four rows with eight chairs each. Calculate the seating capacity.",
+            "kind": "faded_example",
+            "order": 5,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010087sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-independent_application: Seven parcels contain eleven spare parts apiece. Determine the shipment inventory.",
+            "kind": "independent_application",
+            "order": 6,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010088sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-confidence_teach_back: a separate practice case.",
+            "kind": "confidence_teach_back",
+            "order": 7,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010089sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-misconception_feedback: a separate practice case.",
+            "kind": "misconception_feedback",
+            "order": 8,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010090sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentBlocks",
+          "value": {
+            "claimOrdersJson": "[0]",
+            "content": "TEACHING-CANARY-next_review: a separate practice case.",
+            "kind": "next_review",
+            "order": 9,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010091sessionContentBlocks"
+        },
+        {
+          "table": "sessionContentClaims",
+          "value": {
+            "claim": "TEACHING-CLAIM-CANARY: the source supports the separate practice case.",
+            "confidence": 0.99,
+            "order": 0,
+            "sessionContentId": "000000000000010081sessionContent",
+            "userId": "https://auth.example|measurement-publisher",
+            "verifierVersion": "learn-v2.entailment.v2"
+          },
+          "id": "000000010092sessionContentClaims"
+        },
+        {
+          "table": "learnClaimSupports",
+          "value": {
+            "confidence": 0.99,
+            "conflictStatus": "clear",
+            "entailment": "entailed",
+            "evidenceStatus": "evidence_available",
+            "sessionContentClaimId": "000000010092sessionContentClaims",
+            "sourceExcerptId": "0000000010011learnSourceExcerpts",
+            "sourceSnapshotId": "000000010010learnSourceSnapshots",
+            "userId": "https://auth.example|measurement-publisher",
+            "verifierVersion": "learn-v2.entailment.v2"
+          },
+          "id": "00000000010093learnClaimSupports"
+        },
+        {
+          "reserve": 60
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "assistanceRevision": 0,
+            "placementKind": "review",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 3,
+            "scheduledEndAt": 1804435200000,
+            "scheduledStartAt": 1804431600000,
+            "schedulerVersion": "learn-v2.delayed-delivery.v1",
+            "schedulingPriority": "due_review",
+            "status": "completed",
+            "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|measurement-publisher",
+            "assessmentOpportunityId": "10163learnAssessmentOpportunities",
+            "assessmentPurpose": "measurement_cold",
+            "startedSessionContentId": "000000000000010155sessionContent",
+            "startedSessionContentRevision": 2
+          },
+          "id": "0000000000000010154studySessions"
+        },
+        {
+          "reserve": 3
+        },
+        {
+          "table": "learnMeasurementAssignments",
+          "value": {
+            "allocation": {
+              "cold": {
+                "caseId": "000000010034learnAssessmentCases",
+                "equivalenceVersion": "equivalence.v1",
+                "familyId": "00010014learnMeasurementFamilies",
+                "familyRevision": 1,
+                "formLabel": "C",
+                "itemId": "00000010035learnMeasurementItems",
+                "itemRevision": 1,
+                "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+                "promptDigest": "sha256:757f9af651e26370014e75377bb42a485d43b89459fe71d30a1bfb14e46317c2",
+                "publicationValidationId": "10055learnMeasurementValidations",
+                "scoringSpecDigest": "sha256:246662b9984575f47bb44db6410f2d14621acab7c0032a8fff31f7e9efdd003b",
+                "scoringSpecId": "10036learnMeasurementScoringSpecs",
+                "scoringSpecRevision": 1,
+                "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+              },
+              "day30": {
+                "caseId": "000000010025learnAssessmentCases",
+                "equivalenceVersion": "equivalence.v1",
+                "familyId": "00010014learnMeasurementFamilies",
+                "familyRevision": 1,
+                "formLabel": "B",
+                "itemId": "00000010026learnMeasurementItems",
+                "itemRevision": 1,
+                "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+                "promptDigest": "sha256:4805603378245ae242998b2da774f76726f67cf9461b2263e02755d39dbdc0c1",
+                "publicationValidationId": "10051learnMeasurementValidations",
+                "scoringSpecDigest": "sha256:f7cf22f47f96e102c470a49d5efdcac431e1c7ea285bfc2b411e45f900fbc5fd",
+                "scoringSpecId": "10027learnMeasurementScoringSpecs",
+                "scoringSpecRevision": 1,
+                "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+              },
+              "day7": {
+                "caseId": "000000010016learnAssessmentCases",
+                "equivalenceVersion": "equivalence.v1",
+                "familyId": "00010014learnMeasurementFamilies",
+                "familyRevision": 1,
+                "formLabel": "A",
+                "itemId": "00000010017learnMeasurementItems",
+                "itemRevision": 1,
+                "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+                "promptDigest": "sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0",
+                "publicationValidationId": "10047learnMeasurementValidations",
+                "scoringSpecDigest": "sha256:3cb7a77474d74a8804499835703087a4f57f88d71b0ccf8c3fe23ee73e9dfd00",
+                "scoringSpecId": "10018learnMeasurementScoringSpecs",
+                "scoringSpecRevision": 1,
+                "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+              },
+              "kind": "three_case",
+              "order": "CAB"
+            },
+            "allocationVersion": "learn-v2.uniform-form-order.v1",
+            "anchorAt": 1804431600000,
+            "anchorEventId": "sha256:f2e0ed2b0c5e9be42b15543fe1b4848553e5398aacb18a5d9e997d555a2be67f",
+            "anchorKind": "enrollment",
+            "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+            "assessmentContractVersion": "learn-v2.assessment.v1",
+            "assignmentKey": "sha256:f2e0ed2b0c5e9be42b15543fe1b4848553e5398aacb18a5d9e997d555a2be67f",
+            "baselineSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "cohortVersion": "synthetic.cohort.v1",
+            "createdAt": 1804431600000,
+            "depth": "working",
+            "enrollmentAt": 1804431600000,
+            "enrollmentTimezone": "UTC",
+            "entryPoint": "canvas",
+            "epoch": "synthetic.epoch.v1",
+            "evidenceStatus": "available",
+            "exclusionReasons": [],
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "flow": "v2_canvas",
+            "historyBasisVersion": "synthetic.history.v1",
+            "historyStatus": "prospectively_unexposed",
+            "instrumentationEpoch": "synthetic.epoch.v1",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "protocolStatus": "frozen",
+            "protocolVersion": "synthetic.delivery-protocol.v1",
+            "randomizationSeed": "fb3e9f8a",
+            "responseKind": "bounded_rubric",
+            "schedulingPolicyVersion": "synthetic.calendar.v1",
+            "scoringBinding": {
+              "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+              "configurationId": "post-seal.synthetic",
+              "configurationVersion": "post-seal.synthetic.v1",
+              "endpoint": null,
+              "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+              "kind": "model",
+              "parserVersion": "learn-v2.mastery-parser.v2",
+              "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+              "requestedModel": "synthetic/model",
+              "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+              "routingMode": "legacy_auto",
+              "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+              "thresholdPercent": 80,
+              "thresholdVersion": "learn-v2.mastery-threshold.v1",
+              "transitionVersion": "learn-v2.mastery-transition.v1"
+            },
+            "sequenceIndex": 4,
+            "status": "admitted",
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher",
+            "windowPolicyDigest": "sha256:92f16c15c3a8dff83b6df2da96bf28bbed503e48b202c8c019f684ca4b6eaefc"
+          },
+          "id": "10158learnMeasurementAssignments"
+        },
+        {
+          "reserve": 2
+        },
+        {
+          "table": "learnMeasurementReportFacts",
+          "value": {
+            "createdAt": 1804431600000,
+            "epoch": "synthetic.epoch.v1",
+            "fact": {
+              "assignmentId": "10158learnMeasurementAssignments",
+              "kind": "enrollment",
+              "recordRevision": 1,
+              "snapshot": {
+                "allocationOrder": "CAB",
+                "anchorAt": 1804431600000,
+                "anchorKind": "enrollment",
+                "assignedDay30": true,
+                "assignedDay7": true,
+                "baselineSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "cohortVersion": "synthetic.cohort.v1",
+                "depth": "working",
+                "enrollmentAt": 1804431600000,
+                "entryPoint": "canvas",
+                "epoch": "synthetic.epoch.v1",
+                "equivalenceVersion": "equivalence.v1",
+                "familyId": "00010014learnMeasurementFamilies",
+                "familyRevision": 1,
+                "familyValidationStatus": "provisional_equivalent",
+                "flow": "v2_canvas",
+                "historyStatus": "prospectively_unexposed",
+                "protocolStatus": "frozen",
+                "protocolVersion": "synthetic.delivery-protocol.v1",
+                "responseKind": "bounded_rubric",
+                "scorerConfiguration": {
+                  "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+                  "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+                  "scoringKind": "model"
+                },
+                "sourceCoverage": "unknown",
+                "status": "admitted",
+                "timezone": "UTC"
+              },
+              "status": "admitted"
+            },
+            "factVersion": "learn-v2.measurement-report-source.v4",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "occurredAt": 1804431600000,
+            "sequence": 1,
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10161learnMeasurementReportFacts"
+        },
+        {
+          "table": "learnMeasurementSourceWatermarks",
+          "value": {
+            "createdAt": 1804431600000,
+            "dueWorkThrough": null,
+            "historyCoverage": "unknown",
+            "sequence": 6,
+            "sourceVersion": "learn-v2.measurement-report-source.v4",
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10162learnMeasurementSourceWatermarks"
+        },
+        {
+          "table": "learnAssessmentOpportunities",
+          "value": {
+            "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+            "assessmentContractVersion": "learn-v2.assessment.v1",
+            "assessmentPins": {
+              "itemPins": {
+                "caseId": "000000010034learnAssessmentCases",
+                "equivalenceVersion": "equivalence.v1",
+                "familyId": "00010014learnMeasurementFamilies",
+                "familyRevision": 1,
+                "formLabel": "C",
+                "itemId": "00000010035learnMeasurementItems",
+                "itemRevision": 1,
+                "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+                "promptDigest": "sha256:757f9af651e26370014e75377bb42a485d43b89459fe71d30a1bfb14e46317c2",
+                "publicationValidationId": "10055learnMeasurementValidations",
+                "scoringSpecDigest": "sha256:246662b9984575f47bb44db6410f2d14621acab7c0032a8fff31f7e9efdd003b",
+                "scoringSpecId": "10036learnMeasurementScoringSpecs",
+                "scoringSpecRevision": 1,
+                "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+              },
+              "kind": "measurement"
+            },
+            "assignmentId": "10158learnMeasurementAssignments",
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "checkSequence": 0,
+            "closeAt": 1804435200000,
+            "contextPins": {
+              "canvas": {
+                "activityId": "00010157learningThreadActivities",
+                "activityRevision": 1,
+                "evaluationVersion": "learn-adaptive.evaluation.v1",
+                "pilotConfigurationVersion": "adaptive-v2-pilot.v1",
+                "planVersion": "learn-adaptive.activity-plan.v1",
+                "rendererVersion": "learn-adaptive.renderer.v1",
+                "replayVersion": "learn-adaptive.activity-replay.v1",
+                "threadId": "00000000000010156learningThreads",
+                "threadRevision": 1
+              },
+              "contentInputDigest": "sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e",
+              "contentRevision": 2,
+              "generatorVersion": "learn-v2.canvas-preparation.v1",
+              "kind": "session",
+              "planRecordRevision": 1,
+              "planRevision": 1,
+              "sessionContentId": "000000000000010155sessionContent",
+              "sessionRevision": 3,
+              "studyPlanId": "0000000000000000010006studyPlans",
+              "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+              "studySessionId": "0000000000000010154studySessions"
+            },
+            "createdAt": 1804431600000,
+            "delayedCheckId": "sha256:1cc32ccdd7e7142cef4a7566182ac1b5c5af662c707c5ee6b1ce1a1d619a12ee",
+            "depth": "working",
+            "dueAt": 1804431600000,
+            "eligibilityPolicyVersion": "learn-v2.measurement-eligibility.v1",
+            "evidenceStatus": "available",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "openAt": 1804431600000,
+            "operationalEligibility": "eligible",
+            "originalSlot": true,
+            "phase": "scored_fail",
+            "purpose": {
+              "assignmentId": "10158learnMeasurementAssignments",
+              "kind": "measurement_cold",
+              "protocolVersion": "synthetic.delivery-protocol.v1"
+            },
+            "revision": 5,
+            "scopeKind": "v2",
+            "scoringBinding": {
+              "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+              "configurationId": "post-seal.synthetic",
+              "configurationVersion": "post-seal.synthetic.v1",
+              "endpoint": null,
+              "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+              "kind": "model",
+              "parserVersion": "learn-v2.mastery-parser.v2",
+              "promptVersion": "learn-v2.measurement-rubric-prompt.v1",
+              "requestedModel": "synthetic/model",
+              "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+              "routingMode": "legacy_auto",
+              "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+              "thresholdPercent": 80,
+              "thresholdVersion": "learn-v2.mastery-threshold.v1",
+              "transitionVersion": "learn-v2.mastery-transition.v1"
+            },
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher",
+            "deliveryPins": {
+              "confidenceRequested": true,
+              "version": "learn-v2.response-delivery-pins.v1"
+            },
+            "deliveryGrantId": "00010168learnAssessmentExposures",
+            "scoringJobId": "00000000000000000010173learnJobs",
+            "submissionId": "000000000000010172learnResponses",
+            "authoritativeAttemptId": "00000000000010190masteryAttempts"
+          },
+          "id": "10163learnAssessmentOpportunities"
+        },
+        {
+          "table": "learnMeasurementReportFacts",
+          "value": {
+            "createdAt": 1804431600000,
+            "epoch": "synthetic.epoch.v1",
+            "fact": {
+              "assessmentOpportunityId": "10163learnAssessmentOpportunities",
+              "clock": null,
+              "closeAt": 1804435200000,
+              "dueAt": 1804431600000,
+              "kind": "opportunity",
+              "originalSlot": true,
+              "recordRevision": 1,
+              "status": "eligible"
+            },
+            "factVersion": "learn-v2.measurement-report-source.v4",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "occurredAt": 1804431600000,
+            "sequence": 2,
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10164learnMeasurementReportFacts"
+        },
+        {
+          "reserve": 3
+        },
+        {
+          "table": "learnAssessmentExposures",
+          "value": {
+            "activityId": "00010157learningThreadActivities",
+            "assessmentOpportunityId": "10163learnAssessmentOpportunities",
+            "assignmentId": "10158learnMeasurementAssignments",
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "caseId": "000000010034learnAssessmentCases",
+            "createdAt": 1804431600000,
+            "deliveryReceiptHash": "sha256:77522566686de68eb5e786653c6633d3b415e30257d9c6944545f9999818a1e7",
+            "familyId": "00010014learnMeasurementFamilies",
+            "formLabel": "C",
+            "itemId": "00000010035learnMeasurementItems",
+            "itemRevision": 1,
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "policyVersion": "learn-v2.assessment-disclosure.v1",
+            "projectionDigest": "sha256:757f9af651e26370014e75377bb42a485d43b89459fe71d30a1bfb14e46317c2",
+            "provenanceVersion": "learn-v2.assessment-delivery.canvas.v1",
+            "purpose": "cold_measurement",
+            "serverTime": 1804431600000,
+            "status": "granted",
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "studySessionId": "0000000000000010154studySessions",
+            "threadId": "00000000000010156learningThreads",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00010168learnAssessmentExposures"
+        },
+        {
+          "reserve": 7
+        },
+        {
+          "table": "learnMeasurementReportFacts",
+          "value": {
+            "createdAt": 1804431600000,
+            "epoch": "synthetic.epoch.v1",
+            "fact": {
+              "acceptedAt": 1804431600000,
+              "assistanceSnapshot": {
+                "answerRevealedAt": null,
+                "assistanceRevision": 0,
+                "focusLossObserved": "unknown",
+                "instrumentationProvenance": "missing_instrumentation.v1",
+                "instrumentationVersion": "learn-v2.instrumentation.unknown.v1",
+                "outsideHelp": "unknown",
+                "pasteObserved": "unknown",
+                "policyVersion": "learn-v2.assistance.session-wide.v1",
+                "priorExposure": "prospectively_unexposed",
+                "state": "unassisted",
+                "substantiveHintUsedAt": null
+              },
+              "kind": "response",
+              "masteryEligible": false,
+              "measurementEligible": true,
+              "stateAtAcceptance": "unknown",
+              "submissionId": "000000000000010172learnResponses",
+              "validitySnapshot": {
+                "exclusionReasons": [],
+                "masteryEligible": false,
+                "measurementEligible": true,
+                "policyVersion": "learn-v2.assessment-validity.v1",
+                "status": "valid"
+              }
+            },
+            "factVersion": "learn-v2.measurement-report-source.v4",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "occurredAt": 1804431600000,
+            "sequence": 3,
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10176learnMeasurementReportFacts"
+        },
+        {
+          "reserve": 3
+        },
+        {
+          "table": "learnMeasurementReportFacts",
+          "value": {
+            "createdAt": 1804431600000,
+            "epoch": "synthetic.epoch.v1",
+            "fact": {
+              "assessmentOpportunityId": "10177learnAssessmentOpportunities",
+              "clock": {
+                "anchorAt": 1804431600000,
+                "anchorEventId": "sha256:f2e0ed2b0c5e9be42b15543fe1b4848553e5398aacb18a5d9e997d555a2be67f",
+                "anchorKind": "enrollment",
+                "closeAt": 1805068800000,
+                "dueAt": 1804982400000,
+                "dueLocalDate": "2027-03-14",
+                "horizonDays": 7,
+                "openAt": 1804982400000,
+                "protocolVersion": "synthetic.delivery-protocol.v1",
+                "schedulingPolicyVersion": "synthetic.calendar.v1",
+                "timezone": "UTC"
+              },
+              "closeAt": 1805068800000,
+              "dueAt": 1804982400000,
+              "kind": "opportunity",
+              "originalSlot": true,
+              "recordRevision": 1,
+              "status": "pending"
+            },
+            "factVersion": "learn-v2.measurement-report-source.v4",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "occurredAt": 1804431600000,
+            "sequence": 4,
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10180learnMeasurementReportFacts"
+        },
+        {
+          "reserve": 3
+        },
+        {
+          "table": "learnMeasurementReportFacts",
+          "value": {
+            "createdAt": 1804431600000,
+            "epoch": "synthetic.epoch.v1",
+            "fact": {
+              "assessmentOpportunityId": "10181learnAssessmentOpportunities",
+              "clock": {
+                "anchorAt": 1804431600000,
+                "anchorEventId": "sha256:f2e0ed2b0c5e9be42b15543fe1b4848553e5398aacb18a5d9e997d555a2be67f",
+                "anchorKind": "enrollment",
+                "closeAt": 1807056000000,
+                "dueAt": 1806969600000,
+                "dueLocalDate": "2027-04-06",
+                "horizonDays": 30,
+                "openAt": 1806969600000,
+                "protocolVersion": "synthetic.delivery-protocol.v1",
+                "schedulingPolicyVersion": "synthetic.calendar.v1",
+                "timezone": "UTC"
+              },
+              "closeAt": 1807056000000,
+              "dueAt": 1806969600000,
+              "kind": "opportunity",
+              "originalSlot": true,
+              "recordRevision": 1,
+              "status": "pending"
+            },
+            "factVersion": "learn-v2.measurement-report-source.v4",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "occurredAt": 1804431600000,
+            "sequence": 5,
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10184learnMeasurementReportFacts"
+        },
+        {
+          "reserve": 7
+        },
+        {
+          "table": "learnMeasurementReportFacts",
+          "value": {
+            "createdAt": 1804431600000,
+            "epoch": "synthetic.epoch.v1",
+            "fact": {
+              "attemptId": "00000000000010190masteryAttempts",
+              "executionId": "0000010188learnScoringExecutions",
+              "kind": "score",
+              "scoreCommittedAt": 1804431600000,
+              "scorePercent": 0,
+              "snapshot": {
+                "acceptedAt": 1804431600000,
+                "assistancePolicyVersion": "learn-v2.assistance.session-wide.v1",
+                "assistanceState": "unassisted",
+                "attemptId": "00000000000010190masteryAttempts",
+                "caseId": "000000010034learnAssessmentCases",
+                "comparisonContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+                "configurationDigest": "sha256:5ef8b26f3307ad892e3ad9ee68001f9e3b3ee79565a3e5241e5f08ad2614b669",
+                "evidenceAvailable": true,
+                "exclusionReasons": [],
+                "executionId": "0000010188learnScoringExecutions",
+                "familyRevision": 1,
+                "focusLossObserved": "unknown",
+                "formLabel": "C",
+                "identityStatus": "verified",
+                "identityVersion": "learn-v2.scorer-identity-policy.v2",
+                "instrumentationVersion": "learn-v2.instrumentation.unknown.v1",
+                "itemId": "00000010035learnMeasurementItems",
+                "kind": "measurement_cold",
+                "masteryEligible": false,
+                "masteryStateAfter": "unseen",
+                "masteryStateBefore": "unseen",
+                "measurementEligible": true,
+                "observedModel": "synthetic/model",
+                "observedUpstream": "Synthetic Provider",
+                "pasteObserved": "unknown",
+                "scoreCommittedAt": 1804431600000,
+                "scorePercent": 0,
+                "scorerVersion": "learn-v2.measurement-rubric-scorer.v1",
+                "scoringKind": "model",
+                "submissionId": "000000000000010172learnResponses",
+                "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115",
+                "thresholdPercent": 80,
+                "validityStatus": "valid"
+              },
+              "submissionId": "000000000000010172learnResponses"
+            },
+            "factVersion": "learn-v2.measurement-report-source.v4",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "occurredAt": 1804431600000,
+            "sequence": 6,
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "10192learnMeasurementReportFacts"
+        },
+        {
+          "reserve": 3
+        },
+        {
+          "table": "learnAssessmentOpportunities",
+          "value": {
+            "assessmentContractDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+            "assessmentContractVersion": "learn-v2.assessment.v1",
+            "assessmentPins": {
+              "caseId": "000000010069learnAssessmentCases",
+              "kind": "session_application",
+              "promptDigest": "sha256:84f8e6e053a0fb0f39d529ced001a997666fb5130a6a496109a7bfa79c4d614c",
+              "rubricDigest": "sha256:53172a1bb58e5ff2ca43124c4caa24344698236f1ebc914313b0aeff9e468c1d",
+              "rubricVersion": "learn-v2.assessment.v1",
+              "supportManifestDigest": "sha256:db60468985856b1908e4474bb9e340b15257beefa73c816cca26b92b0db5a233"
+            },
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "checkSequence": 0,
+            "closeAt": 1804433400001,
+            "contextPins": {
+              "canvas": {
+                "activityId": "00010198learningThreadActivities",
+                "activityRevision": 1,
+                "evaluationVersion": "learn-adaptive.evaluation.v1",
+                "pilotConfigurationVersion": "adaptive-v2-pilot.v1",
+                "planVersion": "learn-adaptive.activity-plan.v1",
+                "rendererVersion": "learn-adaptive.renderer.v1",
+                "replayVersion": "learn-adaptive.activity-replay.v1",
+                "threadId": "00000000000010197learningThreads",
+                "threadRevision": 1
+              },
+              "contentInputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "contentRevision": 1,
+              "generatorVersion": "synthetic.teaching.v1",
+              "kind": "session",
+              "planRecordRevision": 1,
+              "planRevision": 1,
+              "sessionContentId": "000000000000010081sessionContent",
+              "sessionRevision": 3,
+              "studyPlanId": "0000000000000000010006studyPlans",
+              "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+              "studySessionId": "0000000000000010008studySessions"
+            },
+            "createdAt": 1804431600000,
+            "delayedCheckId": "sha256:870e4fdda5cad5e1d293e3254c50be1a607c205c77dbc7d2bff1f459e9450f98",
+            "deliveryPins": {
+              "confidenceRequested": true,
+              "version": "learn-v2.response-delivery-pins.v1"
+            },
+            "depth": "working",
+            "eligibilityPolicyVersion": "learn-v2.session-application.v1",
+            "evidenceStatus": "available",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "openAt": 1804431600000,
+            "operationalEligibility": "eligible",
+            "originalSlot": true,
+            "phase": "test_open",
+            "purpose": {
+              "kind": "independent_application"
+            },
+            "revision": 2,
+            "scopeKind": "v2",
+            "scoringBinding": {
+              "configurationDigest": "sha256:12a3b2ffdf6a363316da75a88461d5213808ed3e4ff7e30d35193d58c5b2c640",
+              "configurationId": "post-seal.baseline",
+              "configurationVersion": "post-seal.synthetic.v1",
+              "endpoint": null,
+              "guardVersion": "learn-v2.scoring-receipt-guard.v3",
+              "kind": "model",
+              "parserVersion": "learn-v2.mastery-parser.v2",
+              "promptVersion": "learn-v2.mastery-prompt.v1",
+              "requestedModel": "synthetic/model",
+              "responseSchemaVersion": "learn-v2.mastery-response-schema.v1",
+              "routingMode": "legacy_auto",
+              "scorerVersion": "learn-v2.mastery-scorer.v1",
+              "thresholdPercent": 80,
+              "thresholdVersion": "learn-v2.mastery-threshold.v1",
+              "transitionVersion": "learn-v2.mastery-transition.v1"
+            },
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "userId": "https://auth.example|measurement-publisher",
+            "deliveryGrantId": "00010199learnAssessmentExposures"
+          },
+          "id": "10196learnAssessmentOpportunities"
+        },
+        {
+          "table": "learningThreads",
+          "value": {
+            "authorityKind": "v2_mission",
+            "availableTime": "15",
+            "createdAt": 1804431600000,
+            "evidenceState": "ready",
+            "intent": "master",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "lifecycle": "active",
+            "originalNeed": "Complete the assigned check.",
+            "outcome": "Assigned check",
+            "outcomeProvenance": "explicit",
+            "revision": 1,
+            "sourceScope": {
+              "kind": "none"
+            },
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher",
+            "currentActivityId": "00010198learningThreadActivities"
+          },
+          "id": "00000000000010197learningThreads"
+        },
+        {
+          "table": "learningThreadActivities",
+          "value": {
+            "accessibilityMetadata": {
+              "focusTargetTestId": "learn-primitive-independent-application",
+              "heading": "Assigned check",
+              "instructions": "Submit your response.",
+              "liveRegionMode": "polite"
+            },
+            "activityClass": "factual",
+            "activityId": "assessment:10196learnAssessmentOpportunities",
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "boundaryOrdinal": 1,
+            "canonicalInputSnapshot": "{\"accessibilityMetadata\":{\"focusTargetTestId\":\"learn-primitive-independent-application\",\"heading\":\"Assigned check\",\"instructions\":\"Submit your response.\",\"liveRegionMode\":\"polite\"},\"activityClass\":\"factual\",\"activityId\":\"assessment:10196learnAssessmentOpportunities\",\"boundaryOrdinal\":1,\"contractVersion\":\"learn-adaptive.activity-contract.v1\",\"decisionInputs\":{\"assistance\":\"none\",\"availableTime\":\"15\",\"confidence\":null,\"intentRevision\":1,\"priorActivityId\":null,\"priorAttemptId\":null,\"priorOutcome\":null,\"routerVersion\":\"learn-adaptive.assessment-plan.v1\",\"sourceInputs\":[{\"effectiveStatus\":\"user_accepted\",\"recordRevision\":1,\"sourceSnapshotId\":\"000000010010learnSourceSnapshots\"}],\"sourceState\":\"ready\"},\"evaluationContract\":{\"kind\":\"server_scored\",\"passingScorePercent\":80,\"responseFormat\":\"short_text\",\"version\":\"learn-adaptive.evaluation.v1\"},\"evidenceReferences\":[{\"claimId\":\"000000010092sessionContentClaims\",\"integrityState\":\"accepted\",\"sourceEffectiveStatus\":\"user_accepted\",\"sourceRecordRevision\":1,\"sourceSnapshotId\":\"000000010010learnSourceSnapshots\",\"sourceSnapshotRevision\":1,\"supportId\":\"00000000010093learnClaimSupports\",\"verifierVersion\":\"learn-v2.entailment.v2\"}],\"fallback\":{\"body\":\"This activity could not be replayed safely.\",\"kind\":\"text_card\",\"primaryAction\":{\"label\":\"Continue safely\",\"type\":\"continue_safe\"},\"testId\":\"learn-activity-fallback\",\"title\":\"Activity unavailable\",\"version\":\"learn-adaptive.text-card-fallback.v1\"},\"fallbackVersion\":\"learn-adaptive.text-card-fallback.v1\",\"generationInputs\":{\"generatorVersion\":\"synthetic.teaching.v1\",\"sessionContentInputDigest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sessionContentRevision\":1},\"intent\":\"master\",\"objectiveId\":\"00000000000010005learnObjectives\",\"pins\":{\"blueprintRevisionId\":\"000010004learnBlueprintRevisions\",\"learningVoidId\":\"0000000000000010002learningVoids\",\"objectiveId\":\"00000000000010005learnObjectives\",\"sessionContentId\":\"000000000000010081sessionContent\"},\"planRevision\":1,\"planVersion\":\"learn-adaptive.activity-plan.v1\",\"primitivePlan\":[{\"action\":\"submit_response\",\"contractVersion\":\"learn-adaptive.activity-contract.v1\",\"props\":{\"draftPersistence\":false,\"prompt\":\"Complete the assigned application.\",\"responseFormat\":\"short_text\"},\"rendererVersion\":\"learn-adaptive.renderer.v1\",\"testId\":\"learn-primitive-independent-application\",\"type\":\"independent_application\"}],\"purpose\":\"Complete the assigned check.\",\"reasonCode\":\"assessment_check\",\"rendererVersion\":\"learn-adaptive.renderer.v1\",\"replacesActivityId\":null,\"replayVersion\":\"learn-adaptive.activity-replay.v1\",\"requiredAction\":{\"kind\":\"submit_response\",\"label\":\"Submit response\"},\"sequenceValidationVersion\":\"learn-adaptive.primitive-sequence-validation.v1\",\"threadId\":\"00000000000010197learningThreads\",\"validationVersion\":\"learn-adaptive.primitive-validation.v1\"}",
+            "contractVersion": "learn-adaptive.activity-contract.v1",
+            "createdAt": 1804431600000,
+            "decisionInputs": {
+              "assistance": "none",
+              "availableTime": "15",
+              "confidence": null,
+              "intentRevision": 1,
+              "priorActivityId": null,
+              "priorAttemptId": null,
+              "priorOutcome": null,
+              "routerVersion": "learn-adaptive.assessment-plan.v1",
+              "sourceInputs": [
+                {
+                  "effectiveStatus": "user_accepted",
+                  "recordRevision": 1,
+                  "sourceSnapshotId": "000000010010learnSourceSnapshots"
+                }
+              ],
+              "sourceState": "ready"
+            },
+            "evaluationContract": {
+              "kind": "server_scored",
+              "passingScorePercent": 80,
+              "responseFormat": "short_text",
+              "version": "learn-adaptive.evaluation.v1"
+            },
+            "evidenceReferences": [
+              {
+                "claimId": "000000010092sessionContentClaims",
+                "integrityState": "accepted",
+                "sourceEffectiveStatus": "user_accepted",
+                "sourceRecordRevision": 1,
+                "sourceSnapshotId": "000000010010learnSourceSnapshots",
+                "sourceSnapshotRevision": 1,
+                "supportId": "00000000010093learnClaimSupports",
+                "verifierVersion": "learn-v2.entailment.v2"
+              }
+            ],
+            "fallback": {
+              "body": "This activity could not be replayed safely.",
+              "kind": "text_card",
+              "primaryAction": {
+                "label": "Continue safely",
+                "type": "continue_safe"
+              },
+              "testId": "learn-activity-fallback",
+              "title": "Activity unavailable",
+              "version": "learn-adaptive.text-card-fallback.v1"
+            },
+            "fallbackVersion": "learn-adaptive.text-card-fallback.v1",
+            "generationInputs": {
+              "generatorVersion": "synthetic.teaching.v1",
+              "sessionContentInputDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "sessionContentRevision": 1
+            },
+            "inputDigest": "sha256:5729384bab1cb38133ce58992536c61cb3e29083637f4133209ac16bc6bc2878",
+            "intent": "master",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "planRevision": 1,
+            "planVersion": "learn-adaptive.activity-plan.v1",
+            "primitivePlan": [
+              {
+                "action": "submit_response",
+                "contractVersion": "learn-adaptive.activity-contract.v1",
+                "props": {
+                  "draftPersistence": false,
+                  "prompt": "Complete the assigned application.",
+                  "responseFormat": "short_text"
+                },
+                "rendererVersion": "learn-adaptive.renderer.v1",
+                "testId": "learn-primitive-independent-application",
+                "type": "independent_application"
+              }
+            ],
+            "purpose": "Complete the assigned check.",
+            "reasonCode": "assessment_check",
+            "rendererVersion": "learn-adaptive.renderer.v1",
+            "replacesActivityId": null,
+            "replayVersion": "learn-adaptive.activity-replay.v1",
+            "requiredAction": {
+              "kind": "submit_response",
+              "label": "Submit response"
+            },
+            "sequenceValidationVersion": "learn-adaptive.primitive-sequence-validation.v1",
+            "sessionContentId": "000000000000010081sessionContent",
+            "status": "started",
+            "threadId": "00000000000010197learningThreads",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher",
+            "validationVersion": "learn-adaptive.primitive-validation.v1"
+          },
+          "id": "00010198learningThreadActivities"
+        },
+        {
+          "table": "learnAssessmentExposures",
+          "value": {
+            "activityId": "00010198learningThreadActivities",
+            "assessmentOpportunityId": "10196learnAssessmentOpportunities",
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "caseId": "000000010069learnAssessmentCases",
+            "createdAt": 1804431600000,
+            "deliveryReceiptHash": "sha256:648db7226349f6a9a6f990947ccf0022c21513b01d194c1a94673f4214db4e62",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "policyVersion": "learn-v2.assessment-disclosure.v1",
+            "projectionDigest": "sha256:84f8e6e053a0fb0f39d529ced001a997666fb5130a6a496109a7bfa79c4d614c",
+            "provenanceVersion": "learn-v2.assessment-delivery.canvas.v1",
+            "purpose": "practice",
+            "serverTime": 1804431600000,
+            "status": "granted",
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "studySessionId": "0000000000000010008studySessions",
+            "threadId": "00000000000010197learningThreads",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00010199learnAssessmentExposures"
+        },
+        {
+          "reserve": 2
+        },
+        {
+          "table": "learnAssessmentExposures",
+          "value": {
+            "assignmentId": "10158learnMeasurementAssignments",
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1804431600000,
+            "deliveryReceiptHash": "sha256:b2ca68f38dc3aac1405c0d8b68c65c3b783e3cf5d1cbaa479013fbad4a0091fb",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "objectiveId": "00000000000010005learnObjectives",
+            "policyVersion": "learn-v2.measurement-eligibility.v1",
+            "projectionDigest": "sha256:1325cb5135fe9048cd3bb221897928f50909180c6e6617b1b03c3884a088c1f2",
+            "provenanceVersion": "learn-v2.instructional-flow.v2_canvas.v1",
+            "purpose": "teaching",
+            "serverTime": 1804431600000,
+            "status": "granted",
+            "storageVersion": "learn-v2.measurement-storage.v1",
+            "studySessionId": "0000000000000010008studySessions",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00010202learnAssessmentExposures"
+        },
+        {
+          "reserve": 2
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1804431600000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1804431600000,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1804431600000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-03-07\",\"targetLocalDate\":\"2027-03-21\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010007studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1804604400000,\"endUtcMs\":1804606200000,\"localDate\":\"2027-03-09\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010195studySessions\"],\"preservedSessionIds\":[\"0000000000000010008studySessions\"]}",
+            "revision": 2,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00000000010205studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1804606200000,
+            "scheduledStartAt": 1804604400000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010205studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "0000000000000010206studySessions"
+        },
+        {
+          "reserve": 4
+        }
+      ],
+      "studyPlanRevisionId": "00000000010205studyPlanRevisions",
+      "studyPlanId": "0000000000000000010006studyPlans",
+      "studySessionId": "0000000000000010008studySessions",
+      "threadId": "00000000000010197learningThreads",
+      "activityId": "assessment:10196learnAssessmentOpportunities"
+    },
+    "canvas.dev-carry.rollback": {
+      "now": 1804431600000,
+      "actions": [
+        {
+          "patch": "0000000000000010206studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "revision": 2,
+            "status": "needs_reschedule"
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1804431600000,
+            "details": "{\"priorStatus\":\"planned\",\"scheduledStartAt\":1804604400000}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow",
+            "studyPlanRevisionId": "00000000010205studyPlanRevisions",
+            "studySessionId": "0000000000000010206studySessions",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010211learnPlanAuditEvents"
+        },
+        {
+          "table": "studyPlanRevisions",
+          "value": {
+            "acceptedAt": 1804431600000,
+            "blueprintRecordRevision": 1,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "changeReason": "future_incomplete_reflow",
+            "createdAt": 1804431600000,
+            "feasibility": "feasible",
+            "inputSnapshot": "{\"version\":\"learn-v2.schedule-input.v1\",\"nowUtcMs\":1804431600000,\"timezone\":\"UTC\",\"startLocalDate\":\"2027-03-07\",\"targetLocalDate\":\"2027-03-21\",\"sessionMinutes\":30,\"minRestMinutes\":0,\"availability\":[{\"weekday\":1,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":2,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":3,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":4,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":5,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":6,\"start\":\"08:00\",\"end\":\"20:00\"},{\"weekday\":7,\"start\":\"08:00\",\"end\":\"20:00\"}],\"blackoutDates\":[],\"reviewIntervalsDays\":[],\"retainedReviews\":[],\"objectives\":[{\"id\":\"00000000000010005learnObjectives\",\"order\":0,\"estimatedMinutes\":60,\"prerequisiteIds\":[],\"priority\":\"new_learning\"}]}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "parentRevisionId": "00000000010205studyPlanRevisions",
+            "recordRevision": 1,
+            "resultSnapshot": "{\"version\":\"learn-v2.session-reflow.v1\",\"replacements\":[{\"id\":\"ordinary-future\",\"kind\":\"learning\",\"objectiveId\":\"00000000000010005learnObjectives\",\"startUtcMs\":1804604400000,\"endUtcMs\":1804606200000,\"localDate\":\"2027-03-09\",\"offsetMinutes\":0,\"priority\":\"new_learning\"}],\"replacedSessionIds\":[\"0000000000000010206studySessions\"],\"preservedSessionIds\":[]}",
+            "revision": 3,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "status": "accepted",
+            "studyPlanId": "0000000000000000010006studyPlans",
+            "timezone": "UTC",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00000000010212studyPlanRevisions"
+        },
+        {
+          "table": "studySessions",
+          "value": {
+            "auditReasonCode": "future_incomplete_reflow",
+            "offsetMinutes": 0,
+            "placementId": "ordinary-future",
+            "placementKind": "learning",
+            "primaryObjectiveId": "00000000000010005learnObjectives",
+            "revision": 1,
+            "scheduledEndAt": 1804606200000,
+            "scheduledStartAt": 1804604400000,
+            "schedulerVersion": "learn-v2.scheduler.v1",
+            "schedulingPriority": "new_learning",
+            "status": "planned",
+            "studyPlanRevisionId": "00000000010212studyPlanRevisions",
+            "timezone": "UTC",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "0000000000000010213studySessions"
+        },
+        {
+          "table": "learnJobs",
+          "value": {
+            "attempts": 0,
+            "blueprintRevisionId": "000010004learnBlueprintRevisions",
+            "createdAt": 1804431600000,
+            "dispatchSupportingSourceSnapshotIds": [
+              "000000010010learnSourceSnapshots"
+            ],
+            "expectedBlueprintRecordRevision": 1,
+            "expectedSessionRevision": 1,
+            "expectedVoidRevision": 2,
+            "idempotencyKey": "session-content:00000000010212studyPlanRevisions:0000000000000010213studySessions",
+            "inputDigest": "sha256:e9fa6fb631bba532f8751dc7aa296c9220135aa0a0ffbf332f9aa5b7d1a3d20d",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "providerEnabled": false,
+            "providerPolicyVersion": "learn-v2.session-content-provider.v1",
+            "requestFingerprint": "sha256:e9fa6fb631bba532f8751dc7aa296c9220135aa0a0ffbf332f9aa5b7d1a3d20d",
+            "revision": 1,
+            "status": "queued",
+            "studyPlanRevisionId": "00000000010212studyPlanRevisions",
+            "studySessionId": "0000000000000010213studySessions",
+            "type": "session_content_generation",
+            "updatedAt": 1804431600000,
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00000000000000000010214learnJobs"
+        },
+        {
+          "schedule": "learnV2SessionContent:executeSessionContentGeneration",
+          "at": 1804431600000,
+          "args": {
+            "expectedRevision": 1,
+            "jobId": "00000000000000000010214learnJobs",
+            "tokenIdentifier": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010215_scheduled_functions"
+        },
+        {
+          "patch": "00000000010205studyPlanRevisions",
+          "value": {
+            "recordRevision": 2,
+            "status": "superseded",
+            "updatedAt": 1804431600000
+          }
+        },
+        {
+          "patch": "0000000000000000010006studyPlans",
+          "value": {
+            "activeRevisionId": "00000000010212studyPlanRevisions",
+            "updatedAt": 1804431600000
+          }
+        },
+        {
+          "table": "learnPlanAuditEvents",
+          "value": {
+            "createdAt": 1804431600000,
+            "details": "{\"successorPlanRevisionId\":\"00000000010212studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010206studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1,\"parentRevisionId\":\"00000000010205studyPlanRevisions\"}",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "reasonCode": "future_incomplete_reflow_accepted",
+            "studyPlanRevisionId": "00000000010212studyPlanRevisions",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "000000010216learnPlanAuditEvents"
+        },
+        {
+          "table": "learnPlanCommandReceipts",
+          "value": {
+            "command": "reflowFutureIncomplete",
+            "createdAt": 1804431600000,
+            "idempotencyKey": "dev_rollback_reflow_12345",
+            "learningVoidId": "0000000000000010002learningVoids",
+            "requestFingerprint": "{\"command\":\"reflowFutureIncomplete\",\"expectedPlanRecordRevision\":1,\"idempotencyKey\":\"dev_rollback_reflow_12345\",\"studyPlanRevisionId\":\"00000000010205studyPlanRevisions\"}",
+            "response": "{\"successorPlanRevisionId\":\"00000000010212studyPlanRevisions\",\"changedSessionIds\":[\"0000000000000010206studySessions\"],\"preservedSessionIds\":[],\"recordRevision\":1}",
+            "userId": "https://auth.example|measurement-publisher"
+          },
+          "id": "00010217learnPlanCommandReceipts"
+        }
+      ],
+      "studyPlanRevisionId": "00000000010212studyPlanRevisions"
     }
   },
   "reflows": {

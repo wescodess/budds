@@ -4,13 +4,13 @@ import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { invalidateTodayAuthority, MAX_TODAY_ADMISSIONS, readTodayAdmissionLedger, usesTodayAdmission } from './lib/learnV2TodayAdmission'
-import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, hasLiveLegacyCarry, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
+import { advanceLearnReflowAuthority, checkpointLearnPlanLineage, hasLearnReflowPlanAuthority, hasLiveLegacyCarry, hasLivePreUpgradeCanvasCarry, isDedicatedLearnCheck, isStoredLearnApplication, isStoredDedicatedLearnCheck,
   readLearnOrdinaryPlanSessions, readLearnExpiringCarries, readLearnFixedPlanChecks, readLearnStartedSessionBinding,
   requireLearnActiveWorkPlan, learnSessionReadLimit, readLearnPlanLineage } from './lib/learnV2FixedChecks'
 import { activeLearnVoidPlanPins, patchLearnAssessment, readLearnAssessmentPlanPin, readLearnSessionPlanPin } from './lib/learnV2PlanPins'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { budgetLearnMutation, isLearnReadIncomplete, learnReadContext, throwLearnReadBudgetExceeded } from './lib/learnV2AuthorityReads'
-import { readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
+import { readPreservedReflowSessionIds, readReflowSchedulingSnapshot } from './lib/learnV2SchedulingProjection'
 import { v, type Infer } from 'convex/values'
 import { z } from 'zod'
 import { learnIdSchema } from '../shared/learn-v2-responses'
@@ -529,7 +529,8 @@ const reflow = {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = learnReadContext(ctx)
     assertPositiveInteger(args.expectedPlanRecordRevision, 'Expected plan record revision'); assertIdempotencyKey(args.idempotencyKey)
     const now = Date.now()
-    const userId = await requireLearnV2MutationAccess(ctx)
+    let canvasEntitled = false
+    const userId = await requireLearnV2MutationAccess(ctx, owner => { canvasEntitled = owner?.learnAdaptiveExperienceEntitlement?.enabled === true })
     const requestFingerprint = fingerprint('reflowFutureIncomplete', args)
     ctx = measurementReadContext(ctx, userId)
     const plan = await ctx.db.get(args.studyPlanRevisionId); if (!plan || plan.userId !== userId) throw new Error('Study-plan revision not found')
@@ -548,6 +549,9 @@ const reflow = {
       if (ledger?.entries.some(entry => entry.learningVoidId === learningVoid._id)) return reflowDeferred
     }
     if (planRoot.hasCarriedApplications && await hasLiveLegacyCarry(ctx, userId, plan)) return reflowDeferred
+    const preservedLegacyIds = canvasEntitled && planRoot.hasCarriedApplications === undefined && !planRoot.reflowAuthority
+      && plan.changeReason === 'future_incomplete_reflow' && plan.parentRevisionId ? readPreservedReflowSessionIds(plan.resultSnapshot) : undefined
+    if (preservedLegacyIds?.length && await hasLivePreUpgradeCanvasCarry(ctx, planRoot, plan, new Set(preservedLegacyIds), now)) return reflowDeferred
     const storedInput = readReflowSchedulingSnapshot(plan.inputSnapshot)
     if (!storedInput) return schedulingUnavailable
     const measurementPlan = hasPins || planRoot.hasCanvasContinuations === true || planRoot.hasCarriedApplications === true
@@ -605,7 +609,9 @@ const reflow = {
       }
     }
     await ctx.db.patch(plan._id, { status: 'superseded', recordRevision: (plan.recordRevision ?? 0) + 1, updatedAt: now })
-    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId, reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
+    await ctx.db.patch(planRoot._id, { activeRevisionId: successorId,
+      ...(planRoot.hasCarriedApplications === undefined && reflow.preservedSessionIds.length ? { hasCarriedApplications: false } : {}),
+      reflowAuthority: advanceLearnReflowAuthority(planRoot, plan, successorId),
       updatedAt: now })
     const response = { successorPlanRevisionId: successorId, changedSessionIds: reflow.replacedSessionIds,
       preservedSessionIds: reflow.preservedSessionIds, recordRevision: 1 }
