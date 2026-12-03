@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baseline status ledger</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap">
+<style>/*! tailwindcss v4.1.11 | MIT License | https://tailwindcss.com */
+@layer properties{@supports (((-webkit-hyphens:none)) and (not (margin-trim:inline))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b)))){*,:before,:after,::backdrop{--tw-translate-x:0;--tw-translate-y:0;--tw-translate-z:0;--tw-space-y-reverse:0;--tw-border-style:solid;--tw-leading:initial;--tw-font-weight:initial;--tw-tracking:initial;--tw-ordinal:initial;--tw-slashed-zero:initial;--tw-numeric-figure:initial;--tw-numeric-spacing:initial;--tw-numeric-fraction:initial;--tw-shadow:0 0 #0000;--tw-shadow-color:initial;--tw-shadow-alpha:100%;--tw-inset-shadow:0 0 #0000;--tw-inset-shadow-color:initial;--tw-inset-shadow-alpha:100%;--tw-ring-color:initial;--tw-ring-shadow:0 0 #0000;--tw-inset-ring-color:initial;--tw-inset-ring-shadow:0 0 #0000;--tw-ring-inset:initial;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-offset-shadow:0 0 #0000}}}@layer theme{:root,:host{--font-sans:ui-sans-serif,system-ui,sans-serif,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji";--font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;--spacing:.25rem;--container-2xl:42rem;--container-6xl:72rem;--text-xs:.75rem;--text-xs--line-height:calc(1/.75);--text-sm:.875rem;--text-sm--line-height:calc(1.25/.875);--text-lg:1.125rem;--text-lg--line-height:calc(1.75/1.125);--text-2xl:1.5rem;--text-2xl--line-height:calc(2/1.5);--font-weight-medium:500;--font-weight-semibold:600;--font-weight-bold:700;--tracking-tight:-.025em;--leading-tight:1.25;--radius-2xl:1rem;--default-transition-duration:.15s;--default-transition-timing-function:cubic-bezier(.4,0,.2,1);--default-font-family:var(--font-sans);--default-mono-font-family:var(--font-mono)}}@layer base{*,:after,:before,::backdrop{box-sizing:border-box;border:0 solid;margin:0;padding:0}::file-selector-button{box-sizing:border-box;border:0 solid;margin:0;padding:0}html,:host{-webkit-text-size-adjust:100%;tab-size:4;line-height:1.5;font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji");font-feature-settings:var(--default-font-feature-settings,normal);font-variation-settings:var(--default-font-variation-settings,normal);-webkit-tap-highlight-color:transparent}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;-webkit-text-decoration:inherit;-webkit-text-decoration:inherit;-webkit-text-decoration:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,samp,pre{font-family:var(--default-mono-font-family,ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace);font-feature-settings:var(--default-mono-font-feature-settings,normal);font-variation-settings:var(--default-mono-font-variation-settings,normal);font-size:1em}small{font-size:80%}sub,sup{vertical-align:baseline;font-size:75%;line-height:0;position:relative}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}:-moz-focusring{outline:auto}progress{vertical-align:baseline}summary{display:list-item}ol,ul,menu{list-style:none}img,svg,video,canvas,audio,iframe,embed,object{vertical-align:middle;display:block}img,video{max-width:100%;height:auto}button,input,select,optgroup,textarea{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}::file-selector-button{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}:where(select:is([multiple],[size])) optgroup{font-weight:bolder}:where(select:is([multiple],[size])) optgroup option{padding-inline-start:20px}::file-selector-button{margin-inline-end:4px}::placeholder{opacity:1}@supports (not ((-webkit-appearance:-apple-pay-button))) or (contain-intrinsic-size:1px){::placeholder{color:currentColor}@supports (color:color-mix(in lab, red, red)){::placeholder{color:color-mix(in oklab,currentcolor 50%,transparent)}}}textarea{resize:vertical}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-date-and-time-value{min-height:1lh;text-align:inherit}::-webkit-datetime-edit{display:inline-flex}::-webkit-datetime-edit-fields-wrapper{padding:0}::-webkit-datetime-edit{padding-block:0}::-webkit-datetime-edit-year-field{padding-block:0}::-webkit-datetime-edit-month-field{padding-block:0}::-webkit-datetime-edit-day-field{padding-block:0}::-webkit-datetime-edit-hour-field{padding-block:0}::-webkit-datetime-edit-minute-field{padding-block:0}::-webkit-datetime-edit-second-field{padding-block:0}::-webkit-datetime-edit-millisecond-field{padding-block:0}::-webkit-datetime-edit-meridiem-field{padding-block:0}:-moz-ui-invalid{box-shadow:none}button,input:where([type=button],[type=reset],[type=submit]){appearance:button}::file-selector-button{appearance:button}::-webkit-inner-spin-button{height:auto}::-webkit-outer-spin-button{height:auto}[hidden]:where(:not([hidden=until-found])){display:none!important}*{border-color:var(--border);outline-color:var(--ring)}@supports (color:color-mix(in lab, red, red)){*{outline-color:color-mix(in oklab,var(--ring)50%,transparent)}}html{color-scheme:light}html.dark{color-scheme:dark}body{background-color:var(--background);color:var(--foreground);font-family:DM Sans,sans-serif;font-size:14px;line-height:1.6}}@layer components;@layer utilities{.absolute{position:absolute}.fixed{position:fixed}.relative{position:relative}.sticky{position:sticky}.inset-0{inset:calc(var(--spacing)*0)}.inset-y-0{inset-block:calc(var(--spacing)*0)}.top-0{top:calc(var(--spacing)*0)}.top-1\/2{top:50%}.top-11{top:calc(var(--spacing)*11)}.right-0{right:calc(var(--spacing)*0)}.z-20{z-index:20}.z-30{z-index:30}.z-40{z-index:40}.col-span-2{grid-column:span 2/span 2}.mx-auto{margin-inline:auto}.mt-0\.5{margin-top:calc(var(--spacing)*.5)}.mt-1{margin-top:calc(var(--spacing)*1)}.mt-2{margin-top:calc(var(--spacing)*2)}.mt-3{margin-top:calc(var(--spacing)*3)}.mt-4{margin-top:calc(var(--spacing)*4)}.mr-1{margin-right:calc(var(--spacing)*1)}.mr-2{margin-right:calc(var(--spacing)*2)}.mb-2{margin-bottom:calc(var(--spacing)*2)}.block{display:block}.flex{display:flex}.grid{display:grid}.hidden{display:none}.inline{display:inline}.inline-flex{display:inline-flex}.size-2\.5{width:calc(var(--spacing)*2.5);height:calc(var(--spacing)*2.5)}.size-3{width:calc(var(--spacing)*3);height:calc(var(--spacing)*3)}.size-3\.5{width:calc(var(--spacing)*3.5);height:calc(var(--spacing)*3.5)}.size-4{width:calc(var(--spacing)*4);height:calc(var(--spacing)*4)}.size-5{width:calc(var(--spacing)*5);height:calc(var(--spacing)*5)}.size-7{width:calc(var(--spacing)*7);height:calc(var(--spacing)*7)}.size-8{width:calc(var(--spacing)*8);height:calc(var(--spacing)*8)}.size-9{width:calc(var(--spacing)*9);height:calc(var(--spacing)*9)}.h-1\.5{height:calc(var(--spacing)*1.5)}.h-2{height:calc(var(--spacing)*2)}.h-2\.5{height:calc(var(--spacing)*2.5)}.h-6{height:calc(var(--spacing)*6)}.h-8{height:calc(var(--spacing)*8)}.h-9{height:calc(var(--spacing)*9)}.h-\[calc\(100\%-1px\)\]{height:calc(100% - 1px)}.h-dvh{height:100dvh}.h-full{height:100%}.h-px{height:1px}.min-h-11{min-height:calc(var(--spacing)*11)}.min-h-\[calc\(100dvh-49px\)\]{min-height:calc(100dvh - 49px)}.w-5{width:calc(var(--spacing)*5)}.w-16{width:calc(var(--spacing)*16)}.w-44{width:calc(var(--spacing)*44)}.w-64{width:calc(var(--spacing)*64)}.w-72{width:calc(var(--spacing)*72)}.w-fit{width:fit-content}.w-full{width:100%}.w-px{width:1px}.max-w-2xl{max-width:var(--container-2xl)}.max-w-6xl{max-width:var(--container-6xl)}.min-w-0{min-width:calc(var(--spacing)*0)}.min-w-\[320px\]{min-width:320px}.min-w-\[880px\]{min-width:880px}.flex-1{flex:1}.shrink-0{flex-shrink:0}.-translate-x-1\/2{--tw-translate-x:calc(calc(1/2*100%)*-1);translate:var(--tw-translate-x)var(--tw-translate-y)}.-translate-y-1\/2{--tw-translate-y:calc(calc(1/2*100%)*-1);translate:var(--tw-translate-x)var(--tw-translate-y)}.cursor-pointer{cursor:pointer}.list-none{list-style-type:none}.grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}.grid-cols-\[auto_1fr\]{grid-template-columns:auto 1fr}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-center{align-items:center}.items-start{align-items:flex-start}.justify-between{justify-content:space-between}.justify-center{justify-content:center}.gap-1{gap:calc(var(--spacing)*1)}.gap-1\.5{gap:calc(var(--spacing)*1.5)}.gap-2{gap:calc(var(--spacing)*2)}.gap-3{gap:calc(var(--spacing)*3)}.gap-4{gap:calc(var(--spacing)*4)}.gap-6{gap:calc(var(--spacing)*6)}:where(.space-y-0\.5>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing)*.5)*var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing)*.5)*calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-1\.5>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing)*1.5)*var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing)*1.5)*calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-2>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing)*2)*var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing)*2)*calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-3>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing)*3)*var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing)*3)*calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-5>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing)*5)*var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing)*5)*calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-6>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing)*6)*var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing)*6)*calc(1 - var(--tw-space-y-reverse)))}.gap-x-3{column-gap:calc(var(--spacing)*3)}.gap-x-4{column-gap:calc(var(--spacing)*4)}.gap-x-6{column-gap:calc(var(--spacing)*6)}.gap-y-1{row-gap:calc(var(--spacing)*1)}.gap-y-2{row-gap:calc(var(--spacing)*2)}.truncate{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}.overflow-hidden{overflow:hidden}.overflow-x-auto{overflow-x:auto}.overflow-y-auto{overflow-y:auto}.rounded-2xl{border-radius:var(--radius-2xl)}.rounded-full{border-radius:3.40282e38px}.rounded-lg{border-radius:var(--radius)}.rounded-md{border-radius:calc(var(--radius) - 2px)}.rounded-xl{border-radius:calc(var(--radius) + 4px)}.border{border-style:var(--tw-border-style);border-width:1px}.border-2{border-style:var(--tw-border-style);border-width:2px}.border-t{border-top-style:var(--tw-border-style);border-top-width:1px}.border-r{border-right-style:var(--tw-border-style);border-right-width:1px}.border-b{border-bottom-style:var(--tw-border-style);border-bottom-width:1px}.border-l-2{border-left-style:var(--tw-border-style);border-left-width:2px}.border-dashed{--tw-border-style:dashed;border-style:dashed}.border-background{border-color:var(--background)}.border-border,.border-border\/60{border-color:var(--border)}@supports (color:color-mix(in lab, red, red)){.border-border\/60{border-color:color-mix(in oklab,var(--border)60%,transparent)}}.border-destructive\/50{border-color:var(--destructive)}@supports (color:color-mix(in lab, red, red)){.border-destructive\/50{border-color:color-mix(in oklab,var(--destructive)50%,transparent)}}.border-input{border-color:var(--input)}.border-muted-foreground\/50{border-color:var(--muted-foreground)}@supports (color:color-mix(in lab, red, red)){.border-muted-foreground\/50{border-color:color-mix(in oklab,var(--muted-foreground)50%,transparent)}}.border-primary{border-color:var(--primary)}.border-sidebar-border{border-color:var(--sidebar-border)}.border-success\/40{border-color:var(--success)}@supports (color:color-mix(in lab, red, red)){.border-success\/40{border-color:color-mix(in oklab,var(--success)40%,transparent)}}.border-transparent{border-color:#0000}.border-warning\/50{border-color:var(--warning)}@supports (color:color-mix(in lab, red, red)){.border-warning\/50{border-color:color-mix(in oklab,var(--warning)50%,transparent)}}.border-warning\/60{border-color:var(--warning)}@supports (color:color-mix(in lab, red, red)){.border-warning\/60{border-color:color-mix(in oklab,var(--warning)60%,transparent)}}.bg-background,.bg-background\/80{background-color:var(--background)}@supports (color:color-mix(in lab, red, red)){.bg-background\/80{background-color:color-mix(in oklab,var(--background)80%,transparent)}}.bg-border{background-color:var(--border)}.bg-card{background-color:var(--card)}.bg-chart-2\/20{background-color:var(--chart-2)}@supports (color:color-mix(in lab, red, red)){.bg-chart-2\/20{background-color:color-mix(in oklab,var(--chart-2)20%,transparent)}}.bg-chart-3\/20{background-color:var(--chart-3)}@supports (color:color-mix(in lab, red, red)){.bg-chart-3\/20{background-color:color-mix(in oklab,var(--chart-3)20%,transparent)}}.bg-chart-5\/20{background-color:var(--chart-5)}@supports (color:color-mix(in lab, red, red)){.bg-chart-5\/20{background-color:color-mix(in oklab,var(--chart-5)20%,transparent)}}.bg-destructive,.bg-destructive\/10{background-color:var(--destructive)}@supports (color:color-mix(in lab, red, red)){.bg-destructive\/10{background-color:color-mix(in oklab,var(--destructive)10%,transparent)}}.bg-foreground,.bg-foreground\/60{background-color:var(--foreground)}@supports (color:color-mix(in lab, red, red)){.bg-foreground\/60{background-color:color-mix(in oklab,var(--foreground)60%,transparent)}}.bg-foreground\/70{background-color:var(--foreground)}@supports (color:color-mix(in lab, red, red)){.bg-foreground\/70{background-color:color-mix(in oklab,var(--foreground)70%,transparent)}}.bg-muted{background-color:var(--muted)}.bg-muted-foreground,.bg-muted-foreground\/25{background-color:var(--muted-foreground)}@supports (color:color-mix(in lab, red, red)){.bg-muted-foreground\/25{background-color:color-mix(in oklab,var(--muted-foreground)25%,transparent)}}.bg-muted\/40{background-color:var(--muted)}@supports (color:color-mix(in lab, red, red)){.bg-muted\/40{background-color:color-mix(in oklab,var(--muted)40%,transparent)}}.bg-muted\/60{background-color:var(--muted)}@supports (color:color-mix(in lab, red, red)){.bg-muted\/60{background-color:color-mix(in oklab,var(--muted)60%,transparent)}}.bg-popover{background-color:var(--popover)}.bg-primary,.bg-primary\/15{background-color:var(--primary)}@supports (color:color-mix(in lab, red, red)){.bg-primary\/15{background-color:color-mix(in oklab,var(--primary)15%,transparent)}}.bg-sidebar{background-color:var(--sidebar)}.bg-sidebar-accent{background-color:var(--sidebar-accent)}.bg-success,.bg-success\/10{background-color:var(--success)}@supports (color:color-mix(in lab, red, red)){.bg-success\/10{background-color:color-mix(in oklab,var(--success)10%,transparent)}}.bg-warning,.bg-warning\/10{background-color:var(--warning)}@supports (color:color-mix(in lab, red, red)){.bg-warning\/10{background-color:color-mix(in oklab,var(--warning)10%,transparent)}}.p-1{padding:calc(var(--spacing)*1)}.p-3{padding:calc(var(--spacing)*3)}.p-4{padding:calc(var(--spacing)*4)}.p-\[3px\]{padding:3px}.px-2{padding-inline:calc(var(--spacing)*2)}.px-3{padding-inline:calc(var(--spacing)*3)}.px-4{padding-inline:calc(var(--spacing)*4)}.px-5{padding-inline:calc(var(--spacing)*5)}.px-6{padding-inline:calc(var(--spacing)*6)}.py-0\.5{padding-block:calc(var(--spacing)*.5)}.py-1\.5{padding-block:calc(var(--spacing)*1.5)}.py-2{padding-block:calc(var(--spacing)*2)}.py-3{padding-block:calc(var(--spacing)*3)}.py-4{padding-block:calc(var(--spacing)*4)}.py-5{padding-block:calc(var(--spacing)*5)}.py-6{padding-block:calc(var(--spacing)*6)}.pt-1{padding-top:calc(var(--spacing)*1)}.pt-4{padding-top:calc(var(--spacing)*4)}.pr-3{padding-right:calc(var(--spacing)*3)}.pb-1{padding-bottom:calc(var(--spacing)*1)}.pl-3{padding-left:calc(var(--spacing)*3)}.text-left{text-align:left}.text-right{text-align:right}.align-\[-2px\]{vertical-align:-2px}.align-top{vertical-align:top}.font-dm-sans{font-family:DM Sans,sans-serif}.font-inter{font-family:Inter,sans-serif}.text-2xl{font-size:var(--text-2xl);line-height:var(--tw-leading,var(--text-2xl--line-height))}.text-lg{font-size:var(--text-lg);line-height:var(--tw-leading,var(--text-lg--line-height))}.text-sm{font-size:var(--text-sm);line-height:var(--tw-leading,var(--text-sm--line-height))}.text-xs{font-size:var(--text-xs);line-height:var(--tw-leading,var(--text-xs--line-height))}.text-\[11px\]{font-size:11px}.leading-tight{--tw-leading:var(--leading-tight);line-height:var(--leading-tight)}.font-bold{--tw-font-weight:var(--font-weight-bold);font-weight:var(--font-weight-bold)}.font-medium{--tw-font-weight:var(--font-weight-medium);font-weight:var(--font-weight-medium)}.font-semibold{--tw-font-weight:var(--font-weight-semibold);font-weight:var(--font-weight-semibold)}.tracking-tight{--tw-tracking:var(--tracking-tight);letter-spacing:var(--tracking-tight)}.break-words{overflow-wrap:break-word}.whitespace-nowrap{white-space:nowrap}.text-chart-2{color:var(--chart-2)}.text-chart-3{color:var(--chart-3)}.text-chart-5{color:var(--chart-5)}.text-destructive{color:var(--destructive)}.text-foreground{color:var(--foreground)}.text-muted-foreground{color:var(--muted-foreground)}.text-popover-foreground{color:var(--popover-foreground)}.text-primary{color:var(--primary)}.text-primary-foreground{color:var(--primary-foreground)}.text-sidebar-foreground{color:var(--sidebar-foreground)}.text-success{color:var(--success)}.text-warning{color:var(--warning)}.tabular-nums{--tw-numeric-spacing:tabular-nums;font-variant-numeric:var(--tw-ordinal,)var(--tw-slashed-zero,)var(--tw-numeric-figure,)var(--tw-numeric-spacing,)var(--tw-numeric-fraction,)}.underline{text-decoration-line:underline}.decoration-primary{-webkit-text-decoration-color:var(--primary);-webkit-text-decoration-color:var(--primary);text-decoration-color:var(--primary)}.decoration-2{text-decoration-thickness:2px}.underline-offset-4{text-underline-offset:4px}.shadow-md{--tw-shadow:0 4px 6px -1px var(--tw-shadow-color,#0000001a),0 2px 4px -2px var(--tw-shadow-color,#0000001a);box-shadow:var(--tw-inset-shadow),var(--tw-inset-ring-shadow),var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 3px 0 var(--tw-shadow-color,#0000001a),0 1px 2px -1px var(--tw-shadow-color,#0000001a);box-shadow:var(--tw-inset-shadow),var(--tw-inset-ring-shadow),var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow)}.ring-1{--tw-ring-shadow:var(--tw-ring-inset,)0 0 0 calc(1px + var(--tw-ring-offset-width))var(--tw-ring-color,currentcolor);box-shadow:var(--tw-inset-shadow),var(--tw-inset-ring-shadow),var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow)}.ring-muted-foreground\/30{--tw-ring-color:var(--muted-foreground)}@supports (color:color-mix(in lab, red, red)){.ring-muted-foreground\/30{--tw-ring-color:color-mix(in oklab,var(--muted-foreground)30%,transparent)}}.transition-colors{transition-property:color,background-color,border-color,outline-color,text-decoration-color,fill,stroke,--tw-gradient-from,--tw-gradient-via,--tw-gradient-to;transition-timing-function:var(--tw-ease,var(--default-transition-timing-function));transition-duration:var(--tw-duration,var(--default-transition-duration))}.transition-transform{transition-property:transform,translate,scale,rotate;transition-timing-function:var(--tw-ease,var(--default-transition-timing-function));transition-duration:var(--tw-duration,var(--default-transition-duration))}.group-open\:rotate-180:is(:where(.group):is([open],:popover-open,:open) *){rotate:180deg}.last\:border-0:last-child{border-style:var(--tw-border-style);border-width:0}@media (hover:hover){.hover\:bg-accent:hover{background-color:var(--accent)}.hover\:bg-foreground\/5:hover{background-color:var(--foreground)}@supports (color:color-mix(in lab, red, red)){.hover\:bg-foreground\/5:hover{background-color:color-mix(in oklab,var(--foreground)5%,transparent)}}.hover\:bg-muted\/30:hover{background-color:var(--muted)}@supports (color:color-mix(in lab, red, red)){.hover\:bg-muted\/30:hover{background-color:color-mix(in oklab,var(--muted)30%,transparent)}}.hover\:bg-primary\/90:hover{background-color:var(--primary)}@supports (color:color-mix(in lab, red, red)){.hover\:bg-primary\/90:hover{background-color:color-mix(in oklab,var(--primary)90%,transparent)}}.hover\:text-accent-foreground:hover{color:var(--accent-foreground)}.hover\:text-foreground:hover{color:var(--foreground)}.hover\:decoration-foreground:hover{-webkit-text-decoration-color:var(--foreground);-webkit-text-decoration-color:var(--foreground);text-decoration-color:var(--foreground)}}.focus-visible\:ring-\[3px\]:focus-visible{--tw-ring-shadow:var(--tw-ring-inset,)0 0 0 calc(3px + var(--tw-ring-offset-width))var(--tw-ring-color,currentcolor);box-shadow:var(--tw-inset-shadow),var(--tw-inset-ring-shadow),var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow)}.focus-visible\:ring-ring\/50:focus-visible{--tw-ring-color:var(--ring)}@supports (color:color-mix(in lab, red, red)){.focus-visible\:ring-ring\/50:focus-visible{--tw-ring-color:color-mix(in oklab,var(--ring)50%,transparent)}}.focus-visible\:outline-none:focus-visible{--tw-outline-style:none;outline-style:none}.disabled\:pointer-events-none:disabled{pointer-events:none}.disabled\:opacity-50:disabled{opacity:.5}@media (min-width:40rem){.sm\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.sm\:flex-row{flex-direction:row}.sm\:items-start{align-items:flex-start}.sm\:justify-between{justify-content:space-between}.sm\:px-6{padding-inline:calc(var(--spacing)*6)}}@media (min-width:48rem){.md\:block{display:block}.md\:flex{display:flex}.md\:hidden{display:none}}@media (min-width:64rem){.lg\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.lg\:grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}.lg\:flex-row{flex-direction:row}.lg\:items-end{align-items:flex-end}.lg\:justify-between{justify-content:space-between}.lg\:py-8{padding-block:calc(var(--spacing)*8)}}@media (min-width:96rem){.\32 xl\:grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}}.dark\:hidden:is(.dark *){display:none}.dark\:inline:is(.dark *){display:inline}.dark\:border-input:is(.dark *){border-color:var(--input)}.dark\:bg-input\/30:is(.dark *){background-color:var(--input)}@supports (color:color-mix(in lab, red, red)){.dark\:bg-input\/30:is(.dark *){background-color:color-mix(in oklab,var(--input)30%,transparent)}}@media (hover:hover){.dark\:hover\:bg-input\/50:is(.dark *):hover{background-color:var(--input)}@supports (color:color-mix(in lab, red, red)){.dark\:hover\:bg-input\/50:is(.dark *):hover{background-color:color-mix(in oklab,var(--input)50%,transparent)}}}}:root{--radius:.75rem;--background:oklch(97% .003 73.6);--foreground:oklch(16.8% .008 49);--card:oklch(95% .004 73.6);--card-foreground:oklch(16.8% .008 49);--popover:oklch(95% .004 73.6);--popover-foreground:oklch(16.8% .008 49);--primary:oklch(76.9% .163 75.8);--primary-foreground:oklch(16.8% .008 49);--secondary:oklch(93% .005 73.6);--secondary-foreground:oklch(16.8% .008 49);--muted:oklch(93% .005 73.6);--muted-foreground:oklch(55.3% .013 58.1);--accent:oklch(87.9% .156 86.1);--accent-foreground:oklch(16.8% .008 49);--destructive:oklch(57.7% .245 27.325);--border:oklch(87% .006 73.6);--input:oklch(87% .006 73.6);--ring:oklch(76.9% .163 75.8);--chart-1:oklch(76.9% .163 75.8);--chart-2:oklch(69.6% .17 162.48);--chart-3:oklch(55.3% .013 58.1);--chart-4:oklch(87.9% .156 86.1);--chart-5:oklch(70.4% .165 11.2);--sidebar:oklch(96% .003 73.6);--sidebar-foreground:oklch(16.8% .008 49);--sidebar-primary:oklch(76.9% .163 75.8);--sidebar-primary-foreground:oklch(16.8% .008 49);--sidebar-accent:oklch(93% .005 73.6);--sidebar-accent-foreground:oklch(16.8% .008 49);--sidebar-border:oklch(87% .006 73.6);--sidebar-ring:oklch(76.9% .163 75.8);--success:oklch(76.5% .154 162.48);--warning:oklch(76.2% .152 55.5);--citation-blue:oklch(62.3% .159 255.1);--citation-teal:oklch(69.6% .17 162.48);--source-highlight:oklch(87.9% .156 86.1/.12)}.dark{--background:oklch(16.8% .008 49);--foreground:oklch(98.5% .001 106.4);--card:oklch(21.6% .008 49);--card-foreground:oklch(98.5% .001 106.4);--popover:oklch(21.6% .008 49);--popover-foreground:oklch(98.5% .001 106.4);--primary:oklch(76.9% .163 75.8);--primary-foreground:oklch(16.8% .008 49);--secondary:oklch(21.6% .008 49);--secondary-foreground:oklch(98.5% .001 106.4);--muted:oklch(21.6% .008 49);--muted-foreground:oklch(70.6% .011 73.6);--accent:oklch(87.9% .156 86.1);--accent-foreground:oklch(16.8% .008 49);--destructive:oklch(70.4% .165 11.2);--border:oklch(100% 0 0/.12);--input:oklch(100% 0 0/.15);--ring:oklch(76.9% .163 75.8);--chart-1:oklch(76.9% .163 75.8);--chart-2:oklch(69.6% .17 162.48);--chart-3:oklch(87.9% .156 86.1);--chart-4:oklch(70.4% .165 11.2);--chart-5:oklch(55.3% .013 58.1);--sidebar:oklch(16.8% .008 49);--sidebar-foreground:oklch(98.5% .001 106.4);--sidebar-primary:oklch(76.9% .163 75.8);--sidebar-primary-foreground:oklch(98.5% .001 106.4);--sidebar-accent:oklch(76.9% .163 75.8/.08);--sidebar-accent-foreground:oklch(98.5% .001 106.4);--sidebar-border:oklch(100% 0 0/.12);--sidebar-ring:oklch(76.9% .163 75.8);--success:oklch(76.5% .154 162.48);--warning:oklch(76.2% .152 55.5);--citation-blue:oklch(62.3% .159 255.1);--citation-teal:oklch(69.6% .17 162.48);--source-highlight:oklch(76.9% .163 75.8/.08);--color-folder-ember:#f59e0b;--color-folder-ochre:#d97706;--color-folder-saffron:#eab308;--color-folder-persimmon:#ef4444;--color-folder-sangria:#be123c;--color-folder-coral:#fb7185;--color-folder-rose-quartz:#ec4899;--color-folder-orchid:#d946ef;--color-folder-iris:#8b5cf6;--color-folder-indigo-ink:#6366f1;--color-folder-lagoon:#0ea5e9;--color-folder-cerulean:#2563eb;--color-folder-teal-bloom:#14b8a6;--color-folder-jade:#10b981;--color-folder-mantis:#84cc16;--color-folder-moss:#65a30d;--color-folder-mocha:#92400e;--color-folder-dune:#a16207;--color-folder-slate-tide:#475569;--color-folder-graphite:#374151}@media (prefers-reduced-motion:reduce){*,:before,:after{transition:none!important;animation:none!important}}@property --tw-translate-x{syntax:"*";inherits:false;initial-value:0}@property --tw-translate-y{syntax:"*";inherits:false;initial-value:0}@property --tw-translate-z{syntax:"*";inherits:false;initial-value:0}@property --tw-space-y-reverse{syntax:"*";inherits:false;initial-value:0}@property --tw-border-style{syntax:"*";inherits:false;initial-value:solid}@property --tw-leading{syntax:"*";inherits:false}@property --tw-font-weight{syntax:"*";inherits:false}@property --tw-tracking{syntax:"*";inherits:false}@property --tw-ordinal{syntax:"*";inherits:false}@property --tw-slashed-zero{syntax:"*";inherits:false}@property --tw-numeric-figure{syntax:"*";inherits:false}@property --tw-numeric-spacing{syntax:"*";inherits:false}@property --tw-numeric-fraction{syntax:"*";inherits:false}@property --tw-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-shadow-color{syntax:"*";inherits:false}@property --tw-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-inset-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-inset-shadow-color{syntax:"*";inherits:false}@property --tw-inset-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-ring-color{syntax:"*";inherits:false}@property --tw-ring-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-inset-ring-color{syntax:"*";inherits:false}@property --tw-inset-ring-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-ring-inset{syntax:"*";inherits:false}@property --tw-ring-offset-width{syntax:"<length>";inherits:false;initial-value:0}@property --tw-ring-offset-color{syntax:"*";inherits:false;initial-value:#fff}@property --tw-ring-offset-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-book" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+<symbol id="i-dashed" viewBox="0 0 24 24"><path d="M10.1 2.182a10 10 0 0 1 3.8 0"/><path d="M13.9 21.818a10 10 0 0 1-3.8 0"/><path d="M17.609 3.721a10 10 0 0 1 2.69 2.7"/><path d="M2.182 13.9a10 10 0 0 1 0-3.8"/><path d="M20.279 17.609a10 10 0 0 1-2.7 2.69"/><path d="M21.818 10.1a10 10 0 0 1 0 3.8"/><path d="M3.721 6.391a10 10 0 0 1 2.7-2.69"/><path d="M6.391 20.279a10 10 0 0 1-2.69-2.7"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+<symbol id="i-flask" viewBox="0 0 24 24"><path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></symbol>
+<symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></symbol>
+<symbol id="i-menu" viewBox="0 0 24 24"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol id="i-list" viewBox="0 0 24 24"><path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+<symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></symbol>
+</svg>
+<div id="app"></div>
+<script>
+const POPS = [
+  { key: 'today', label: 'Today', sub: 'Today flow, Today check', flow: 'v2_today', checkSurface: 'today', entryPoint: 'today.v1' },
+  { key: 'todayCanvas', label: 'Today with Canvas check', sub: 'Today flow, Canvas check', flow: 'v2_today', checkSurface: 'canvas', entryPoint: 'today.v1' },
+  { key: 'canvas', label: 'Canvas', sub: 'Canvas flow, Canvas check', flow: 'v2_canvas', checkSurface: 'canvas', entryPoint: 'canvas.v1' },
+]
+const STRATA = {
+  keyed: { key: 'keyed', label: 'Keyed, deterministic scorer', short: 'Keyed', responseKind: 'keyed', scoringKind: 'deterministic', observedModel: null, identity: 'deterministic', family: 'provisional_equivalent', digest: 'sha256:4be1…09c2' },
+  rubric: { key: 'rubric', label: 'Rubric, model scorer', short: 'Rubric', responseKind: 'bounded_rubric', scoringKind: 'model', observedModel: 'fixture-scorer-a', identity: 'verified', family: 'provisional_equivalent', digest: 'sha256:91d0…7a3e' },
+}
+const METRICS = {
+  vlg: { key: 'vlg', name: 'Verified learning gain', short: 'VLG', version: 'verified_learning_gain.v1', unit: 'pp' },
+  fm: { key: 'fm', name: 'False mastery', short: 'False mastery', version: 'false_mastery_next_delayed.v1', unit: 'rate' },
+}
+
+function split(total, weights, caps = null) {
+  const sum = weights.reduce((a, b) => a + b, 0)
+  if (!sum) return weights.map(() => 0)
+  const raw = weights.map(w => Math.floor(total * w / sum))
+  let rest = total - raw.reduce((a, b) => a + b, 0)
+  while (rest > 0) {
+    let best = -1
+    raw.forEach((r, i) => { if (weights[i] && (!caps || r < caps[i]) && (best < 0 || (weights[i] - r) > (weights[best] - raw[best]))) best = i })
+    if (best < 0) break
+    raw[best]++; rest--
+  }
+  return raw
+}
+function nestedBands(E, S, A, C, P) {
+  const known = split(C, [11, 13, 3])
+  const pop = [...known, E - C]
+  const acc = split(S, pop, pop)
+  const val = split(A, acc, acc)
+  const pair = split(P, [val[0], val[1], val[2], 0], val)
+  const keys = ['below40', 'from40To80', 'from80To100', 'unknown']
+  return Object.fromEntries(keys.map((k, i) => [k, [pop[i], acc[i], val[i], pair[i]]]))
+}
+
+function vlgCell(o) {
+  const c = { metric: 'vlg', horizon: o.h, pop: o.pop, stratum: o.stratum || 'keyed', status: o.status, populationState: o.populationState || 'known',
+    sourceCoverage: o.sourceCoverage || 'complete', outcomeCoverage: o.outcomeCoverage, validity: o.validity || 'provisional', precision: o.precision,
+    observedValue: o.obs ?? null, allEligibleValue: o.all ?? null, bounds: o.bounds ?? null, ci: o.ci ?? null, reasonCodes: o.reasons || [],
+    learnerWeighted: o.lw ?? null, suppressed: !!o.suppressed }
+  if (o.suppressed) return Object.assign(c, { status: 'insufficient_data', populationState: 'unknown', sourceCoverage: 'unknown', outcomeCoverage: 'unknown', validity: 'unknown', precision: 'unknown', reasonCodes: ['insufficient_learners'], counts: null })
+  const E = o.E, S = o.S ?? E, A = o.A ?? S, C = o.C ?? E, P = o.P ?? Math.min(A, C)
+  c.counts = { E, S, A, C, P, learnersE: o.learnersE ?? E, learnersP: o.learnersP ?? P, considered: o.considered ?? E, notAdmitted: o.notAdmitted ?? 0,
+    notYetDue: o.notYetDue ?? 0, windowOpen: o.windowOpen ?? 0,
+    dispositions: o.disp || { valid_scored: P, missing_delayed: E - S, scoring_pending: S - A, missing_cold: A - P } }
+  c.bands = o.bands || nestedBands(E, S, A, C, P)
+  const fa = split(E, [1, 1, 1]), fo = split(S, [1, 1, 1])
+  c.forms = { assigned: { A: fa[0], B: fa[1], C: fa[2] }, observed: { A: fo[0], B: fo[1], C: fo[2] } }
+  c.sensitivity = o.sens || { flagged: Math.round(E * 0.1), value: o.obs == null ? null : +(o.obs + 1.8).toFixed(1), observed: Math.max(0, P - Math.round(E * 0.1)) }
+  c.replacements = o.repl || { linked: Math.round(E * 0.06), comparable: Math.round(E * 0.03) }
+  c.source = o.source || { missingT0: 0, unknownExposure: Math.round(E * 0.05), purgedEvidence: 0, outsideHelp: Math.round(E * 0.08) }
+  c.instrumentation = o.instr || { flagged: Math.round(E * 0.1), unknown: Math.round(E * 0.15) }
+  return c
+}
+function fmCell(o) {
+  const c = { metric: 'fm', horizon: o.h, pop: o.pop, stratum: o.stratum || 'keyed', status: o.status, populationState: o.populationState || 'known',
+    sourceCoverage: o.sourceCoverage || 'complete', outcomeCoverage: o.outcomeCoverage, validity: o.validity || 'provisional', precision: o.precision,
+    observedValue: o.obs ?? null, allEligibleValue: o.all ?? null, bounds: o.bounds ?? null, ci: o.ci ?? null, reasonCodes: o.reasons || [],
+    learnerWeighted: o.lw ?? null, suppressed: false }
+  const N = o.N, acc = o.acc ?? N, M = o.M ?? acc, F = o.F ?? 0
+  c.counts = { N, acc, M, F, learnersN: o.learnersN ?? N, learnersM: o.learnersM ?? M, notYetDue: o.notYetDue ?? 0,
+    dispositions: { valid_scored: M, missing_delayed: N - acc, scoring_pending: acc - M } }
+  c.sensitivity = { flagged: Math.round(N * 0.1), value: o.obs == null ? null : +(o.obs * 0.95).toFixed(3), observed: Math.max(0, M - Math.round(N * 0.1)) }
+  c.source = { missingT0: 0, unknownExposure: Math.round(N * 0.05), purgedEvidence: 0, outsideHelp: Math.round(N * 0.08) }
+  c.instrumentation = { flagged: Math.round(N * 0.1), unknown: Math.round(N * 0.15) }
+  return c
+}
+function notAdmitted(pop, considered) {
+  return ['vlg', 'fm'].flatMap(metric => [7, 30].map(h => ({ metric, horizon: h, pop, stratum: 'keyed', status: 'not_admitted', populationState: 'known',
+    sourceCoverage: 'complete', outcomeCoverage: 'none', validity: 'unknown', precision: 'unknown', observedValue: null, allEligibleValue: null, bounds: null, ci: null,
+    reasonCodes: ['not_admitted'], counts: { E: 0, N: 0, considered, notAdmitted: considered, P: 0, M: 0 }, suppressed: false })))
+}
+
+const VERSIONS = [
+  ['Report output', 'learn-v2.measurement-report.v3'],
+  ['Gain definition', 'verified_learning_gain.v1'],
+  ['False mastery definition', 'false_mastery_next_delayed.v1'],
+  ['Query', 'learn-v2.measurement-report-query.v1'],
+  ['Source', 'learn-v2.measurement-report-source.v4'],
+  ['Computation', 'learn-v2.report-code.c6.2.v9'],
+  ['Publication rule', 'learn-v2.report-publication.minimum-five-learners.v3'],
+  ['Flag sensitivity', 'learn-v2.exclude-observed-instrumentation-flags.v1'],
+]
+
+const STATES = {
+  complete: {
+    label: 'Complete',
+    manifest: { status: 'sealed', reportRunId: 'run_7f2c', query: { cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-09', protocolVersion: 'protocol.baseline.v1', enrollmentStartAt: '1 Sep 2026', enrollmentEndAt: '1 Oct 2026', cutoff: '2 Nov 2026, 06:00 UTC' },
+      provenance: { sourceCoverage: 'complete', inputDigest: 'sha256:c41e…8d07', rosterDigest: 'sha256:0a9b…f311', bootstrapSeed: 'sha256:5e72…a0c4', extraction: '2 Nov 2026, 06:00–06:14 UTC', codeVersion: 'learn-v2.report-code.c6.2.v9' } },
+    sealedAt: '2 Nov 2026, 06:14 UTC',
+    readiness: { protocolStatus: 'frozen', realBaselineCaptured: true, day7Observed: true, day30Observed: true },
+    legacyUnknown: 2,
+    cells: [
+      vlgCell({ pop: 'today', h: 7, status: 'observed_complete', outcomeCoverage: 'complete', precision: 'available', E: 36, learnersE: 29, obs: 14.2, all: 14.2, bounds: [14.2, 14.2], ci: [6.8, 21.5], lw: 12.9, considered: 41, notAdmitted: 5,
+        bands: { below40: [15, 15, 15, 15], from40To80: [17, 17, 17, 17], from80To100: [4, 4, 4, 4], unknown: [0, 0, 0, 0] } }),
+      vlgCell({ pop: 'today', h: 7, stratum: 'rubric', status: 'observed_complete', outcomeCoverage: 'complete', precision: 'insufficient_clusters', E: 12, learnersE: 11, obs: 9.5, all: 9.5, bounds: [9.5, 9.5], lw: 8.8, reasons: ['insufficient_clusters'] }),
+      vlgCell({ pop: 'today', h: 30, status: 'observed_complete', outcomeCoverage: 'complete', precision: 'available', E: 34, learnersE: 28, obs: 8.6, all: 8.6, bounds: [8.6, 8.6], ci: [1.2, 15.9], lw: 7.9, considered: 41, notAdmitted: 5 }),
+      vlgCell({ pop: 'today', h: 30, stratum: 'rubric', status: 'observed_complete', outcomeCoverage: 'complete', precision: 'insufficient_clusters', E: 11, learnersE: 10, obs: -4.3, all: -4.3, bounds: [-4.3, -4.3], lw: -3.6, reasons: ['insufficient_clusters'] }),
+      fmCell({ pop: 'today', h: 7, status: 'observed_complete', outcomeCoverage: 'complete', precision: 'available', N: 22, F: 5, learnersN: 21, obs: 0.227, all: 0.227, bounds: [0.227, 0.227], ci: [0.09, 0.41], lw: 0.238 }),
+      fmCell({ pop: 'today', h: 30, status: 'observed_complete', outcomeCoverage: 'complete', precision: 'insufficient_clusters', N: 7, F: 2, obs: 0.286, all: 0.286, bounds: [0.286, 0.286], lw: 0.286, reasons: ['insufficient_clusters'] }),
+      ...notAdmitted('todayCanvas', 6), ...notAdmitted('canvas', 9),
+    ],
+  },
+  partial: {
+    label: 'Partial',
+    manifest: { status: 'sealed', reportRunId: 'run_93ad', query: { cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-10', protocolVersion: 'protocol.baseline.v1', enrollmentStartAt: '1 Oct 2026', enrollmentEndAt: '1 Nov 2026', cutoff: '24 Nov 2026, 06:00 UTC' },
+      provenance: { sourceCoverage: 'complete', inputDigest: 'sha256:7d10…2b9f', rosterDigest: 'sha256:e2c4…19a0', bootstrapSeed: 'sha256:aa31…6c58', extraction: '24 Nov 2026, 06:00–06:09 UTC', codeVersion: 'learn-v2.report-code.c6.2.v9' } },
+    sealedAt: '24 Nov 2026, 06:09 UTC',
+    readiness: { protocolStatus: 'frozen', realBaselineCaptured: false, day7Observed: true, day30Observed: false },
+    legacyUnknown: 3,
+    cells: [
+      vlgCell({ pop: 'today', h: 7, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'insufficient_clusters', E: 30, S: 22, A: 19, C: 27, P: 12, learnersE: 26, obs: 25.0, bounds: [0, 70], lw: 22.4, considered: 34, notAdmitted: 4,
+        reasons: ['missing_delayed', 'scoring_pending', 'insufficient_clusters'],
+        disp: { valid_scored: 12, missing_delayed: 8, missing_cold: 3, scoring_pending: 3, assisted_contaminated: 3, abandoned: 1 },
+        bands: { below40: [11, 9, 8, 5], from40To80: [13, 10, 8, 6], from80To100: [3, 2, 2, 1], unknown: [3, 1, 1, 0] },
+        sens: { flagged: 4, value: 27.3, observed: 11 }, repl: { linked: 2, comparable: 1 }, source: { missingT0: 1, unknownExposure: 2, purgedEvidence: 0, outsideHelp: 3 }, instr: { flagged: 4, unknown: 6 } }),
+      vlgCell({ pop: 'today', h: 7, stratum: 'rubric', suppressed: true }),
+      vlgCell({ pop: 'today', h: 30, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'insufficient_clusters', E: 11, S: 8, A: 7, C: 10, P: 7, learnersE: 10, obs: 31.4, bounds: [-4.5, 52.7], lw: 29.0, notYetDue: 10, windowOpen: 9, considered: 34, notAdmitted: 4,
+        reasons: ['missing_delayed', 'not_yet_due', 'insufficient_clusters'] }),
+      fmCell({ pop: 'today', h: 7, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'insufficient_clusters', N: 30, acc: 18, M: 15, F: 6, obs: 0.4, bounds: [0.2, 0.7], lw: 0.42, reasons: ['missing_delayed', 'scoring_pending', 'insufficient_clusters'] }),
+      fmCell({ pop: 'today', h: 30, status: 'not_yet_due', outcomeCoverage: 'none', precision: 'unknown', validity: 'unknown', N: 0, notYetDue: 12, reasons: ['not_yet_due'] }),
+      ...notAdmitted('todayCanvas', 5), ...notAdmitted('canvas', 8),
+    ],
+  },
+  fixture: {
+    label: 'Fixture evidence',
+    synthetic: true,
+    manifest: { status: 'sealed', reportRunId: 'run_fx04', query: { cohortVersion: 'cohort.fixture.c6-4', epoch: 'epoch.fixture', protocolVersion: 'protocol.fixture-synthetic', enrollmentStartAt: '1 Oct 2026', enrollmentEndAt: '15 Oct 2026', cutoff: '20 Nov 2026, 00:00 UTC' },
+      provenance: { sourceCoverage: 'complete', inputDigest: 'sha256:f1x7…0c64', rosterDigest: 'sha256:f1x7…aa02', bootstrapSeed: 'sha256:f1x7…99e1', extraction: '20 Nov 2026, 00:00–00:03 UTC', codeVersion: 'learn-v2.report-code.c6.2.v9' } },
+    sealedAt: '20 Nov 2026, 00:03 UTC',
+    readiness: { protocolStatus: 'frozen', realBaselineCaptured: false, day7Observed: false, day30Observed: false },
+    legacyUnknown: 0,
+    cells: POPS.flatMap(p => [
+      vlgCell({ pop: p.key, h: 7, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'insufficient_clusters', E: 30, S: 18, A: 15, C: 27, P: 12, obs: 25.0, bounds: [0, 70], lw: 25.0, reasons: ['offline_contract_only', 'missing_delayed', 'insufficient_clusters'] }),
+      vlgCell({ pop: p.key, h: 30, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'available', E: 30, S: 24, A: 22, C: 27, P: 21, obs: 57.1, bounds: [30, 70], ci: [33.3, 81.0], lw: 57.1, reasons: ['offline_contract_only', 'missing_delayed'] }),
+      p.key === 'canvas'
+        ? fmCell({ pop: p.key, h: 7, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'insufficient_clusters', N: 27, acc: 14, M: 12, F: 6, obs: 0.5, bounds: [0.222, 0.778], lw: 0.5, reasons: ['offline_contract_only', 'missing_delayed', 'insufficient_clusters'] })
+        : fmCell({ pop: p.key, h: 7, status: 'partial_observed', outcomeCoverage: 'partial', precision: 'insufficient_clusters', N: 30, acc: 17, M: 15, F: 6, obs: 0.4, bounds: [0.2, 0.7], lw: 0.4, reasons: ['offline_contract_only', 'missing_delayed', 'insufficient_clusters'] }),
+      fmCell({ pop: p.key, h: 30, status: 'no_eligible_population', outcomeCoverage: 'none', precision: 'insufficient_clusters', N: 0, reasons: ['offline_contract_only', 'no_eligible_population'] }),
+    ]),
+  },
+  protocol: {
+    label: 'Protocol not frozen',
+    manifest: { status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] },
+    readiness: { protocolStatus: 'protocol_not_frozen', realBaselineCaptured: false, day7Observed: false, day30Observed: false },
+    cells: [],
+  },
+  noEligible: {
+    label: 'No eligible population',
+    scope: { cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-11', protocolVersion: 'protocol.baseline.v1' },
+    manifest: { status: 'unavailable', reasonCodes: ['no_eligible_population'], attempted: { enrollmentStartAt: '1 Nov 2026', enrollmentEndAt: '1 Dec 2026', cutoff: '1 Dec 2026, 06:00 UTC' } },
+    readiness: { protocolStatus: 'frozen', realBaselineCaptured: false, day7Observed: false, day30Observed: false },
+    cells: [],
+  },
+  stale: {
+    label: 'Stale',
+    scope: { cohortVersion: 'cohort.baseline-today.v1', epoch: 'epoch.2026-10', protocolVersion: 'protocol.baseline.v1' },
+    manifest: { status: 'stale', reasonCodes: ['source_invalidated'], reportRunId: 'run_93ad' },
+    sealedAt: '24 Nov 2026, 06:09 UTC',
+    readiness: { protocolStatus: 'frozen', realBaselineCaptured: false, day7Observed: true, day30Observed: false },
+    cells: [],
+  },
+  denied: {
+    label: 'Access denied',
+    denied: true,
+    manifest: null,
+    readiness: null,
+    cells: [],
+  },
+}
+
+const STATUS = {
+  observed_complete: { label: 'Complete coverage', tone: 'success', icon: 'check', plain: 'Every eligible outcome was observed. This describes what happened; it is not a pass.' },
+  partial_observed: { label: 'Partial', tone: 'warning', icon: 'dashed', plain: 'Some eligible outcomes are missing. The observed value covers only the people who were checked.' },
+  insufficient_data: { label: 'Insufficient data', tone: 'warning', icon: 'dashed', plain: 'Too little evidence to state a value.' },
+  not_yet_due: { label: 'Not yet due', tone: 'muted', icon: 'clock', plain: 'No check window has closed yet.' },
+  no_eligible_population: { label: 'No eligible population', tone: 'muted', icon: 'ban', plain: 'Nobody is eligible, so there is no denominator. This is not a zero result.' },
+  not_admitted: { label: 'Not admitted', tone: 'muted', icon: 'lock', plain: 'This population is not admitted to measurement.' },
+  protocol_not_frozen: { label: 'Protocol not frozen', tone: 'muted', icon: 'lock', plain: 'The baseline protocol has not been frozen.' },
+  anchor_not_started: { label: 'Anchor not started', tone: 'muted', icon: 'clock', plain: 'The cold check that starts the clock has not happened.' },
+  unmeasurable_no_t0: { label: 'Unmeasurable', tone: 'muted', icon: 'ban', plain: 'No accepted source material, so nothing can be measured.' },
+  unknown_source_coverage: { label: 'Source coverage unknown', tone: 'warning', icon: 'alert', plain: 'Source records may be incomplete, so the population is unknown.' },
+  quarantined: { label: 'Quarantined', tone: 'destructive', icon: 'alert', plain: 'The items or scorer were quarantined. Results are withheld.' },
+  suppressed: { label: 'Under 5 learners', tone: 'muted', icon: 'lock', plain: 'Fewer than five learners, so the value is withheld to protect them.' },
+}
+const REASON = {
+  missing_delayed: 'Delayed check missing', missing_cold: 'Cold check missing', scoring_pending: 'Scoring pending', abandoned: 'Abandoned',
+  assisted_contaminated: 'Assisted or contaminated', invalid_item_novelty: 'Item not novel', evidence_unavailable: 'Evidence unavailable',
+  pin_flow_treatment_mismatch: 'Flow or treatment changed', access_provider_blocked: 'Access or provider blocked', reconciliation_required: 'Needs reconciliation',
+  valid_scored: 'Valid and scored', insufficient_clusters: 'Under 20 learners for an interval', insufficient_variation: 'Too little variation for an interval',
+  insufficient_learners: 'Under 5 learners', not_yet_due: 'Windows not closed yet', no_eligible_population: 'No eligible population', not_admitted: 'Not admitted',
+  offline_contract_only: 'Synthetic or offline evidence only', protocol_not_frozen: 'Protocol not frozen', disabled: 'Reports turned off',
+  source_invalidated: 'Source records changed', report_policy_changed: 'Computation changed', report_access_revoked: 'Access revoked',
+}
+const DISPOSITION_ORDER = ['valid_scored', 'missing_delayed', 'missing_cold', 'scoring_pending', 'assisted_contaminated', 'abandoned', 'invalid_item_novelty',
+  'evidence_unavailable', 'pin_flow_treatment_mismatch', 'access_provider_blocked', 'reconciliation_required']
+const BAND_LABELS = { below40: 'Cold 0–39', from40To80: 'Cold 40–79', from80To100: 'Cold 80–100', unknown: 'Cold unknown' }
+
+const params = new URLSearchParams(location.search)
+const VIEW = { state: STATES[params.get('state')] ? params.get('state') : 'partial', building: false, navOpen: false }
+
+function esc(s) { return String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]) }
+function icon(name, cls = 'size-4') {
+  return `<svg class="${cls} shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-${name}"/></svg>`
+}
+function signed(v, d = 1) { if (v == null) return '—'; const s = Math.abs(v).toFixed(d); return v > 0 ? `+${s}` : v < 0 ? `−${s}` : s }
+function pp(v) { return v == null ? '—' : `${signed(v)} pp` }
+function rate(v) { return v == null ? '—' : `${(v * 100).toFixed(1)}%` }
+function fmtValue(cell, v) { return cell.metric === 'vlg' ? pp(v) : rate(v) }
+function fmtRange(cell, r) {
+  if (!r) return '—'
+  if (r[0] === r[1]) return fmtValue(cell, r[0])
+  return cell.metric === 'vlg' ? `${signed(r[0])} to ${signed(r[1])} pp` : `${(r[0] * 100).toFixed(1)}% to ${(r[1] * 100).toFixed(1)}%`
+}
+function share(n, d) { return d ? `${Math.round(n / d * 100)}%` : '—' }
+function denom(cell) {
+  if (!cell.counts) return { n: null, d: null, label: '' }
+  return cell.metric === 'vlg'
+    ? { n: cell.counts.P, d: cell.counts.E, label: 'comparable pairs of eligible episodes', learners: cell.counts.learnersP }
+    : { n: cell.counts.M, d: cell.counts.N, label: 'checked of matured claims', learners: cell.counts.learnersM }
+}
+function statusKey(cell) { return cell.suppressed ? 'suppressed' : cell.status }
+function statusMeta(cell) { return STATUS[statusKey(cell)] }
+
+const TONE = {
+  success: { dot: 'bg-success', text: 'text-foreground', icon: 'text-success', border: 'border-success/40', soft: 'bg-success/10' },
+  warning: { dot: 'bg-warning', text: 'text-foreground', icon: 'text-warning', border: 'border-warning/50', soft: 'bg-warning/10' },
+  destructive: { dot: 'bg-destructive', text: 'text-foreground', icon: 'text-destructive', border: 'border-destructive/50', soft: 'bg-destructive/10' },
+  muted: { dot: 'bg-muted-foreground', text: 'text-muted-foreground', icon: 'text-muted-foreground', border: 'border-border', soft: 'bg-muted' },
+}
+function chip(cell, extra = '') {
+  const m = statusMeta(cell), t = TONE[m.tone]
+  const main = `<span class="inline-flex w-fit shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border ${t.border} px-2 py-0.5 font-inter text-xs font-medium ${t.text} ${extra}">${icon(m.icon, `size-3 ${t.icon}`)}${m.label}</span>`
+  if (!(cell.reasonCodes || []).includes('offline_contract_only')) return main
+  return `<span class="inline-flex flex-wrap items-center gap-1">${main}<span class="inline-flex w-fit shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-dashed border-warning/60 px-2 py-0.5 font-inter text-xs font-medium text-foreground">${icon('flask', 'size-3 text-warning')}Synthetic</span></span>`
+}
+function toneChip(tone, label, ic) {
+  const t = TONE[tone]
+  return `<span class="inline-flex w-fit shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border ${t.border} px-2 py-0.5 font-inter text-xs font-medium ${t.text}">${icon(ic, `size-3 ${t.icon}`)}${label}</span>`
+}
+function caption(text, extra = '') { return `<p class="font-inter text-xs font-medium text-muted-foreground ${extra}">${text}</p>` }
+function reasonList(codes) { return codes.filter(c => REASON[c]).map(c => REASON[c]).join(' · ') }
+
+function intervalChart(cell, opts = {}) {
+  const vlg = cell.metric === 'vlg'
+  const min = vlg ? -100 : 0, max = vlg ? 100 : 1
+  const x = v => `${((v - min) / (max - min) * 100).toFixed(2)}%`
+  const h = opts.compact ? 'h-6' : 'h-8'
+  const zero = vlg ? `<div class="absolute inset-y-0 w-px bg-border" style="left:${x(0)}"></div>` : ''
+  const b = cell.bounds && cell.bounds[0] !== cell.bounds[1]
+    ? `<div class="absolute top-1/2 h-2.5 -translate-y-1/2 rounded-full bg-muted-foreground/25 ring-1 ring-muted-foreground/30" style="left:${x(cell.bounds[0])};width:calc(${x(cell.bounds[1])} - ${x(cell.bounds[0])})" title="Missing-outcome bounds"></div>` : ''
+  const ci = cell.ci ? `<div class="absolute top-1/2 h-px -translate-y-1/2 bg-foreground/70" style="left:${x(cell.ci[0])};width:calc(${x(cell.ci[1])} - ${x(cell.ci[0])})"></div>
+    <div class="absolute top-1/2 h-2.5 w-px -translate-y-1/2 bg-foreground/70" style="left:${x(cell.ci[0])}"></div><div class="absolute top-1/2 h-2.5 w-px -translate-y-1/2 bg-foreground/70" style="left:${x(cell.ci[1])}"></div>` : ''
+  const pt = cell.observedValue != null ? `<div class="absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-background bg-foreground" style="left:${x(cell.observedValue)}"></div>` : ''
+  const ticks = vlg ? ['−100', '0', '+100'] : ['0%', '50%', '100%']
+  return `<div class="w-full" role="img" aria-label="${esc(`${METRICS[cell.metric].name}: observed ${fmtValue(cell, cell.observedValue)}, missing-outcome bounds ${fmtRange(cell, cell.bounds)}, interval ${fmtRange(cell, cell.ci)}`)}">
+    <div class="relative ${h} rounded-md bg-muted/60">${zero}${b}${ci}${pt}</div>
+    ${opts.axis === false ? '' : `<div class="mt-1 flex justify-between font-inter text-[11px] font-medium text-muted-foreground tabular-nums"><span>${ticks[0]}</span><span>${ticks[1]}</span><span>${ticks[2]}</span></div>`}
+  </div>`
+}
+function chartLegend() {
+  return `<div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-inter text-xs font-medium text-muted-foreground">
+    <span class="inline-flex items-center gap-1.5"><span class="size-2.5 rounded-full bg-foreground"></span>Observed</span>
+    <span class="inline-flex items-center gap-1.5"><span class="h-2 w-5 rounded-full bg-muted-foreground/25 ring-1 ring-muted-foreground/30"></span>If every missing outcome were worst or best</span>
+    <span class="inline-flex items-center gap-1.5"><span class="h-px w-5 bg-foreground/70"></span>95% interval, 20+ learners</span>
+  </div>`
+}
+function coverageBar(n, d, label) {
+  const p = d ? Math.round(n / d * 100) : 0
+  return `<div class="flex items-center gap-2"><div class="h-1.5 flex-1 overflow-hidden rounded-full bg-muted" role="img" aria-label="${esc(label)}: ${n} of ${d}"><div class="h-full rounded-full bg-foreground/60" style="width:${p}%"></div></div><span class="w-16 shrink-0 text-right font-inter text-xs font-medium tabular-nums text-muted-foreground">${d ? `${n} / ${d}` : '—'}</span></div>`
+}
+
+function findCell(state, pop, metric, h, stratum = 'keyed') {
+  return STATES[state].cells.find(c => c.pop === pop && c.metric === metric && c.horizon === h && c.stratum === stratum)
+}
+function cellsFor(state, pop, metric, h) { return STATES[state].cells.filter(c => c.pop === pop && c.metric === metric && c.horizon === h) }
+function popAdmitted(state, pop) { return STATES[state].cells.some(c => c.pop === pop && c.status !== 'not_admitted') }
+function popInventory(state, pop) { const c = STATES[state].cells.find(x => x.pop === pop && x.metric === 'vlg' && x.counts); return c ? c.counts : null }
+
+function reportBanner(state, opts = {}) {
+  const s = STATES[state]
+  const box = (tone, ic, title, body, action = '') => `<div role="${tone === 'destructive' ? 'alert' : 'status'}" class="grid grid-cols-[auto_1fr] items-start gap-x-3 gap-y-1 rounded-2xl border ${TONE[tone].border} bg-card px-5 py-4 ${opts.class || ''}">
+      <span class="mt-0.5 ${TONE[tone].icon}">${icon(ic)}</span>
+      <div class="min-w-0"><p class="font-medium">${title}</p><p class="mt-0.5 text-sm text-muted-foreground">${body}</p>${action}</div></div>`
+  if (VIEW.building) return box('warning', 'refresh', 'Building a new report', 'Started just now with cutoff 1 Dec 2026, 06:00 UTC. The sealed report below stays unchanged until the new one seals.')
+  if (s.denied) return box('destructive', 'lock', 'You don’t have access to this report', 'Reading baseline reports needs a viewer grant for this cohort. Ask the project owner to add one for your account; grants are set on the server, not on this page.')
+  if (s.manifest.status === 'disabled') return box('muted', 'lock', 'Nothing measured yet: the protocol isn’t frozen', 'Reports stay off until the owner freezes the baseline protocol in #362. No learner has been measured, so there are no results to show.')
+  if (s.manifest.status === 'unavailable') return box('muted', 'ban', 'No eligible population', `No admitted episode has a closed check window for enrollment ${s.manifest.attempted.enrollmentStartAt} to ${s.manifest.attempted.enrollmentEndAt}. There is no denominator, so this is not a zero result.`)
+  if (s.manifest.status === 'stale') return box('warning', 'alert', 'This report is out of date', `Source records changed after it sealed on ${s.sealedAt}, so its numbers are withheld. Refresh to rebuild it from current records.`)
+  if (s.synthetic) return box('warning', 'flask', 'Synthetic evidence only', 'Every cell carries offline_contract_only. These numbers prove the report works end to end. They are not learning results and cannot pass the Phase C exit.')
+  return ''
+}
+function hasNumbers(state) { const s = STATES[state]; return !s.denied && s.manifest && s.manifest.status === 'sealed' }
+function metaLine(state) {
+  const s = STATES[state]
+  if (!hasNumbers(state)) return ''
+  const q = s.manifest.query
+  return `<p class="font-inter text-xs font-medium text-muted-foreground">Enrollment ${q.enrollmentStartAt} to ${q.enrollmentEndAt} · Cutoff ${q.cutoff} · Sealed ${s.sealedAt}</p>`
+}
+function versionsBlock(state, opts = {}) {
+  const s = STATES[state]
+  const q = s.manifest && s.manifest.query
+  const rows = [
+    ...(q || s.scope ? [['Cohort', (q || s.scope).cohortVersion], ['Epoch', (q || s.scope).epoch], ['Protocol', (q || s.scope).protocolVersion], ['Today entry point', 'today.v1'], ['Canvas entry point', 'canvas.v1']] : [['Protocol', 'not frozen']]),
+    ...VERSIONS,
+    ...(q ? [['Input digest', s.manifest.provenance.inputDigest], ['Roster digest', s.manifest.provenance.rosterDigest], ['Bootstrap seed', `${s.manifest.provenance.bootstrapSeed}, 10,000 replicates`], ['Extraction', s.manifest.provenance.extraction], ['Source coverage', s.manifest.provenance.sourceCoverage]] : []),
+  ]
+  return `<dl class="grid gap-x-6 gap-y-2 ${opts.cols || 'sm:grid-cols-2'}">${rows.map(([k, v]) => `<div class="min-w-0"><dt class="font-inter text-xs font-medium text-muted-foreground">${k}</dt><dd class="break-words font-inter text-xs font-medium text-foreground">${esc(v)}</dd></div>`).join('')}</dl>`
+}
+function bandTable(cell) {
+  if (!cell.bands) return caption('Withheld: under 5 learners.')
+  const rows = Object.entries(cell.bands).map(([k, v]) => `<tr class="border-b border-border last:border-0"><td class="py-1.5 pr-3">${BAND_LABELS[k]}</td>${v.map(n => `<td class="py-1.5 pl-3 text-right tabular-nums">${n}</td>`).join('')}</tr>`).join('')
+  return `<div class="overflow-x-auto"><table class="w-full min-w-[320px] text-sm"><thead><tr class="border-b border-border text-left font-inter text-xs font-medium text-muted-foreground"><th class="py-1.5 pr-3 font-medium">Starting band</th><th class="py-1.5 pl-3 text-right font-medium">Eligible</th><th class="py-1.5 pl-3 text-right font-medium">Submitted</th><th class="py-1.5 pl-3 text-right font-medium">Valid</th><th class="py-1.5 pl-3 text-right font-medium">Paired</th></tr></thead><tbody>${rows}</tbody></table></div>`
+}
+function dispositionList(cell) {
+  if (!cell.counts || !cell.counts.dispositions) return ''
+  const total = cell.metric === 'vlg' ? cell.counts.E : cell.counts.N
+  return `<ul class="space-y-1.5">${DISPOSITION_ORDER.filter(k => cell.counts.dispositions[k]).map(k => `<li class="flex items-center justify-between gap-3 text-sm"><span class="${k === 'valid_scored' ? '' : 'text-muted-foreground'}">${REASON[k]}</span><span class="tabular-nums">${cell.counts.dispositions[k]} <span class="text-muted-foreground">of ${total}</span></span></li>`).join('')}</ul>`
+}
+function formTable(cell) {
+  if (!cell.forms) return ''
+  const keys = Object.keys(cell.forms.assigned)
+  return `<dl class="grid grid-cols-3 gap-x-4 gap-y-2">${keys.map(k => `<div><dt class="font-inter text-xs font-medium text-muted-foreground">Form ${k}</dt><dd class="text-sm tabular-nums">${cell.forms.observed[k]} <span class="text-muted-foreground">of ${cell.forms.assigned[k]}</span></dd></div>`).join('')}</dl>`
+}
+function scorerLine(cell) {
+  const s = STRATA[cell.stratum]
+  return `${s.label}${s.observedModel ? ` (${s.observedModel})` : ''} · family ${s.family.replace('_', ' ')} · identity ${s.identity}`
+}
+function qualityList(cell) {
+  if (!cell.counts) return caption('Withheld: under 5 learners.')
+  const d = cell.metric === 'vlg' ? cell.counts.E : cell.counts.N
+  const rows = [
+    ['Scorer', scorerLine(cell)],
+    ['Validity', cell.validity],
+    ['Precision', cell.precision === 'available' ? 'interval available' : REASON[cell.precision] || cell.precision],
+    ['Source coverage', `${cell.sourceCoverage}; population ${cell.populationState}`],
+    ['Unknown exposure', `${cell.source.unknownExposure} of ${d}`],
+    ['Outside-help uncertainty', `${cell.source.outsideHelp} of ${d}`],
+    ['Paste or focus flags', `${cell.instrumentation.flagged} flagged, ${cell.instrumentation.unknown} unknown`],
+    ['Excluding flagged', cell.sensitivity.value == null ? '—' : `${fmtValue(cell, cell.sensitivity.value)} on ${cell.sensitivity.observed}`],
+    ...(cell.metric === 'vlg' ? [['Learner-weighted', fmtValue(cell, cell.learnerWeighted)], ['Linked replacements', `${cell.replacements.linked}, secondary only`]] : []),
+  ]
+  return `<dl class="grid grid-cols-2 gap-x-4 gap-y-2">${rows.map(([k, v], i) => `<div class="min-w-0 ${i === 0 ? 'col-span-2' : ''}"><dt class="font-inter text-xs font-medium text-muted-foreground">${k}</dt><dd class="text-sm">${esc(v)}</dd></div>`).join('')}</dl>`
+}
+
+function headerActions(state) {
+  const canExport = hasNumbers(state) && !VIEW.building
+  const canRefresh = !STATES[state].denied && STATES[state].manifest.status !== 'disabled' && !VIEW.building
+  return `<div class="relative flex shrink-0 items-center gap-2">
+    <div data-export-menu hidden class="absolute right-0 top-11 z-20 w-72 rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-md">
+      <button type="button" class="flex w-full flex-col items-start rounded-lg px-3 py-2 text-left hover:bg-accent hover:text-accent-foreground"><span class="text-sm font-medium">Download aggregate JSON</span><span class="font-inter text-xs font-medium text-muted-foreground">Safe manifest and every cell page. No learner rows.</span></button>
+      <button type="button" class="flex w-full flex-col items-start rounded-lg px-3 py-2 text-left hover:bg-accent hover:text-accent-foreground"><span class="text-sm font-medium">Copy report reference</span><span class="font-inter text-xs font-medium text-muted-foreground">Run ID, cutoff and input digest.</span></button>
+    </div>
+    <button type="button" data-action="export" ${canExport ? '' : 'disabled aria-disabled="true"'} class="inline-flex h-9 items-center gap-2 whitespace-nowrap rounded-xl border border-border bg-background px-3 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 dark:border-input dark:bg-input/30 dark:hover:bg-input/50">${icon('download')}<span>Export</span></button>
+    <button type="button" data-action="refresh" ${canRefresh ? '' : 'disabled aria-disabled="true"'} class="inline-flex h-9 items-center gap-2 whitespace-nowrap rounded-xl bg-primary px-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50">${icon('refresh')}<span>${VIEW.building ? 'Building…' : 'Refresh'}</span></button>
+  </div>`
+}
+function exportNote(state) {
+  if (hasNumbers(state)) return ''
+  const s = STATES[state]
+  const note = s.denied ? 'Export needs a viewer grant.' : s.manifest.status === 'stale' ? 'Refresh this report before exporting.' : s.manifest.status === 'disabled' ? 'Nothing to export until the protocol is frozen.' : 'Nothing to export: no eligible population.'
+  return caption(note, 'mt-1')
+}
+
+function sidebar() {
+  const folders = [['Organic chemistry', 'bg-chart-2/20 text-chart-2'], ['Spanish B1', 'bg-chart-5/20 text-chart-5'], ['Statistics 101', 'bg-chart-3/20 text-chart-3']]
+  return `<div class="flex items-center justify-between px-3 py-4">
+      <div class="flex min-w-0 items-center gap-2"><span class="flex size-8 items-center justify-center rounded-lg bg-primary/15 text-primary">${icon('book')}</span><span class="font-dm-sans text-lg font-bold tracking-tight">Budds</span></div>
+      <button type="button" data-action="theme" class="inline-flex size-7 items-center justify-center rounded-xl text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50" aria-label="Toggle theme"><span class="dark:hidden">${icon('moon')}</span><span class="hidden dark:inline">${icon('sun')}</span></button>
+    </div>
+    <nav class="flex-1 space-y-5 overflow-y-auto px-2" aria-label="App">
+      <div><p class="flex items-center px-2 pb-1 font-inter text-xs font-medium text-muted-foreground">${icon('folder', 'mr-2 size-4')}Folders</p>
+        <ul class="space-y-0.5">${folders.map(([n, c]) => `<li><a href="#" class="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-sidebar-foreground hover:bg-foreground/5"><span class="flex size-5 items-center justify-center rounded-md ${c}">${icon('folder', 'size-3')}</span>${n}</a></li>`).join('')}</ul></div>
+      <div><p class="px-2 pb-1 font-inter text-xs font-medium text-muted-foreground">Learn</p>
+        <ul class="space-y-0.5">
+          <li><a href="#" class="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-foreground/5">Learn home</a></li>
+          <li><a href="#" class="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-foreground/5">Today</a></li>
+          <li><a href="#" aria-current="page" class="flex items-center gap-2 border-l-2 border-primary bg-sidebar-accent px-3 py-2 text-sm font-medium text-sidebar-foreground">${icon('chart', 'size-4 text-primary')}Baseline report</a></li>
+        </ul>
+        <p class="px-3 pt-1 font-inter text-xs font-medium text-muted-foreground">Internal. Shown only with a viewer grant.</p></div>
+    </nav>
+    <div class="border-t border-sidebar-border p-3"><div class="flex items-center gap-2"><span class="flex size-8 items-center justify-center rounded-full bg-muted font-inter text-xs font-medium">OW</span><div class="min-w-0"><p class="truncate text-sm font-medium">Project owner</p><p class="truncate font-inter text-xs font-medium text-muted-foreground">Report viewer</p></div></div></div>`
+}
+
+function mockBar() {
+  return `<div class="border-b border-dashed border-muted-foreground/50 bg-muted/60 px-4 py-2" data-mock>
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <p class="font-inter text-xs font-medium text-muted-foreground">${icon('flask', 'mr-1 inline size-3.5 align-[-2px]')}Mockup control, not part of the design. All numbers are synthetic fixture data.</p>
+      <label class="flex items-center gap-2 font-inter text-xs font-medium text-muted-foreground">Report state
+        <select data-action="state" class="h-8 rounded-lg border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+          ${Object.entries(STATES).map(([k, v]) => `<option value="${k}" ${k === VIEW.state ? 'selected' : ''}>${v.label}</option>`).join('')}
+        </select></label>
+    </div></div>`
+}
+
+function shell(main) {
+  return `${mockBar()}
+  <div class="flex min-h-[calc(100dvh-49px)]">
+    <aside class="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col border-r border-sidebar-border bg-sidebar md:flex">${sidebar()}</aside>
+    ${VIEW.navOpen ? `<div class="fixed inset-0 z-40 md:hidden"><div class="absolute inset-0 bg-background/80" data-action="nav"></div><aside class="relative flex h-full w-72 flex-col border-r border-sidebar-border bg-sidebar">${sidebar()}</aside></div>` : ''}
+    <div class="min-w-0 flex-1">
+      <div class="sticky top-0 z-30 flex items-center gap-2 border-b border-border bg-background px-4 py-2 md:hidden">
+        <button type="button" data-action="nav" class="inline-flex size-9 items-center justify-center rounded-xl hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50" aria-label="Open navigation">${icon('menu')}</button>
+        <p class="min-w-0 flex-1 truncate text-sm font-medium">Baseline report</p>
+        <button type="button" data-action="theme" class="inline-flex size-9 items-center justify-center rounded-xl text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50" aria-label="Toggle theme"><span class="dark:hidden">${icon('moon')}</span><span class="hidden dark:inline">${icon('sun')}</span></button>
+      </div>
+      <main id="main-content">${main}</main>
+    </div>
+  </div>`
+}
+function pageHeader(state, opts = {}) {
+  return `<header class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+      <div class="min-w-0">
+        <nav aria-label="Breadcrumb" class="font-inter text-xs font-medium text-muted-foreground"><ol class="flex items-center gap-1"><li><a href="#" class="hover:text-foreground">Learn</a></li><li>${icon('chevron-right', 'size-3')}</li><li>Internal</li><li>${icon('chevron-right', 'size-3')}</li><li aria-current="page" class="text-foreground">Baseline report</li></ol></nav>
+        <h1 class="mt-1 font-dm-sans text-2xl font-bold leading-tight">${opts.title || 'Baseline report'}</h1>
+        <p class="mt-1 max-w-2xl text-sm text-muted-foreground">${opts.lede || 'Aggregate results for the frozen baseline. Owner-only. No individual learner appears here.'}</p>
+        ${opts.meta === false ? '' : `<div class="mt-2">${metaLine(state)}</div>`}
+      </div>
+      <div>${headerActions(state)}${exportNote(state)}</div>
+    </header>`
+}
+
+function render() {
+  document.getElementById('app').innerHTML = shell(renderMain(VIEW.state))
+  if (typeof afterRender === 'function') afterRender()
+}
+function setTheme(dark) { document.documentElement.classList.toggle('dark', dark) }
+setTheme(params.get('theme') ? params.get('theme') === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches)
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-action]')
+  if (!el || el.tagName === 'SELECT') return
+  const a = el.dataset.action
+  if (a === 'theme') { setTheme(!document.documentElement.classList.contains('dark')); return }
+  if (a === 'nav') { VIEW.navOpen = !VIEW.navOpen; render(); return }
+  if (a === 'refresh') { VIEW.building = true; render(); setTimeout(() => { VIEW.building = false; render() }, 2600); return }
+  if (a === 'export') { e.preventDefault(); const m = document.querySelector('[data-export-menu]'); if (m) m.toggleAttribute('hidden'); return }
+  if (typeof onAction === 'function') onAction(a, el, e)
+})
+document.addEventListener('change', e => {
+  const el = e.target.closest('[data-action="state"]')
+  if (el) { VIEW.state = el.value; VIEW.building = false; if (typeof onStateChange === 'function') onStateChange(); render() }
+})
+
+const C1 = { open: new Set(['today-vlg-7-keyed']), weighting: 'episode' }
+function onStateChange() { C1.open = new Set(['today-vlg-7-keyed']) }
+function onAction(a, el) {
+  if (a === 'row') { const id = el.dataset.id; C1.open.has(id) ? C1.open.delete(id) : C1.open.add(id); render() }
+  if (a === 'weighting') { C1.weighting = el.dataset.value; render() }
+}
+function rowId(c) { return `${c.pop}-${c.metric}-${c.horizon}-${c.stratum}` }
+function shownValue(c) { return C1.weighting === 'learner' ? c.learnerWeighted : c.observedValue }
+function measureName(c) { return `${METRICS[c.metric].short}, day ${c.horizon}` }
+
+function ledgerCells(c) {
+  const d = denom(c)
+  const valueable = c.status === 'observed_complete' || c.status === 'partial_observed'
+  const observed = valueable ? `<span class="font-medium tabular-nums">${fmtValue(c, shownValue(c))}</span>` : `<span class="text-muted-foreground">—</span>`
+  const allElig = c.allEligibleValue != null ? `<span class="tabular-nums">${fmtValue(c, c.allEligibleValue)}</span>` : `<span class="text-muted-foreground">${valueable ? 'Not stated' : '—'}</span>`
+  const bounds = c.bounds ? `<span class="tabular-nums">${fmtRange(c, c.bounds)}</span>` : `<span class="text-muted-foreground">—</span>`
+  const ci = c.ci ? `<span class="tabular-nums">${fmtRange(c, c.ci)}</span>` : `<span class="text-muted-foreground">${c.counts ? 'None' : '—'}</span>`
+  const cov = c.counts && d.d ? coverageBar(d.n, d.d, d.label) : `<span class="font-inter text-xs font-medium text-muted-foreground">${c.suppressed ? 'Withheld' : c.counts && c.counts.notYetDue ? `${c.counts.notYetDue} not yet due` : 'No denominator'}</span>`
+  return { observed, allElig, bounds, ci, cov }
+}
+
+function detail(c) {
+  if (c.suppressed) return `<p class="text-sm text-muted-foreground">${STATUS.suppressed.plain} The rule is learn-v2.report-publication.minimum-five-learners.v3.</p>`
+  if (!c.counts || !(c.counts.E || c.counts.N)) return `<p class="text-sm text-muted-foreground">${statusMeta(c).plain}</p>`
+  return `<div class="grid gap-6 lg:grid-cols-2 2xl:grid-cols-3">
+    <section><h4 class="mb-2 text-sm font-medium">What happened to each ${c.metric === 'vlg' ? 'episode' : 'claim'}</h4>${dispositionList(c)}</section>
+    <section><h4 class="mb-2 text-sm font-medium">${c.metric === 'vlg' ? 'Attrition by starting band' : 'Checks'}</h4>${c.metric === 'vlg' ? bandTable(c) : `<dl class="space-y-1.5 text-sm">${[['Matured claims', c.counts.N], ['Accepted checks', c.counts.acc], ['Valid checks', c.counts.M], ['Failed below 80', c.counts.F], ['Confirmed failures of all claims', share(c.counts.F, c.counts.N)]].map(([k, v]) => `<div class="flex justify-between"><dt class="text-muted-foreground">${k}</dt><dd class="tabular-nums">${v}</dd></div>`).join('')}</dl>`}
+      ${c.metric === 'vlg' ? `<h4 class="mb-2 mt-4 text-sm font-medium">Delayed forms</h4>${formTable(c)}` : ''}</section>
+    <section><h4 class="mb-2 text-sm font-medium">Quality</h4>${qualityList(c)}</section>
+  </div>`
+}
+
+function popGroup(state, pop) {
+  const p = POPS.find(x => x.key === pop)
+  if (!popAdmitted(state, pop)) {
+    const inv = popInventory(state, pop) || STATES[state].cells.find(x => x.pop === pop).counts
+    return `<tbody class="border-t border-border"><tr><th scope="rowgroup" colspan="7" class="bg-muted/40 px-3 py-2 text-left"><span class="text-sm font-medium">${p.label}</span> <span class="font-inter text-xs font-medium text-muted-foreground">${p.sub}</span></th></tr>
+      <tr><td class="px-3 py-3 align-top">${chip({ status: 'not_admitted' })}</td><td colspan="7" class="px-3 py-3 text-sm text-muted-foreground">All four measures withheld. ${inv.considered} considered, 0 admitted. Canvas joins only after owner approval.</td></tr></tbody>`
+  }
+  const rows = STATES[state].cells.filter(c => c.pop === pop).sort((a, b) => (a.metric > b.metric ? -1 : a.metric < b.metric ? 1 : 0) || a.horizon - b.horizon || (a.stratum > b.stratum ? 1 : -1))
+  return `<tbody class="border-t border-border"><tr><th scope="rowgroup" colspan="7" class="bg-muted/40 px-3 py-2 text-left"><span class="text-sm font-medium">${p.label}</span> <span class="font-inter text-xs font-medium text-muted-foreground">${p.sub}</span></th></tr>
+    ${rows.map(c => {
+      const id = rowId(c), open = C1.open.has(id), v = ledgerCells(c), d = denom(c)
+      return `<tr class="border-t border-border/60 hover:bg-muted/30">
+        <td class="px-3 py-3 align-top">${chip(c)}</td>
+        <td class="px-3 py-3 align-top"><button type="button" data-action="row" data-id="${id}" aria-expanded="${open}" class="flex items-start gap-1 text-left focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 rounded-md">${icon(open ? 'chevron-down' : 'chevron-right', 'mt-1 size-4 text-muted-foreground')}<span><span class="block font-medium">${measureName(c)}</span><span class="block font-inter text-xs font-medium text-muted-foreground">${STRATA[c.stratum].label}</span></span></button></td>
+        <td class="w-44 px-3 py-3 align-top">${v.cov}${d.d ? `<span class="mt-0.5 block font-inter text-xs font-medium text-muted-foreground">${d.learners} learners</span>` : ''}</td>
+        <td class="px-3 py-3 text-right align-top">${v.observed}</td>
+        <td class="px-3 py-3 text-right align-top">${v.allElig}</td>
+        <td class="px-3 py-3 text-right align-top">${v.bounds}</td>
+        <td class="px-3 py-3 text-right align-top">${v.ci}</td>
+      </tr>
+      ${open ? `<tr class="bg-card"><td colspan="7" class="px-6 py-5">${detail(c)}</td></tr>` : ''}`
+    }).join('')}</tbody>`
+}
+
+function mobileCards(state) {
+  return POPS.map(p => {
+    if (!popAdmitted(state, p.key)) {
+      const inv = STATES[state].cells.find(x => x.pop === p.key).counts
+      return `<section class="space-y-2"><h3 class="text-sm font-medium">${p.label} <span class="font-inter text-xs font-medium text-muted-foreground">${p.sub}</span></h3>
+        <div class="rounded-xl border border-border bg-card p-4">${chip({ status: 'not_admitted' })}<p class="mt-2 text-sm text-muted-foreground">All four measures withheld. ${inv.considered} considered, 0 admitted.</p></div></section>`
+    }
+    const rows = STATES[state].cells.filter(c => c.pop === p.key).sort((a, b) => (a.metric > b.metric ? -1 : a.metric < b.metric ? 1 : 0) || a.horizon - b.horizon || (a.stratum > b.stratum ? 1 : -1))
+    return `<section class="space-y-2"><h3 class="text-sm font-medium">${p.label} <span class="font-inter text-xs font-medium text-muted-foreground">${p.sub}</span></h3>
+      ${rows.map(c => {
+        const id = rowId(c), open = C1.open.has(id), v = ledgerCells(c)
+        return `<article class="rounded-xl border border-border bg-card p-4">
+          <div class="flex items-start justify-between gap-3"><div class="min-w-0"><p class="font-medium">${measureName(c)}</p><p class="font-inter text-xs font-medium text-muted-foreground">${STRATA[c.stratum].label}</p></div>${chip(c)}</div>
+          <div class="mt-3">${v.cov}</div>
+          <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+            <div><dt class="font-inter text-xs font-medium text-muted-foreground">Observed</dt><dd>${v.observed}</dd></div>
+            <div><dt class="font-inter text-xs font-medium text-muted-foreground">All eligible</dt><dd>${v.allElig}</dd></div>
+            <div><dt class="font-inter text-xs font-medium text-muted-foreground">Missing-outcome bounds</dt><dd>${v.bounds}</dd></div>
+            <div><dt class="font-inter text-xs font-medium text-muted-foreground">95% interval</dt><dd>${v.ci}</dd></div>
+          </dl>
+          <button type="button" data-action="row" data-id="${id}" aria-expanded="${open}" class="mt-3 inline-flex min-h-11 items-center gap-1 text-sm font-medium text-foreground underline decoration-primary decoration-2 underline-offset-4 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 rounded-md">${open ? 'Hide breakdown' : 'Show breakdown'}${icon(open ? 'chevron-down' : 'chevron-right', 'size-4 text-primary')}</button>
+          ${open ? `<div class="mt-3 border-t border-border pt-4">${detail(c)}</div>` : ''}
+        </article>`
+      }).join('')}</section>`
+  }).join('')
+}
+
+function readinessLine(state) {
+  const r = STATES[state].readiness
+  const item = (ok, label) => toneChip(ok ? 'success' : 'muted', label, ok ? 'check' : 'dashed')
+  return `<div class="flex flex-wrap gap-2">${item(r.protocolStatus === 'frozen', r.protocolStatus === 'frozen' ? 'Protocol frozen' : 'Protocol not frozen')}${item(r.realBaselineCaptured, r.realBaselineCaptured ? 'Real baseline captured' : 'Real baseline not captured')}${item(r.day7Observed, r.day7Observed ? 'Day 7 observed' : 'Day 7 not observed')}${item(r.day30Observed, r.day30Observed ? 'Day 30 observed' : 'Day 30 not observed')}</div>`
+}
+
+function renderMain(state) {
+  const s = STATES[state]
+  const banner = reportBanner(state)
+  let body = ''
+  if (hasNumbers(state)) {
+    const seg = (v, label) => `<button type="button" data-action="weighting" data-value="${v}" aria-pressed="${C1.weighting === v}" class="inline-flex h-[calc(100%-1px)] items-center rounded-xl border border-transparent px-3 text-sm font-medium whitespace-nowrap focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 ${C1.weighting === v ? 'bg-background text-foreground shadow-sm dark:border-input dark:bg-input/30' : 'text-muted-foreground'}">${label}</button>`
+    body = `
+    <section class="space-y-3" aria-labelledby="ledger-h">
+      <div class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+        <div><h2 id="ledger-h" class="font-dm-sans text-lg font-semibold">Ledger</h2><p class="text-sm text-muted-foreground">Status comes first. A value appears only where the status allows one.</p></div>
+        <div class="inline-flex h-9 w-fit items-center rounded-2xl bg-muted p-[3px]" role="group" aria-label="Weighting">${seg('episode', 'Per capability')}${seg('learner', 'Per learner')}</div>
+      </div>
+      ${readinessLine(state)}
+      <div class="hidden overflow-x-auto rounded-xl border border-border md:block">
+        <table class="w-full min-w-[880px] text-sm">
+          <thead><tr class="text-left font-inter text-xs font-medium text-muted-foreground">
+            <th class="px-3 py-2 font-medium">Status</th><th class="px-3 py-2 font-medium">Measure</th><th class="px-3 py-2 font-medium">Denominator</th>
+            <th class="px-3 py-2 text-right font-medium">Observed</th><th class="px-3 py-2 text-right font-medium">All eligible</th><th class="px-3 py-2 text-right font-medium">Missing-outcome bounds</th><th class="px-3 py-2 text-right font-medium">95% interval</th>
+          </tr></thead>
+          ${POPS.map(p => popGroup(state, p.key)).join('')}
+        </table>
+      </div>
+      <div class="space-y-5 md:hidden">${mobileCards(state)}</div>
+      ${caption('VLG is in percentage points, −100 to +100. False mastery is the share of first next checks scored below 80. Bounds assume every missing outcome was worst or best; they are not confidence intervals.')}
+      ${caption(`Legacy Independent history with unverifiable provenance: ${s.legacyUnknown}. Kept out of every measure.`)}
+    </section>`
+  }
+  const versions = s.denied ? '' : `<details class="group rounded-xl border border-border bg-card" ${hasNumbers(state) ? '' : 'open'}>
+      <summary class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 rounded-xl">Frozen versions and provenance ${icon('chevron-down', 'size-4 text-muted-foreground transition-transform group-open:rotate-180')}</summary>
+      <div class="border-t border-border px-4 py-4">${versionsBlock(state, { cols: 'sm:grid-cols-2 lg:grid-cols-3' })}</div></details>`
+  return `<div class="mx-auto w-full max-w-6xl space-y-6 px-4 py-6 sm:px-6 lg:py-8">${pageHeader(state)}${banner}${body}${versions}</div>`
+}
+render()
+
+</script>
+</body>
+</html>
