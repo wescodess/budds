@@ -4154,8 +4154,10 @@ test.each(deadlineOrderings)('all expiry routes preserve $name with $change', as
   const { threadId, activityId } = binding.canvas
   const activity = (await f.t.run(ctx => ctx.db.get(activityId)))!
 
+  const fullRollbackBeforeClose = fullRollbackAt !== undefined && fullRollbackAt < 0
+  const observationStart = check.openAt - Number(fullRollbackBeforeClose)
   for (let sample = 0; sample <= 4; sample++) {
-    vi.setSystemTime(check.openAt + sample * 60_000)
+    vi.setSystemTime(observationStart + sample * 60_000)
     if (sample === 4 && (offset !== undefined || fullRollbackAt !== undefined || change === 'operator pause before the next sample')) break
     const observe = () => f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
     if (sample === 2 && scenario.coverage === 'off') await duringTodayGateOutage('delivery', observe)
@@ -4184,7 +4186,14 @@ test.each(deadlineOrderings)('all expiry routes preserve $name with $change', as
     vi.setSystemTime(check.closeAt + fullRollbackAt)
     const previous = { ...policy }
     Object.assign(policy, { responses: false, delivery: false, enrollment: false, scoring: false, reports: false, pointers: false })
-    try { await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {}) }
+    try {
+      const observe = () => f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+      await observe()
+      if (fullRollbackBeforeClose) {
+        vi.setSystemTime(check.closeAt - 1)
+        await observe()
+      }
+    }
     finally { Object.assign(policy, previous) }
   }
   vi.setSystemTime(check.closeAt + (offset ?? 1))

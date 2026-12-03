@@ -373,8 +373,7 @@ export const getSessionCandidate = query({
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)) return null
     const plan = await ctx.db.get(session.studyPlanRevisionId)
     if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id) return null
-    const stablePlan = await ctx.db.get(plan.studyPlanId)
-    const authority = stablePlan && await readLearnSessionPlanAuthority(ctx, userId, session, plan, stablePlan)
+    const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan)
     if (!authority) return null
     if (!plan.blueprintRevisionId) return null
     const blueprint = await ctx.db.get(plan.blueprintRevisionId)

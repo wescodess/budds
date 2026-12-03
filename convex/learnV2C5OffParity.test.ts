@@ -375,17 +375,19 @@ test.each([false, true])('ordinary deletion reads and scheduling match dev with 
   }
 }, 30_000)
 
-test.each([false, true])('the disabled coverage observer writes nothing with no live generation and ended history=%s', async ended => {
+test.each(['none', 'ended', 'live'] as const)('the disabled coverage observer reads and writes nothing with %s availability', async availability => {
   const f = await fixture('learning', false, true)
   const observe = internal.learnV2Access.recordTodayDeliveryCoverage
   expect(crons.crons['record Learn V2 delivery coverage']).toEqual({ name: getFunctionName(observe), args: [{}], schedule: { type: 'interval', minutes: 1 } })
-  if (ended) await f.t.run(ctx => ctx.db.insert('learnMeasurementTodayAvailability', { startedAt: Date.now() - 60_000, endedAt: Date.now() }))
+  if (availability !== 'none') await f.t.run(ctx => ctx.db.insert('learnMeasurementTodayAvailability', {
+    startedAt: Date.now() - 60_000, endedAt: availability === 'ended' ? Date.now() : undefined,
+  }))
   const metrics = await f.t.mutation(async ctx => {
     await ctx.runMutation(observe, {})
     return await ctx.meta.getTransactionMetrics()
   })
   expect([metrics.databaseQueries.used, metrics.documentsRead.used, metrics.bytesRead.used,
-    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([4, 0, 0, 0, 0, 0])
+    metrics.documentsWritten.used, metrics.bytesWritten.used, metrics.functionsScheduled.used]).toEqual([0, 0, 0, 0, 0, 0])
 })
 
 test('an ordinary upload and deletion leave no measurement journal during rollback', async () => {
@@ -410,7 +412,7 @@ test('an ordinary upload and deletion leave no measurement journal during rollba
   expect(journal).toBeNull()
 })
 
-test('retention prunes expired dependency records in bounded batches with all capabilities off', async () => {
+test('coverage defers expired dependency cleanup through full rollback and resumes in bounded batches', async () => {
   const f = await fixture('learning', false, true)
   expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)).toBe(false)
   const now = Date.now()
@@ -426,20 +428,25 @@ test('retention prunes expired dependency records in bounded batches with all ca
   const remaining = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_kind_and_dueAt', q =>
     q.eq('kind', 'today_dependency')).take(66))
   await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
+  expect(await remaining()).toHaveLength(66)
+  rollout.responses = true
+  await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
   expect((await remaining()).map(row => row.key)).toEqual(['old-dependency-64', 'old-dependency-65'])
   await f.t.mutation(internal.learnV2Access.recordTodayDeliveryCoverage, {})
   expect((await remaining()).map(row => row.key)).toEqual(['old-dependency-65'])
 })
 
-test('the disabled due sweep checks the rollback queue and legacy close range and schedules nothing', async () => {
+test.each([0, 60_000])('the disabled due sweep checks one rollback range at tick offset %i', async offset => {
   const f = await fixture('learning', false, true)
+  vi.setSystemTime(Date.now() + offset)
   const { result, metrics } = await f.t.mutation(async ctx => ({
     result: await ctx.runMutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility'), {}),
     metrics: await ctx.meta.getTransactionMetrics(),
   }))
   expect(result).toMatchObject({ status: 'disabled', visited: 0 })
-  expect(metrics.databaseQueries.used).toBe(2)
+  expect(metrics.databaseQueries.used).toBe(1)
   expect(metrics.documentsRead.used).toBe(0)
+  expect(metrics.bytesRead.used).toBe(0)
   expect(metrics.documentsWritten.used).toBe(0)
   expect(metrics.functionsScheduled.used).toBe(0)
 })
@@ -1021,7 +1028,7 @@ test.each(['ordinary', 'historical Today marker', 'released pin'] as const)('off
   expect(await f.t.run(ctx => ctx.db.get(studySessionId))).toEqual(session)
 }, 30_000)
 
-test('off-state content and delivery match dev for an ordinary started session on a superseded plan', async () => {
+test('off-state candidate, content and delivery match dev on a superseded plan', async () => {
   const f = await ordinaryOffReflowFixture()
   const { baseline } = await restoreDevState(f.t.run, 'today.started.reflow')
   const args = { studySessionId: f.ids.studySessionId }
@@ -1037,6 +1044,12 @@ test('off-state content and delivery match dev for an ordinary started session o
   })
   expect(read).toEqual(baseline.read)
   expect(delivery).toEqual(baseline.delivery)
+  const candidate = await f.owner.query(async ctx => {
+    const value = await ctx.runQuery(api.learnV2Journey.getSessionCandidate, { ...args, learningVoidId: f.ids.learningVoidId })
+    const metrics = await ctx.meta.getTransactionMetrics()
+    return { value, usage: [metrics.bytesRead.used, metrics.documentsRead.used, metrics.databaseQueries.used] }
+  })
+  expect(candidate).toEqual({ value: null, usage: [4_729, 5, 6] })
 })
 
 test('chained off-state start and reflow reject ordinary superseded assistance like dev', async () => {

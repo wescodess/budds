@@ -476,11 +476,17 @@ export async function hasLearnSessionReflowAuthority(ctx: ReadCtx, userId: strin
   return (await readLearnSessionReflowRevision(ctx, userId, session, plan, pinnedRecordRevision)) !== undefined
 }
 
-export async function readLearnSessionPlanAuthority(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, root: PlanRoot) {
-  if (session.userId !== userId || session.studyPlanRevisionId !== plan._id || plan.userId !== userId
-    || root.userId !== userId || root._id !== plan.studyPlanId || root.learningVoidId !== plan.learningVoidId) return null
-  if (root.activeRevisionId === plan._id && plan.status === 'accepted') return { recordRevision: plan.recordRevision }
-  const revision = await readLearnSessionReflowRevision(ctx, userId, session, plan)
+export async function readLearnSessionPlanAuthority(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, plan: Plan, root?: PlanRoot) {
+  if (session.userId !== userId || session.studyPlanRevisionId !== plan._id || plan.userId !== userId) return null
+  let historicalRevision: number | undefined
+  if (!root && plan.status !== 'accepted') {
+    historicalRevision = await readLearnSessionReflowRevision(ctx, userId, session, plan)
+    if (historicalRevision === undefined) return null
+  }
+  const planRoot = root ?? await ctx.db.get(plan.studyPlanId)
+  if (!planRoot || planRoot.userId !== userId || planRoot._id !== plan.studyPlanId || planRoot.learningVoidId !== plan.learningVoidId) return null
+  if (planRoot.activeRevisionId === plan._id && plan.status === 'accepted') return { recordRevision: plan.recordRevision }
+  const revision = historicalRevision ?? await readLearnSessionReflowRevision(ctx, userId, session, plan)
   return revision === undefined ? null : { recordRevision: revision }
 }
 

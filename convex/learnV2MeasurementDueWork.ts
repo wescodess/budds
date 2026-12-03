@@ -128,9 +128,11 @@ export const sweepDelayedCheckEligibility = internalMutation({
   handler: async (ctx): Promise<SweepResult> => {
     const now = Date.now()
     const rollbackOnly = !learnDueWorkEnabled()
+    const allOff = !Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)
+    const legacyTick = Math.floor(now / 60_000) % 2 === 1
     // Include still-leased work when checking for overdue pin releases.
-    const rollbackWork = rollbackOnly ? await dueRange(ctx, now + LEARN_DUE_WORK_LEASE_MS, true).first() : null
-    const legacy = rollbackOnly ? await dispatchLegacyClosePage(ctx, now, null) : { visited: 0, continued: false }
+    const rollbackWork = rollbackOnly && (!allOff || !legacyTick) ? await dueRange(ctx, now + LEARN_DUE_WORK_LEASE_MS, true).first() : null
+    const legacy = rollbackOnly && (!allOff || legacyTick) ? await dispatchLegacyClosePage(ctx, now, null) : { visited: 0, continued: false }
     const rollbackResult = legacy.visited || legacy.continued
       ? { ...legacy, status: 'scheduled' as const, scheduledLearners: legacy.visited } : idle('disabled')
     const reclaimed = !rollbackOnly || rollbackWork ? await reclaimExpiredPlanPinWork(ctx, now) : 0

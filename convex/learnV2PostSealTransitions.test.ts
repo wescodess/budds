@@ -1737,6 +1737,22 @@ const pinnedKinds = [...assessmentKinds].filter(kind => kind !== undefined && ki
 const pinReleasePaths = ['feedback published', 'terminal assessment', 'terminal scoring', 'unanswered expiry', 'sealed grace elapsed',
   'source withdrawal', 'withdrawal before answer', 'entitlement revocation', 'folder deletion', 'account deletion'] as const
 
+test('full rollback releases queued pin work on its next sweep', async () => {
+  const { f, row } = await startPinnedAssessment.independent_application()
+  const pinId = row.workPlanPinId!
+  const pin = (await f.t.run(ctx => ctx.db.get(pinId)))!
+  const deadlineMinute = Math.ceil(pin.releaseDeadline! / 60_000)
+  const legacyTick = (deadlineMinute + (deadlineMinute % 2 === 0 ? 1 : 0)) * 60_000
+  Object.assign(policy, { responses: false, scoring: false, enrollment: false, delivery: false, todayCanvas: false })
+  vi.setSystemTime(legacyTick)
+  const cron = learnDueCron()
+  expect(await f.t.mutation(cron.reference, cron.args)).toMatchObject({ status: 'disabled', visited: 0 })
+  expect((await f.t.run(ctx => ctx.db.get(pinId)))!.releasedAt).toBeUndefined()
+  vi.setSystemTime(legacyTick + 60_000)
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(pinId))).toMatchObject({ releasedAt: Date.now() })
+}, 30_000)
+
 async function expectReflowAfterPinRelease(f: PinnedAssessment['f']) {
   expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'reflow_after_pin_release_12345' })).toMatchObject({ successorPlanRevisionId: expect.any(String) })
@@ -2687,7 +2703,11 @@ test.each(['due sweep', 'bulk expiry'] as const)('unconverted granted Today work
   expect(row.todayAdmission).toBeUndefined()
   Object.assign(policy, { responses: false, scoring: false, enrollment: false, delivery: false })
   vi.setSystemTime(row.closeAt)
-  if (route === 'due sweep') await runLearnDueCron(t)
+  if (route === 'due sweep') {
+    await runLearnDueCron(t)
+    vi.setSystemTime(row.closeAt + 60_000)
+    await runLearnDueCron(t)
+  }
   else expect(await owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
     learningVoidId: row.learningVoidId, idempotencyKey: 'bulk_expire_unconverted_native_today',
   })).toMatchObject({ missedSessionIds: [] })

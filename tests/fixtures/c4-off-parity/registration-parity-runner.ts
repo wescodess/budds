@@ -18,6 +18,7 @@ export function configureRegistrationDiscovery() {
   vi.stubEnv('SITE_URL', 'http://localhost:3002')
   vi.stubEnv('CONVEX_SITE_URL', 'http://localhost:3211')
   vi.stubEnv('BETTER_AUTH_SECRET', 'registration-parity-fixture-only-0000')
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'registration-parity-fixture-only-0000')
   vi.stubEnv('GOOGLE_CLIENT_ID', 'ordinary-fixture-client')
   vi.stubEnv('GOOGLE_CLIENT_SECRET', 'ordinary-fixture-secret')
 }
