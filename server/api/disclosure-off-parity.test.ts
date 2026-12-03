@@ -161,30 +161,34 @@ function measureRequestCost(caller: Pick<typeof s.owner, 'query' | 'mutation'> =
   return cost
 }
 
-function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0) {
+function expectRequestCost(name: string, cost: ReturnType<typeof measureRequestCost>, extraRanges = 0, sharedBudget = false) {
   if (pilotWork?.registeredIdle) {
     const ordinary = ordinaryRequestCosts?.get(name)
     expect(ordinary, name).toBeDefined()
     expectIdlePilotParity(name, ordinary!, cost)
     return
   }
-  if (pilotWork) {
+  if (pilotWork && !sharedBudget) {
     if (pilotWork.open) expect(cost, `${name} with open pilot work`).toEqual(pilotWork.idleCosts.get(name))
     else pilotWork.idleCosts.set(name, cost)
     return
   }
-  ordinaryRequestCosts?.set(name, { ...cost })
+  if (pilotWork && sharedBudget) {
+    const ordinary = ordinaryRequestCosts?.get(name)
+    expect(ordinary, name).toBeDefined()
+    expectIdlePilotParity(name, ordinary!, cost)
+  } else ordinaryRequestCosts?.set(name, { ...cost })
   const baseline = (devRequests.requests as Record<string, typeof cost>)[name]!
   expect(cost.ranges, `${name} ranges`).toBeLessThanOrEqual(baseline.ranges + extraRanges)
   expect(cost.rows, `${name} documents`).toBeLessThanOrEqual(baseline.rows)
   expect(cost.writes, `${name} writes`).toBe(baseline.writes)
 }
 
-function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>) {
+function expectEnabledAudioParity(name: string, result: unknown, cost: ReturnType<typeof measureRequestCost>, sharedBudget = false) {
   const fixture = `${name}.responsesOn`
   if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioResponsesOnSha256 as Record<string, string>)[fixture])
   expectPilotWorkResult(fixture, result)
-  expectRequestCost(fixture, cost, 1)
+  expectRequestCost(fixture, cost, 1, sharedBudget)
 }
 
 async function enableOrdinaryAudioResponses(responses: boolean) {
@@ -597,7 +601,7 @@ test.each(['general', 'rag'] as const)('real %s handler preserves raw dev citati
 const ragWorkflows = [false, true].flatMap(responses => [false, true].flatMap(stream =>
   [false, true].map(scoped => ({ responses, stream, scoped }))))
 
-async function runRagWorkflow({ responses, stream, scoped }: typeof ragWorkflows[number], beforeSecondChunk?: () => Promise<unknown>) {
+async function runRagWorkflow({ responses, stream, scoped, files }: typeof ragWorkflows[number] & { files?: boolean }, beforeSecondChunk?: () => Promise<unknown>) {
   disclosure.responses = responses
   vi.stubEnv('BETTER_AUTH_SECRET', 'fixture_signing_secret_for_rag_parity')
   vi.mocked(getRequestHeader).mockReturnValue('rag_admission_fixture_123456')
@@ -616,10 +620,10 @@ async function runRagWorkflow({ responses, stream, scoped }: typeof ragWorkflows
     } }, { highWaterMark: 0 })
   })
   vi.mocked(readBody).mockResolvedValue({ query: 'Question', model: SERVER_DEFAULT_MODEL, stream, folderId: s.f.folderId,
-    ...(scoped ? { scope: { folderIds: [s.f.folderId] } } : {}) })
+    ...(files ? { scope: { fileIds: [s.f.documentId] } } : scoped ? { scope: { folderIds: [s.f.folderId] } } : {}) })
   const cost = measureRequestCost()
   const result = await rag(event)
-  const fixture = `rag.${scoped ? 'scoped' : 'folder'}.${stream ? 'stream' : 'answer'}.${responses ? 'responsesOn' : 'responsesOff'}`
+  const fixture = `rag.${files ? 'files' : scoped ? 'scoped' : 'folder'}.${stream ? 'stream' : 'answer'}.${responses ? 'responsesOn' : 'responsesOff'}`
   return { fixture, cost, result }
 }
 
@@ -640,6 +644,12 @@ test.each(ragWorkflows)('real RAG matches dev with an idle registered pilot (res
   const baseline = (devRequests.requests as Record<string, Cost>)[fixture]!
   expect(cost).toEqual({ ...baseline, ranges: baseline.ranges + Number(!workflow.responses && !workflow.scoped) })
 })
+
+test.each([false, true])('responses-on explicit-file RAG stays within the idle-pilot request budget (stream=%s)', withSameOwnerPilotWork(async stream => {
+  const { fixture, cost, result } = await runRagWorkflow({ responses: true, stream, scoped: true, files: true })
+  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.ragSha256 as Record<string, string>)[fixture])
+  expectRequestCost(fixture, cost, 1, true)
+}))
 
 test.each([false, true])('responses-off RAG reuses file scope across folders with an idle pilot (stream=%s)', async stream => {
   const folderId = await s.owner.mutation(api.folders.createFolder, { name: 'Ordinary chat context' })
@@ -705,7 +715,7 @@ test('Void listing resumes on the index that issued each cursor', async () => {
   }
 })
 
-test('RAG checks live source authority before returning each stream chunk', async () => {
+test.each([false, true])('RAG checks live source authority before returning each stream chunk (explicit files=%s)', async files => {
   const sent: string[] = []
   vi.mocked(sendStream).mockImplementationOnce(async (_event, stream) => {
     const reader = (stream as ReadableStream<Uint8Array>).getReader()
@@ -715,7 +725,7 @@ test('RAG checks live source authority before returning each stream chunk', asyn
       sent.push(new TextDecoder().decode(part.value))
     }
   })
-  await expect(runRagWorkflow({ responses: true, scoped: false, stream: true }, () =>
+  await expect(runRagWorkflow({ responses: true, scoped: files, stream: true, files }, () =>
     s.owner.mutation(api.documents.deleteDocument, { id: s.f.documentId }))).rejects.toMatchObject({ statusCode: 502 })
   expect(sent).toHaveLength(2)
   expect(sent[1]).toContain('Answer ')
@@ -813,7 +823,7 @@ test.each([
   const fixture = responses ? `${mode}.responsesOn` : mode
   if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe((devRequests.audioLaunchSha256 as Record<string, string>)[fixture])
   expectPilotWorkResult(`audio.generate.${fixture}`, result)
-  expectRequestCost(`audio.generate.${fixture}`, cost, 1)
+  expectRequestCost(`audio.generate.${fixture}`, cost, 1, !responses)
   if (!responses) {
     expect(query).not.toHaveBeenCalled()
     expect(mutation).toHaveBeenCalledOnce()
@@ -864,7 +874,7 @@ test.each([false, true])('real audio interject handler retains a ready answer wi
   const cost = measureRequestCost()
   const result = await outcome(() => audioInterject(event))
   expect(result).toHaveProperty('value')
-  if (responses) expectEnabledAudioParity('audio.interject.ready', result, cost)
+  if (responses) expectEnabledAudioParity('audio.interject.ready', result, cost, true)
   else {
     expectDev('nitro.audio.interject.ready', result)
     expectRequestCost('audio.interject.ready', cost, 1)

@@ -10,6 +10,7 @@ import { PILOT_GENERATION_OFF, PILOT_OWNER_LIMIT } from '../shared/learn-v2-pilo
 import { requireMeasurementCapability } from './lib/learnV2MeasurementItems'
 import { LearnAccessError } from '../shared/learn-v2-errors'
 import { helpReference } from './lib/learnV2HelpContract'
+import { writePilotCanvasManifest } from './lib/learnV2PilotCanvasManifest'
 
 const routeTarget = v.object({ table: v.string(), id: v.string() })
 
@@ -81,6 +82,14 @@ export const create = internalMutation({
     await registerPilotMember(ctx, scope, 'learnBlueprintRevisions', blueprintRevisionId)
     await registerPilotMember(ctx, scope, 'learnObjectives', objectiveId)
     return learningVoidId
+  },
+})
+
+export const publishCanvasManifest = internalMutation({
+  args: { learningVoidId: v.id('learningVoids') },
+  handler: async (ctx, { learningVoidId }) => {
+    const space = await ctx.db.get(learningVoidId)
+    return space?.pilotScoped ? await writePilotCanvasManifest(ctx, { userId: space.userId, learningVoidId }) : null
   },
 })
 

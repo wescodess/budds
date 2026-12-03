@@ -11,6 +11,7 @@ import {
 } from './lib/audioOverviewPolicy'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots } from './lib/learnV2PilotBoundary'
 
 async function requireIdentity(ctx: QueryCtx | MutationCtx) {
   return await requireAuth(ctx)
@@ -84,8 +85,11 @@ export async function reserveAudioOverviewTask(
 ) {
   const folder = await ctx.db.get(args.folderId)
   if (!folder || folder.userId !== userId) throw new Error('Folder not found')
+  assertStoredOrdinaryScope(folder)
   const room = await ctx.db.get(args.roomId)
-  if (!room || room.userId !== userId || room.folderId !== args.folderId) {
+  if (!room || room.userId !== userId) throw new Error('Audio Overview room not found')
+  if (room.folderId !== folder._id) {
+    await assertUnloadedPilotRoots(ctx, userId, [{ table: 'folders', id: room.folderId }])
     throw new Error('Audio Overview room not found')
   }
   const hostA = args.hostNames.hostA.trim().slice(0, 30)
@@ -118,6 +122,7 @@ export async function reserveAudioOverviewTask(
       if (!document || document.userId !== userId || document.status !== 'success') {
         throw new Error('Source not found or not ready')
       }
+      assertStoredOrdinaryScope(document)
       const identity = frozenSourceIdentity(document)
       documents.push({
         documentId: document._id,
@@ -142,6 +147,7 @@ export async function reserveAudioOverviewTask(
     if (folderDocuments.length > AUDIO_OVERVIEW_MAX_EXPLICIT_SOURCES) {
       throw new Error('Folder scope exceeds the source limit')
     }
+    for (const document of folderDocuments) assertStoredOrdinaryScope(document)
     documents.push(...folderDocuments.map(document => ({
       documentId: document._id,
       folderId: document.folderId,
@@ -152,6 +158,11 @@ export async function reserveAudioOverviewTask(
       ...frozenSourceIdentity(document),
     })))
   }
+
+  const outside = documents.filter(document => document.folderId !== folder._id)
+  const outsideFolders = new Set(outside.map(document => document.folderId))
+  if (outsideFolders.size === 1) await assertUnloadedPilotRoots(ctx, userId, [...outsideFolders].map(id => ({ table: 'folders', id })))
+  else if (outsideFolders.size > 1) await assertPilotGenerationAllowed(ctx, outside.map(({ documentId }) => ({ table: 'documents', id: documentId })), userId)
 
   const pendingTask = await ctx.db
     .query('tasks')
@@ -204,6 +215,7 @@ export async function reserveAudioOverviewTask(
   await ctx.db.patch(user._id, { audioOverviewQuota: { date: quotaDate, count: nextUsed } })
   return {
     taskId,
+    documents,
     quota: { used: nextUsed, cap: AUDIO_OVERVIEW_DAILY_CAP, date: quotaDate },
   }
 }

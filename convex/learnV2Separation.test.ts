@@ -1198,7 +1198,7 @@ test('Canvas serves a witnessed prompt before a scheduled loss of Canvas authori
   await expect(f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }))
     .resolves.toMatchObject({ status: 'started', responsePrompt: expect.any(String) })
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ phase: 'test_open',
-    pilotDeliveryWitness: { surface: 'canvas', effectiveAt: cold.openAt, openAt: cold.openAt, closeAt: cold.closeAt, surfaceEndsAt: endsAt } })
+    pilotDeliveryWitness: { surface: 'canvas', effectiveAt: cold.openAt, openAt: cold.openAt, closeAt: cold.closeAt, discoveredAtOpening: true } })
   await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({ checkPointers: {
     checks: expect.arrayContaining([expect.objectContaining({ reference: cold.delayedCheckId, state: 'ready' })]),
   } })
@@ -1208,6 +1208,57 @@ test('Canvas serves a witnessed prompt before a scheduled loss of Canvas authori
   vi.setSystemTime(cold.closeAt)
   await materializePilotDueWork(f)
   expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ reasonCode: 'evidence_unavailable' })
+})
+
+test.each([
+  ['shorten', 60_000, 'evidence_unavailable'],
+  ['extend', 60_000, 'missing_cold'],
+  ['extend', 120_000, 'missing_cold'],
+  ['extend', 120_001, 'evidence_unavailable'],
+  ['withdraw', 'before close', 'evidence_unavailable'],
+  ['withdraw', 'close', 'missing_cold'],
+] as const)('Canvas settles against manifest %s applied at %s', async (change, offset, reasonCode) => {
+  const oldDuration = change === 'extend' ? 120_000 : undefined
+  const { f, prepared, request } = await preparePilotCanvas(undefined, 'canvas', oldDuration)
+  const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  const attached = await f.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+    ...request, idempotencyKey: 'attach_before_manifest_change',
+  })
+  if (attached.kind !== 'attached') throw new Error('Expected an attached Canvas')
+  const readCanvas = () => f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+  await expect(readCanvas()).resolves.toMatchObject({ responsePrompt: expect.any(String) })
+
+  vi.setSystemTime(typeof offset === 'number' ? cold.openAt + offset : cold.closeAt - Number(offset === 'before close'))
+  const endsAt = change === 'extend' ? cold.closeAt + 60_000 : cold.openAt + 120_000
+  Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, change === 'withdraw' ? { pilotApproved: false } : { endsAt: new Date(endsAt).toISOString() })
+  expect(await f.t.mutation(internal.learnV2PilotSpaces.publishCanvasManifest, { learningVoidId: cold.learningVoidId })).toBeTruthy()
+  if (change !== 'withdraw') {
+    vi.setSystemTime(change === 'extend' ? cold.closeAt - 1 : endsAt)
+    await expect(readCanvas()).resolves.toMatchObject({ responsePrompt: change === 'extend' ? expect.any(String) : null })
+  }
+
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ reasonCode })
+})
+
+test('an incomplete Canvas manifest history retries settlement and resolves as system loss at the deadline', async () => {
+  const { f, attached } = await attachPilotCanvas()
+  const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
+  await expect(f.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })).resolves.toMatchObject({ responsePrompt: expect.any(String) })
+  await f.t.run(async ctx => {
+    const event = (await ctx.db.query('learnPilotCanvasManifestEvents').withIndex('by_userId', q => q.eq('userId', userId)).first())!
+    for (let i = 1; i <= 65; i++) await ctx.db.insert('learnPilotCanvasManifestEvents', { userId, learningVoidId: cold.learningVoidId,
+      effectiveAt: cold.openAt + i, authority: event.authority })
+  })
+  vi.setSystemTime(cold.closeAt)
+  await materializePilotDueWork(f)
+  const pending = await f.t.run(ctx => ctx.db.get(cold._id))
+  expect(pending?.phase).toBe('test_open')
+  expect(pending?.reasonCode).toBe(cold.reasonCode)
+  vi.setSystemTime(cold.closeAt + 15 * 60_000)
+  await materializePilotDueWork(f)
+  expect(await f.t.run(ctx => ctx.db.get(cold._id))).toMatchObject({ reasonCode: 'system_due_work_late' })
 })
 
 test('Canvas withholds a granted prompt if its playability witness is absent', async () => {

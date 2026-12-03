@@ -268,11 +268,14 @@ export async function admitTeachingSourcePins(ctx: ReadCtx, userId: string, pins
 }
 
 
-export async function assertInterjectionTeaching(ctx: ReadCtx, userId: string, interjection: Doc<'audioOverviewInterjections'> | Doc<'audioOverviewInterjectionsV2'>) {
+export async function assertInterjectionTeaching(ctx: ReadCtx, userId: string, interjection: Doc<'audioOverviewInterjections'> | Doc<'audioOverviewInterjectionsV2'>,
+  verifiedOverview?: Doc<'audioOverviews'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return
-  const overview = await ctx.db.get(interjection.audioOverviewId)
-  if (!overview || overview.userId !== userId) teachingUnavailable()
-  await assertAudioTeaching(ctx, overview)
+  if (!verifiedOverview || verifiedOverview._id !== interjection.audioOverviewId || verifiedOverview.userId !== userId) {
+    const overview = await ctx.db.get(interjection.audioOverviewId)
+    if (!overview || overview.userId !== userId) teachingUnavailable()
+    await assertAudioTeaching(ctx, overview)
+  }
   await assertTeachingInputs(ctx, userId, ['answerTurns' in interjection ? { kind: 'audio_interjection', id: interjection._id } : { kind: 'audio_interjection_v2', id: interjection._id }])
 }
 export async function interjectionAnswerAvailable(ctx: ReadCtx, userId: string, interjection: Doc<'audioOverviewInterjections'> | Doc<'audioOverviewInterjectionsV2'>) {

@@ -177,7 +177,7 @@ export const reserve = mutation({
         .eq('idempotencyKey', args.idempotencyKey))
       .unique()
     if (existing) {
-      if (['rendering', 'ready'].includes(existing.status)) await assertInterjectionTeaching(ctx, userId, existing)
+      if (['rendering', 'ready'].includes(existing.status)) await assertInterjectionTeaching(ctx, userId, existing, overview)
       if (existing.question !== question) throw new Error('Interjection idempotency key was already used')
       return {
         duplicate: true,

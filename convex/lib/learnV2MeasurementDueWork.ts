@@ -112,15 +112,17 @@ async function settlementFact(ctx: MutationCtx, row: Doc<'learnAssessmentOpportu
   if (novelty?.reasonCode === 'novel_item_unavailable') return 'stimulus_exposed'
   if (novelty?.reasonCode === 'evidence_unavailable') return 'evidence_lost'
   const cancelled = cancelledAt !== undefined && row.openAt <= cancelledAt && cancelledAt < row.closeAt
-  if (cancelled && await pilotDeliveryWindowLoss(ctx, row, 'cancellation')) return 'evidence_lost'
-  if (novelty?.kind === 'retry') {
+  const window = cancelled ? await pilotDeliveryWindowLoss(ctx, row, 'cancellation')
+    : expired ? await pilotDeliveryWindowLoss(ctx, row) : null
+  if (cancelled && window === 'evidence_lost') return window
+  if (novelty?.kind === 'retry' || window === 'verification_pending') {
     if (event.kind !== 'expiry' || now < row.closeAt + PILOT_STIMULUS_VERIFICATION_GRACE_MS) return 'verification_pending'
     return 'delivery_window_unavailable'
   }
   if (event.kind === 'unplayable') return 'evidence_lost'
   if (cancelled) return 'learner_ended'
   if (event.kind === 'replace') return row.phase === 'abandoned' && row.reasonCode === 'abandoned' ? 'learner_ended' : null
-  return await pilotDeliveryWindowLoss(ctx, row) ?? (row.purpose.kind === 'measurement_cold' ? 'cold_window_ended' : 'playable_window_ended')
+  return window ?? (row.purpose.kind === 'measurement_cold' ? 'cold_window_ended' : 'playable_window_ended')
 }
 
 export async function settlePilotCheck(ctx: MutationCtx, scope: ReportScope | null, row: Doc<'learnAssessmentOpportunities'>, event: CheckSettlement) {

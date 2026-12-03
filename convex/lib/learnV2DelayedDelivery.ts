@@ -6,6 +6,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
 import { adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
+import { pilotCanvasManifestAllows } from './learnV2PilotCanvasManifest'
 import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
@@ -151,10 +152,14 @@ export async function learnDelayedCheckBindingBlock(ctx: MutationCtx | QueryCtx,
   if (canvasSurface && (item.responseSpec.kind !== 'bounded_rubric' || !pilotCanvas && !canvasPreparation && (row.contextPins.kind !== 'session' || !row.contextPins.canvas))) return 'response_format_unavailable'
   if (canvasSurface) {
     const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
-    if (pilotConfigurationVersion === undefined || pilotConfigurationVersion !== process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
-      || !adaptiveV2PilotDecision(pilotConfigurationVersion, { model: row.scoringBinding.kind === 'model' ? row.scoringBinding.requestedModel : '', now: Date.now(),
-        activityContractVersion: 'learn-adaptive.activity-contract.v1', evaluationContractVersion: 'learn-adaptive.evaluation.v1',
-        learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed) return assignment.checkSurface ? 'pilot_not_admitted' : 'canvas_not_admitted'
+    const model = row.scoringBinding.kind === 'model' ? row.scoringBinding.requestedModel : ''
+    const contract = 'learn-adaptive.activity-contract.v1', evaluation = 'learn-adaptive.evaluation.v1'
+    const allowed = hasStoredPilotScope(row)
+      ? await pilotCanvasManifestAllows(ctx, row, model, { version: pilotConfigurationVersion, contract, evaluation })
+      : pilotConfigurationVersion !== undefined && pilotConfigurationVersion === process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
+        && adaptiveV2PilotDecision(pilotConfigurationVersion, { model, now: Date.now(), activityContractVersion: contract,
+          evaluationContractVersion: evaluation, learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed
+    if (!allowed) return assignment.checkSurface ? 'pilot_not_admitted' : 'canvas_not_admitted'
   }
   return null
 }

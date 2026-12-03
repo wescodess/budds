@@ -110,6 +110,14 @@ export default defineSchema({
   }).index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId_and_entitlement_and_revokedAt', ['userId', 'learningVoidId', 'entitlement', 'revokedAt']),
 
+  learnPilotCanvasManifestEvents: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    effectiveAt: v.number(),
+    authority: v.union(v.null(), v.object({ version: v.string(), startsAt: v.number(), endsAt: v.number(), models: v.array(v.string()) })),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_effectiveAt', ['userId', 'learningVoidId', 'effectiveAt']),
+
   learnPilotStimulusExposures: defineTable({
     userId: v.string(),
     stimulusHash: v.string(),

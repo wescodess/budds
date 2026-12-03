@@ -30,7 +30,7 @@ function relevant(left: Scope, right: Scope) {
 
 // Only owned metadata is used here. No source body, prompt or answer is hashed,
 // returned, logged, or used as an authority supplied by a client.
-function scopeResolver(ctx: ReadCtx, userId: string, pilot?: Doc<'learnPilotFolderTombstones'> | null) {
+function scopeResolver(ctx: ReadCtx, userId: string, pilot?: Doc<'learnPilotFolderTombstones'> | null, documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>) {
   const voidSources = new Map<string, Promise<Doc<'learnSourceSnapshots'>[]>>()
   async function get<T extends TableNames>(id: Id<T>) {
     const row = await ctx.db.get(id)
@@ -54,7 +54,7 @@ function scopeResolver(ctx: ReadCtx, userId: string, pilot?: Doc<'learnPilotFold
     }
   }
   async function document(scope: Scope, id: Id<'documents'>) {
-    const row = await get(id)
+    const row = documents?.get(id) ?? await get(id)
     if (!row || row.userId !== userId) throw new ScopeUnavailable()
     scope.sources.add(`document:${id}`)
     await folder(scope, row.folderId)
@@ -221,12 +221,13 @@ export async function admitLearnHelpForOwner(ctx: MutationCtx, userId: string, i
   return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent)
 }
 
-export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] }, delivery = false): Promise<ScopedHelpAdmission> {
+export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
+  delivery = false, documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<ScopedHelpAdmission> {
   const userId = await requireAuth(ctx)
   const { pilotTarget, pilotReferences, ...request } = args
   const secondary = [...pilotReferences ?? [], ...(pilotTarget ? [pilotTarget] : [])].filter(reference =>
     !request.scope?.references.some(input => input.kind === reference.kind && input.id === reference.id))
-  try { return await admitLearnHelp(ctx, userId, request, delivery, false, null, secondary) }
+  try { return await admitLearnHelp(ctx, userId, request, delivery, false, null, secondary, documents) }
   catch (error) {
     if (!(error instanceof PilotHelpScope)) throw error
     return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
@@ -368,10 +369,12 @@ export async function readTeachingDisclosureChecks(ctx: ReadCtx, userId: string,
 }
 
 async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequest, delivery = false, readOnly = false,
-  baselineSessionContent: Id<'sessionContent'> | null = null, ordinarySecondary?: LearnHelpReference[]): Promise<LearnHelpAdmission> {
+  baselineSessionContent: Id<'sessionContent'> | null = null, ordinarySecondary?: LearnHelpReference[], documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<LearnHelpAdmission> {
   const ordinary: LearnHelpAdmission = { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' }
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !ordinarySecondary) return ordinary
-  const targets = (references: LearnHelpReference[]) => references.flatMap(reference => [...pilotTargets(helpReference, reference)])
+  const verified = documents ? new Set<string>([...documents.values()].flatMap(row => [row._id, row.folderId])) : null
+  const targets = (references: LearnHelpReference[]) => references.flatMap(reference =>
+    verified?.has(reference.id) ? [] : [...pilotTargets(helpReference, reference)])
   const scopeTargets = targets(input.scope?.references ?? [])
   const secondaryTargets = targets(ordinarySecondary ?? [])
   const pilot = await pilotMarkerForTargets(ctx, userId, [...scopeTargets, ...secondaryTargets], { indexedSingleTarget: ordinarySecondary !== undefined })
@@ -405,7 +408,7 @@ async function admitLearnHelp(ctx: ReadCtx, userId: string, input: LearnHelpRequ
     return deny('disclosure_unknown')
   }
   const matches: Doc<'learnAssessmentOpportunities'>[] = []
-  const resolver = scopeResolver(ctx, userId, ordinarySecondary ? pilot : undefined)
+  const resolver = scopeResolver(ctx, userId, ordinarySecondary ? pilot : undefined, documents)
   const scope = emptyScope()
   try {
     for (const reference of request.scope.references) await resolver.reference(scope, reference)

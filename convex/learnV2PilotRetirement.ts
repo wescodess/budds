@@ -448,7 +448,7 @@ export const readActivationInventoryPage = internalMutation({
     const inventoryRows = new Map(page.page.map(row => [String(row._id), row]))
     const resolver = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page, priorWalk, savedFilter)
     const { follow, checkpoint, enrollmentAnchorsMatch } = resolver
-    const allowedPilotTable = table === 'learnPilotAccessLosses'
+    const allowedPilotTable = table === 'learnPilotAccessLosses' || table === 'learnPilotCanvasManifestEvents'
       || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
     for (const entry of membershipPage?.page ?? []) {

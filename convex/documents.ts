@@ -16,6 +16,7 @@ import type { QueryCtx } from "./_generated/server";
 import { enqueueDocumentCleanup } from "./accountDeletion";
 import { requireAudioOverviewOrchestrationCredential } from "./lib/audioOverviewOrchestrationAuth";
 import { getOptionalAuthUserId, requireAuth } from "./lib/auth";
+import { teachingSource } from './lib/learnV2HelpContract'
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -632,7 +633,7 @@ export const moveDocument = mutation({
 
 export async function readTeachingScopeForOwner(ctx: QueryCtx, userId: string, args: {
   folderId?: Id<'folders'>, courseId?: Id<'courses'>, documentIds?: Id<'documents'>[],
-}) {
+}, loaded?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>) {
   let ids = args.documentIds
   if (ids && ids.length > 64) teachingUnavailable()
   if (args.courseId) {
@@ -657,7 +658,7 @@ export async function readTeachingScopeForOwner(ctx: QueryCtx, userId: string, a
   }
   const documents: Doc<'documents'>[] = []
   for (const id of new Set(ids)) {
-    const document = await ctx.db.get(id)
+    const document = loaded?.get(id) ?? await ctx.db.get(id)
     if (!document || document.userId !== userId || args.folderId && document.folderId !== args.folderId) teachingUnavailable()
     documents.push(document)
   }
@@ -667,7 +668,7 @@ export async function readTeachingScopeForOwner(ctx: QueryCtx, userId: string, a
 
 export const getTeachingScope = query({
   args: { folderId: v.optional(v.id('folders')), courseId: v.optional(v.id('courses')), documentIds: v.optional(v.array(v.id('documents'))) },
-  returns: v.array(v.object({ documentId: v.id('documents'), folderId: v.id('folders'), filename: v.string(), contentHash: v.optional(v.string()), sourceRevision: v.optional(v.string()), r2Key: v.optional(v.string()) })),
+  returns: v.array(teachingSource),
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return []
     const userId = await requireAuth(ctx)

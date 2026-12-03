@@ -291,6 +291,16 @@
       "rows": 38,
       "writes": 0
     },
+    "rag.files.answer.responsesOn": {
+      "ranges": 67,
+      "rows": 21,
+      "writes": 0
+    },
+    "rag.files.stream.responsesOn": {
+      "ranges": 119,
+      "rows": 37,
+      "writes": 0
+    },
     "messageExport.responsesOff": {
       "ranges": 43,
       "rows": 29,
@@ -336,6 +346,8 @@
     "rag.folder.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
     "rag.scoped.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
     "rag.folder.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291",
-    "rag.scoped.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291"
+    "rag.scoped.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291",
+    "rag.files.answer.responsesOn": "b6b96cc217a809ecb06408b40c0032952b425f578d17fb9ef8656ab81d5f09bc",
+    "rag.files.stream.responsesOn": "be588494abe968c5938ee2f8193e5b4646e23b4713117310a1c18d528e36b291"
   }
 }

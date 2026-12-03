@@ -16,6 +16,8 @@ export const messageHelpScope = { version: v.union(v.literal('learn-v2.message-p
 export const LEARN_HELP_ADMISSION_VERSION = 'learn-v2.help-admission.v1' as const
 export const LEARN_HELP_LIMITS = { openOpportunities: 8, references: 64, sources: 64, folderDepth: 8 } as const
 export const LEARN_HELP_OPEN_PHASES = ['preparing', 'ready', 'test_open'] as const
+export const teachingSource = v.object({ documentId: v.id('documents'), folderId: v.id('folders'), filename: v.string(),
+  contentHash: v.optional(v.string()), sourceRevision: v.optional(v.string()), r2Key: v.optional(v.string()) })
 const kind = v.union(v.literal('chat'), v.literal('search'), v.literal('source'), v.literal('audio'), v.literal('replay'))
 export const helpReference = v.union(
   v.object({ kind: v.literal('conversation'), id: v.id('conversations') }),

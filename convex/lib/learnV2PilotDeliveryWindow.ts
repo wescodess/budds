@@ -1,6 +1,5 @@
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
-import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { localDateAt } from '../../shared/learn-v2-mastery'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -14,6 +13,7 @@ import { hasObservedPilotCanvasChecks, hasStoredPilotScope, observePilotAuthorit
 import type { PilotCheckFact } from './learnV2PilotCheckDisposition'
 import { hasUnresolvedPilotDeliveryLoss } from './learnV2CheckActionability'
 import { PrivacyReadBudgetExceeded } from './learnV2PrivacyReadContext'
+import { pilotCanvasManifestCoverage } from './learnV2PilotCanvasManifest'
 
 type Opportunity = Doc<'learnAssessmentOpportunities'>
 type DeliverySurface = NonNullable<Opportunity['pilotDeliveryWitness']>['surface']
@@ -35,11 +35,10 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
     || row.operationalEligibility !== 'eligible' || !['ready', 'test_open'].includes(row.phase) || pins.kind === 'calibration'
     || hasUnresolvedPilotDeliveryLoss(row, now) || !LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery) return false
   ctx = measurementReadContext(ctx, userId)
-  const record = async (surface: DeliverySurface, effectiveAt: number, discovered: boolean, surfaceEndsAt?: number) => {
+  const record = async (surface: DeliverySurface, effectiveAt: number, discovered: boolean) => {
     if (effectiveAt >= closeAt) return false
     await ctx.db.patch(row._id, { pilotDeliveryWitness: { effectiveAt, openAt, closeAt, surface,
-      ...(discovered && effectiveAt === openAt ? { discoveredAtOpening: true } : {}),
-      ...(surfaceEndsAt !== undefined && surfaceEndsAt < closeAt ? { surfaceEndsAt } : {}) } })
+      ...(discovered && effectiveAt === openAt ? { discoveredAtOpening: true } : {}) } })
     return true
   }
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
@@ -51,14 +50,13 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
   if (surface === 'canvas') {
     if (await measurementCanvasReason(ctx, userId, row, true)
       || (await readCanvasCheckPointerForOwner(ctx, userId, row))?.state !== 'ready') return false
-    const surfaceEndsAt = Date.parse(ADAPTIVE_V2_PILOT_MANIFEST.endsAt)
     if (!hasObservedPilotCanvasChecks(ctx, userId)) {
       const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
       if (!owner?.hasPilotAuthority || owner.hasRetiringPilot) return false
       if (!owner.hasPilotCanvasChecks) await ctx.db.patch(owner._id, { hasPilotCanvasChecks: true })
       observePilotAuthority(ctx, { ...owner, hasPilotCanvasChecks: true })
     }
-    return await record(surface, effectiveAt, true, surfaceEndsAt)
+    return await record(surface, effectiveAt, true)
   }
   if (!verifiedGrant && (!await hasLearnV2Access(ctx, userId) || await measurementScopeReason(ctx, userId, row))) return false
   const sessionId = pins.kind === 'session' ? pins.studySessionId : row.pilotDeliverySessionId
@@ -89,10 +87,13 @@ export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportun
 
 export async function pilotDeliveryWindowLoss(ctx: MutationCtx, row: Opportunity, mode: 'miss' | 'cancellation' = 'miss'): Promise<PilotCheckFact | null> {
   const { openAt, closeAt, pilotDeliveryWitness: witness, pilotSurfaceLostAt, pilotDeliveryDeniedAt } = row
-  if ([witness?.surfaceEndsAt, pilotSurfaceLostAt, pilotDeliveryDeniedAt]
+  if ([pilotSurfaceLostAt, pilotDeliveryDeniedAt]
     .some(time => time !== undefined && time >= openAt && time < closeAt)) return 'evidence_lost'
   if (mode === 'miss' && (!witness?.discoveredAtOpening || witness.effectiveAt !== openAt || !hasPilotDeliveryWitness(row, witness.surface))) return 'evidence_lost'
   const surface = witness?.surface ?? (row.contextPins.kind !== 'calibration' ? row.contextPins.checkSurface?.surface : undefined)
     ?? (row.contextPins.kind === 'session' && row.contextPins.canvas ? 'canvas' : 'today')
-  return await pilotHadDeliveryAccess(ctx, row, surface, openAt, closeAt) ? null : 'evidence_lost'
+  if (!await pilotHadDeliveryAccess(ctx, row, surface, openAt, closeAt)) return 'evidence_lost'
+  if (surface !== 'canvas') return null
+  const coverage = await pilotCanvasManifestCoverage(ctx, row, mode === 'miss')
+  return coverage === 'incomplete' ? 'verification_pending' : coverage === 'lost' ? 'evidence_lost' : null
 }

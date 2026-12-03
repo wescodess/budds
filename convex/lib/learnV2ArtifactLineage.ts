@@ -418,7 +418,8 @@ async function readSessionBlockContentProjection(scope: Invocation, block: Doc<'
 }
 
 async function liveAudioScope(scope: Invocation, overview: Doc<'audioOverviews'>) {
-  await liveFolder(scope, overview.userId, overview.folderId)
+  assertStoredOrdinaryScope(overview)
+  assertStoredOrdinaryScope(await liveFolder(scope, overview.userId, overview.folderId))
   if (overview.roomId) {
     const room = await scope.get(overview.roomId)
     if (!room || room.userId !== overview.userId || room.folderId !== overview.folderId) unavailable()
@@ -495,6 +496,7 @@ async function readInterjectionContent(scope: Invocation, userId: string, artifa
   return boundedAudioProjection(async () => {
     const interjection = await scope.get(artifact.id)
     if (!interjection || interjection.userId !== userId) unavailable()
+    assertStoredOrdinaryScope(interjection)
     const overview = await scope.get(interjection.audioOverviewId)
     if (!overview || overview.userId !== userId || overview.status !== 'ready') unavailable()
     await liveAudioScope(scope, overview)
@@ -505,6 +507,7 @@ async function readInterjectionContent(scope: Invocation, userId: string, artifa
       if (interjection.taskId) {
         const task = await scope.get(interjection.taskId)
         if (!task || task.userId !== userId || task.folderId !== overview.folderId || task.type !== 'audio-overview-generation' || !task.audioOverviewRequest || ['failed', 'cancelled'].includes(task.status)) unavailable()
+        assertStoredOrdinaryScope(task)
         payload.sourceManifest = { sources: task.audioOverviewRequest.documents.map(document => ({ documentId: document.documentId, revision: document.sourceRevision, contentHash: document.contentHash, objectKey: document.r2Key })) }
       } else payload.sourceDocumentIds = [...new Set([...(overview.sourceDocumentIds ?? []), ...(overview.scopeDocIds ?? [])])]
     } else {
@@ -1324,7 +1327,7 @@ async function admitInputGraph(scope: Invocation, userId: string, reference: Lea
   const version = LEARN_ARTIFACT_INPUT_ADMISSION_VERSION
   const { artifact } = reference
   if (artifact.kind === 'measurement_item' || artifact.kind === 'scoring_spec') restrictedLineage()
-  if (artifact.kind !== 'document' && artifact.kind !== 'document_chunk')
+  if (!['document', 'document_chunk', 'audio_overview', 'audio_interjection', 'audio_interjection_v2'].includes(artifact.kind))
     await assertPilotGenerationAllowed(scope.ctx, [artifactPilotTarget(artifact)], userId)
   if (reference.artifact.kind === 'session_block') {
     const block = await scope.get(reference.artifact.id)

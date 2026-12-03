@@ -25,7 +25,7 @@ const alternateAuthority = {
   audioOverviews: ['deleteFolderOverviews'],
   audioOverviewInterjectionsV2: ['expireStaleAttempt', 'claimScripting', 'startRendering', 'claimRenderingAttempt', 'publish',
     'fail', 'getForOwner', 'getForOwnerDelivery', 'getStatusForOwner'],
-  audioOverviewJobs: ['getStepContext'],
+  audioOverviewJobs: ['getStepContext', 'request'],
   audioOverviewV2: ['appendAlignmentSegments'],
   courses: ['deleteCourse'],
   dataExport: ['authorizePersonalExport', 'getAttemptAnswersPage', 'getCourseSourceDocsPage', 'getDocumentDownloadUrl', 'getExportMetadata', 'getResponseReceiptPage', 'getUserDataPage'],
@@ -35,7 +35,7 @@ const alternateAuthority = {
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'prepareCanvasSession', 'submitCanvasResponse', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
   learnV2Assessments: ['getFeatureReadiness', 'grantAssessmentDelivery', 'getAssessment', 'getAssessmentState', 'getPostSealTeaching'],
-  learnV2Assistance: ['admitHelp', 'deliverHelp', 'authorizePracticeAssistance'],
+  learnV2Assistance: ['admitHelp', 'authorizeFileChat', 'deliverHelp', 'authorizePracticeAssistance'],
   learnV2Calendar: ['projectSession'],
   learnV2Mastery: ['recordAssistanceUse', 'acceptMasterySubmission', 'getMasterySubmissionScoringState', 'scoreMasterySubmission', 'beginSealedMasteryScoring', 'getSealedMasteryScoringInput', 'registerSealedMasteryScoring', 'recordMasteryScoringReceipt', 'failSealedMasteryScoring', 'getSealedMasteryAttemptOutcome', 'commitSealedMasteryAttempt'],
   learnV2Measurement: ['enrollProspect'],
@@ -47,7 +47,7 @@ const alternateAuthority = {
     'readInventoryRecord', 'readReportCells', 'readReportManifest', 'readSourcePage', 'requestReport', 'saveCellPage', 'saveSourcePage',
     'sealReport', 'validateEvidenceBatch'],
   learnV2PilotRetirement: ['clearInventoryFrontier', 'deleteVoid', 'readActivationInventoryPage', 'resumeStale', 'runBatch'],
-  learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'resumeStaleWithdrawals', 'withdrawProof'],
+  learnV2PilotSpaces: ['assertActionTarget', 'assertRouteTarget', 'closeWithdrawnChecks', 'create', 'get', 'publishCanvasManifest', 'resumeStaleWithdrawals', 'withdrawProof'],
   learnV2PostSealTeaching: ['getPostSealCitationSource', 'openPractice', 'publishFeedback', 'publishTeaching', 'purgeAccess'],
   learnV2Responses: ['acceptResponse', 'getResponseState', 'terminalizeResponse'],
   learnV2SearchActions: ['searchPublicWeb'],
@@ -85,7 +85,6 @@ const indirectAuthority: Record<string, Record<string, string>> = {
     createCourseScopedQuiz: 'questions[].sourceDocumentId via teachingDocuments',
   },
   audioOverviewJobs: {
-    request: 'existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
     adoptLegacyRequest: 'existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
   },
   learnAdaptive: { recordContribution: 'normalized source.feature and source.id before loadContributionSource' },
@@ -326,6 +325,7 @@ const retirementFixtures = {
   studySessions: ['studyPlanRevisionId', 'studyPlanRevisions'],
   tasks: ['folderId', 'folders'],
   learnPilotAccessLosses: ['learningVoidId', 'learningVoids'],
+  learnPilotCanvasManifestEvents: ['learningVoidId', 'learningVoids'],
 } satisfies Partial<Record<TableNames, [string, TableNames]>>
 
 const secondaryRetirementFixtures = {

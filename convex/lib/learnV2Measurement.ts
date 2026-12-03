@@ -28,7 +28,7 @@ import { LEARN_V2_ASSISTANCE_POLICY_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION, l
 import { learnFirstCheckClaimSchema, LEARN_SYSTEM_DUE_WORK_LATE, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, learnReportIndependentClaimV2Schema, resolveLearnReportFirstSlotV2, type LearnReportIndependentClaimV2 } from '../../shared/learn-v2-measurement-report'
 import { localDateAt } from '../../shared/learn-v2-mastery'
-import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
+import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withStoredPilotMembership } from './learnV2PilotBoundary'
@@ -36,6 +36,7 @@ import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { PILOT_STIMULUS_VERIFICATION_GRACE_MS, pilotStimulusExposureStatus } from './learnV2PilotStimulusExposure'
+import { pilotCanvasManifestAllows } from './learnV2PilotCanvasManifest'
 
 type ReadCtx = QueryCtx | MutationCtx
 export type MeasurementFlow = 'v2_today' | 'v2_canvas'
@@ -47,7 +48,7 @@ export type EnrollmentRequest = {
 export type AdmittedAssignment = Extract<Doc<'learnMeasurementAssignments'>, { status: 'admitted' }>
 export type MeasurementScope = Pick<Doc<'learnAssessmentOpportunities'>,
   'learningVoidId' | 'blueprintRevisionId' | 'objectiveId' | 'blueprintRecordRevision' | 'assessmentContractVersion' | 'assessmentContractDigest' | 'depth' | 'contextPins'>
-  & Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'purpose' | 'submissionId'>>
+  & Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'purpose' | 'submissionId' | 'scoringBinding'>>
 
 export async function requireMeasurementSession(ctx: ReadCtx, userId: string, request: EnrollmentRequest) {
   if (!await hasLearnV2Access(ctx, userId)) throw new Error('Learn V2 access denied')
@@ -114,7 +115,11 @@ async function withMeasurementCanvasScope(ctx: ReadCtx, userId: string, scope: M
     contentInputDigest: content.inputDigest ?? '', generatorVersion: content.generatorVersion ?? '',
     canvas: { threadId: thread._id, threadRevision: thread.revision, activityId: activity._id, activityRevision: activity.planRevision,
       planVersion: activity.planVersion, replayVersion: activity.replayVersion, rendererVersion: activity.rendererVersion,
-      evaluationVersion: activity.evaluationContract.version, pilotConfigurationVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST ?? '' } } }
+      evaluationVersion: activity.evaluationContract.version, pilotConfigurationVersion: canvasManifestVersion(hasStoredPilotScope(content)) ?? '' } } }
+}
+
+function canvasManifestVersion(pilot: boolean) {
+  return pilot ? ADAPTIVE_V2_PILOT_MANIFEST.version : process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST
 }
 
 export async function measurementFlowAccessReason(ctx: ReadCtx, userId: string, flow: MeasurementFlow, protocol: LearnMeasurementProtocol) {
@@ -141,6 +146,11 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
     || activity.rendererVersion !== pins.rendererVersion || activity.evaluationContract.version !== pins.evaluationVersion
     || requirePlayable && ['ended', 'rollback', 'paused'].includes(thread.lifecycle)
     || ['ended', 'replaced', 'blocked'].includes(activity.status)) return 'canvas_not_admitted'
+  if (hasStoredPilotScope(scope) || hasStoredPilotScope(content)) {
+    const model = scope.scoringBinding?.kind === 'model' ? scope.scoringBinding.requestedModel : content.providerModel ?? ''
+    return await pilotCanvasManifestAllows(ctx, { userId, learningVoidId: scope.learningVoidId }, model,
+      { version: pins.pilotConfigurationVersion, contract: activity.contractVersion, evaluation: activity.evaluationContract.version }, asOf) ? null : 'canvas_not_admitted'
+  }
   const pilot = adaptiveV2PilotDecision(pins.pilotConfigurationVersion, {
     model: content.providerModel ?? '', now: asOf, activityContractVersion: activity.contractVersion,
     evaluationContractVersion: activity.evaluationContract.version,
@@ -465,7 +475,7 @@ export async function enrollLearnMeasurementForOwner(ctx: MutationCtx, userId: s
   }
   const randomized = allocateLearnMeasurementItems(pins, protocol.windows.length === 1 ? protocol.windows[0]!.horizonDays : undefined)
   const pilotCanvasConfigurationVersion = pilotSpaceId && (checkSurface?.surface === 'canvas' || flow === 'v2_canvas')
-    ? process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST : undefined
+    ? canvasManifestVersion(true) : undefined
   const assignmentId = await ctx.db.insert('learnMeasurementAssignments', { ...common, familyId: family._id, familyRevision: family.revision,
     ...randomized, status: 'admitted', protocolStatus: 'frozen', responseKind: core[0]!.responseSpec.kind,
     protocolVersion: protocol.version, schedulingPolicyVersion: protocol.schedulingPolicyVersion, enrollmentAt: Date.now(), enrollmentTimezone: timezone.data,

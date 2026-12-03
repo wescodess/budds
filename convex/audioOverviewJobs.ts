@@ -1,7 +1,7 @@
-import { assertAudioJobSources, teachingDocuments } from './lib/learnV2AssessmentLineage'
+import { assertAudioJobSources, assertTeachingInputs, teachingDocuments } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, internalQuery, mutation, pilotQuery, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, internalQuery, mutation, pilotMutation, pilotQuery, query } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
@@ -173,7 +173,7 @@ function validateTiming(durationMs: number, wordTimings?: Array<{ word: string, 
   }
 }
 
-export const request = mutation({
+export const request = pilotMutation({
   args: requestArgs,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
@@ -181,6 +181,7 @@ export const request = mutation({
     validateIdempotencyKey(args.idempotencyKey)
     await requireServerDerivedCapability(userId, args.idempotencyKey, args.capability)
     const verifiedCapabilityHash = await capabilityHash(args.capability)
+    if (args.taskId) await assertPilotGenerationAllowed(ctx, [{ table: 'tasks', id: args.taskId }], userId)
 
     const existing = await ctx.db
       .query('audioOverviewJobs')
@@ -284,8 +285,7 @@ export const request = mutation({
       throw new Error('Audio overview request exceeds the per-job budget')
     }
     const reservation = await reserveAudioOverviewTask(ctx, userId, args)
-    const reservedTask = await ctx.db.get(reservation.taskId)
-    await teachingDocuments(ctx, userId, reservedTask?.audioOverviewRequest?.documents.map(document => String(document.documentId)) ?? [])
+    await assertTeachingInputs(ctx, userId, reservation.documents.map(({ documentId }) => ({ kind: 'document', id: documentId })))
     const now = Date.now()
     const jobId = await ctx.db.insert('audioOverviewJobs', {
       userId,
