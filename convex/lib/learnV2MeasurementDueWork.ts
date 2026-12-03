@@ -19,7 +19,7 @@ import {
 } from './learnV2Measurement'
 import { privacyDigest, liveResponseAggregate } from './learnV2ResponsePrivacy'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
-import { hasLearnV2Access } from './learnV2Access'
+import { pilotHadDeliveryAccess } from './learnV2PilotAccess'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
 import { writeLearnMeasurementEnrollmentFact, nextLearnMeasurementSourceSequence } from './learnV2MeasurementFacts'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -94,14 +94,15 @@ async function pilotDeliveryLoss(ctx: MutationCtx, row: Doc<'learnAssessmentOppo
   const { userId, contextPins: pins, openAt, closeAt } = row
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery
     || row.operationalEligibility === 'blocked' || pins.kind === 'calibration'
-    || row.pilotDeliveryDeniedAt !== undefined && row.pilotDeliveryDeniedAt >= openAt && row.pilotDeliveryDeniedAt < closeAt
-    || !await hasLearnV2Access(ctx, userId)) return 'evidence_lost'
+    || row.pilotDeliveryDeniedAt !== undefined && row.pilotDeliveryDeniedAt >= openAt && row.pilotDeliveryDeniedAt < closeAt) return 'evidence_lost'
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (assignment?.status !== 'admitted' || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId
     || assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined) return 'evidence_lost'
   const surface = learnAssessmentBoundSurface(assignment, pins)
-  if (!surface || surface === 'canvas' && (pins.kind !== 'session' || !pins.canvas
-    || await measurementCanvasReason(ctx, userId, row, { asOf: Math.min(Date.now(), closeAt - 1), availableSince: openAt }))) return 'evidence_lost'
+  const asOf = Math.min(Date.now(), closeAt - 1)
+  if (!surface || !await pilotHadDeliveryAccess(ctx, row, surface, openAt, asOf)) return 'evidence_lost'
+  if (surface === 'canvas' && (pins.kind !== 'session' || !pins.canvas
+    || await measurementCanvasReason(ctx, userId, row, { asOf, availableSince: openAt, accessVerified: true }))) return 'evidence_lost'
   const eligibleAt = row.eligibleAt ?? (row.purpose.kind === 'measurement_cold' ? openAt : undefined)
   if (row.operationalEligibility !== 'eligible' || eligibleAt === undefined || eligibleAt > openAt) return 'delivery_window_unavailable'
   if (await measurementScopeReason(ctx, userId, row)) return 'evidence_lost'

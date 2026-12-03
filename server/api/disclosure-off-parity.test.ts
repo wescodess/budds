@@ -223,6 +223,53 @@ test('off-state section cache keeps the dev payload and read budget for the page
   expect(mutation).not.toHaveBeenCalled()
 }))
 
+async function fourBlockOfflineSection(unrelatedCheck: boolean) {
+  await enableOrdinaryAudioResponses(true)
+  return await s.t.run(async ctx => {
+    let { folderId } = s.f
+    let teaching = r
+    if (unrelatedCheck) {
+      const userId = HELP_OWNER.tokenIdentifier
+      const { _id, _creationTime, ...source } = (await ctx.db.get(s.f.documentId))!
+      folderId = await ctx.db.insert('folders', { userId, name: 'Unrelated offline lesson', documentCount: 1 })
+      const documentId = await ctx.db.insert('documents', { ...source, folderId })
+      teaching = await seedTeachingReads(ctx, userId, folderId, documentId, await ctx.storage.store(new Blob(['offline audio'])))
+      await ctx.db.patch(s.f.rows.learnAssessmentOpportunities, { phase: 'test_open' })
+    }
+    await ctx.db.patch(teaching.sectionId, { contentBlocks: [
+      { type: 'text', order: 0, content: 'TEACHING_READ_CANARY' },
+      { type: 'quiz', order: 1, entityId: teaching.quizId },
+      { type: 'flashcard', order: 2, entityId: teaching.roomId },
+      { type: 'audio', order: 3, entityId: teaching.overviewId },
+    ] })
+    return { sectionId: teaching.sectionId, courseId: teaching.courseId, folderId }
+  })
+}
+
+test.each([false, true])('responses-on section cache reuses scope authority for all four blocks with unrelated check=%s', withSameOwnerPilotWork(async (unrelatedCheck: boolean) => {
+  const { sectionId, courseId, folderId } = await fourBlockOfflineSection(unrelatedCheck)
+  await addPilotWork()
+  vi.mocked(getQuery).mockReturnValue({ sectionId })
+  const unscoped = measureRequestCost()
+  const ordinary = await sectionCache(event)
+  expect(ordinary).toMatchObject({ contentBlocks: [
+    { type: 'text', content: 'TEACHING_READ_CANARY' },
+    { type: 'quiz', quizData: { questions: [expect.objectContaining({ correctAnswer: 'TEACHING_READ_CANARY' })] } },
+    { type: 'flashcard', flashcardData: { cards: [expect.objectContaining({ term: 'TEACHING_READ_CANARY' })] } },
+    { type: 'audio', audioUrls: [expect.any(String)] },
+  ] })
+  vi.mocked(getQuery).mockReturnValue({ sectionId, courseId, folderId })
+  const scoped = measureRequestCost()
+  const payload = await sectionCache(event)
+  expect(payload).toEqual({ ...ordinary, scope: { folderId, kind: 'ordinary' } })
+  expect(scoped).toEqual(unscoped)
+  const scenario = unrelatedCheck ? 'unrelatedCheck' : 'idle'
+  const budget = `sectionCache.responsesOn.${scenario}`
+  if (!pilotWork) expect(createHash('sha256').update(JSON.stringify(ordinary)).digest('hex')).toBe(devRequests.sectionCacheResponsesOnSha256[scenario])
+  expectRequestCost(budget, scoped)
+  expectPilotWorkResult(budget, payload)
+}))
+
 test('off-state interjection deletion accepts an ordinary ready answer with dev transaction costs', withSameOwnerPilotWork(async () => {
   await addPilotWork()
   vi.mocked(getRouterParam).mockReturnValue(r.interjectionV2Id)

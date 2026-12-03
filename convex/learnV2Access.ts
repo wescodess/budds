@@ -3,6 +3,7 @@ import { internalMutation, query } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
+import { recordPilotEntitlementChange } from './lib/learnV2PilotAccess'
 
 export const status = query({
   args: {},
@@ -29,6 +30,7 @@ export const setCohortEntitlement = internalMutation({
       updatedAt: Date.now(),
     }
     await ctx.db.patch(user._id, { learnV2Entitlement })
+    await recordPilotEntitlementChange(ctx, user, 'learn_v2', learnV2Entitlement)
     if (!args.enabled) {
       const postSeal = await ctx.db.query('learnPostSealTeachingSources').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).take(1)
       const practice = await ctx.db.query('learnPostSealPracticeBindings').withIndex('by_userId', q => q.eq('userId', args.tokenIdentifier)).take(1)

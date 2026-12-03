@@ -1,6 +1,10 @@
 {
   "baseline": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
   "personalZipSha256": "b758844bcb856c6da6bd094c0741fe4dcea8a90d670f92267e058175a07b0c7d",
+  "sectionCacheResponsesOnSha256": {
+    "idle": "13415c9121482cd267ec93fe57125621d7200a3b0a3c2f5b73e701796859d414",
+    "unrelatedCheck": "8d7e7a1813fffe0ed1b3556880d7fa5c04118ae0d55d2d31b5f8ddd75996db02"
+  },
   "requests": {
     "audio.generate.explicit": {
       "ranges": 10,
@@ -230,6 +234,16 @@
     "sectionCache": {
       "ranges": 2,
       "rows": 1,
+      "writes": 0
+    },
+    "sectionCache.responsesOn.idle": {
+      "ranges": 96,
+      "rows": 55,
+      "writes": 0
+    },
+    "sectionCache.responsesOn.unrelatedCheck": {
+      "ranges": 152,
+      "rows": 114,
       "writes": 0
     },
     "topics.success": {

@@ -396,9 +396,15 @@ export async function outsidePilotSpace<T extends ScopeRow>(ctx: ReadCtx, table:
   return excluded.size ? rows.filter(row => !excluded.has(row._id)) : rows
 }
 
-export async function recordPilotEvidenceChange(ctx: Pick<MutationCtx, 'db'>, userId: string) {
+export async function recordPilotEvidenceChange(ctx: Pick<MutationCtx, 'db'>, userId: string, retiring?: true) {
   const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
-  if (watermark) await ctx.db.patch(watermark._id, { pilotEvidenceRevision: (watermark.pilotEvidenceRevision ?? 0) + 1 })
+  if (watermark) await ctx.db.patch(watermark._id, { pilotEvidenceRevision: (watermark.pilotEvidenceRevision ?? 0) + 1,
+    ...(retiring ? { hasRetiringPilot: true as const } : {}) })
+}
+
+export async function clearPilotReportRetirement(ctx: MutationCtx, userId: string) {
+  const watermark = await ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique()
+  if (watermark?.hasRetiringPilot) await ctx.db.patch(watermark._id, { hasRetiringPilot: undefined })
 }
 
 export async function revokePilotEvidence(ctx: MutationCtx, marker: PilotMarker, proof?: Doc<'learnSeparationProofs'>) {

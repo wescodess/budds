@@ -128,8 +128,21 @@ const excludedFields = (table: string, path: string) =>
   table === 'folders' && path.startsWith('referenceScope.')
   || table === 'searchQuotaBuckets' && path !== 'learningVoidId'
 
+const taskResultFields: Reference[] = [
+  { path: 'result.documentId', tables: ['documents'] },
+  { path: 'result.courseId', tables: ['courses'] },
+  { path: 'result.sectionId', tables: ['courseSections'] },
+  { path: 'result.quizId', tables: ['quizzes'] },
+  { path: 'result.roomId', tables: ['flashcardRooms', 'audioOverviewRooms'] },
+  { path: 'result.versionId', tables: ['flashcardRoomVersions'] },
+  { path: 'result.overviewId', tables: ['audioOverviews'] },
+  { path: 'result.episodeId', tables: ['audioOverviewEpisodes'] },
+  { path: 'result.finalArtifactId', tables: ['audioOverviewAudioArtifacts'] },
+]
+
 export const pilotScopeFields = new Map(Object.entries(schema.tables).map(([table, definition]) =>
-  [table, [...scopeFields(definition.validator)].filter(({ path }) => !excludedFields(table, path))]))
+  [table, [...scopeFields(definition.validator), ...(table === 'tasks' ? taskResultFields : [])]
+    .filter(({ path }) => !excludedFields(table, path))]))
 
 const scopedTables = new Set(['folders', 'learningVoids'])
 let found = true

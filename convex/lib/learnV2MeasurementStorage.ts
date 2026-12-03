@@ -390,6 +390,7 @@ export const reportFactFields = {
 }
 export const reportWatermarkFields = {
   pilotEvidenceRevision: v.optional(v.number()),
+  hasRetiringPilot: v.optional(v.literal(true)),
   ...base, sequence: v.number(), sourceVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION),
   dueWorkThrough: v.union(v.number(), v.null()), historyCoverage: v.union(v.literal('complete'), v.literal('unknown')), updatedAt: v.number(),
   reportRevokedAt: v.optional(v.number()),

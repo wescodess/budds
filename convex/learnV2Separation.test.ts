@@ -977,13 +977,20 @@ async function attachPilotCanvas() {
   return { f, attached }
 }
 
-test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended'] as const)('Canvas expiry uses the delivery evidence when %s', async surface => {
+test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Canvas entitlement revoked at opening'] as const)('Canvas expiry uses the delivery evidence when %s', async surface => {
   const { f, attached } = await attachPilotCanvas()
   const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId)).first())
   if (cold?.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected a Canvas-bound check')
   const { studySessionId, sessionRevision } = cold.contextPins
-  vi.setSystemTime(cold.openAt + 1)
-  if (surface === 'thread ended') {
+  vi.setSystemTime(surface === 'Canvas entitlement revoked at opening' ? cold.openAt : cold.openAt + 1)
+  if (surface === 'Canvas entitlement revoked at opening') {
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    vi.setSystemTime(cold.openAt + 1_000)
+    vi.stubEnv('BUDDS_E2E_MODE', 'true')
+    vi.stubEnv('BUDDS_E2E_AUTH_TOKEN', 'fixture-token'.repeat(3))
+    vi.stubEnv('CONVEX_CLOUD_URL', 'http://127.0.0.1:3210')
+    await f.owner.mutation(api.learnAdaptiveAccess.setLocalE2eEntitlement, { enabled: true })
+  } else if (surface === 'thread ended') {
     await f.t.run(ctx => ctx.db.patch(attached.threadId, { lifecycle: 'ended', lifecycleChangedAt: Date.now() }))
   } else if (surface !== 'playable') {
     const { jobId } = await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: attached.threadId })
@@ -1013,7 +1020,13 @@ test.each(['playable', 'surface deleted', 'reattach denied', 'thread ended'] as 
   await expectSystemLossReport(f, cold.assignmentId!, disposition, disposition, null)
 })
 
-test.each(['delayed', 'first check'] as const)('a %s with missing delivery content closes as evidence unavailable', async kind => {
+test.each([
+  ['delayed', 'missing delivery content'],
+  ['first check', 'missing delivery content'],
+  ['delayed', 'entitlement revoked at opening'],
+  ['first check', 'entitlement revoked at opening'],
+  ['delayed', 'entitlement revoked after the window'],
+] as const)('a %s settles from delivery evidence with %s', async (kind, loss) => {
   const f = await pilot()
   await f.reserve()
   await f.publish()
@@ -1032,10 +1045,28 @@ test.each(['delayed', 'first check'] as const)('a %s with missing delivery conte
   expect(ready).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible' })
   if (ready.contextPins.kind !== 'session') throw new Error('Expected a bound delayed check')
   const { sessionContentId } = ready.contextPins
-  vi.setSystemTime(ready.openAt + 1)
-  await f.t.run(ctx => ctx.db.delete(sessionContentId))
+  if (loss === 'entitlement revoked after the window') {
+    vi.setSystemTime(ready.closeAt)
+    await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+  } else if (loss === 'entitlement revoked at opening') {
+    const setAccess = (enabled: boolean) => f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled })
+    await setAccess(false)
+    await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, {
+      version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId: ready._id, expectedRevision: ready.revision,
+      idempotencyKey: 'revoked_at_delayed_opening',
+    })).rejects.toThrow('Learn access denied')
+    vi.setSystemTime(ready.openAt + 1_000)
+    await setAccess(true)
+  } else {
+    vi.setSystemTime(ready.openAt + 1)
+    await f.t.run(ctx => ctx.db.delete(sessionContentId))
+  }
   vi.setSystemTime(ready.closeAt)
   await materialize()
+  if (loss === 'entitlement revoked after the window') {
+    expect(await day7()).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+    return
+  }
   expect(await day7()).toMatchObject({ phase: 'cancelled', reasonCode: 'evidence_unavailable' })
   await expectSystemLossReport(f, cold.assignmentId!, 'evidence_unavailable', 'evidence_unavailable', kind === 'first check' ? 'evidence_unavailable' : null)
 })
@@ -1458,13 +1489,20 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   } })).toMatchObject({ kind: 'accepted' })
   const scored = await score(check._id, 'pilot_journey_delayed_score')
   await f.t.mutation(internal.learnV2Retention.purgeResponseCopies, { userId, submissionId: scored.submissionId! })
+  const revokeAt = Date.now()
+  const setAccess = (enabled: boolean) => f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled })
+  await setAccess(false)
+  vi.setSystemTime(revokeAt + 1)
+  await setAccess(true)
+  const accessLosses = () => f.t.run(ctx => ctx.db.query('learnPilotAccessLosses').withIndex('by_userId', q => q.eq('userId', userId)).take(2))
+  expect(await accessLosses()).toMatchObject([{ entitlement: 'learn_v2', revokedAt: revokeAt, restoredAt: revokeAt + 1 }])
 
   const marker = (await f.t.run(ctx => ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique()))!
   const expectedTables = ['folders', 'learningVoids', 'learnBlueprints', 'learnBlueprintRevisions', 'learnObjectives', 'studyPlans', 'studyPlanRevisions',
     'studySessions', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnSourceExcerpts', 'learnObjectiveSources', 'sessionContent', 'sessionContentClaims',
     'sessionContentBlocks', 'learnClaimSupports', 'learnJobs', 'learnSeparationProofs', 'learnArtifactLineages', 'learnMeasurementAssignments', 'learnAssessmentOpportunities',
     'learnAssessmentExposures', 'learnScoringExecutions', 'learnResponses', 'learnResponseBodies', 'learnResponseEvidenceLinks', 'learnResponseCommandReceipts', 'learnResponseIntegrityEvents',
-    'learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnMeasurementReportFacts', 'learnMeasurementDueWork', 'masteryAttempts']
+    'learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnMeasurementReportFacts', 'learnMeasurementDueWork', 'learnPilotAccessLosses', 'masteryAttempts']
   const { counts, registeredIds } = await f.t.run(async ctx => {
     const db: GenericDatabaseReader<GenericDataModel> = ctx.db
     const counts: Record<string, number> = {}
@@ -1495,6 +1533,7 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   await f.t.finishAllScheduledFunctions(vi.runAllTimers, 1_000)
   expect(await f.t.run(ctx => ctx.db.get(marker._id))).toBeNull()
   expect(await f.t.run(ctx => ctx.db.get(check._id))).toBeNull()
+  expect(await accessLosses()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).first())).toBeNull()
   const registry = () => f.t.run(ctx => ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', userId)).take(513))
   expect(await registry()).toEqual(registeredIds)

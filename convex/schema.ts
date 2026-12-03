@@ -85,6 +85,15 @@ export default defineSchema({
   }).index('by_rowId', ['rowId'])
     .index('by_userId', ['userId']),
 
+  learnPilotAccessLosses: defineTable({
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    entitlement: v.union(v.literal('learn_v2'), v.literal('canvas')),
+    revokedAt: v.number(),
+    restoredAt: v.optional(v.number()),
+  }).index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId_and_entitlement_and_revokedAt', ['userId', 'learningVoidId', 'entitlement', 'revokedAt']),
+
   learnPilotStimulusExposures: defineTable({
     userId: v.string(),
     stimulusHash: v.string(),

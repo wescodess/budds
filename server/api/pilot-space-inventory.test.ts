@@ -133,6 +133,11 @@ function testArguments(validator: ArgValidator, selected: Input & { id?: string 
   const fixture = retirement ? selected : undefined
   if (selected.values && Object.hasOwn(selected.values, path)) return selected.values[path]!
   switch (validator.type) {
+    case 'any': {
+      if (!retirement || !selected.path.startsWith(`${path}.`)) return null
+      paths.add(selected.path)
+      return selected.path.slice(path.length + 1).split('.').reduceRight<Value>((value, key) => ({ [key]: value }), selected.id ?? fixtureId(selected.target, true))
+    }
     case 'object':
       return Object.fromEntries(Object.entries(validator.value as Record<string, { fieldType: ArgValidator }>).map(([name, field]) =>
         [name, testArguments(field.fieldType, selected, paths, path ? `${path}.${name}` : name, retirement)]))
@@ -318,6 +323,7 @@ const retirementFixtures = {
   studySessionRetrievalObjectives: ['objectiveId', 'learnObjectives'],
   studySessions: ['studyPlanRevisionId', 'studyPlanRevisions'],
   tasks: ['folderId', 'folders'],
+  learnPilotAccessLosses: ['learningVoidId', 'learningVoids'],
 } satisfies Partial<Record<TableNames, [string, TableNames]>>
 
 const secondaryRetirementFixtures = {
@@ -365,6 +371,18 @@ const secondaryRetirementFixtures = {
   ],
   quizQuestions: [
     { path: 'sourceDocumentId', target: 'documents' },
+  ],
+  tasks: [
+    { path: 'result.documentId', target: 'documents' },
+    { path: 'result.courseId', target: 'courses' },
+    { path: 'result.sectionId', target: 'courseSections' },
+    { path: 'result.quizId', target: 'quizzes' },
+    { path: 'result.roomId', target: 'flashcardRooms' },
+    { path: 'result.roomId', target: 'audioOverviewRooms' },
+    { path: 'result.versionId', target: 'flashcardRoomVersions' },
+    { path: 'result.overviewId', target: 'audioOverviews' },
+    { path: 'result.episodeId', target: 'audioOverviewEpisodes' },
+    { path: 'result.finalArtifactId', target: 'audioOverviewAudioArtifacts' },
   ],
 } satisfies Partial<Record<TableNames, (Input & { fields?: Record<string, Value>, prefix?: string })[]>>
 
@@ -593,9 +611,19 @@ test('activation uses the content registry for every independently classified mi
     return { markerId: roots.markerId, counts: [...counts] }
   })
   const tables = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').map(([table]) => table)
-  const read = (table: TableNames) => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, {
-    markerId, tableIndex: tables.indexOf(table), cursor: null,
-  })
+  const read = async (table: TableNames) => {
+    const tableIndex = tables.indexOf(table)
+    let next: InventoryNext = { tableIndex, cursor: null }
+    let rowsChecked = 0, unresolvedRows = 0
+    for (let page = 0; next?.tableIndex === tableIndex && page < 12; page++) {
+      const result = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, ...next })
+      rowsChecked += result.rowsChecked
+      unresolvedRows += result.unresolvedRows
+      next = result.next
+    }
+    expect(next?.tableIndex, table).not.toBe(tableIndex)
+    return { rowsChecked, unresolvedRows }
+  }
   for (const [table, count] of counts) {
     expect(await read(table), table).toMatchObject({ rowsChecked: count + Number(rootTables.has(table)), unresolvedRows: 0 })
   }
@@ -770,10 +798,16 @@ test('activation checks ordinary audio sources without loading their completed i
     expect(page).toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0 }, next: { tableIndex: tableIndex + 1 } })
     expect(bytes).toBeLessThan(512 * 1024)
 
-    await t.run(ctx => ctx.db.patch(firstIngestion, { folderId: pilotFolderId }))
-    const tasksPage = await t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
+    const taskPage = () => t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, cursor: null,
       tableIndex: tables.findIndex(([name]) => name === 'tasks') })
-    expect(tasksPage.matches.classicOrForeignRows).toBe(1)
+    await t.run(async ctx => {
+      const documentId = await ctx.db.insert('documents', { userId: 'https://inventory.example|audio-pilot', folderId: pilotFolderId,
+        filename: 'legacy-pilot-document', fileSize: 1, status: 'success' })
+      await ctx.db.patch(firstIngestion, { result: { documentId } })
+    })
+    expect((await taskPage()).matches.classicOrForeignRows).toBe(1)
+    await t.run(ctx => ctx.db.patch(firstIngestion, { folderId: pilotFolderId, result: undefined }))
+    expect((await taskPage()).matches.classicOrForeignRows).toBe(1)
   } finally { vi.unstubAllEnvs() }
 })
 

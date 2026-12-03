@@ -1,6 +1,7 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { teachingSourcePinsValidator, admitTeachingSourcePins, assertSectionTeaching, assertBlockInputs, teachingDocuments, publishSections, publishCourseSections } from './lib/learnV2AssessmentLineage'
 import { v } from 'convex/values'
 import { quizGradingCriterionValidator } from '../shared/quiz-grading'
@@ -783,6 +784,7 @@ const getOfflineCachePayloadRead = defineTeachingRead({
   args: { sectionId: v.id('courseSections'), courseId: v.optional(v.id('courses')), folderId: v.optional(v.id('folders')) },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = responsePrivacyReadContext(ctx, userId)
     const section = await ctx.db.get(args.sectionId)
     if (!section || section.userId !== userId) return null
     if (section.status !== 'completed') return null

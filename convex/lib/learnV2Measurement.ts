@@ -117,8 +117,9 @@ export async function measurementFlowReason(ctx: ReadCtx, userId: string, flow: 
 }
 
 export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scope: MeasurementScope,
-  pilotPlayability?: { asOf: number, availableSince?: number }) {
-  if (!await hasAdaptiveExperienceAccess(ctx, userId) || scope.contextPins.kind !== 'session' || !scope.contextPins.canvas) return 'canvas_not_admitted'
+  pilotPlayability?: { asOf: number, availableSince?: number, accessVerified?: true }) {
+  if ((!pilotPlayability?.accessVerified && !await hasAdaptiveExperienceAccess(ctx, userId))
+    || scope.contextPins.kind !== 'session' || !scope.contextPins.canvas) return 'canvas_not_admitted'
   const pins = scope.contextPins.canvas
   const [thread, activity, content] = await Promise.all([ctx.db.get(pins.threadId), ctx.db.get(pins.activityId), ctx.db.get(scope.contextPins.sessionContentId)])
   if (!thread || !activity || !content || thread.userId !== userId || activity.userId !== userId || content.userId !== userId

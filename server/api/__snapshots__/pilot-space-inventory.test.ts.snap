@@ -1343,6 +1343,8 @@ learnObjectiveSources [owner]
 learnObjectives [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   milestoneId -> learnMilestones
+learnPilotAccessLosses [owner]
+  learningVoidId -> learningVoids
 learnPilotFolderTombstones [authority]
   folderId -> folders
   learningVoidId -> learningVoids

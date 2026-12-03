@@ -5,7 +5,7 @@ import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
-import { assertPilotCleanupAuthority, forgetOwnerPilotMarker, hasStoredPilotScope, pilotMarkerForOwner, recordPilotEvidenceChange, taggableLegacyPilotTables } from './lib/learnV2PilotBoundary'
+import { assertPilotCleanupAuthority, clearPilotReportRetirement, forgetOwnerPilotMarker, hasStoredPilotScope, pilotMarkerForOwner, recordPilotEvidenceChange, taggableLegacyPilotTables } from './lib/learnV2PilotBoundary'
 import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
@@ -296,7 +296,8 @@ export const readActivationInventoryPage = internalQuery({
     const page = membershipPage ?? await ctx.db.query(table).paginate(bounds)
     const { follow, checkpoint, enrollmentAnchorsMatch } = inventoryResolver(ctx, markerId, new Set([...roots.keys(), markerId]), page.page)
     const matches = { classicOrForeignRows: 0, chatSources: 0, contributionSources: 0, cleanupReferences: 0, savedScopes: 0, extraObjectives: 0 }
-    const allowedPilotTable = /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
+    const allowedPilotTable = table === 'learnPilotAccessLosses'
+      || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
     for (const entry of membershipPage?.page ?? []) {
       const id = membershipTarget(ctx, entry)
@@ -369,7 +370,7 @@ async function schedule(ctx: MutationCtx, marker: OwnedMarker, delay = 0) {
 export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, userId: string, reportRevokedAt?: number) {
   if (marker.userId !== userId) throw new Error('Pilot cleanup authority unavailable')
   if (marker.retirement) return
-  await recordPilotEvidenceChange(ctx, userId)
+  await recordPilotEvidenceChange(ctx, userId, true)
   await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
   await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
@@ -592,6 +593,7 @@ export const runBatch = internalMutation({
           const folder = await ctx.db.get(marker.folderId)
           if (folder?.userId === args.userId) await ctx.db.delete(folder._id)
           await ctx.db.delete(marker._id)
+          await clearPilotReportRetirement(ctx, args.userId)
           const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', args.userId)).unique()
           if (user) await ctx.db.patch(user._id, { hasPilotAuthority: undefined, hasRetiringPilot: undefined, hasPilotProofs: undefined })
           if (await ctx.db.query('accountDeletionJobs').withIndex('by_userId', q => q.eq('userId', args.userId)).first())
