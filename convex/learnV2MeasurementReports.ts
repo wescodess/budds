@@ -1,4 +1,4 @@
-import { outsidePilotSpace, pilotMarkerForOwner, pilotWriteContext } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, outsidePilotSpace, pilotMarkerForOwner, pilotWriteContext } from './lib/learnV2PilotBoundary'
 import { getDocumentSize, v, type Infer } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
@@ -277,14 +277,16 @@ async function writeSources(ctx: MutationCtx, run: Doc<'learnMeasurementReportRu
     const claimSlot = slotId ? await ctx.db.get(slotId) : null
     if (slotId && (!claimSlot || claimSlot.userId !== row.userId)) throw new Error('source_invalidated')
     let learningVoidId = claimSlot?.learningVoidId
+    let pilot = hasStoredPilotScope(claimSlot)
     if (claim && !slotId) {
       const basis = await ctx.db.get(claim.claim.basisAttemptId)
       const blueprint = basis?.blueprintRevisionId ? await ctx.db.get(basis.blueprintRevisionId) : null
       if (!basis || !blueprint || basis.userId !== row.userId || blueprint.userId !== row.userId) throw new Error('source_invalidated')
       learningVoidId = blueprint.learningVoidId
+      pilot = hasStoredPilotScope(basis) || hasStoredPilotScope(blueprint)
     }
     const scope = snapshot.kind === 'episode' ? snapshot.learningVoidId : learningVoidId
-    const marker = scope ? await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: scope }) : null
+    const marker = scope && (pilot || snapshot.kind === 'episode') ? await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: scope }) : null
     if (marker?.retirement) throw new Error('source_invalidated')
     const writer = marker && scope ? pilotWriteContext(ctx, { markerId: marker._id, userId: row.userId, learningVoidId: scope }) : ctx
     await writer.db.insert('learnMeasurementReportRows', { userId: row.userId, storageVersion, createdAt: Date.now(),

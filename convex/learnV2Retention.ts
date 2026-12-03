@@ -1,4 +1,4 @@
-import { isRetiringPilot, isRetiringPilotTarget, pilotMarker, pilotMarkerForOwner, revokePilotEvidence, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, pilotMarker, pilotMarkerForOwner, revokePilotEvidence, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { startPilotRetirement } from './learnV2PilotRetirement'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
@@ -63,7 +63,7 @@ export const purgeResponseCopies = internalMutation({
   handler: async (ctx, args) => {
     const response = await ctx.db.get(args.submissionId)
     if (!response || response.userId !== args.userId) return
-    if (response.scopeKind === 'v2' && await isRetiringPilot(ctx, { learningVoidId: response.learningVoidId }, args.userId)) return
+    if (response.scopeKind === 'v2' && hasStoredPilotScope(response) && await isRetiringPilot(ctx, { learningVoidId: response.learningVoidId }, args.userId)) return
     const now = Date.now()
     if (!args.phase) {
       const bodies = await ctx.db.query('learnResponseBodies').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.userId).eq('submissionId', response._id)).take(BATCH_SIZE)
@@ -74,7 +74,7 @@ export const purgeResponseCopies = internalMutation({
         const sourceFactSequence = epoch ? (await nextLearnMeasurementSourceSequence(ctx, args.userId)).sequence : 0
         const sequence = (previous?.sequence ?? 0) + 1
         if (!Number.isSafeInteger(sequence)) throw new Error('Learn integrity sequence exhausted')
-        const writer = response.scopeKind === 'v2' ? await withPilotMembership(ctx, args.userId, response.learningVoidId) : ctx
+        const writer = await withStoredPilotMembership(ctx, response)
         const integrityEventId = await writer.db.insert('learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
           createdAt: now, submissionId: response._id, ...(response.scopeKind === 'v2' ? { learningVoidId: response.learningVoidId } : { threadId: response.threadId }),
           sequence, kind: 'body_purged', reasonCode: 'evidence_unavailable', effectiveAt: now, policyVersion: 'learn-v2.response-purge.v1', sourceFactSequence })
@@ -137,9 +137,9 @@ async function objectiveKeepsOtherSupport(ctx: MutationCtx, userId: string, obje
 export const purgeLegacyObjectiveCopies = internalMutation({
   args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), objectiveId: v.id('learnObjectives'), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    if (await isRetiringPilotTarget(ctx, args.userId, { table: 'learnObjectives', id: args.objectiveId })) return
-    const support = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('objectiveId', args.objectiveId).eq('sourceSnapshotId', args.sourceSnapshotId)).first()
     const objective = await ctx.db.get(args.objectiveId)
+    if ((!objective || hasStoredPilotScope(objective)) && await isRetiringPilotTarget(ctx, args.userId, { table: 'learnObjectives', id: args.objectiveId })) return
+    const support = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('objectiveId', args.objectiveId).eq('sourceSnapshotId', args.sourceSnapshotId)).first()
     const backsObjective = !!support && support.coverage !== 'gap'
     // purgeSourceEvidence schedules this in the transaction that marks the
     // snapshot purged, so whichever removal commits last finds no support left.
@@ -224,7 +224,8 @@ export const purgeLegacySourceCopies = internalMutation({
   args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), phase: v.optional(v.union(v.literal('jobs'), v.literal('lifecycle'), v.literal('plans'), v.literal('plan_receipts'))), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const snapshot = await ctx.db.get(args.sourceSnapshotId)
-    if (!snapshot || snapshot.userId !== args.userId || await isRetiringPilot(ctx, { learningVoidId: snapshot.learningVoidId }, args.userId)) return
+    if (!snapshot || snapshot.userId !== args.userId
+      || hasStoredPilotScope(snapshot) && await isRetiringPilot(ctx, { learningVoidId: snapshot.learningVoidId }, args.userId)) return
     if (!args.phase) {
       const page = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const link of page.page) await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacyObjectiveCopies, { userId: args.userId, sourceSnapshotId: snapshot._id, objectiveId: link.objectiveId })
@@ -256,12 +257,12 @@ export const purgeLegacySourceCopies = internalMutation({
 export const purgeContentCopies = internalMutation({
   args: { userId: v.string(), sessionContentId: v.id('sessionContent'), phase: v.optional(v.literal('activities')), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    if (await isRetiringPilotTarget(ctx, args.userId, { table: 'sessionContent', id: args.sessionContentId })) return
     const content = await ctx.db.get(args.sessionContentId)
     if (!content || content.userId !== args.userId) return
-    if (content.pilotSpaceId && content.status === 'published' && content.assessmentRubricSnapshot !== undefined) {
+    if (content.pilotSpaceId) {
       const marker = await pilotMarkerForOwner(ctx, args.userId, { learningVoidId: content.pilotSpaceId })
-      if (marker) await revokePilotEvidence(ctx, marker)
+      if (marker?.retirement) return
+      if (marker && content.status === 'published' && content.assessmentRubricSnapshot !== undefined) await revokePilotEvidence(ctx, marker)
     }
     await ctx.db.patch(content._id, { assessmentRubricSnapshot: undefined })
     if (args.phase === 'activities') {
@@ -294,7 +295,7 @@ export const purgeScopedActivityCopies = internalMutation({
     if (args.threadId) {
       const thread = await ctx.db.get(args.threadId)
       if (!thread || thread.userId !== args.userId
-        || thread.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, args.userId)) return
+        || thread.learningVoidId && hasStoredPilotScope(thread) && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, args.userId)) return
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_threadId_and_boundaryOrdinal', q => q.eq('userId', args.userId).eq('threadId', thread._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const activity of page.page) {
         if (activity.masteryAttemptId) {
@@ -704,7 +705,7 @@ export const purgeSourceEvidence = internalMutation({
   handler: async (ctx, input) => {
     const identity = await ctx.db.get(input.sourceIdentityId)
     const ownedIdentity = identity?.userId === input.userId
-    const marker = ownedIdentity ? await pilotMarkerForOwner(ctx, input.userId, { learningVoidId: identity.learningVoidId }) : null
+    const marker = ownedIdentity && hasStoredPilotScope(identity) ? await pilotMarkerForOwner(ctx, input.userId, { learningVoidId: identity.learningVoidId }) : null
     const retiring = ownedIdentity ? !!marker?.retirement
       : await isRetiringPilotTarget(ctx, input.userId, { table: 'learnSourceIdentities', id: input.sourceIdentityId })
     if (retiring) return { pending: false }

@@ -23,7 +23,7 @@ const ownerMarkers = Symbol('ownerPilotMarkers')
 const observedOwners = Symbol('pilotAuthorityObserved')
 const contentOwners = Symbol('pilotContentOwners')
 type OwnerPilotState = 'ordinary' | 'active' | 'retiring'
-type ObservedPilotScope = { state: OwnerPilotState, hasProofs: boolean }
+type ObservedPilotScope = { state: OwnerPilotState, hasProofs: boolean, hasCanvasChecks: boolean }
 
 function markerReads(ctx: ReadCtx) {
   return Reflect.get(ctx, ownerMarkers) as Map<string, Promise<PilotMarker | null>> | undefined
@@ -42,11 +42,18 @@ function observedOwnerScopes(ctx: ReadCtx) {
   return Reflect.get(ctx, observedOwners) as Map<string, ObservedPilotScope> | undefined
 }
 
-export function observePilotAuthority(ctx: ReadCtx, user: Pick<Doc<'users'>, 'tokenIdentifier' | 'hasPilotAuthority' | 'hasRetiringPilot' | 'hasPilotProofs'>) {
+export function observePilotAuthority(ctx: ReadCtx, user: Pick<Doc<'users'>,
+  'tokenIdentifier' | 'hasPilotAuthority' | 'hasRetiringPilot' | 'hasPilotProofs' | 'hasPilotCanvasChecks'>) {
   observedOwnerScopes(ctx)?.set(user.tokenIdentifier, {
     state: user.hasRetiringPilot ? 'retiring' : user.hasPilotAuthority ? 'active' : 'ordinary',
     hasProofs: user.hasPilotProofs === true,
+    hasCanvasChecks: user.hasPilotCanvasChecks === true,
   })
+}
+
+export function hasObservedPilotCanvasChecks(ctx: ReadCtx, userId: string) {
+  const scope = observedOwnerScopes(ctx)?.get(userId)
+  return scope?.state === 'active' && scope.hasCanvasChecks
 }
 
 export async function ownerPilotMarkerForObservedScope(ctx: ReadCtx, userId: string) {
@@ -186,7 +193,8 @@ const membershipWriter = Symbol('pilotMembershipWriter')
 export const taggableLegacyPilotTables = [
   'courses', 'courseDeletionJobs', 'reviewItems', 'conversations', 'tasks', 'documents', 'quizzes', 'audioOverviews', 'flashcardRooms',
 ] as const
-const pilotPartitionTables = new Set<TableNames>(['studySessions', 'learnAssessmentOpportunities', 'learningThreads', 'learningThreadActivities', 'masteryAttempts', 'masteryRecords', ...taggableLegacyPilotTables])
+const pilotPartitionTables = new Set<TableNames>(['studySessions', 'learnAssessmentOpportunities', 'learnResponseSlots',
+  'learningThreads', 'learningThreadActivities', 'masteryAttempts', 'masteryRecords', ...taggableLegacyPilotTables])
 
 export function storesPilotScope(table: string): table is TableNames {
   return table === 'folders' || table === 'learningVoids' || table === 'learnJobs' || table === 'sessionContent' || table === 'learnResponses'
@@ -224,6 +232,10 @@ export async function withPilotMembership(ctx: MutationCtx, userId: string, lear
   const marker = await pilotMarkerForOwner(ctx, userId, { learningVoidId })
   if (marker?.retirement) throw new Error('Pilot space is retiring')
   return marker ? pilotWriteContext(ctx, { markerId: marker._id, userId, learningVoidId }) : ctx
+}
+
+export async function withStoredPilotMembership(ctx: MutationCtx, row: { userId: string, learningVoidId?: Id<'learningVoids'> }) {
+  return row.learningVoidId && hasStoredPilotScope(row) ? await withPilotMembership(ctx, row.userId, row.learningVoidId) : ctx
 }
 
 async function indexedPilotMembers(ctx: ReadCtx, marker: PilotMarker, targets: Iterable<PilotTarget>,
@@ -469,8 +481,8 @@ export async function readPilotSpace(ctx: ReadCtx, userId: string, voidId: Id<'l
   return { space, folder, objectiveId: marker.objectiveId, markerId: marker._id, noveltyVerificationDeadline: marker.noveltyVerificationDeadline }
 }
 
-export async function pilotSessionSpace(ctx: ReadCtx, session: Pick<Doc<'studySessions'>, 'studyPlanRevisionId' | 'userId' | 'primaryObjectiveId'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return null
+export async function pilotSessionSpace(ctx: ReadCtx, session: Pick<Doc<'studySessions'>, 'studyPlanRevisionId' | 'userId' | 'primaryObjectiveId' | 'pilotScoped'>) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || !session.pilotScoped) return null
   const plan = await ctx.db.get(session.studyPlanRevisionId)
   if (!plan || plan.userId !== session.userId) return null
   const pilot = await readPilotSpace(ctx, session.userId, plan.learningVoidId)

@@ -847,10 +847,11 @@ describe('viewer grants and current revocation', () => {
         q.eq('userId', OWNER).eq('fact.submissionId', pilot.outcomes[1]!.submissionId)).take(8)).find(row => row.fact.kind === 'score')
       if (score?.fact.kind !== 'score') throw new Error('Expected a scored delayed check')
       await ctx.db.patch(score._id, { fact: { ...score.fact, snapshot: { ...score.fact.snapshot, masteryEligible: true } } })
-      await ctx.db.patch(pilot.delayedId, { phase: 'scored_fail', firstCheckClaim: claim, checkSequence: 1 })
+      await ctx.db.patch(pilot.delayedId, { phase: 'scored_fail', firstCheckClaim: claim, checkSequence: 1, pilotScoped: true })
       const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER, folderId: pilot.folderId,
         learningVoidId: pilot.learningVoidId, objectiveId: pilot.scope.objectiveId, creationKey: 'report-withdrawal' })
       await ctx.db.patch(pilot.learningVoidId, { pilotScoped: true })
+      await ctx.db.patch(pilot.sourceIdentityId, { pilotScoped: true })
       if (kind === 'family') await ctx.db.patch(pilot.rows.learnMeasurementFamilies, {
         pilotSpaceId: pilot.learningVoidId, status: 'provisional_equivalent',
       })

@@ -274,7 +274,7 @@ export const assessmentExposureValidator: Validator<Infer<typeof legacyExposureV
   & { practiceHelp?: Infer<typeof practiceHelpExposureValidator> }, 'required', string>
   = v.union(legacyExposureValidator, practiceExposureValidator)
 const slotBase = {
-  ...base, ...evidenceState,
+  ...base, ...evidenceState, pilotScoped: v.optional(v.literal(true)),
   slotKey: v.string(), blockId: v.string(), promptDigest: v.string(), promptRevision: v.number(), responseFormatVersion: v.string(),
   deliveryExposureId: v.id('learnAssessmentExposures'), revision: v.number(),
   status: v.union(v.literal('open'), v.literal('accepted'), v.literal('terminal')),

@@ -9,7 +9,8 @@ import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { pilotCheckSeparationStatus, readPilotSessionProofs } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
-import { assertPilotGenerationAllowed, hasStoredPilotScope, isRetiringPilot, ownerHasPilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasObservedPilotCanvasChecks, hasStoredPilotScope, isRetiringPilot, withPilotMembership, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
+import { hasUnresolvedPilotDeliveryLoss } from './lib/learnV2CheckActionability'
 import { uncancelledLearnCheckPhase } from './lib/learnV2HelpAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
@@ -22,7 +23,7 @@ import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, wr
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
-import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
+import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState } from '../shared/learn-adaptive-activity-plan'
 import { localDateAt } from '../shared/learn-v2-mastery'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
@@ -368,6 +369,22 @@ export const listDueChecks = query({
         if (checks.length > 32) return unavailable('discovery_limit')
       }
     }
+    if (hasObservedPilotCanvasChecks(ctx, userId)) {
+      const now = Date.now()
+      const scoped = measurementReadContext(ctx, userId)
+      for (const phase of ['ready', 'test_open'] as const) {
+        const rows = await scoped.db.query('learnAssessmentOpportunities').withIndex('by_owner_pilot_canvasPlan_purpose_phase_closeAt_delayedCheckId', q =>
+          q.eq('userId', userId).eq('pilotScoped', true).eq('contextPins.canvas.planVersion', ADAPTIVE_ACTIVITY_PLAN_VERSION)
+            .eq('purpose.kind', 'measurement_delayed').eq('phase', phase).gt('closeAt', now)).take(8)
+        for (const row of rows) {
+          if (row.purpose.kind !== 'measurement_delayed' || row.submissionId || now < row.openAt
+            || row.contextPins.kind !== 'session' || !row.contextPins.canvas) continue
+          if ((await readCanvasCheckPointerForOwner(scoped, userId, row))?.state !== 'ready') continue
+          checks.push({ assessmentOpportunityId: row._id, studySessionId: row.contextPins.studySessionId, sessionRevision: row.contextPins.sessionRevision,
+            contentRevision: row.contextPins.contentRevision, horizonDays: row.purpose.horizonDays, dueAt: row.purpose.clock.dueAt, closeAt: row.closeAt })
+        }
+      }
+    }
     checks.sort((a, b) => a.dueAt - b.dueAt || String(a.assessmentOpportunityId).localeCompare(String(b.assessmentOpportunityId)))
     return { status: 'available' as const, reasonCode: null, checks }
   },
@@ -459,7 +476,7 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       return unavailable(reason)
     }
   }
-  ctx = await withPilotMembership(ctx, userId, learningVoid._id)
+  ctx = await withStoredPilotMembership(ctx, opportunity)
   const linked = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id)
   if (linked) {
     const scope = await canvasAssessmentScope(ctx, userId, linked.thread._id)
@@ -1059,6 +1076,7 @@ async function savedCanvasCheckForThread(ctx: QueryCtx | MutationCtx, userId: st
   if (reference !== undefined && (!reference.length || reference.length > 256)) return null
   const thread = await ctx.db.get(threadId)
   if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || thread.authorityKind !== 'v2_mission') return null
+  if (thread.learningVoidId && hasStoredPilotScope(thread) && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId)) return null
   if (reference !== undefined) {
     const opportunity = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_delayedCheckId', q =>
       q.eq('userId', userId).eq('delayedCheckId', reference)).unique()
@@ -1094,7 +1112,12 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
       state: saved.receipt.state, destination: { kind: 'canvas', threadId, route: learnTodayCheckRoute(threadId, opportunity.delayedCheckId) } })
   }
   const assignment = opportunity.assignmentId ? await ctx.db.get(opportunity.assignmentId) : null
-  if (!todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null
+  const pilot = hasStoredPilotScope(opportunity)
+  if (pilot) {
+    if (assignment?.status !== 'admitted' || assignment.learningVoidId !== opportunity.learningVoidId
+      || opportunity.contextPins.canvas.planVersion !== ADAPTIVE_ACTIVITY_PLAN_VERSION
+      || hasUnresolvedPilotDeliveryLoss(opportunity, Date.now())) return null
+  } else if (!todayCanvasChecksEnabled() && !isFrozenTodayCanvasAssignment(assignment)) return null
   const scope = await canvasAssessmentScope(ctx, userId, opportunity.contextPins.canvas.threadId, false)
   if (!scope || scope.opportunity._id !== opportunity._id || !await canvasPilotAllowed(userId, scope)
     || await measurementScopeReason(ctx, userId, opportunity)) return null
@@ -1136,7 +1159,7 @@ export async function readCanvasCheckPointerForOwner(ctx: QueryCtx | MutationCtx
         if (!item || item.responseSpec.kind !== 'bounded_rubric' || !assessmentPrimitive(item.prompt).ok
           || await measurementItemReason(ctx, userId, pins, opportunity, opportunity.scoringBinding)) return false
       }
-      const state = await readLearnAssessmentStateForOwner(ctx, userId, opportunity._id, 'canvas')
+      const state = await readLearnAssessmentStateForOwner(ctx, userId, opportunity._id, 'canvas', pilot ? true : undefined)
       return state.status === 'available' && (opportunity.deliveryGrantId ? state.capabilities.canSubmit : state.capabilities.canDeliver)
     })
     if (!playable) return null
@@ -1297,11 +1320,6 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
 }
 
 export async function loadReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string, threadId: Id<'learningThreads'>, options: { includeSavedResponse?: boolean, checkReference?: string } = {}): Promise<CanvasProjection | null> {
-  if (await ownerHasPilotSpace(ctx, userId)) {
-    const thread = await ctx.db.get(threadId)
-    if (thread?.userId === userId && thread.learningVoidId && await isRetiringPilot(ctx, { learningVoidId: thread.learningVoidId }, userId))
-      return null
-  }
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const saved = await loadSavedCheckCanvas(ctx, userId, threadId, options)
     if (saved) return saved

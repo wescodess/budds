@@ -1,4 +1,4 @@
-import { isRetiringPilot } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 
@@ -11,7 +11,8 @@ export async function isLearnV2ContentEvidenceReady(
   content: Doc<'sessionContent'>,
   learningVoidId: Id<'learningVoids'>,
 ): Promise<boolean> {
-  if (content.userId !== userId || content.status !== 'published' || await isRetiringPilot(ctx, { learningVoidId }, userId)) return false
+  if (content.userId !== userId || content.status !== 'published'
+    || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return false
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
   if (!claims.length || claims.length > 32) return false

@@ -75,9 +75,7 @@ export async function appendLearnMeasurementFact(ctx: MutationCtx, userId: strin
     await validateFirstIndependentFact(ctx, userId, value, input.learningVoidId)
   }
   const now = Date.now()
-  const scopeAlreadyRead = fact.kind === 'opportunity' || fact.kind === 'independent_claim_v2' || fact.kind === 'first_slot_link'
-  const writer = input.learningVoidId && (!scopeAlreadyRead || hasStoredPilotScope(source))
-    ? await withPilotMembership(ctx, userId, input.learningVoidId) : ctx
+  const writer = input.learningVoidId && hasStoredPilotScope(source) ? await withPilotMembership(ctx, userId, input.learningVoidId) : ctx
   await writer.db.insert('learnMeasurementReportFacts', {
     ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
     ...(input.learningVoidId ? { learningVoidId: input.learningVoidId } : {}),
@@ -317,6 +315,7 @@ export async function writeLearnMeasurementEnrollmentFact(ctx: MutationCtx, user
   await enqueueLearnDueWork(ctx, { userId, key: 'owner', kind: 'owner', dueAt: Date.now(),
     pilotScoped: hasStoredPilotScope(assignment) ? true : undefined })
   await enqueueLearnDueWork(ctx, { userId, learningVoidId: assignment.learningVoidId,
+    pilotScoped: hasStoredPilotScope(assignment) ? true : undefined,
     assignmentId: assignment._id, key: `assignment:${assignment._id}`, kind: 'assignment', dueAt: Date.now() })
   const recordRevision = previous?.fact.kind === 'enrollment' ? previous.fact.recordRevision + 1 : 1
   return await appendLearnMeasurementFact(ctx, userId, {

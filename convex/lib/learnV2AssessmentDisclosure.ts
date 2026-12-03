@@ -136,7 +136,10 @@ export const attemptSummary = v.object({
 })
 
 export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSourceSnapshots'>) {
-  const userId = await requireAuth(ctx)
+  return await sourceEvidenceAvailableToOwner(ctx, await requireAuth(ctx), source)
+}
+
+async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source.userId === userId
   if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)
@@ -170,7 +173,7 @@ async function sourceAvailable(ctx: ReadCtx, userId: string, id: Id<'learnSource
   const source = await ctx.db.get(id)
   return Boolean(source && source.userId === userId && source.learningVoidId === voidId
     && (source.effectiveStatus ?? source.status) === 'user_accepted' && source.rightsStatus === 'permitted'
-    && source.conflictStatus === 'clear' && await canReadSourceEvidence(ctx, source))
+    && source.conflictStatus === 'clear' && await sourceEvidenceAvailableToOwner(ctx, userId, source))
 }
 
 async function postSealSessionRevisionMatches(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>,
@@ -211,7 +214,11 @@ async function postSealSessionRevisionMatches(ctx: ReadCtx, row: Doc<'learnAsses
 }
 
 export async function resolveAssessmentDisclosureContext(ctx: ReadCtx, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, postSeal = false): Promise<LearnAssessmentDisclosureContext | null> {
-  const userId = await requireAuth(ctx)
+  return await resolveAssessmentDisclosureContextForOwner(ctx, await requireAuth(ctx), assessmentOpportunityId, postSeal)
+}
+
+export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, userId: string,
+  assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, postSeal = false): Promise<LearnAssessmentDisclosureContext | null> {
   if (LEARN_MEASUREMENT_CAPABILITIES.responses) ctx = responsePrivacyReadContext(ctx, userId)
   const row = await ctx.db.get(assessmentOpportunityId)
   if (!row || row.userId !== userId) return null

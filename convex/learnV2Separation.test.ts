@@ -16,7 +16,8 @@ import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessme
 import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
-import { settlePilotCheck } from './lib/learnV2MeasurementDueWork'
+import { recordPilotCheckDenial, settlePilotCheck } from './lib/learnV2MeasurementDueWork'
+import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow'
 import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import {
@@ -671,11 +672,13 @@ test.each(['ordinary first', 'pilot first', 'ordinary publication between pilot 
       await cancel(cold._id)
     }
     if (scenario.action === 'denied') {
-      await expect(start()).resolves.toMatchObject({ status: 'assessment', assessment: { kind: 'blocked', reasonCode: 'novel_item_unavailable' }, deliveryGrant: null })
       await expect(f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
         assessmentOpportunityId: cold._id, expectedRevision: cold.revision, idempotencyKey: 'cold_shared_stimulus_grant' }))
         .resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['novel_item_unavailable'] })
       expect(await latestFact(cold._id)).toMatchObject({ status: 'blocked', reasonCode: 'novel_item_unavailable' })
+      await expect(f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, { studySessionId: f.graph.studySessionId,
+        idempotencyKey: 'teach_after_registered_novelty_denial' })).resolves.toMatchObject({ admission: { status: 'ordinary' },
+        value: { blocks: expect.arrayContaining([expect.objectContaining({ kind: 'explanation' })]) } })
     }
     vi.setSystemTime(Math.max(Date.now(), cold.closeAt))
     await materialize()
@@ -1124,6 +1127,47 @@ test('Today delivers the lesson after accepting cancellation and settles the che
   expect(await f.t.run(ctx => ctx.db.get(assessmentOpportunityId))).toMatchObject({ phase: 'abandoned', reasonCode: 'abandoned' })
 })
 
+test.each(['novelty loss', 'delivery denial', 'Canvas revocation', 'surface loss', 'retirement'] as const)(
+  '%s releases the Today teaching lock while retaining the check', async state => {
+    const canvas = state === 'Canvas revocation' || state === 'surface loss'
+    const prepared = canvas ? await preparePilotCanvas(undefined, 'today') : null
+    const f = prepared?.f ?? await pilot()
+    if (!prepared) {
+      await f.reserve()
+      await f.publish()
+    }
+    const cold = prepared ? (await f.t.run(ctx => ctx.db.get(prepared.prepared.assessmentOpportunityId)))! : await enrollTodayCold(f)
+    vi.setSystemTime(cold.openAt + 1)
+    let studySessionId = f.graph.studySessionId
+    if (state === 'novelty loss') {
+      await f.t.run(async ctx => {
+        const assignment = (await ctx.db.get(cold.assignmentId!))!
+        if (assignment.status !== 'admitted') throw new Error('Expected an admitted assignment')
+        await recordPilotCheckDenial(ctx, assignment, cold, 'stimulus_exposed')
+      })
+    } else if (state === 'delivery denial') {
+      await f.t.run(ctx => recordPilotDeliveryDenial(ctx, cold))
+    } else if (state === 'Canvas revocation') {
+      await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
+    } else if (state === 'surface loss') {
+      if (cold.contextPins.kind !== 'session' || !cold.contextPins.canvas) throw new Error('Expected a Canvas surface')
+      await f.owner.mutation(api.learnAdaptive.requestThreadDeletion, { threadId: cold.contextPins.canvas.threadId })
+    } else {
+      const ordinary = await prepareMeasurementFamilyFixture(numericBinding, { identity, test: f.t, fixtureKey: 'ordinary-at-retirement' })
+      await publishDeliveryTeaching(ordinary)
+      studySessionId = ordinary.graph.studySessionId
+      await f.t.run(ctx => ctx.db.patch(ordinary.graph.catalogId, { measurementCapability: { enabled: false } }))
+      await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+    }
+    const lesson = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId, idempotencyKey: 'deliver_after_pilot_check_lost_actionability',
+    })
+    expect(lesson).toMatchObject({ admission: { status: 'ordinary' },
+      value: { blocks: expect.arrayContaining([expect.objectContaining({ kind: 'explanation' })]) } })
+    expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.phase).toBe(cold.phase)
+  },
+)
+
 test('a session deep link records Canvas readiness before a grant', async () => {
   const { f, prepared } = await preparePilotCanvas(undefined, 'session_deep_link')
   const cold = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
@@ -1157,6 +1201,31 @@ test.each(['canvas', 'today'] as const)('delayed readiness witnesses the Canvas 
   await materializePilotDueWork(f)
   expect(await f.t.run(ctx => ctx.db.get(delayed._id))).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible',
     pilotDeliveryWitness: { surface: 'canvas', effectiveAt: delayed.openAt, openAt: delayed.openAt, closeAt: delayed.closeAt } })
+  await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})).resolves.toMatchObject({ status: 'available',
+    checks: [expect.objectContaining({ assessmentOpportunityId: delayed._id, horizonDays: 7 })] })
+  await expect(f.owner.query(api.learnV2Today.getCheckPointers, {})).resolves.toMatchObject({ status: 'available',
+    checks: expect.arrayContaining([expect.objectContaining({ reference: delayed.delayedCheckId, state: 'ready' })]) })
+  await f.owner.mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId: f.graph.learningVoidId })
+  await expect(f.owner.query(api.learnAdaptiveCanvas.listDueChecks, {})).resolves.toMatchObject({ status: 'available', checks: [] })
+})
+
+test('native pilot discovery reaches its check ahead of unrelated ordinary pointer rows', async () => {
+  const { f, prepared } = await preparePilotCanvas()
+  const pilotCheck = (await f.t.run(ctx => ctx.db.get(prepared.assessmentOpportunityId)))!
+  if (pilotCheck.contextPins.kind !== 'session' || !pilotCheck.contextPins.canvas) throw new Error('Expected a pilot Canvas binding')
+  const canvas = pilotCheck.contextPins.canvas
+  await f.t.run(async ctx => {
+    const ordinary = await seedMeasurementStorage(ctx, userId)
+    await ctx.db.delete(ordinary.rows.learnAssessmentCatalogs)
+    const row = (await ctx.db.get(ordinary.rows.learnAssessmentOpportunities))!
+    if (row.contextPins.kind !== 'session') throw new Error('Expected an ordinary session')
+    const { _id, _creationTime, ...fields } = row
+    const contextPins = { ...row.contextPins, canvas: { ...canvas, threadId: ordinary.threadId, activityId: ordinary.activityId } }
+    for (let index = 0; index < 9; index++) await ctx.db.insert('learnAssessmentOpportunities', { ...fields,
+      contextPins, delayedCheckId: `ordinary-inactive-canvas-${index}`, closeAt: pilotCheck.closeAt + index + 1 })
+  })
+  await expect(f.owner.query(api.learnV2Today.getCheckPointers, {})).resolves.toMatchObject({ status: 'available', isDone: true,
+    checks: [expect.objectContaining({ reference: pilotCheck.delayedCheckId, state: 'ready' })] })
 })
 
 test.each([false, true])('day 7 opens its own Canvas after cold deletion, linked first check=%s', async linked => {
@@ -1252,7 +1321,7 @@ test.each(['canvas', 'today'] as const)('tags %s cold and delayed content and wi
 
 const canvasSettlementCases = (['canvas', 'today'] as const).flatMap(entryPoint =>
   (['playable', 'surface deleted', 'reattach denied', 'thread ended', 'Canvas entitlement revoked at opening',
-    'cancel only', 'cancel then delete', 'cancel then delete without a readiness witness'] as const).map(surface => ({
+    'cancel only', 'cancel then delete', 'cancel then delete without a readiness witness', 'no discoverable route'] as const).map(surface => ({
     deliveryPath: entryPoint === 'canvas' ? 'Canvas-native' : 'Today-bound', entryPoint, surface,
   })))
 
@@ -1265,6 +1334,9 @@ test.each(canvasSettlementCases)('$deliveryPath settles the cold check when $sur
   expect(cold.deliveryGrantId).toBeUndefined()
   vi.setSystemTime(surface === 'Canvas entitlement revoked at opening' ? cold.openAt : cold.openAt + 1)
   const unwitnessed = surface === 'cancel then delete without a readiness witness'
+  if (surface === 'playable') await expect(f.owner.query(api.learnV2Today.getToday, {})).resolves.toMatchObject({
+    checkPointers: { checks: expect.arrayContaining([expect.objectContaining({ reference: cold.delayedCheckId, state: 'ready' })]) },
+  })
   if (unwitnessed) {
     await materializePilotDueWork(f)
     await f.t.run(ctx => ctx.db.patch(cold._id, { pilotDeliveryWitness: undefined }))
@@ -1275,7 +1347,15 @@ test.each(canvasSettlementCases)('$deliveryPath settles the cold check when $sur
       reason: 'cancelled' })).resolves.toMatchObject({ status: 'terminal', reason: 'cancelled' })
     vi.setSystemTime(Date.now() + 1)
   }
-  if (surface === 'Canvas entitlement revoked at opening') {
+  if (surface === 'no discoverable route') {
+    await f.t.run(async ctx => {
+      await ctx.db.patch(studySessionId, { assessmentOpportunityId: undefined })
+      await ctx.db.patch(cold._id, { pilotDeliveryWitness: undefined })
+      await recordPilotDeliveryWitness(ctx, { ...cold, pilotDeliveryWitness: undefined })
+    })
+    expect((await f.t.run(ctx => ctx.db.get(cold._id)))?.pilotDeliveryWitness).toBeUndefined()
+    expect((await f.owner.query(api.learnV2Today.getCheckPointers, {})).checks).toEqual([])
+  } else if (surface === 'Canvas entitlement revoked at opening') {
     await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: false })
     vi.setSystemTime(cold.openAt + 1_000)
     vi.stubEnv('BUDDS_E2E_MODE', 'true')
@@ -1987,6 +2067,7 @@ test('the registered pilot journey preserves scoped IDs through retirement and c
   const practice = await f.owner.mutation(api.learnV2PostSealTeaching.openPractice, cold)
   if (practice.status !== 'available' || !practice.practice) throw new Error('Expected a post-seal practice slot')
   const { responseSlotId, revision: expectedRevision } = practice.practice
+  expect(await f.t.run(ctx => ctx.db.get(responseSlotId))).toMatchObject({ pilotScoped: true })
   const practiceResponse = { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
     idempotencyKey: 'pilot_journey_post_seal_answer', response: { target: { responseSlotId }, expectedRevision,
       payload: { kind: 'text' as const, text: 'Multiply the group count by the size of each group.' } } }

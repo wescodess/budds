@@ -1,6 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { withStoredPilotMembership } from './learnV2PilotBoundary'
 import { LEARN_MEASUREMENT_STORAGE_VERSION, LEARN_V2_POST_SEAL_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { learnPostSealTeachingSourceStorageSchema } from '../../shared/learn-v2-post-seal-storage'
 
@@ -23,7 +23,7 @@ export async function stampPostSealTeachingAttempt(
       assessmentOpportunityId: opportunity._id, submissionId: opportunity.submissionId, attemptId,
       sourceDependencyCount: 0 as const, evidenceStatus: 'available' as const, content: { status: 'pending' as const } }
     if (learnPostSealTeachingSourceStorageSchema.safeParse(fields).success) {
-      ctx = await withPilotMembership(ctx, opportunity.userId, opportunity.learningVoidId)
+      ctx = await withStoredPilotMembership(ctx, opportunity)
       await ctx.db.insert('learnPostSealTeachingSources', fields)
     }
     return

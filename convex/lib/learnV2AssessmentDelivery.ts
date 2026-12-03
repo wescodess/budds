@@ -12,12 +12,12 @@ import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { ZodError } from 'zod'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { requireOwnedResponseTarget } from './learnV2PublicAccess'
+import { requireOwnedResponseTarget, requireResponseTargetForOwner } from './learnV2PublicAccess'
 import {
   disabledLearnV2Result, grantAssessmentDeliverySchema, LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest,
   type LearnV2AssessmentDelivery, type LearnV2AssessmentState, type LearnV2DeliveryGrant,
 } from './learnV2PublicContract'
-import { resolveAssessmentDisclosureContext } from './learnV2AssessmentDisclosure'
+import { resolveAssessmentDisclosureContextForOwner } from './learnV2AssessmentDisclosure'
 import { getValidatedMeasurementFamily, measurementCanonical, measurementDigest, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
 import { measurementCaseExposed, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
@@ -39,9 +39,10 @@ const command = 'grantAssessmentDelivery'
 const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
-async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow) {
+async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow, verifiedOwner = false) {
   ctx = measurementReadContext(ctx, userId)
-  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
+  const readTarget = verifiedOwner ? requireResponseTargetForOwner : requireOwnedResponseTarget
+  const target = await readTarget(ctx, userId, { assessmentOpportunityId: id })
   if (!('assessmentPins' in target)) throw new Error('Assessment is unavailable')
   const row = target
   const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
@@ -66,7 +67,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (separation === 'incomplete') return deny(SEPARATION_VERIFICATION_INCOMPLETE)
     if (separation === 'unavailable') return { ...deny('evidence_unavailable'), separationLost: assignment }
   }
-  const context = await resolveAssessmentDisclosureContext(ctx, id)
+  const context = await resolveAssessmentDisclosureContextForOwner(ctx, userId, id)
   if (!context?.owned || !context.accessAvailable) return deny('unavailable')
   if (!context.evidenceAvailable) return deny('evidence_unavailable')
   if (!context.pinsMatch) return deny('pins_mismatch')
@@ -229,6 +230,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
   const scenarioFingerprint = authority.studyCase?.scenarioFingerprint ?? await normalizedInstructionalCaseFingerprint(projection.prompt)
   const stimulusHash = await stimulusExposureHash(userId, scenarioFingerprint)
   if (hasStoredPilotScope(row)) ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+  await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: now })
   const caseId = pins.kind === 'measurement' ? pins.itemPins.caseId : pins.caseId
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
     userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now, serverTime: now,
@@ -253,7 +255,6 @@ export async function grantLearnAssessmentDeliveryForOwner(
   await ctx.db.insert('learnPlanCommandReceipts', { userId, learningVoidId: row.learningVoidId, idempotencyKey: key,
     command, requestFingerprint: fingerprint, response: JSON.stringify(result), createdAt: now })
   if (hasStoredPilotScope(row)) await retainPilotStimulusExposure(ctx, userId, caseId, stimulusHash)
-  await recordPilotDeliveryWitness(ctx, row, { surface: flow, effectiveAt: now })
   return result
 }
 
@@ -266,9 +267,10 @@ export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, 
   return projectDeliveredAssessment(projection, authority.context)
 }
 
-export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow): Promise<LearnV2AssessmentState> {
+export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
+  verifiedOwner?: true): Promise<LearnV2AssessmentState> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, verifiedOwner)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   if (!authority.context) return unavailable('disclosure_unknown')
   const { row, context, studyCase } = authority

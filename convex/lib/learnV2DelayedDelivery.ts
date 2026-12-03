@@ -1,4 +1,4 @@
-import { hasStoredPilotScope, isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { ConvexError } from 'convex/values'
 import { MeasurementValidationError, requireMeasurementCapability } from './learnV2MeasurementItems'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -57,7 +57,7 @@ export async function finalizeLearnDelayedCheckSession(ctx: MutationCtx, userId:
   const status = row.submissionId ? 'completed' : systemLate || ['invalid', 'cancelled'].includes(row.phase)
     || pilot && row.reasonCode === 'abandoned' ? 'cancelled'
     : row.phase === 'abandoned' || now >= row.closeAt ? 'missed' : null
-  if (!status || await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)) return null
+  if (!status || pilot && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, userId)) return null
   const binding = await readLearnDelayedCheckBinding(ctx, userId, row, current)
   const correctMiss = systemLate || pilot && status === 'cancelled'
   if (!binding || !['planned', 'ready', 'in_progress', 'blocked', 'generation_failed', ...(correctMiss ? ['missed'] : [])].includes(binding.session.status)) return null
@@ -204,7 +204,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     target = undefined
   }
   const now = Date.now()
-  ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, row)
   const sessionId = target?._id ?? await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
     primaryObjectiveId: row.objectiveId, status: 'ready', revision: 1, scheduledStartAt: row.openAt, scheduledEndAt: row.closeAt,
     timezone, placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: VERSION })

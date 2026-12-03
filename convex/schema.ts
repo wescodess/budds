@@ -34,6 +34,7 @@ export default defineSchema({
       updatedAt: v.number(),
     })),
     learnTodayCheckSurfaceVersion: v.optional(v.string()),
+    hasPilotCanvasChecks: v.optional(v.literal(true)),
     hasPilotAuthority: v.optional(v.literal(true)),
     hasRetiringPilot: v.optional(v.literal(true)),
     hasPilotProofs: v.optional(v.literal(true)),

@@ -208,5 +208,14 @@
     "rows": 13,
     "writes": 7,
     "result": { "status": "scheduled", "visited": 5, "scheduledLearners": 5, "continued": true }
+  },
+  "ordinaryAssignmentWork": { "ranges": 27, "rows": 19, "writes": 11, "result": null },
+  "ordinaryPurgesOff": {
+    "response": { "ranges": 6, "rows": 9, "writes": 5, "result": null },
+    "source": { "ranges": 8, "rows": 11, "writes": 4, "result": { "pending": true } }
+  },
+  "ordinaryPurgesOn": {
+    "response": { "ranges": 6, "rows": 9, "writes": 5, "result": null },
+    "source": { "ranges": 8, "rows": 11, "writes": 4, "result": { "pending": true } }
   }
 }

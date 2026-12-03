@@ -31,7 +31,7 @@ import { localDateAt } from '../../shared/learn-v2-mastery'
 import { adaptiveV2PilotDecision, validateAdaptiveProviderPayload } from '../../shared/adaptive-v2-pilot-policy'
 import { todayCanvasChecksEnabled } from '../../shared/learn-v2-today-check'
 import { isEqualGroupsRenderer } from './learnV2EqualGroupsPack'
-import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForOwner, pilotMarkerReadContext, pilotWriteContext, readPilotSpace, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
@@ -314,7 +314,7 @@ export async function retireLearnMeasurementDueWork(ctx: MutationCtx, reference:
   if (await isRetiringLearnDueWork(ctx, work)) return
   if (work.kind === 'open' && work.assessmentOpportunityId && !await hasAccountDeletionTombstone(ctx, work.userId)) {
     const row = await ctx.db.get(work.assessmentOpportunityId)
-    if (row?.userId === work.userId && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, work.userId)) return
+    if (row?.userId === work.userId && hasStoredPilotScope(row) && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, work.userId)) return
     if (row && row.userId === work.userId && !hasStoredPilotScope(row) && row.purpose.kind === 'measurement_delayed' && Date.now() >= row.closeAt
       && row.reasonCode !== LEARN_SYSTEM_CHECK_CAPACITY
       && !(row.reasonCode === 'evidence_unavailable' && await pilotMarkerForOwner(ctx, row.userId, { learningVoidId: row.learningVoidId }))
@@ -529,7 +529,7 @@ export async function recordLearnMeasurementInstructionForOwner(ctx: MutationCtx
     await patchLearnCheckProgress(ctx, cold, { reasonCode: mixed ? 'mixed_flow' : 'cold_after_teaching', operationalEligibility: 'blocked', revision: cold.revision + 1 })
     await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(cold._id))!)
   }
-  ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, assignment)
   return await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: Date.now(),
     learningVoidId: assignment.learningVoidId, blueprintRevisionId: assignment.blueprintRevisionId, objectiveId: assignment.objectiveId,
     studySessionId: input.studySessionId, assignmentId: assignment._id, purpose: 'teaching', status: 'granted',

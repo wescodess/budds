@@ -1,4 +1,4 @@
-import { isRetiringPilot, outsidePilotSpace, withPilotMembership } from './lib/learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, outsidePilotSpace, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
 import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-limits'
@@ -842,7 +842,7 @@ export const recoverExpiredMasteryScoringJobs = internalMutation({
         .withIndex('by_type_and_status_and_leaseExpiresAt', q => q.eq('type', SCORING_JOB_TYPE).eq('status', status).lte('leaseExpiresAt', now))
         .take(SCORING_RECOVERY_BATCH - recovered - blocked)
       for (const job of jobs) {
-        if (await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
+        if (hasStoredPilotScope(job) && await isRetiringPilot(ctx, { learningVoidId: job.learningVoidId }, job.userId)) continue
         if (status === 'running') {
           blocked += 1
           await blockAmbiguousMasteryJob(ctx, job, now)
@@ -1381,7 +1381,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       masteryRecordRevision, result: outcome?.state ?? previousState,
       ...(pins.kind === 'session' ? { studySessionId: pins.studySessionId, sessionContentId: pins.sessionContentId, studyPlanRevisionId: pins.studyPlanRevisionId } : {}),
     }
-    ctx = await withPilotMembership(ctx, args.tokenIdentifier, response.learningVoidId)
+    ctx = await withStoredPilotMembership(ctx, response)
     let attemptId: Id<'masteryAttempts'>
     if (measured && response.assessmentPins.kind === 'measurement') {
       attemptId = await ctx.db.insert('masteryAttempts', { ...common, ...(kind === 'measurement_delayed' ? { kind, horizonDays: opportunity.horizonDays! } : { kind }),

@@ -1,4 +1,4 @@
-import { hasStoredPilotScope, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { closePilotCheckForSeparation, settlePilotCheck } from './learnV2MeasurementDueWork'
 import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
@@ -571,7 +571,7 @@ export async function acceptLearnResponseForOwner(ctx: MutationCtx, userId: stri
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof ResponseRejection) && !(error instanceof z.ZodError) && !payloadError) throw error
     return await saveRejection(ctx, userId, main, request.idempotencyKey, requestDigest, error instanceof ResponseRejection ? error.code : 'invalid_payload')
   }
-  if (main.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, main.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, main)
   const receiptId = await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, ...anchors(main), idempotencyKeyHash, requestDigest, commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
     target: targetReference(main), result: { kind: 'rejected', reasonCode: 'unavailable' }, expiresAt: now + REJECTION_RETENTION_MS })
@@ -729,7 +729,7 @@ export async function terminalizeLearnResponseForOwner(ctx: MutationCtx, userId:
   }
   const result = parseLearnContract(learnResponseTerminalizedResultSchema, { kind: 'terminalized', target: request.target,
     revision, reasonCode: reason, terminalizedAt: Date.now() })
-  if (row.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, row)
   await ctx.db.insert('learnResponseCommandReceipts', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: result.terminalizedAt, ...anchors(row), idempotencyKeyHash, requestDigest: await digest(request),
     commandVersion: LEARN_V2_RESPONSE_TERMINALIZATION_VERSION, target: result.target, result })
@@ -779,7 +779,7 @@ export async function prepareLearnResponseAssistanceForOwner(ctx: MutationCtx, u
       .withIndex('by_userId_and_deliveryReceiptHash', q => q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash)).unique()
     if (existing) return denied ? deny('test_open') : { version: LEARN_V2_PUBLIC_API_VERSION, status: 'authorized', authorizationId: existing._id, assessmentOpportunityId: row._id }
     const now = Date.now()
-    ctx = await withPilotMembership(ctx, userId, row.learningVoidId)
+    ctx = await withStoredPilotMembership(ctx, row)
     const id = await ctx.db.insert('learnAssessmentExposures', { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       ...anchors(row), blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, assessmentOpportunityId: row._id,
       ...(row.contextPins.kind === 'session' ? { studySessionId: row.contextPins.studySessionId } : {}),
@@ -825,7 +825,7 @@ export async function recordLearnResponseIntegrityForOwner(ctx: MutationCtx, use
   const sequence = (previous?.sequence ?? 0) + 1
   if (!Number.isSafeInteger(sequence) || value.effectiveAt > Date.now()
     || (value.kind === 'pre_seal_contamination' && value.effectiveAt > response.acceptedAt)) throw new Error('Invalid Learn integrity fact')
-  if (response.scopeKind === 'v2') ctx = await withPilotMembership(ctx, userId, response.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, response)
   const id = await ctx.db.insert('learnResponseIntegrityEvents', { ...value, userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: Date.now(), ...anchors(response), sequence, sourceFactSequence })
   const patch = { currentEligibility: 'excluded' as const,

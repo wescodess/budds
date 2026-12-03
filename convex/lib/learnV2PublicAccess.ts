@@ -50,6 +50,10 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
 
 export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget) {
   if (await requireAuth(ctx) !== userId) deny()
+  return await requireResponseTargetForOwner(ctx, userId, target)
+}
+
+export async function requireResponseTargetForOwner(ctx: ReadContext, userId: string, target: LearnResponseTarget) {
   const row = 'assessmentOpportunityId' in target
     ? await ctx.db.get(target.assessmentOpportunityId) : await ctx.db.get(target.responseSlotId)
   if (!row) deny()

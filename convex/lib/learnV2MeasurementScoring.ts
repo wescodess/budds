@@ -17,7 +17,7 @@ import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../share
 import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult } from '../../server/utils/learn-v2-mastery-scorer'
 import { LEARN_V2_PUBLIC_API_VERSION, disabledLearnV2Result, type LearnV2SubmissionScore } from './learnV2PublicContract'
 import { learnSafeAssessmentResultSchema } from '../../shared/learn-v2-assessment-disclosure'
-import { assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, withPilotMembership } from './learnV2PilotBoundary'
+import { assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { settlePilotCheck } from './learnV2MeasurementDueWork'
 import { patchLearnCheckProgress, patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 
@@ -170,7 +170,7 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
     if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn scoring request conflicts')
   } else if (scorerCanonicalJson(await deterministicLearnScoringReceipt(input, receipt)) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn deterministic result conflicts')
   const { scopeKind: _kind, contextPins: _pins, ...capability } = response
-  ctx = await withPilotMembership(ctx, userId, capability.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, response)
   const executionId = await ctx.db.insert('learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
     evidenceStatus: 'available', learningVoidId: capability.learningVoidId, blueprintRevisionId: capability.blueprintRevisionId,
     objectiveId: capability.objectiveId, blueprintRecordRevision: capability.blueprintRecordRevision,

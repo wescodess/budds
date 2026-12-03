@@ -2,7 +2,7 @@ import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
-import { isRetiringPilot, isRetiringPilotTarget, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, withStoredPilotMembership } from './learnV2PilotBoundary'
 
 export const LEARN_DUE_WORK_MAX_ATTEMPTS = 8
 export const LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS = 3
@@ -53,7 +53,7 @@ export async function enqueueLearnDueWork(ctx: MutationCtx, input: WorkInput) {
     return
   }
   const now = Date.now()
-  if (input.learningVoidId) ctx = await withPilotMembership(ctx, input.userId, input.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, input)
   await ctx.db.insert('learnMeasurementDueWork', { ...input, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
     createdAt: now, updatedAt: now, state: input.dueAt <= now ? 'pending' : 'scheduled', nextAttemptAt: input.dueAt, attempts: 0, generation: 0 })
 }
@@ -62,6 +62,7 @@ export async function enqueueLearnOpportunityEdges(ctx: MutationCtx, row: Doc<'l
   if (!learnDueWorkEnabled() || !row.assignmentId) return
   for (const kind of ['open', 'close'] as const) await enqueueLearnDueWork(ctx, {
     userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: row.assignmentId,
+    pilotScoped: hasStoredPilotScope(row) ? true : undefined,
     assessmentOpportunityId: row._id, key: `${row._id}:${kind}`, kind, dueAt: kind === 'open' ? row.openAt : row.closeAt,
   })
 }

@@ -12,7 +12,7 @@ import {
 } from '../../shared/learn-adaptive-events'
 import { canonicalAdaptiveActivityJson } from '../../shared/learn-adaptive-activity-plan'
 import { privacyDigest } from './learnV2ResponsePrivacy'
-import { withPilotMembership } from './learnV2PilotBoundary'
+import { withStoredPilotMembership } from './learnV2PilotBoundary'
 
 export async function writeLearnMeasurementEvent(ctx: MutationCtx, userId: string,
   input: Omit<LearnMeasurementEventInput, 'semanticKey'>) {
@@ -30,7 +30,7 @@ export async function writeLearnMeasurementEvent(ctx: MutationCtx, userId: strin
     if (canonicalAdaptiveActivityJson(saved) !== canonicalAdaptiveActivityJson(fields)) throw new Error('Learn event identity conflicts')
     return prior._id
   }
-  ctx = await withPilotMembership(ctx, userId, opportunity.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, opportunity)
   return await ctx.db.insert('learnActivityEvents', { userId, ...fields, dedupeKeyHash })
 }
 
@@ -113,7 +113,7 @@ export async function writeLearnActivityEvent(ctx: MutationCtx, input: WriteEven
     return { eventId: prior._id, replayed: true as const }
   }
   const dedupeKeyHash = await learnActivityEventDedupeHash({ userId, threadId, eventVersion: event.eventVersion, semanticKey: event.semanticKey })
-  if (thread.learningVoidId) ctx = await withPilotMembership(ctx, userId, thread.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, thread)
   const eventId = await ctx.db.insert('learnActivityEvents', {
     userId,
     threadId,

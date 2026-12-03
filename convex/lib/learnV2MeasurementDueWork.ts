@@ -1,4 +1,4 @@
-import { hasStoredPilotScope, isRetiringPilot, pilotMarkerReadContext, withPilotMembership } from './learnV2PilotBoundary'
+import { hasStoredPilotScope, isRetiringPilot, pilotMarkerReadContext, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { pilotEvidenceWithdrawnAt, pilotWithdrawalAffectsWindow } from './learnV2SeparationEvidence'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
@@ -59,7 +59,7 @@ async function updateOpportunity(ctx: MutationCtx, assignment: AdmittedAssignmen
   patch: Partial<Pick<Doc<'learnAssessmentOpportunities'>, 'phase' | 'operationalEligibility' | 'eligibleAt' | 'reasonCode' | 'replacementBinding'>>) {
   if (Object.entries(patch).every(([key, value]) => row[key as keyof typeof row] === value)) return
   ctx = pilotMarkerReadContext(ctx)
-  if (await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
+  if (hasStoredPilotScope(row) && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
   const { phase, ...state } = patch
   const fields = { ...state, revision: row.revision + 1 }
   if (isCheckFailurePhase(phase)) {
@@ -205,21 +205,22 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   row: Doc<'learnAssessmentOpportunities'>, through: number) {
   ctx = measurementReadContext(ctx, assignment.userId)
   const observedAt = Date.now()
-  if (await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return
+  const pilot = hasStoredPilotScope(row)
+  if (pilot && await isRetiringPilot(ctx, { learningVoidId: row.learningVoidId }, row.userId)) return
   const separation = observedAt < row.closeAt ? await pilotCheckSeparationStatus(ctx, assignment.userId, row) : 'available'
   if (separation === 'incomplete') return SEPARATION_VERIFICATION_INCOMPLETE
   if (separation === 'unavailable') {
     await closePilotCheckForSeparation(ctx, assignment, row)
     return
   }
-  ctx = await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, row)
   if (row.submissionId || ['cancelled', 'abandoned', 'invalid', 'scored_pass', 'scored_fail'].includes(row.phase)) {
     if (learnDueWorkEnabled()) await writeMeasurementOpportunityFact(ctx, assignment, row)
     return
   }
   if (through < row.openAt || observedAt < row.openAt) return
   if (observedAt >= row.closeAt) {
-    if (hasStoredPilotScope(row)) {
+    if (pilot) {
       const result = await settlePilotCheck(ctx, assignment, row, { kind: 'expiry' })
       return result?.kind === 'retry' ? result.reasonCode : undefined
     }
@@ -237,10 +238,10 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
   if (disposition?.kind === 'retry') return disposition.reasonCode
   const reason = disposition?.reasonCode ?? await openingBlockReason(ctx, assignment, protocol, row)
   if (reason) {
-    if (hasStoredPilotScope(row) && (reason === 'novel_item_unavailable' || reason === 'evidence_unavailable'))
+    if (pilot && (reason === 'novel_item_unavailable' || reason === 'evidence_unavailable'))
       await recordPilotCheckDenial(ctx, assignment, row, reason === 'novel_item_unavailable' ? 'stimulus_exposed' : 'evidence_lost')
     else await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: reason })
-    await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: assignment._id,
+    await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, pilotScoped: pilot ? true : undefined, assignmentId: assignment._id,
       assessmentOpportunityId: row._id, key: `${row._id}:open`, kind: 'open', dueAt: Date.now() })
     return
   }
@@ -248,11 +249,11 @@ export async function processLearnMeasurementDueOpportunity(ctx: MutationCtx, as
     const binding = await bindLearnDelayedCheck(ctx, assignment, row, undefined, undefined, true)
     if (binding.kind === 'blocked') {
       if (binding.reasonCode === LEARN_SYSTEM_CHECK_CAPACITY) return
-      if (hasStoredPilotScope(row) && binding.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return binding.reasonCode
-      if (hasStoredPilotScope(row) && (binding.reasonCode === 'novel_item_unavailable' || binding.reasonCode === 'evidence_unavailable'))
+      if (pilot && binding.reasonCode === SEPARATION_VERIFICATION_INCOMPLETE) return binding.reasonCode
+      if (pilot && (binding.reasonCode === 'novel_item_unavailable' || binding.reasonCode === 'evidence_unavailable'))
         await recordPilotCheckDenial(ctx, assignment, row, binding.reasonCode === 'novel_item_unavailable' ? 'stimulus_exposed' : 'evidence_lost')
       else await updateOpportunity(ctx, assignment, row, { operationalEligibility: 'blocked', reasonCode: binding.reasonCode })
-      await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, assignmentId: assignment._id,
+      await enqueueLearnDueWork(ctx, { userId: row.userId, learningVoidId: row.learningVoidId, pilotScoped: pilot ? true : undefined, assignmentId: assignment._id,
         assessmentOpportunityId: row._id, key: `${row._id}:open`, kind: 'open', dueAt: Date.now() })
       return
     }
@@ -303,7 +304,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
   const originalLoss = pilot ? await settlementFact(ctx, original, { kind: 'replace', separation }) : null
   if (originalLoss === 'verification_pending') return { status: SEPARATION_VERIFICATION_INCOMPLETE } as const
   if (pilot && !originalLoss) return { status: 'replacement_not_allowed' as const }
-  ctx = await withPilotMembership(ctx, userId, assignment.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, original)
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', userId).eq('familyId', assignment.familyId).eq('familyRevision', assignment.familyRevision)).take(7)
   if (items.length > 6) return { status: 'novel_item_unavailable' as const }
   for (const item of items.filter(row => row.reserve)) {
@@ -346,7 +347,7 @@ export async function replaceLearnMeasurementOpportunityForOwner(ctx: MutationCt
 
 export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, assignment: AdmittedAssignment, protocol: LearnMeasurementProtocol, through: number) {
   ctx = measurementReadContext(ctx, assignment.userId)
-  if (await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return 'pilot_retiring'
+  if (hasStoredPilotScope(assignment) && await isRetiringPilot(ctx, { learningVoidId: assignment.learningVoidId }, assignment.userId)) return 'pilot_retiring'
   const cold = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q => q.eq('userId', assignment.userId).eq('assignmentId', assignment._id).eq('horizonDays', undefined)).unique()
   if (!cold || cold.purpose.kind !== 'measurement_cold') return 'missing_cold_opportunity'
   if (!await liveResponseAggregate(ctx, assignment.userId, cold)) return 'aggregate_unavailable'
@@ -359,7 +360,7 @@ export async function materializeLearnMeasurementAssignment(ctx: MutationCtx, as
     await closePilotCheckForSeparation(ctx, assignment, cold)
     return 'processed'
   }
-  ctx = await withPilotMembership(ctx, assignment.userId, assignment.learningVoidId)
+  ctx = await withStoredPilotMembership(ctx, assignment)
   const pilot = hasStoredPilotScope(cold)
   let coldClosed = pilot && !LEARN_DUE_WORK_EDGE_PHASES.some(phase => phase === cold.phase)
   if (Date.now() >= cold.closeAt && !cold.submissionId && !coldClosed) {
