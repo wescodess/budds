@@ -8,9 +8,11 @@ import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
 import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
-import { personalOwnerPage } from './lib/learnV2PersonalExportPage'
+import { PERSONAL_RESPONSE_COLLECTIONS, personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
+import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import * as pilotBoundary from './lib/learnV2PilotBoundary'
 
 const modules = import.meta.glob('./**/*.ts')
@@ -97,6 +99,45 @@ test('a partitioned archive split resumes on its issuing index', async () => {
     paginationOpts: { cursor: first.splitCursor!, numItems: 8 } })
   expect(resumed.page.map(row => row._id)).toEqual(ordinaryFolderIds.slice(2))
   expect(resumed.isDone).toBe(true)
+})
+
+test.each(PERSONAL_RESPONSE_COLLECTIONS)('%s projection preserves a split across a budget continuation', async collection => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const owner = t.withIdentity(USER_A)
+  const userId = USER_A.tokenIdentifier
+  const ids = await t.run(async ctx => {
+    const f = await seedMeasurementStorage(ctx, userId)
+    const attemptId = await ctx.db.insert('masteryAttempts', { userId, objectiveId: f.scope.objectiveId, attemptedAt: 0, idempotencyKey: 'split-attempt' })
+    const templateId = { masteryAttempts: attemptId, learningThreadActivities: f.activityId,
+      learnResponses: f.rows.learnResponses, learnResponseBodies: f.rows.learnResponseBodies }[collection]
+    const { _id, _creationTime, ...fields } = (await ctx.db.get(collection, templateId))!
+    const ids = [templateId]
+    for (let index = 0; index < 5; index++) ids.push(await ctx.db.insert(collection, fields))
+    return ids
+  })
+  const authorizationId = await authorizeExport(owner)
+  const options = { cursor: null, numItems: 8, maximumRowsRead: 4 }
+  const native = await t.query(ctx => personalOwnerPage(ctx, userId, collection, options))
+  expect(native).toMatchObject({ pageStatus: 'SplitRequired', isDone: false, splitCursor: expect.any(String) })
+  const split = { pageStatus: native.pageStatus, splitCursor: native.splitCursor }
+  const projected = await t.query(ctx => personalResponsePage(ctx, userId, collection, options, async row => row._id))
+  expect(projected).toEqual({ ...split, page: ids.slice(0, 4), isDone: false, continueCursor: native.continueCursor })
+
+  const limited = await t.query(ctx => {
+    const limit = usesOrdinaryExportPartition(collection, null) ? 2 : 3
+    const readCtx = createResponsePrivacyReadContext(ctx, userId, limit).ctx
+    return personalResponsePage(readCtx, userId, collection, options, async row => {
+      await readCtx.db.get(row._id)
+      return row._id
+    })
+  })
+  expect(limited).toMatchObject({ ...split, page: ids.slice(0, 1), isDone: false })
+  const resume = (cursor: string) => owner.query(api.dataExport.getUserDataPage, { collection, authorizationId, paginationOpts: { cursor, numItems: 8 } })
+  const pending = await resume(limited.continueCursor)
+  expect(pending).toMatchObject({ ...split, isDone: false, continueCursor: native.continueCursor })
+  expect(pending.page.map(row => row._id)).toEqual(ids.slice(1, 4))
+  expect((await resume(pending.continueCursor)).page.map(row => row._id)).toEqual(ids.slice(4))
+  expect((await resume(pending.splitCursor!)).page.map(row => row._id)).toEqual(ids.slice(2))
 })
 
 async function seedUser(

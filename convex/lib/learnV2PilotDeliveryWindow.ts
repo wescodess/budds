@@ -15,9 +15,9 @@ const MINIMUM_PILOT_PLAYABLE_MS = 60_000
 export async function recordPilotDeliveryWitness(ctx: MutationCtx, row: Opportunity) {
   const { userId, contextPins: pins, openAt, closeAt } = row
   const now = Date.now()
-  if (!hasStoredPilotScope(row) || row.pilotDeliveryWitness || now >= closeAt || row.pilotLearnerCancelledAt !== undefined
+  if (!hasStoredPilotScope(row) || row.pilotDeliveryWitness || now >= closeAt || row.pilotLearnerCancelledAt !== undefined || row.submissionId
     || !LEARN_MEASUREMENT_CAPABILITIES.responses || !LEARN_MEASUREMENT_CAPABILITIES.delivery
-    || row.operationalEligibility !== 'eligible' || pins.kind === 'calibration') return
+    || row.operationalEligibility !== 'eligible' || !['ready', 'test_open'].includes(row.phase) || pins.kind === 'calibration') return
   const assignment = row.assignmentId ? await ctx.db.get(row.assignmentId) : null
   if (assignment?.status !== 'admitted' || assignment.userId !== userId || assignment.learningVoidId !== row.learningVoidId
     || assignment.evidenceStatus !== 'available' || assignment.invalidatedAt !== undefined) return

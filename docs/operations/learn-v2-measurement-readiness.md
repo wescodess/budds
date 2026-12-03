@@ -158,6 +158,8 @@ Pilot novelty uses the learner's existing exposure rows across ordinary and pilo
 
 An accepted in-window cancellation withholds the check immediately and leaves the session and report unsettled until expiry. A missing readiness witness affects whether the check can count as a learner miss. Uninterrupted playability for a learner miss starts at the later of opening and the recorded readiness or delivery time. The pilot uses a provisional minimum of one minute of playability. An independently recorded deletion, revocation, denial, surface loss, proof withdrawal or exposure that defeats novelty takes precedence over learner abandonment when effective in `[openAt, closeAt)`. Proof withdrawal revokes live evidence access and seals immediately. The effect of a withdrawal already in force at opening starts at `openAt` for that window. Events effective at `closeAt` or later leave historical validity and disposition counts unchanged. A source purge or proof withdrawal excludes affected scores from gain and false-mastery estimates and counts the exclusions separately.
 
+Canvas-native preparation and Today or session deep-link binding record readiness once the delivery surface is playable. Today enrollment records readiness for an existing lesson, and pilot publication supplies it when the enrolled lesson becomes ready later. Delayed work records it when the bound check becomes eligible. A successful grant can supply a missing witness at delivery. Surface deletion is recorded for the check bound to the surface, even if a readiness witness is absent.
+
 | Pilot window | Stored reason | Episode and applicable first-check disposition |
 | --- | --- | --- |
 | Cancellation before readiness with no independent loss | `abandoned` | `abandoned` |
@@ -165,6 +167,8 @@ An accepted in-window cancellation withholds the check immediately and leaves th
 | Ready after opening, then cancellation with no independent loss | `abandoned` | `abandoned` |
 | Ready shortly before close, then cancellation with no independent loss | `abandoned` | `abandoned` |
 | Ready after opening, then cancellation and independent loss in either order | `evidence_unavailable` | `evidence_unavailable` |
+| Canvas-native or Today-bound cancellation followed by deletion of the bound surface before close, including a check without a readiness witness | `evidence_unavailable` | `evidence_unavailable` |
+| Canvas-native or Today-bound cold check remains playable through close without a grant or learner action | `missing_cold` | `missing_cold` |
 | An ordinary grant exposes an ungranted pilot stimulus and the learner cancels, in either order | `novel_item_unavailable` | `invalid_item_novelty` |
 | Ready after opening, at least one minute of continuous playability, and no action | `missing_cold` or `missed_window` | `missing_cold` or `abandoned`, respectively |
 | Ready after opening, less than one minute before close, and no action | `system_due_work_late` | System-side `missing_cold` or `missing_delayed` according to check kind |
@@ -179,6 +183,8 @@ ZIP authorization fingerprints use ordinary rows for collections that exclude pi
 Due-work and report viewer-grant pages preserve their continuation while withholding operational rows. Fresh due-work pages select the ordinary partition before pagination.
 
 Personal exports check scope on stored rows before applying field projections. Ordinary archive pages withhold pilot teaching content and Canvas activity, including on cursors issued before rollout. Active pilot participation metadata and eligible retained responses follow the personal export disclosure rules. Retirement withholds them immediately. Owner-scoped stimulus hashes remain exportable after retirement.
+
+Projected response pages carry the native split cursor and page status through projection and any budget continuation. Scoped split cursors resume on the index that issued them.
 
 The provisional initial lesson dispatch change addresses a Start race present on `dev`. The transaction settling the first job queues the second, so the first lesson normally becomes ready before generation of the second begins. Each successful generation matches pinned `dev` at 58 document reads, 58 index ranges and 20 writes, including the second lease at 11 reads, 12 ranges and one write. Plan acceptance adds one read and one write to link the initial jobs. When the second job has already started, the five-minute fallback adds one invocation and one transaction. It returns `superseded` after one document read, one index range and zero writes. The complete successful workflow, including acceptance and the fallback, uses 137 document reads, 134 index ranges and 52 writes. Pinned `dev` uses 135, 133 and 51 respectively.
 

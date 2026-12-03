@@ -64,6 +64,7 @@ import { MeasurementItemBoundsError } from '../shared/learn-v2-measurement-item-
 import { readLearnDelayedCheckBinding } from './lib/learnV2DelayedDelivery';
 import { hasLearnSessionReflowAuthority, requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks';
 import { settleSessionContentJob } from './lib/learnV2SessionContentJobs';
+import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow';
 
 const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
@@ -1066,6 +1067,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const session = requireSeparation(await readSeparationSession(bounded, args.tokenIdentifier, content));
       await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
       await registerEqualGroupsSession(bounded, job, session);
+      const checks = await bounded.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_pilotDeliverySessionId', q =>
+        q.eq('userId', args.tokenIdentifier).eq('pilotDeliverySessionId', input.session._id)).take(2);
+      const cold = checks[0];
+      if (checks.length === 1 && cold?.purpose.kind === 'measurement_cold' && cold.contextPins.kind === 'planned_measurement'
+        && cold.learningVoidId === packScope.learningVoidId) await recordPilotDeliveryWitness(bounded, cold);
     }
     await settleSessionContentJob(ctx, job, {
       status: "succeeded",

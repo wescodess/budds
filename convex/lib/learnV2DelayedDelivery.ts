@@ -15,6 +15,7 @@ import { measurementCanvasReason, measurementCaseExposed, measurementFlowReason,
 import { materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './learnV2MeasurementDueWork'
 import { isCheckFailurePhase, patchOrdinaryLearnCheckClosure, pilotCheckDisposition } from './learnV2PilotCheckDisposition'
 import { readPilotCheckDisposition } from './learnV2PilotStimulusExposure'
+import { recordPilotDeliveryWitness } from './learnV2PilotDeliveryWindow'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { masteryScopeKey } from './learnV2MasteryScope'
 import { privacyDigest } from './learnV2ResponsePrivacy'
@@ -159,8 +160,10 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   if (row.purpose.kind !== 'measurement_delayed' && !cold || row.assessmentPins.kind !== 'measurement') return blocked('pins_mismatch')
   const userId = assignment.userId
   const canvasSurface = learnCheckUsesCanvasSurface(assignment)
-  if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id)
+  if (row.contextPins.kind === 'session' && existing?.userId === userId && existing.assessmentOpportunityId === row._id && priorContent?.assessmentOpportunityId === row._id) {
+    await recordPilotDeliveryWitness(ctx, row)
     return { kind: 'ready', sessionId: existing._id, scheduledStartAt: existing.scheduledStartAt }
+  }
   const item = (await ctx.db.get(row.assessmentPins.itemPins.itemId))!
   const timezone = row.purpose.kind === 'measurement_delayed' ? row.purpose.clock.timezone : assignment.enrollmentTimezone
   const purpose = cold ? 'measurement_cold' as const : 'measurement_delayed' as const
@@ -221,7 +224,9 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     schedulerVersion: VERSION, auditReasonCode: undefined })
   await ctx.db.patch(row._id, { contextPins: { ...contextPins, ...(canvasPins ? { canvas: canvasPins } : {}) }, revision: row.revision + 1,
     ...(assignment.checkSurface ? { deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true } } : {}) })
-  await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
+  const bound = (await ctx.db.get(row._id))!
+  await recordPilotDeliveryWitness(ctx, bound)
+  await writeMeasurementOpportunityFact(ctx, assignment, bound)
   return { kind: 'ready', sessionId, scheduledStartAt: row.openAt }
 }
 

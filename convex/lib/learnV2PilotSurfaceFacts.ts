@@ -6,8 +6,13 @@ type Opportunity = Doc<'learnAssessmentOpportunities'>
 async function recordSurfaceLoss(ctx: MutationCtx, rows: Opportunity[], effectiveAt: number) {
   if (rows.length > 8) throw new Error('Pilot delivery surface exceeds its check inventory')
   for (const row of rows) {
-    if (row.pilotScoped !== true || !row.pilotDeliveryWitness || row.submissionId || effectiveAt >= row.closeAt
-      || row.pilotSurfaceLostAt !== undefined) continue
+    if (row.pilotScoped !== true || row.submissionId || effectiveAt >= row.closeAt || !['preparing', 'ready', 'test_open'].includes(row.phase)
+      || row.pilotSurfaceLostAt !== undefined && (row.pilotSurfaceLostAt >= row.openAt || effectiveAt < row.openAt)) continue
+    if (!row.pilotDeliveryWitness && row.contextPins.kind === 'session') {
+      // Delayed checks can still carry the cold check's pins before they bind.
+      const session = await ctx.db.get(row.contextPins.studySessionId)
+      if (session?.userId !== row.userId || session.assessmentOpportunityId !== row._id) continue
+    }
     await ctx.db.patch(row._id, { pilotSurfaceLostAt: effectiveAt })
   }
 }
@@ -25,7 +30,7 @@ async function recordPilotSessionSurfaceLoss(ctx: MutationCtx, userId: string, s
     ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_pilotDeliverySessionId', q =>
       q.eq('userId', userId).eq('pilotDeliverySessionId', sessionId)).take(9),
   ])
-  await recordSurfaceLoss(ctx, [...new Map([...bound, ...cold].map(row => [row._id, row])).values()], effectiveAt)
+  await recordSurfaceLoss(ctx, [...bound, ...cold.filter(row => row.contextPins.kind === 'planned_measurement' && row.contextPins.checkSurface?.surface !== 'canvas')], effectiveAt)
 }
 
 export async function recordPilotSurfaceMutation(ctx: MutationCtx, userId: string, id: string, fields: Readonly<Record<string, unknown>> | null) {

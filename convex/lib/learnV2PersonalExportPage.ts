@@ -12,7 +12,9 @@ const prefix = 'learn-v2.personal-content-page.v1:'
 const continuation = z.object({
   owner: z.string(), collection: z.enum(PERSONAL_RESPONSE_COLLECTIONS),
   pending: z.array(z.string()).min(1).max(8), cursor: z.string(), done: z.boolean(),
+  splitCursor: z.string().nullish(), pageStatus: z.enum(['SplitRecommended', 'SplitRequired']).nullish(),
 }).strict()
+type PagePosition = Pick<z.infer<typeof continuation>, 'cursor' | 'done' | 'splitCursor' | 'pageStatus'>
 
 type OwnerCollection = Exclude<PersonalExportCollection, 'quizAnswerAssessments' | 'audioOverviewEpisodes' | 'audioOverviewAlignments'>
 type PageOptions = { cursor: string | null, numItems: number }
@@ -47,8 +49,7 @@ export async function personalOwnerPage<C extends OwnerCollection>(ctx: QueryCtx
 export async function personalResponsePage<C extends Collection, R>(ctx: QueryCtx, userId: string, collection: C,
   options: { cursor: string | null, numItems: number }, project: (row: Doc<C>) => Promise<R>) {
   let rows: Doc<C>[]
-  let cursor: string
-  let done: boolean
+  let position: PagePosition
   if (options.cursor?.startsWith(prefix)) {
     const parsed = continuation.parse(JSON.parse(options.cursor.slice(prefix.length)))
     if (parsed.owner !== userId || parsed.collection !== collection) throw new Error('Export continuation unavailable')
@@ -60,14 +61,12 @@ export async function personalResponsePage<C extends Collection, R>(ctx: QueryCt
       if (row && row.userId !== userId) throw new Error('Export continuation unavailable')
       if (row) rows.push(row)
     }
-    cursor = parsed.cursor
-    done = parsed.done
+    position = parsed
   }
   else {
     const result = await personalOwnerPage(ctx, userId, collection, options)
     rows = result.page
-    cursor = result.continueCursor
-    done = result.isDone
+    position = { cursor: result.continueCursor, done: result.isDone, splitCursor: result.splitCursor, pageStatus: result.pageStatus }
   }
   rows = await personalArchiveRows(ctx, userId, collection, rows, usesOrdinaryExportPartition(collection, options.cursor))
   const page: R[] = []
@@ -79,6 +78,9 @@ export async function personalResponsePage<C extends Collection, R>(ctx: QueryCt
     if (privacyReadBudgetExhausted(ctx)) break
   }
   const pending = rows.slice(page.length).map(row => row._id)
-  if (pending.length) return { page, isDone: false, continueCursor: prefix + JSON.stringify({ owner: userId, collection, pending, cursor, done }) }
-  return { page, isDone: done, continueCursor: cursor }
+  const { cursor, done, splitCursor, pageStatus } = position
+  const split = splitCursor != null || pageStatus != null ? { splitCursor, pageStatus } : {}
+  if (pending.length) return { ...split, page, isDone: false,
+    continueCursor: prefix + JSON.stringify({ owner: userId, collection, pending, cursor, done, ...split }) }
+  return { ...split, page, isDone: done, continueCursor: cursor }
 }
