@@ -32,6 +32,14 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 
 ## Log
 
+### 2026-12-03 learn-delayed-check: terminal Canvas card promised a Today row
+
+- Source: [#609](https://github.com/wescodess/budds/issues/609), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 15A
+- Words: "Use neutral copy without a future-row or replacement promise."
+- Type: not captured
+- Judges: flagged
+- Promotion: the [Canvas check copy regression](../../tests/component/learn-adaptive/canvas-check.test.ts) pins the body when the check was never opened and when an opened check is cancelled or abandoned, and rejects cause, Today or replacement wording. The exact wording awaits owner confirmation; see the [decision record](learn-delayed-check/decision.md#owner-decision-2026-12-03)
+
 ### 2026-12-03 Today: small summaries, mismatched Leave name, offline banner contrast
 
 - Source: [#597](https://github.com/wescodess/budds/issues/597), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 14A
