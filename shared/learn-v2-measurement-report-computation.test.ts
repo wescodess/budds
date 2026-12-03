@@ -632,3 +632,12 @@ it.each(['system_due_work_late', 'system_check_capacity'])('counts a never-playa
   expect(lateCell.reasonCodes).not.toContain('unknown_prior_state')
   expect(missedCell.reasonCodes).not.toContain(reason)
 })
+
+it.each(['system_due_work_late', 'system_check_capacity'] as const)('preserves the cold disposition on a saved snapshot with %s', async reason => {
+  const { episode, watermark } = await computationEpisode(1, { cold: null, delayed: null })
+  const saved = learnReportEpisodeSnapshotSchema.parse({ ...episode, coldClosureReason: reason, disposition: 'missing_cold', reasonCodes: [reason] })
+  const result = cell(await buildLearningMeasurementReport(await computationInput([watermark, saved])))
+  expect(result.counts).toMatchObject({ maturedEpisodes: 1, comparablePairs: 0,
+    dispositions: { missing_cold: 1, missing_delayed: 0 } })
+  expect(result.reasonCodes).toContain(reason)
+})

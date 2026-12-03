@@ -31,6 +31,7 @@ export const LEARN_V2_REPORT_DISPOSITIONS = [
   'missing_cold', 'missing_delayed', 'abandoned', 'assisted_contaminated', 'invalid_item_novelty', 'evidence_unavailable',
   'pin_flow_treatment_mismatch', 'access_provider_blocked', 'scoring_pending', 'reconciliation_required', 'valid_scored',
 ] as const
+export const LEARN_REPORT_CHECK_CLOSURE_DISPOSITIONS = ['missing_cold', 'missing_delayed', 'abandoned', 'invalid_item_novelty', 'evidence_unavailable'] as const
 export const LEARN_V2_REPORT_RESPONSE_KINDS = ['keyed', 'numeric', 'ordered', 'bounded_rubric'] as const
 export const LEARN_V2_REPORT_STARTING_BANDS = ['0_40', '40_80', '80_100', 'unknown', 'all'] as const
 export const LEARN_V2_REPORT_SENSITIVITY_POLICY_VERSION = 'learn-v2.exclude-observed-instrumentation-flags.v1' as const
@@ -39,6 +40,7 @@ type LearnReportPopulation = typeof LEARN_REPORT_POPULATIONS[number]
 export const LEARN_REPORT_ADMISSION_STATUSES = ['not_admitted', 'withheld', 'published'] as const
 export const learnReportStatusSchema = z.enum(LEARN_V2_REPORT_STATUSES)
 export const learnReportDispositionSchema = z.enum(LEARN_V2_REPORT_DISPOSITIONS)
+const closureDispositionSchema = z.enum(LEARN_REPORT_CHECK_CLOSURE_DISPOSITIONS)
 export const learnReportOpportunityStatusSchema = z.union([learnAssessmentPhaseSchema, z.enum(['pending', 'eligible', 'blocked'])])
 const sourceCoverage = z.enum(['complete', 'unknown'])
 const count = z.number().int().min(0).max(LEARN_MEASUREMENT_STORAGE_LIMITS.maxReportEpisodes)
@@ -167,10 +169,12 @@ export const learnReportEpisodeSnapshotSchema = z.strictObject({
   replacementClock: learnAssessmentClockSchema.nullable(),
   replacementAcceptance: learnReportAcceptanceSnapshotSchema.nullable(), replacement: learnReportResultSnapshotSchema.nullable(),
   replacementPolicy: learnReportReplacementPolicySchema.nullable(), operationalEligibility: z.enum(['pending', 'eligible', 'blocked']),
-  disposition: learnReportDispositionSchema, reasonCodes: learnReasonCodesSchema, mixedFlow: z.boolean(), treatmentEpochChanged: z.boolean(),
+  disposition: learnReportDispositionSchema, closureDisposition: closureDispositionSchema.optional(),
+  reasonCodes: learnReasonCodesSchema, mixedFlow: z.boolean(), treatmentEpochChanged: z.boolean(),
 }).refine(value => (value.cold === null || value.cold.kind === 'measurement_cold')
   && (value.delayed === null || value.delayed.kind === 'measurement_delayed')
   && (value.replacement === null || value.replacement.kind === 'measurement_delayed'), 'Incorrect measurement endpoint kind')
+  .refine(value => value.closureDisposition === undefined || value.closureDisposition === value.disposition, 'Inconsistent check closure disposition')
   .refine(value => value.assignment.status === 'admitted' || (value.horizonDays === 7 && value.clock === null
     && value.replacementClock === null && value.coldOpportunityId === null && value.originalOpportunityId === null && value.replacementOpportunityId === null
     && value.coldAcceptance === null && value.delayedAcceptance === null && value.replacementAcceptance === null
@@ -205,6 +209,7 @@ export const learnReportFirstClaimSnapshotSchema = z.strictObject({
   stateAtEligibility: learnReportCapturedMasteryStateSchema, stateAtAcceptance: learnReportCapturedMasteryStateSchema.nullable(), acceptance: learnReportAcceptanceSnapshotSchema.nullable(),
   result: learnReportResultSnapshotSchema.nullable(),
   unresolvedReason: learnCodeSchema.nullable(),
+  closureDisposition: closureDispositionSchema.optional(),
   inventoryLossReason: z.literal('novel_item_unavailable').optional(),
 }).refine(value => acceptedResultMatches(value.acceptance, value.result)
   && ((value.acceptance === null) === (value.stateAtAcceptance === null)), 'First-slot results and state require their accepted submission')
@@ -387,6 +392,7 @@ export type LearnReportLinkedFirstSlot = z.infer<typeof learnReportLinkedFirstSl
 const linkedFirstSlotSnapshot = learnReportLinkedFirstSlotSchema.safeExtend({
   stateAtEligibility: z.union([masteryState, z.literal('unknown')]), stateAtAcceptance: z.union([masteryState, z.literal('unknown')]).nullable(),
   acceptance: learnReportAcceptanceSnapshotSchema.nullable(), result: learnReportResultSnapshotSchema.nullable(), unresolvedReason: learnCodeSchema.nullable(),
+  closureDisposition: closureDispositionSchema.optional(),
   inventoryLossReason: z.literal('novel_item_unavailable').optional(),
 }).refine(value => acceptedResultMatches(value.acceptance, value.result)
   && ((value.acceptance === null) === (value.stateAtAcceptance === null)), 'First-slot results and state require their accepted submission')
@@ -864,6 +870,8 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   const coldReplacement = row.coldReplacement
   const useColdReplacement = row.replacementPolicy?.kind === 'predeclared' && coldReplacement !== null
   const useDelayedReplacement = row.replacementPolicy?.kind === 'predeclared' && row.replacementOpportunityId !== null
+  const closureDisposition = useColdReplacement || useDelayedReplacement ? null : row.closureDisposition
+    ?? (row.coldClosureReason && row.disposition !== 'valid_scored' ? row.disposition : null)
   const selectedCold = useColdReplacement ? coldReplacement.result : row.cold
   const selectedColdAcceptance = useColdReplacement ? coldReplacement.acceptance : row.coldAcceptance
   const selectedDelayed = useDelayedReplacement ? row.replacement : row.delayed
@@ -885,7 +893,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   const delayed = delayedValid ? selectedDelayed : null
   const originalExcluded = ['abandoned', 'assisted_contaminated', 'invalid_item_novelty', 'evidence_unavailable',
     'pin_flow_treatment_mismatch', 'access_provider_blocked', 'reconciliation_required'].includes(row.disposition)
-  const pair = !row.mixedFlow && !row.treatmentEpochChanged && (!(originalExcluded && !useColdReplacement && !useDelayedReplacement))
+  const pair = !closureDisposition && !row.mixedFlow && !row.treatmentEpochChanged && (!(originalExcluded && !useColdReplacement && !useDelayedReplacement))
     && comparableReportPair(cold, delayed)
   const assigned = horizon === 7 ? assignment.assignedDay7 : assignment.assignedDay30
   const stage = assigned ? slotStage(row.clock, assignment.anchorAt, cutoff) : 'not_assigned'
@@ -899,9 +907,12 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
   if (!familyValid || (cold && delayed && !comparableReportPair(cold, delayed))) reasons.push('invalid_item_novelty')
   if (coldPinConflicts.length || delayedPinConflicts.length) reasons.push(...coldPinConflicts, ...delayedPinConflicts, 'pin_flow_treatment_mismatch')
   if (assignment.historyStatus === 'unknown') reasons.push('unknown_history')
-  if (!cold && !coldPinConflicts.length && (!row.coldClosureReason || useColdReplacement)) reasons.push('missing_cold')
-  if (!delayed && !delayedPinConflicts.length) reasons.push('missing_delayed')
-  if (row.disposition !== 'valid_scored' && !['missing_cold', 'missing_delayed'].includes(row.disposition)) reasons.push(row.disposition)
+  if (closureDisposition) reasons.push(closureDisposition)
+  else {
+    if (!cold && !coldPinConflicts.length && (!row.coldClosureReason || useColdReplacement)) reasons.push('missing_cold')
+    if (!delayed && !delayedPinConflicts.length) reasons.push('missing_delayed')
+    if (row.disposition !== 'valid_scored' && !['missing_cold', 'missing_delayed'].includes(row.disposition)) reasons.push(row.disposition)
+  }
   const linked = coldReplacement !== null || row.replacementOpportunityId !== null
   const secondaryCold = coldReplacement ? coldReplacement.result : row.cold
   const secondaryDelayed = row.replacementOpportunityId ? row.replacement : row.delayed
@@ -919,7 +930,7 @@ function computeEpisodeRow(row: ReportEpisode, horizon: 7 | 30, cutoff: number):
     known: assignment.sourceCoverage === 'complete' && assignment.historyStatus !== 'unknown' && stage !== 'unknown', reasons: [...new Set(reasons)],
     observation: reportObservation(row.learnerKey, cold, delayed, pair),
     secondary: linked ? reportObservation(row.learnerKey, secondaryColdValid ? secondaryCold : null, secondaryDelayedValid ? secondaryDelayed : null, secondaryPair) : null,
-    disposition: reportDisposition(reasons, pair), eligible: row.operationalEligibility === 'eligible',
+    disposition: closureDisposition ?? reportDisposition(reasons, pair), eligible: row.operationalEligibility === 'eligible',
     acceptedCold: acceptedBy(selectedColdAcceptance, cutoff), accepted: acceptedBy(selectedDelayedAcceptance, cutoff), validCold: cold !== null, validDelayed: delayed !== null,
     replacementAccepted: acceptedBy(coldReplacement?.acceptance ?? null, cutoff) || acceptedBy(row.replacementAcceptance, cutoff),
     replacementValid: (coldReplacement !== null && secondaryColdValid) || (row.replacementOpportunityId !== null && secondaryDelayedValid),
@@ -963,7 +974,7 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
   const inventoryLoss = row.inventoryLossReason === 'novel_item_unavailable' && row.acceptance === null
   const stateEligible = ['independent', 'retained'].includes(row.stateAtEligibility)
     && (row.stateAtAcceptance === null || ['independent', 'retained'].includes(row.stateAtAcceptance))
-  const valid = timeEligible && stateEligible && row.unresolvedReason === null
+  const valid = timeEligible && stateEligible && row.unresolvedReason === null && row.closureDisposition === undefined
     && validReportResult(result, cutoff, row.stratum.scorerConfiguration, row.clock, true)
     && (row.stratum.familyId === null || result?.familyRevision === row.stratum.familyRevision)
     && row.stratum.familyValidationStatus !== 'quarantined'
@@ -976,11 +987,12 @@ function computeClaimRow(row: ReportClaim, cutoff: number, cold: ReportResult | 
     reasons.push(row.unresolvedReason)
     if (!systemLate && !LEARN_V2_REPORT_DISPOSITIONS.includes(row.unresolvedReason as z.infer<typeof learnReportDispositionSchema>)) reasons.push('reconciliation_required')
   }
-  if (!valid && !row.acceptance) reasons.push('missing_delayed')
+  if (row.closureDisposition) reasons.push(row.closureDisposition)
+  else if (!valid && !row.acceptance) reasons.push('missing_delayed')
   const value = valid && result ? (result.scorePercent < result.thresholdPercent ? 1 : 0) : null
   return { learnerKey: row.learnerKey, band: reportBand(cold), stage: slotStage(row.clock, row.claim.firstIndependentAt, cutoff), known: stateKnown,
     reasons: [...new Set(reasons)], observation: { learnerKey: row.learnerKey, value, lower: value ?? 0, upper: value ?? 1 }, secondary: null,
-    disposition: reportDisposition(reasons, valid), eligible: stateEligible && !systemLate && !inventoryLoss, acceptedCold: false, accepted: acceptedBy(row.acceptance, cutoff),
+    disposition: row.closureDisposition ?? reportDisposition(reasons, valid), eligible: stateEligible && !systemLate && !inventoryLoss, acceptedCold: false, accepted: acceptedBy(row.acceptance, cutoff),
     validCold: false, validDelayed: valid, replacementAccepted: false, replacementValid: false, primaryIncluded: false,
     paste: result?.pasteObserved ?? 'unknown', focus: result?.focusLossObserved ?? 'unknown', order: 'unknown', observedOrder: 'unknown', coldForm: 'unknown',
     delayedForm: 'unknown', observedColdForm: null, observedDelayedForm: acceptedBy(row.acceptance, cutoff) ? result?.formLabel ?? 'unknown' : null }

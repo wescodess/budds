@@ -5,7 +5,7 @@ import {
   LEARN_V2_REPORT_STATUSES, LEARN_V2_REPORT_DISPOSITIONS, type learnReportMetricSchema, type learnPublishedReportMetricSchema,
   LEARN_REPORT_PUBLICATION_POLICY_VERSION,
   LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION,
-  LEARN_REPORT_COLD_CLOSURE_REASONS,
+  LEARN_REPORT_COLD_CLOSURE_REASONS, LEARN_REPORT_CHECK_CLOSURE_DISPOSITIONS,
   type learnReportAssignmentSnapshotSchema, type learnReportResultSnapshotSchema, type learnReportInputSnapshotSchema,
 } from '../../shared/learn-v2-measurement-report'
 
@@ -13,6 +13,7 @@ const literals = <const T extends string>(values: readonly T[]) => v.union(...va
 const nullableNumber = v.union(v.number(), v.null())
 const nullableString = v.union(v.string(), v.null())
 const sourceCoverage = literals(['complete', 'unknown'])
+const closureDisposition = v.optional(literals(LEARN_REPORT_CHECK_CLOSURE_DISPOSITIONS))
 const checkSurface = literals(['today', 'canvas'])
 const responseKind = literals(LEARN_V2_REPORT_RESPONSE_KINDS)
 const familyStatus = literals(['provisional_equivalent', 'empirically_supported', 'quarantined', 'retired', 'unknown'])
@@ -142,14 +143,14 @@ export const learnReportInputSnapshotValidator = v.union(
     originalOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()), replacementOpportunityId: v.union(v.id('learnAssessmentOpportunities'), v.null()),
     coldAcceptance: nullableAcceptance, delayedAcceptance: nullableAcceptance, cold: nullableResult, delayed: nullableResult, coldReplacement: v.union(coldReplacement, v.null()),
     replacementClock: v.union(reportClock, v.null()), replacementAcceptance: nullableAcceptance, replacement: nullableResult, replacementPolicy: v.union(replacementPolicy, v.null()),
-    operationalEligibility: literals(['pending', 'eligible', 'blocked']), disposition: literals(LEARN_V2_REPORT_DISPOSITIONS), reasonCodes: v.array(v.string()),
+    operationalEligibility: literals(['pending', 'eligible', 'blocked']), disposition: literals(LEARN_V2_REPORT_DISPOSITIONS), closureDisposition, reasonCodes: v.array(v.string()),
     mixedFlow: v.boolean(), treatmentEpochChanged: v.boolean(),
   }),
   v.object({ kind: v.literal('first_check_claim'), ...computationKeys,
     stratum: learnReportFirstSlotStratumValidator, claim: firstCheckClaim,
     firstCheckOpportunityId: v.id('learnAssessmentOpportunities'), checkSequence: v.number(), clock: reportClock,
     stateAtEligibility: learnReportCapturedMasteryStateValidator, stateAtAcceptance: v.union(learnReportCapturedMasteryStateValidator, v.null()), acceptance: nullableAcceptance,
-    result: nullableResult, unresolvedReason: nullableString, inventoryLossReason: v.optional(v.literal('novel_item_unavailable')),
+    result: nullableResult, unresolvedReason: nullableString, closureDisposition, inventoryLossReason: v.optional(v.literal('novel_item_unavailable')),
   }),
   v.object({ kind: v.literal('first_check_claim_v2'), version: v.literal(LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION), ...computationKeys,
     claim: v.object({ ...firstCheckClaim.fields, claimSequence: v.literal(1) }),
@@ -160,6 +161,6 @@ export const learnReportInputSnapshotValidator = v.union(
       v.object({ kind: v.literal('linked'), firstCheckOpportunityId: v.id('learnAssessmentOpportunities'), checkSequence: v.literal(1),
         linkedAt: v.number(), clock: reportClock, stratum: learnReportFirstSlotStratumValidator,
         stateAtEligibility: v.union(masteryState, v.literal('unknown')), stateAtAcceptance: v.union(masteryState, v.literal('unknown'), v.null()),
-        acceptance: nullableAcceptance, result: nullableResult, unresolvedReason: nullableString, inventoryLossReason: v.optional(v.literal('novel_item_unavailable')) })),
+        acceptance: nullableAcceptance, result: nullableResult, unresolvedReason: nullableString, closureDisposition, inventoryLossReason: v.optional(v.literal('novel_item_unavailable')) })),
   }),
 ) satisfies Validator<z.infer<typeof learnReportInputSnapshotSchema>, 'required', string>

@@ -13,6 +13,7 @@ import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessme
 import type { LearnScorerBinding } from '../shared/learn-v2-measurement'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignment'
+import { closeUnplayableLearnCheck } from './lib/learnV2MeasurementDueWork'
 import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import {
@@ -134,12 +135,17 @@ async function pilot(lossFixture = false, labels = 'ABC', teachFirst = false,
 }
 
 type Pilot = Awaited<ReturnType<typeof pilot>>
-async function openTodayCold(f: Pick<Pilot, 't' | 'owner' | 'begun' | 'graph'>, studySessionId = f.graph.studySessionId, seal = true) {
+async function enrollTodayCold(f: Pick<Pilot, 't' | 'owner' | 'begun' | 'graph'>, studySessionId = f.graph.studySessionId) {
   const enrolled = await f.owner.mutation(measurement.enrollProspect, { studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
   expect(enrolled).toMatchObject({ status: 'admitted' })
   const cold = await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
     q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique())
   if (!cold) throw new Error('Expected enrolled cold check')
+  return cold
+}
+
+async function openTodayCold(f: Pick<Pilot, 't' | 'owner' | 'begun' | 'graph'>, studySessionId = f.graph.studySessionId, seal = true) {
+  const cold = await enrollTodayCold(f, studySessionId)
   const opened = await f.owner.mutation(api.learnV2SessionContent.startStudySession, { studySessionId,
     expectedSessionRevision: 2, expectedContentRevision: 1, entryPoint: 'today', idempotencyKey: `equal_groups_cold_start_${studySessionId}` })
   if (opened.status !== 'assessment' || opened.deliveryGrant?.status !== 'granted') throw new Error(JSON.stringify(opened))
@@ -230,6 +236,21 @@ async function checkReportDispositions(f: Pilot, assignmentId: Id<'learnMeasurem
     falseMastery: cells.find(cell => cell.metric === 'false_mastery_next_delayed.v1') }
 }
 
+type SystemLossDisposition = 'missing_cold' | 'missing_delayed' | 'evidence_unavailable'
+
+async function expectSystemLossReport(f: Pilot, assignmentId: Id<'learnMeasurementAssignments'>, reasonCode: string,
+  episodeDisposition: SystemLossDisposition, firstDisposition: SystemLossDisposition | null) {
+  const report = await checkReportDispositions(f, assignmentId)
+  expect(report.episode).toMatchObject({ disposition: episodeDisposition, closureDisposition: episodeDisposition, reasonCodes: expect.arrayContaining([reasonCode]) })
+  expect(report.gain).toMatchObject({ counts: { maturedEpisodes: 1, comparablePairs: 0,
+    dispositions: { missing_cold: 0, missing_delayed: 0, evidence_unavailable: 0, [episodeDisposition]: 1 } } })
+  if (firstDisposition) {
+    expect(report.first).toMatchObject({ kind: 'first_check_claim_v2', firstSlot: { kind: 'linked', unresolvedReason: reasonCode, closureDisposition: firstDisposition } })
+    expect(report.falseMastery).toMatchObject({ counts: { maturedClaims: 1, checkedClaims: 0, failedClaims: 0,
+      dispositions: { missing_cold: 0, missing_delayed: 0, evidence_unavailable: 0, [firstDisposition]: 1 } } })
+  } else expect(report.falseMastery).toBeUndefined()
+}
+
 test('reserve first publishes exact proofs for the whole pack lesson and opens its first practice', async () => {
   const f = await pilot(false, 'ABCD')
   expect(vi.isMockFunction(measurementItemAdapters.compare)).toBe(false)
@@ -306,7 +327,12 @@ test('ungranted ordinary cases with the same stimulus do not prevent pilot enrol
     .resolves.toMatchObject({ status: 'admitted' })
 })
 
-test.each(['enrollment', 'cold closure', 'delayed closure'] as const)('incomplete legacy novelty verification settles as a system loss during %s', async stage => {
+test.each([
+  ['enrollment', null, null],
+  ['cold closure', 'missing_cold', null],
+  ['delayed closure', 'missing_delayed', null],
+  ['first-check closure', 'missing_delayed', 'missing_delayed'],
+] as const)('incomplete legacy novelty verification settles as a system loss during %s', async (stage, episodeDisposition, firstDisposition) => {
   const f = await pilot()
   await f.reserve()
   await f.publish()
@@ -315,15 +341,13 @@ test.each(['enrollment', 'cold closure', 'delayed closure'] as const)('incomplet
   let checkId: Id<'learnAssessmentOpportunities'> | undefined
   if (stage === 'cold closure') {
     vi.spyOn(Math, 'random').mockReturnValue(0)
-    const enrolled = await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
-    if (enrolled.status !== 'admitted' || !enrolled.assignmentId) throw new Error('Expected cold admission')
-    const cold = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
-      q.eq('userId', userId).eq('assignmentId', enrolled.assignmentId!).eq('horizonDays', undefined)).unique()))!
+    const cold = await enrollTodayCold(f)
     checkId = cold._id
     vi.setSystemTime(cold.closeAt)
-  } else if (stage === 'delayed closure') {
+  } else if (stage !== 'enrollment') {
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const { assessmentOpportunityId } = await openTodayCold(f)
+    if (firstDisposition) await seedIndependentBasis(f, assessmentOpportunityId)
     await materialize()
     const delayed = await f.t.run(async ctx => {
       const cold = (await ctx.db.get(assessmentOpportunityId))!
@@ -333,7 +357,7 @@ test.each(['enrollment', 'cold closure', 'delayed closure'] as const)('incomplet
     checkId = delayed._id
     vi.setSystemTime(delayed.closeAt)
   }
-  const label = stage === 'delayed closure' ? 'B' : 'A'
+  const label = episodeDisposition === 'missing_delayed' ? 'B' : 'A'
   const form = f.members.find(member => member.formLabel === label)!
   const { scenarioFingerprint } = await normalizedInstructionalCaseFingerprints(form.prompt, form.referenceSolution)
   await f.t.run(async ctx => {
@@ -360,8 +384,51 @@ test.each(['enrollment', 'cold closure', 'delayed closure'] as const)('incomplet
     expect(await f.t.run(ctx => ctx.db.get(checkId!))).toEqual(before)
     vi.setSystemTime(Date.now() + fifteenMinutes)
     await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
-    expect(await f.t.run(ctx => ctx.db.get(checkId!))).toMatchObject({ phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'system_due_work_late' })
+    const closed = (await f.t.run(ctx => ctx.db.get(checkId!)))!
+    expect(closed).toMatchObject({ phase: 'abandoned', operationalEligibility: 'blocked', reasonCode: 'system_due_work_late' })
+    if (stage === 'cold closure') {
+      const day7 = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+        q.eq('userId', userId).eq('assignmentId', closed.assignmentId).eq('horizonDays', 7)).unique()))!
+      vi.setSystemTime(day7.closeAt)
+      await expect(materialize()).resolves.toMatchObject({ status: 'processed', complete: true })
+    }
+    await expectSystemLossReport(f, closed.assignmentId!, 'system_due_work_late', episodeDisposition!, firstDisposition)
   }
+})
+
+test.each([
+  ['cold', 'system_check_capacity', 'missing_cold', null],
+  ['delayed', 'system_check_capacity', 'missing_delayed', null],
+  ['first check', 'system_check_capacity', 'missing_delayed', 'missing_delayed'],
+  ['cold', 'evidence_unavailable', 'evidence_unavailable', null],
+  ['delayed', 'evidence_unavailable', 'evidence_unavailable', null],
+  ['first check', 'evidence_unavailable', 'evidence_unavailable', 'evidence_unavailable'],
+] as const)('counts a %s closure with %s using its normalized disposition', async (kind, reasonCode, episodeDisposition, firstDisposition) => {
+  const f = await pilot()
+  await f.reserve()
+  await f.publish()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  const materialize = () => f.t.mutation(makeFunctionReference<'mutation', { userId: string }>(
+    'learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  const cold = kind === 'cold' ? await enrollTodayCold(f)
+    : await openTodayCold(f).then(({ assessmentOpportunityId }) => f.t.run(ctx => ctx.db.get(assessmentOpportunityId)))
+  if (!cold) throw new Error('Expected cold check')
+  const close = (id: Id<'learnAssessmentOpportunities'>) => f.t.run(async ctx => {
+    const row = (await ctx.db.get(id))!
+    const assignment = (await ctx.db.get(row.assignmentId!))!
+    if (assignment.status !== 'admitted') throw new Error('Expected admitted assignment')
+    await closeUnplayableLearnCheck(ctx, assignment, row, reasonCode)
+  })
+  if (kind === 'cold') await close(cold._id)
+  if (kind === 'first check') await seedIndependentBasis(f, cold._id)
+  await materialize()
+  const delayed = (await f.t.run(ctx => ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_assignmentId_and_horizonDays', q =>
+    q.eq('userId', userId).eq('assignmentId', cold.assignmentId).eq('horizonDays', 7)).unique()))!
+  if (kind !== 'cold') await close(delayed._id)
+  vi.setSystemTime(delayed.closeAt)
+  await materialize()
+  expect(await f.t.run(ctx => ctx.db.get(kind === 'cold' ? cold._id : delayed._id))).toMatchObject({ phase: 'cancelled', reasonCode })
+  await expectSystemLossReport(f, cold.assignmentId!, reasonCode, episodeDisposition, firstDisposition)
 })
 
 type NoveltyCase = {

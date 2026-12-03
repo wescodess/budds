@@ -2,6 +2,16 @@
   "baseline": "245320726c088cfc9fc3dfaebab3bd85f82d69fa",
   "personalZipSha256": "b758844bcb856c6da6bd094c0741fe4dcea8a90d670f92267e058175a07b0c7d",
   "requests": {
+    "audio.generate.explicit": {
+      "ranges": 10,
+      "rows": 6,
+      "writes": 3
+    },
+    "audio.generate.folder": {
+      "ranges": 10,
+      "rows": 6,
+      "writes": 3
+    },
     "audio.generate.legacy": {
       "ranges": 4,
       "rows": 3,
@@ -167,6 +177,10 @@
       "rows": 0,
       "writes": 0
     }
+  },
+  "audioLaunchSha256": {
+    "explicit": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3",
+    "folder": "24dd82fdf82bb751e400a3d5d2345e53a643be015d4af5a2d6fde700359aeec3"
   },
   "audioReplaySha256": {
     "align": "19c029e6062611da0b131f0b00621269dbac26768af413b0393a50a50dd2ca49",

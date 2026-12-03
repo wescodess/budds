@@ -258,6 +258,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
         coldAcceptance: coldOutcome.acceptance, delayedAcceptance: delayedOutcome.acceptance, cold: coldOutcome.result, delayed: delayedOutcome.result,
         replacementAcceptance: replacedOutcome.acceptance, replacement: replacedOutcome.result, replacementPolicy: approval.replacementPolicy,
         operationalEligibility: delayed ? operational(delayed.facts) : 'pending',
+        ...(closure ? { closureDisposition: closure.reportDisposition } : {}),
         disposition: closure?.reportDisposition ?? (coldOutcome.assistanceState && coldOutcome.assistanceState !== 'unassisted'
           ? 'assisted_contaminated' : slotDisposition(delayed?.facts ?? [], delayedOutcome)),
         reasonCodes: [...new Set([
@@ -343,6 +344,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
     firstCheckOpportunityId: opportunity._id, checkSequence: slot.checkSequence, clock,
     stateAtEligibility: eligibility?.kind === 'opportunity' ? eligibility.stateAtEligibility ?? 'unknown' : 'unknown',
     stateAtAcceptance: accepted.stateAtAcceptance, acceptance: accepted.acceptance, result: accepted.result,
+    ...(closure ? { closureDisposition: closure.reportDisposition } : {}),
     ...(closure?.reasonCode === 'novel_item_unavailable' ? { inventoryLossReason: closure.reasonCode } : {}),
     unresolvedReason: latest?.kind === 'opportunity' && isLearnSystemMissingReason(latest.reasonCode) && closure?.reasonCode !== 'evidence_unavailable'
       ? latest.reasonCode! : ['valid_scored', 'missing_delayed'].includes(disposition) ? null : disposition }

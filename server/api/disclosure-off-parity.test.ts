@@ -219,8 +219,6 @@ test('off-state Nitro folder chat handles 65 references and classifies the final
 test.each([
   ['outline', outline, () => ({ courseId: r.courseId })],
   ['section', section, () => ({ courseId: r.courseId, sectionId: r.sectionId })],
-  ['audio generation', audioGenerate, () => ({ folderId: s.f.folderId, roomId: r.roomId,
-    scope: { mode: 'folder' }, preferences: { lengthMinutes: 5, complexity: 'beginner' }, idempotencyKey: 'pilot_audio_123456' })],
   ['audio interjection', audioInterject, () => ({ overviewId: r.overviewId, insertedAfterTurnIndex: 0, question: 'Explain' })],
 ] as const)('Nitro %s refuses pilot scope before dispatch', async (_name, handler, args) => {
   await s.t.run(async ctx => {
@@ -444,6 +442,63 @@ test('real audio generate handler retains the completed legacy job result', asyn
   expectRequestCost('audio.generate.legacy', cost, 1)
   expect(generateCompletion).not.toHaveBeenCalled()
 })
+
+async function audioLaunch(mode: 'folder' | 'explicit') {
+  const roomId = await s.t.run(async ctx => {
+    await ctx.db.patch(s.f.documentId, { sourceRevision: `sha256:${'a'.repeat(64)}` })
+    return await ctx.db.insert('audioOverviewRooms', { userId: HELP_OWNER.tokenIdentifier, folderId: s.f.folderId,
+      title: 'New Audio Overview', createdAt: Date.now(), updatedAt: Date.now() })
+  })
+  const launch = vi.fn(async () => Response.json({ accepted: true }, { status: 202 }))
+  const launchEvent = { context: { ...eventContext, cloudflare: { env: { AUDIO_OVERVIEW_WORKFLOW: { fetch: launch } } } } } as never
+  const body = { folderId: s.f.folderId, roomId,
+    scope: mode === 'explicit' ? { mode, documentIds: [s.f.documentId] } : { mode },
+    preferences: { lengthMinutes: 5, complexity: 'beginner' }, hostNames: { hostA: 'Maya', hostB: 'Leo' }, idempotencyKey: 'fresh_audio_request_123456' }
+  return { body, launch, launchEvent }
+}
+
+test.each(['folder', 'explicit'] as const)('ordinary audio launches from a fresh %s reservation within the pinned request budget', async mode => {
+  const { body, launch, launchEvent } = await audioLaunch(mode)
+  vi.mocked(readBody).mockResolvedValue(body)
+  const cost = measureRequestCost()
+  const result = await audioGenerate(launchEvent)
+  expect(result).toMatchObject({ accepted: true, status: 'accepted', duplicate: false, quota: { used: 1 } })
+  expect(setResponseStatus).toHaveBeenCalledWith(launchEvent, 202)
+  expect(launch).toHaveBeenCalledOnce()
+  expect(createHash('sha256').update(JSON.stringify(result)).digest('hex')).toBe(devRequests.audioLaunchSha256[mode])
+  expectRequestCost(`audio.generate.${mode}`, cost, 1)
+  expect(query).not.toHaveBeenCalled()
+  expect(mutation).toHaveBeenCalledOnce()
+})
+
+test.each(['destination', 'explicit source', 'secondary task', 'adopted task', 'reserved job'] as const)(
+  'audio reservation refuses a pilot %s before starting the workflow', async target => {
+    const { body, launch, launchEvent } = await audioLaunch(target === 'explicit source' ? 'explicit' : 'folder')
+    vi.mocked(readBody).mockResolvedValue(body)
+    const existing = target === 'reserved job' ? await audioGenerate(launchEvent) : null
+    launch.mockClear()
+    const taskId = await s.t.run(async ctx => {
+      const userId = HELP_OWNER.tokenIdentifier
+      const folderId = target === 'destination' ? body.folderId : await ctx.db.insert('folders', { userId, name: 'Pilot folder', documentCount: 0 })
+      const markerId = await ctx.db.insert('learnPilotFolderTombstones', { userId, folderId, learningVoidId: s.f.learningVoidId })
+      await ctx.db.patch(folderId, { pilotSpaceId: s.f.learningVoidId })
+      if (existing) await ctx.db.insert('learnPilotRetirementRows', { markerId, table: 'audioOverviewJobs', rowId: existing.jobId, deleted: false })
+      if (target === 'explicit source') await ctx.db.patch(s.f.documentId, { folderId })
+      if (target !== 'secondary task' && target !== 'adopted task') return undefined
+      const prior = (await ctx.db.get(r.jobId))!
+      await ctx.db.patch(prior.taskId, { folderId })
+      if (target === 'adopted task') {
+        const { deriveAudioOverviewJobCapability, hashAudioOverviewJobCapability } = await import('../utils/audio-overview-job-auth')
+        const capability = await deriveAudioOverviewJobCapability('fixture-job-secret', userId, `legacy_${prior.taskId}`)
+        await ctx.db.patch(prior._id, { capabilityHash: await hashAudioOverviewJobCapability(capability) })
+      }
+      return prior.taskId
+    })
+    vi.mocked(readBody).mockResolvedValue(target === 'adopted task' ? { taskId } : { ...body, ...(taskId ? { taskId } : {}) })
+    await expect(audioGenerate(launchEvent)).rejects.toMatchObject({ statusCode: 403, data: { code: 'pilot_space_generation_off' } })
+    expect(launch).not.toHaveBeenCalled()
+  },
+)
 
 test('real audio interject handler retains a ready answer without delivery RPC', async () => {
   const key = 'fixture_interjection_key'

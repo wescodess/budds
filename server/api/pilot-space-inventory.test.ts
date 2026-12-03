@@ -83,8 +83,8 @@ const indirectAuthority: Record<string, Record<string, string>> = {
     createCourseScopedQuiz: 'questions[].sourceDocumentId via teachingDocuments',
   },
   audioOverviewJobs: {
-    request: 'stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
-    adoptLegacyRequest: 'stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
+    request: 'existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
+    adoptLegacyRequest: 'existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments',
   },
   learnAdaptive: { recordContribution: 'normalized source.feature and source.id before loadContributionSource' },
 }
@@ -322,6 +322,10 @@ const secondaryRetirementFixtures = {
   courseSections: [
     { path: 'contentBlocks.entityId', target: 'quizzes' },
   ],
+  courseSourceDocs: [
+    { path: 'courseId', target: 'courses' },
+    { path: 'documentId', target: 'documents' },
+  ],
   flashcardRoomCards: [
     { path: 'metadata.source.documentId', target: 'documents' },
   ],
@@ -527,24 +531,30 @@ test('ordinary saved scopes and document ingestion links remain ordinary after d
   finally { vi.useRealTimers() }
 })
 
-test('activation accepts the retained source ID of an ordinary quiz after document deletion', async () => {
+test.each(['quiz', 'course'] as const)('activation accepts the retained source ID of an ordinary %s after document deletion', async kind => {
   vi.useFakeTimers()
   try {
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
-    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|quiz-source-pilot', Date.now()))
-    const userId = 'https://inventory.example|quiz-source-owner'
+    const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|source-pilot', Date.now()))
+    const userId = 'https://inventory.example|source-owner'
     const owner = t.withIdentity({ tokenIdentifier: userId })
-    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Quiz sources' })
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary sources' })
     const documentId = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Lesson.md', text: 'Ordinary source' })
     await t.mutation(internal.documents.updateDocumentStatus, { id: documentId, status: 'success' })
-    const { quizId } = await owner.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Ordinary quiz', questions: [{
+    const quiz = kind === 'quiz' ? await owner.mutation(api.quizzes.createWithQuestions, { folderId, title: 'Ordinary quiz', questions: [{
       order: 0, question: 'What does the source cover?', type: 'free-response', correctAnswer: 'An ordinary lesson', sourceDocumentId: documentId,
-    }] })
+    }] }) : null
+    const course = kind === 'course' ? await owner.mutation(api.courses.create, {
+      sourceType: 'folder', folderId, title: 'Ordinary course', documentIds: [documentId],
+    }) : null
     await owner.mutation(api.documents.deleteDocument, { id: documentId })
     await t.mutation(internal.learnV2Retention.purgeFolderDocumentSources, { userId, documentId })
     expect(await t.run(ctx => ctx.db.get(documentId))).toBeNull()
-    expect((await owner.query(api.quizzes.getWithQuestions, { id: quizId }))?.questions).toMatchObject([{ sourceDocumentId: documentId }])
-    const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([table]) => table === 'quizQuestions')
+    if (quiz) expect((await owner.query(api.quizzes.getWithQuestions, { id: quiz.quizId }))?.questions).toMatchObject([{ sourceDocumentId: documentId }])
+    if (course) expect(await t.run(ctx => ctx.db.query('courseSourceDocs')
+      .withIndex('by_courseId', q => q.eq('courseId', course.courseId)).unique())).toMatchObject({ documentId })
+    const table = kind === 'quiz' ? 'quizQuestions' : 'courseSourceDocs'
+    const tableIndex = Object.entries(retirementTablePolicy).filter(([, policy]) => policy.kind !== 'authority').findIndex(([name]) => name === table)
     await expect(t.query(internal.learnV2PilotRetirement.readActivationInventoryPage, { markerId, tableIndex, cursor: null }))
       .resolves.toMatchObject({ rowsChecked: 1, unresolvedRows: 0, matches: { classicOrForeignRows: 0 } })
   } finally {
@@ -1245,7 +1255,7 @@ test('all registered Convex generators and reads use the shared boundary or a re
 })
 
 const routes = {
-  'api/audio-overview/generate.post.ts': 'createTeachingHelpGuard',
+  'api/audio-overview/generate.post.ts': 'api.audioOverviewJobs.request',
   'api/audio-overview/interject.post.ts': 'createHelpAdmissionGuard',
   'api/audio-overview/interjections/[interjectionId]/index.delete.ts': 'api.audioOverviewInterjectionsV2.getStatusForOwner',
   'api/audio-overview/interjections/[interjectionId]/media.get.ts': 'api.audioOverviewInterjectionsV2.resolveMediaForOwnerPreparation',
@@ -1274,7 +1284,7 @@ const routes = {
 }
 
 const nitroInputs: Record<string, Record<string, string>> = {
-  'api/audio-overview/generate.post.ts': { folderId: 'teaching guard', taskId: 'pilot inputs and legacy adoption', roomId: 'pilot inputs', 'scope.documentIds': 'teaching scope and pilot inputs' },
+  'api/audio-overview/generate.post.ts': { folderId: 'reservation scope', taskId: 'reservation scope and legacy adoption', roomId: 'reservation scope', 'scope.documentIds': 'reservation source scope' },
   'api/audio-overview/interject.post.ts': { overviewId: 'help admission' },
   'api/audio-overview/interjections/[interjectionId]/index.delete.ts': { interjectionId: 'Convex query and mutation' },
   'api/audio-overview/interjections/[interjectionId]/media.get.ts': { interjectionId: 'Convex owner media' },

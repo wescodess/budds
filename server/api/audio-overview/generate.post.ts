@@ -1,6 +1,7 @@
 import { definePilotRoute } from '../../utils/pilot-space-route'
 import { assertTeachingCommand, createTeachingHelpGuard } from '../../utils/teaching-source-scope'
 import { createHelpAdmissionGuard } from '../../utils/learn-v2-help-admission'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import type { H3Event } from "h3";
@@ -311,7 +312,7 @@ export default definePilotRoute(async (event) => {
         { audioOverviewRooms: body.roomId, tasks: body.taskId })
     : createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true, scope: null }, convexClient);
   const authorizeHelp = async () => { await checkScope(); };
-  await authorizeHelp();
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) await authorizeHelp();
   const config = useRuntimeConfig(event);
   const jobSecret = readConfiguredRuntimeValue(
     config.audioOverviewJobSecret,
@@ -361,6 +362,7 @@ export default definePilotRoute(async (event) => {
       result = await convexClient.mutation(api.audioOverviewJobs.request, {
         folderId: body!.folderId as Id<"folders">,
         roomId: body!.roomId as Id<"audioOverviewRooms">,
+        ...(typeof body!.taskId === 'string' ? { taskId: body!.taskId } : {}),
         scope:
           body!.scope!.mode === "explicit"
             ? {
@@ -380,6 +382,7 @@ export default definePilotRoute(async (event) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/authoritative immutable revision/i.test(message)) {
+        if (!LEARN_MEASUREMENT_CAPABILITIES.responses) await authorizeHelp();
         const repairing = await repairLegacySourceIdentities(
           event,
           convexClient,
@@ -401,9 +404,11 @@ export default definePilotRoute(async (event) => {
     result.status === "failed" ||
     result.status === "cancelled";
   if (!terminal) {
-    const authorizeJobHelp = createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true,
-      scope: { references: [{ kind: 'audio_job', id: result.jobId }] } }, convexClient);
-    await authorizeJobHelp();
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const authorizeJobHelp = createHelpAdmissionGuard(event, { kind: 'audio', ordinaryOnly: true,
+        scope: { references: [{ kind: 'audio_job', id: result.jobId }] } }, convexClient);
+      await authorizeJobHelp();
+    }
     try {
       await startDeterministicWorkflow(event, {
         jobId: String(result.jobId),

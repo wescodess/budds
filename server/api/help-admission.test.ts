@@ -194,7 +194,12 @@ describe.each([false, true])('secondary pilot inputs with responses %s', respons
     await sealed()
     policy.responses = responses
     const ids = await seedPilotRouteRows()
-    vi.mocked(globalThis.readBody).mockResolvedValue(input(ids))
+    const payload = input(ids)
+    if (handler === audioGenerate) {
+      vi.stubEnv('AUDIO_OVERVIEW_JOB_SECRET', 'fixture-job-secret')
+      vi.mocked(globalThis.readBody).mockResolvedValue({ ...payload, hostNames: { hostA: 'Maya', hostB: 'Leo' },
+        preferences: { lengthMinutes: 5, complexity: 'beginner' }, idempotencyKey: 'pilot_audio_request_123456' })
+    } else vi.mocked(globalThis.readBody).mockResolvedValue(payload)
     if (handler === sectionCache) vi.mocked(globalThis.getQuery).mockReturnValue(input(ids) as ReturnType<typeof getQuery>)
     await expect(handler(event)).rejects.toMatchObject({ statusCode: 403, data: expect.objectContaining(
       responses && handler === rag ? { reasonCode: 'pilot_space_generation_off' } : { code: 'pilot_space_generation_off' }) })

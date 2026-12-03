@@ -19,7 +19,7 @@ import {
 import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
-import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, isRetiringPilot, isRetiringPilotTarget } from './lib/learnV2PilotBoundary'
+import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, isRetiringPilot, isRetiringPilotTarget, type PilotTarget } from './lib/learnV2PilotBoundary'
 import { readAudioOverviewWorkflow } from './audioOverviewV2'
 
 const voiceValidator = v.union(
@@ -32,6 +32,7 @@ const voiceValidator = v.union(
 const requestArgs = {
   folderId: v.id('folders'),
   roomId: v.id('audioOverviewRooms'),
+  taskId: v.optional(v.string()),
   scope: v.union(
     v.object({ mode: v.literal('folder') }),
     v.object({ mode: v.literal('explicit'), documentIds: v.array(v.id('documents')) }),
@@ -146,6 +147,16 @@ function isActiveTask(task: Doc<'tasks'> | null) {
     && !!task.audioOverviewRequest
 }
 
+async function assertExistingReservationScope(ctx: MutationCtx, userId: string, task: Doc<'tasks'> | null, job?: Doc<'audioOverviewJobs'>) {
+  assertStoredOrdinaryScope(task)
+  const targets: PilotTarget[] = []
+  if (job) targets.push({ table: 'audioOverviewJobs', id: job._id }, { table: 'tasks', id: job.taskId }, { table: 'folders', id: job.folderId })
+  if (task?.folderId) targets.push({ table: 'tasks', id: task._id }, { table: 'folders', id: task.folderId })
+  await assertNoPilotMembership(ctx, userId, targets)
+  const rooms = new Set([job?.roomId, task?.audioOverviewRequest?.roomId])
+  await assertPilotGenerationAllowed(ctx, [...rooms].flatMap(id => id ? [{ table: 'audioOverviewRooms', id }] : []), userId)
+}
+
 function validateTiming(durationMs: number, wordTimings?: Array<{ word: string, start: number, end: number }>) {
   if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 6 * 60 * 60 * 1000) {
     throw new Error('Invalid audio duration')
@@ -182,6 +193,7 @@ export const request = mutation({
         throw new Error('Idempotency capability mismatch')
       }
       const task = await ctx.db.get(existing.taskId)
+      await assertExistingReservationScope(ctx, userId, task, existing)
       await assertAudioJobSources(ctx, existing, { session: true, task })
       if (!task) throw new Error('Existing audio overview task is unavailable')
       const frozen = task.audioOverviewRequest
@@ -334,6 +346,7 @@ export const adoptLegacyRequest = mutation({
         throw new Error('Legacy audio overview job not found')
       }
       const task = await ctx.db.get(existing.taskId)
+      await assertExistingReservationScope(ctx, userId, task, existing)
       await assertAudioJobSources(ctx, existing, { session: true, task })
       const quotaDate = task?.audioOverviewRequest?.quotaDate ?? new Date().toISOString().slice(0, 10)
       const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
@@ -355,6 +368,7 @@ export const adoptLegacyRequest = mutation({
       || task.status !== 'pending' || !task.folderId || !task.audioOverviewRequest) {
       throw new Error('Legacy audio overview generation is not available')
     }
+    await assertExistingReservationScope(ctx, userId, task)
     if (!hasAuthoritativeFrozenSources(task)) {
       throw new Error('Legacy audio overview source has no authoritative immutable revision')
     }

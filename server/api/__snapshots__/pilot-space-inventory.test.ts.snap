@@ -56,7 +56,7 @@ audioOverviewJobUploadActions
 
 audioOverviewJobs
   admitTeachingHelp [shared guard]: jobId -> audioOverviewJobs
-  adoptLegacyRequest [shared guard]: idempotencyKey -> identifier or key, taskId -> tasks (stored task.audioOverviewRequest.documents[].documentId via teachingDocuments)
+  adoptLegacyRequest [shared guard]: idempotencyKey -> identifier or key, taskId -> tasks (existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments)
   beginScriptGeneration [shared guard]: jobId -> audioOverviewJobs
   beginTurnSynthesis [shared guard]: jobId -> audioOverviewJobs
   beginTurnUpload [shared guard]: claimId -> audioOverviewUploadClaims, jobId -> audioOverviewJobs
@@ -77,7 +77,7 @@ audioOverviewJobs
   reconcileStale [shared guard]
   releaseScriptGeneration [shared guard]: attemptId -> masteryAttempts, attemptId -> quizAttempts, jobId -> audioOverviewJobs
   releaseTurnSynthesis [shared guard]: attemptId -> masteryAttempts, attemptId -> quizAttempts, jobId -> audioOverviewJobs
-  request [shared guard]: folderId -> folders, idempotencyKey -> identifier or key, roomId -> audioOverviewRooms, scope.documentIds -> documents (stored task.audioOverviewRequest.documents[].documentId via teachingDocuments)
+  request [shared guard]: folderId -> folders, idempotencyKey -> identifier or key, roomId -> audioOverviewRooms, scope.documentIds -> documents, taskId -> tasks (existing job and task via assertExistingReservationScope; stored task.audioOverviewRequest.documents[].documentId via teachingDocuments)
   setProgress [shared guard]: jobId -> audioOverviewJobs
 
 audioOverviewRooms
