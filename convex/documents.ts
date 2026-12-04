@@ -1,3 +1,5 @@
+import { invalidateTodayAuthority } from "./lib/learnV2TodayAdmission";
+import { appendTodayDependencyEvent } from "./lib/learnV2TodayWindow";
 import { assertTeachingInputs, publishTeaching, teachingPublication, teachingUnavailable } from './lib/learnV2AssessmentLineage'
 import { classifyPersonalWorkDocumentForRecord } from './lib/learnV2ArtifactLineage'
 import { revokeMeasurementReports } from './lib/learnV2MeasurementRetention'
@@ -235,13 +237,14 @@ export const listDocumentsByFolder = query({
     const userId = await getOptionalAuthUserId(ctx);
     if (!userId) return [];
 
-    return await ctx.db
+    const documents = await ctx.db
       .query("documents")
       .withIndex("by_userId_and_folderId", (q) =>
         q.eq("userId", userId).eq("folderId", args.folderId),
       )
       .order("desc")
       .take(200);
+    return documents.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document);
   },
 });
 
@@ -290,6 +293,7 @@ export const prepareAudioOverviewSourceRepair = mutation({
     if (document.status !== "success")
       throw new Error("Source not found or not ready");
 
+    if (document.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [document._id]);
     await ctx.db.patch(document._id, {
       status: "indexing",
       failureReason: undefined,
@@ -351,6 +355,7 @@ export const countsByFolder = query({
 export const updateDocumentStatus = internalMutation({
   args: {
     id: v.id("documents"),
+    initialUpload: v.optional(v.literal(true)),
     status: v.union(
       v.literal("processing"),
       v.literal("indexing"),
@@ -373,6 +378,25 @@ export const updateDocumentStatus = internalMutation({
     if (args.contentHash !== undefined) patch.contentHash = args.contentHash;
     if (args.sourceRevision !== undefined)
       patch.sourceRevision = args.sourceRevision;
+    if (args.status === "indexing" && !LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const current = args.initialUpload ? null : await ctx.db.get(args.id);
+      if (current?.hasTodayAuthorities && current.status === "success") {
+        const indexedAt = Date.now();
+        await appendTodayDependencyEvent(ctx, current.userId, { indexingDocumentId: current._id }, indexedAt);
+        patch.indexingStartedAt = indexedAt;
+      }
+      await ctx.db.patch(args.id, patch);
+      return;
+    }
+    if (args.status !== "success" || args.sourceRevision !== undefined || args.contentHash !== undefined || args.r2Key !== undefined) {
+      const current = await ctx.db.get(args.id);
+      if (current?.status === "success" && (current.hasTodayAuthorities || LEARN_MEASUREMENT_CAPABILITIES.responses) && (args.status !== "success"
+        || args.sourceRevision !== undefined && args.sourceRevision !== current.sourceRevision
+        || args.contentHash !== undefined && args.contentHash !== current.contentHash
+        || args.r2Key !== undefined && args.r2Key !== current.r2Key)) {
+        await invalidateTodayAuthority(ctx, current.userId, [args.id], Date.now(), undefined, args.status === "indexing" ? "indexing" : undefined);
+      }
+    }
     await ctx.db.patch(args.id, patch);
   },
 });
@@ -443,6 +467,23 @@ export const getDocument = internalQuery({
   },
 });
 
+export const commitIngestionFailure = internalMutation({
+  args: { id: v.id("documents"), failureReason: v.string(), r2Key: v.optional(v.string()), taskId: v.optional(v.id("tasks")) },
+  handler: async (ctx, args) => {
+    const document = await ctx.db.get(args.id);
+    if (!document || document.status === "failed") return { status: "already_unavailable" as const };
+    if (document.status === "success") return { status: "already_indexed" as const };
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && document.status === "indexing") {
+      await classifyPersonalWorkDocumentForRecord(teachingPublication(ctx).admission.ctx, { kind: "document", id: document._id });
+    }
+    const taskId = args.taskId ?? document.taskId;
+    if (taskId) await ctx.runMutation(internal.tasks.fail, { taskId, error: args.failureReason });
+    const r2Key = args.r2Key ?? document.r2Key;
+    await ctx.db.patch(args.id, { status: "failed", failureReason: args.failureReason, r2Key });
+    return { status: "failed" as const, userId: document.userId, r2Key };
+  },
+});
+
 export const enqueueFailedDocumentCleanup = internalMutation({
   args: {
     userId: v.string(),
@@ -495,7 +536,7 @@ export const removeFailedDocument = internalMutation({
       });
     }
 
-    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId);
+    const reportRevokedAt = await revokeMeasurementReports(ctx, doc.userId, [doc._id]);
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,
@@ -541,7 +582,7 @@ export const deleteDocument = mutation({
         // best-effort; blob may already be gone
       }
     }
-    const reportRevokedAt = await revokeMeasurementReports(ctx, userId);
+    const reportRevokedAt = await revokeMeasurementReports(ctx, userId, [doc._id]);
     await ctx.scheduler.runAfter(
       0,
       internal.learnV2Retention.purgeFolderDocumentSources,
@@ -588,6 +629,7 @@ export const moveDocument = mutation({
     const srcFolder = await ctx.db.get(doc.folderId);
 
     const shouldReindex = doc.status === "success" || doc.status === "indexing";
+    if (doc.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [doc._id]);
     await ctx.db.patch(args.id, {
       folderId: args.destinationFolderId,
       ...(shouldReindex

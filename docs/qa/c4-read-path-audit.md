@@ -223,7 +223,9 @@ The original C4 inventory below lists 128 public query names. C5 and C6 addition
 | `learnProfile.getProfile` | `summary_or_own_work` | Always on original access and fixed projection |
 | `learnV2Access.status` | `summary_or_own_work` | Always on original access and fixed projection |
 | `learnV2Assessments.getAssessment` | `assessment_or_own_response` | Always on original access and fixed projection |
+| `learnV2Assessments.getAssessmentDelivery` | `assessment_or_own_response` | Mutation handoff limited to the addressed assessment |
 | `learnV2Assessments.getAssessmentState` | `assessment_or_own_response` | Always on original access and fixed projection |
+| `learnV2Assessments.getAssessmentStateDelivery` | `assessment_or_own_response` | Mutation handoff limited to the addressed assessment state |
 | `learnV2Assessments.getFeatureReadiness` | `assessment_or_own_response` | Always on original access and fixed projection |
 | `learnV2Assessments.getPostSealTeaching` | `post_seal_teaching` | Owned sealed submission, current grant, pins, evidence, publication and relevant open checks; fixed unavailable result while responses are off |
 | `learnV2Assistance.authorizePracticeAssistance` | `post_seal_practice_authorization` | Same check authority plus the immutable separate-case binding, live practice revision and renewed help receipt authority; atomic practice exposure and accounting |
@@ -283,6 +285,7 @@ C5.4 implements the existing assessment delivery registrations through `convex/l
 | `learnV2Assessments.grantAssessmentDelivery` | `assessment_or_own_response`: one exact-item grant receipt, with no prompt or teaching snapshot. The public adapter selects Today; Canvas uses the shared owner helper after its admission. | Responses; enrollment and frozen protocol additionally required for measurement. Off retains the disabled result. |
 | `learnV2Assessments.getAssessment` | `assessment_or_own_response`: the granted prompt and declared stimulus only, through the shared disclosure projection. No grant, mismatched flow, stale pins or revoked evidence withhold the body. | Responses; off retains the disabled result. |
 | `learnV2Assessments.getAssessmentState` | `assessment_or_own_response`: lifecycle, owned references and closed capabilities only. No read creates a grant. | Responses; off retains the disabled result. |
+| `learnV2Assessments.getAssessmentDelivery` and `getAssessmentStateDelivery` | Recheck an addressed refusal after `help_delivery_required`. Journal only a verified interruption to the matching live Today admission. | The refusal journal remains available during rollback. |
 
 C5.4 connects both Today server entry points (the Today list and the session deep link) to the same cold opportunity and grant. The server records `today` or `session_deep_link` attribution at enrollment. Owners without an enabled measurement catalogue, and non-admitted assignments, keep the ordinary path.
 

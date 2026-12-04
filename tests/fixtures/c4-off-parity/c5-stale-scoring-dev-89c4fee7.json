@@ -1,0 +1,30 @@
+{
+  "learnV2Mastery:scoreMasterySubmission": {
+    "error": "Learn access denied",
+    "calls": [
+      {
+        "name": "beginSealedMasteryScoring",
+        "usage": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "result": {
+          "kind": "disabled"
+        }
+      },
+      {
+        "name": "getMasterySubmissionScoringState",
+        "usage": [
+          0,
+          0,
+          2,
+          0,
+          0
+        ]
+      }
+    ]
+  }
+}

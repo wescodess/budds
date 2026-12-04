@@ -1,3 +1,4 @@
+import { retainLearnAssessmentPlanPin } from './learnV2PlanPins'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
@@ -11,20 +12,22 @@ import {
   type LearnV2AssessmentDelivery, type LearnV2AssessmentState, type LearnV2DeliveryGrant,
 } from './learnV2PublicContract'
 import { resolveAssessmentDisclosureContext } from './learnV2AssessmentDisclosure'
-import { getValidatedMeasurementFamily, measurementCanonical, measurementDigest, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
-import { measurementCaseExposed, measurementItemReason, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
-import { getFrozenLearnMeasurementProtocol, measurementWindowPolicyDigest } from './learnV2MeasurementAssignment'
+import { getValidatedMeasurementFamily, measurementCanonical, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
+import { measurementCaseExposed, measurementItemReason, measurementPromptMatches, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
+import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
-import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
+import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import {
   doesLearnAssessmentPurposeMatchPins, isLearnAssessmentTestOnly, isLearnRetainedPromotionTimeEligible,
-  learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities,
+  learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities, LEARN_V2_DELAYED_CHECK_VERSION,
 } from '../../shared/learn-v2-delayed-check'
 import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
+import { invalidateTodayAuthority, readTodayAdmission, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
+import { requireAuth } from './auth'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
@@ -32,9 +35,37 @@ const command = 'grantAssessmentDelivery'
 const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
-async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow) {
+async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow, onOpenAdmission?: () => void) {
   ctx = measurementReadContext(ctx, userId)
-  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id })
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const row = await ctx.db.get(id)
+    if (row?.userId === userId && !row.submissionId && await usesTodayAdmission(ctx, row)) {
+      if (await requireAuth(ctx) !== userId) throw new Error('Assessment is unavailable')
+      if (row.todayAdmission === 'open') onOpenAdmission?.()
+      const { entry, reason } = await readTodayAdmission(ctx, userId, row)
+      const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
+      if (!entry) return deny(reason ?? 'assessment_unavailable')
+      if (entry.surface !== flow) return deny('flow_mismatch')
+      const purpose = learnAssessmentPurposeSchema.parse(row.purpose)
+      if (row.assessmentPins.kind !== 'measurement') return deny('pins_mismatch')
+      const pins = row.assessmentPins.itemPins
+      const exposure = entry.grantId ? await ctx.db.get(entry.grantId) : null
+      const grant = exposure && (exposure.status === 'granted' || exposure.status === 'acknowledged') ? {
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, deliveryGrantId: exposure._id, assessmentOpportunityId: row._id,
+        identity: { kind: 'measurement' as const, itemId: pins.itemId, itemRevision: pins.itemRevision, promptDigest: pins.promptDigest },
+        projectionDigest: exposure.projectionDigest, grantedAt: exposure.serverTime, status: exposure.status,
+      } : null
+      return { row, reasonCode: null, context: {
+        version: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, owned: true, accessAvailable: true, evidenceAvailable: true, pinsMatch: true, grant,
+        lifecycle: { version: LEARN_V2_DELAYED_CHECK_VERSION, assessmentOpportunityId: row._id, revision: row.revision, purpose,
+          phase: row.phase, deliveryGrantId: row.deliveryGrantId ?? null, submissionId: null, authoritativeAttemptId: null,
+          acceptedAt: null, checkSequence: row.checkSequence },
+      } }
+    }
+  }
+  const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: id }, row => {
+    if ('todayAdmission' in row && row.todayAdmission === 'open') onOpenAdmission?.()
+  })
   if (!('assessmentPins' in target)) throw new Error('Assessment is unavailable')
   const row = target
   const deny = (reasonCode: string) => ({ row, reasonCode, context: null })
@@ -90,7 +121,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (!LEARN_MEASUREMENT_CAPABILITIES.enrollment) return deny('disabled')
     if (!assignment || assignment.userId !== userId || assignment.status !== 'admitted'
       || assignment.protocolVersion !== protocol.version || assignment.epoch !== protocol.epoch
-      || assignment.windowPolicyDigest !== await measurementWindowPolicyDigest(protocol)
+      || !await matchesLearnMeasurementWindowPolicy(protocol, assignment.windowPolicyDigest)
       || !protocol.flows.includes(assignment.flow)) return deny('not_admitted')
     if (!row.submissionId) try {
       const manifest = await getValidatedMeasurementFamily(ctx, userId, pins.data.itemPins.familyId)
@@ -118,7 +149,7 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   const pins = row.assessmentPins
   if (pins.kind === 'measurement') {
     const item = await ctx.db.get(pins.itemPins.itemId)
-    if (!item?.prompt || await measurementDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec: item.responseSpec }) !== pins.itemPins.promptDigest) return null
+    if (!item?.prompt || !await measurementPromptMatches(item, pins.itemPins.promptDigest)) return null
     return { identity: { kind: 'measurement' as const, itemId: item._id, itemRevision: item.revision, promptDigest: item.promptDigest },
       prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, instructions: 'Respond using the declared test material.',
       responseSpec: item.responseSpec, projectionDigest: item.promptDigest }
@@ -134,7 +165,8 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   }
   if (row.contextPins.kind !== 'session') return null
   const content = await ctx.db.get(row.contextPins.sessionContentId)
-  if (!content || !await isLearnV2ContentEvidenceReady(ctx, userId, content, row.learningVoidId)) return null
+  const sources = content && await readLearnV2ContentEvidenceSources(ctx, userId, content, row.learningVoidId)
+  if (!content || !sources) return null
   let rubric: unknown
   try { rubric = JSON.parse(content.assessmentRubricSnapshot ?? '') } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
@@ -145,14 +177,17 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   const prompts = blocks.filter(block => (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && block.content)
   if (blocks.length > 16 || prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== pins.promptDigest) return null
   return { identity: { kind: 'session_application' as const, sessionContentId: content._id, contentRevision: content.revision, promptDigest: pins.promptDigest },
-    prompt: prompts[0]!.content!, declaredStimulus: null, instructions: 'Respond to the check.', responseSpec, projectionDigest: pins.promptDigest }
+    prompt: prompts[0]!.content!, declaredStimulus: null, instructions: 'Respond to the check.', responseSpec, projectionDigest: pins.promptDigest,
+    sourceSnapshotIds: [...sources] }
 }
 
 async function assessmentGrantReason(ctx: ReadCtx, userId: string, row: Doc<'learnAssessmentOpportunities'>, expectedRevision: number) {
   if (row.phase !== 'ready' || row.submissionId) return 'assessment_unavailable'
   if (row.revision !== expectedRevision) return 'revision_conflict'
   if (row.assessmentPins.kind === 'measurement') {
-    const reason = await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins), row, row.scoringBinding)
+    const pins = learnMeasurementItemPinsSchema.parse(row.assessmentPins.itemPins)
+    if (await usesTodayAdmission(ctx, row)) return null
+    const reason = await measurementItemReason(ctx, userId, pins, row, row.scoringBinding)
     if (reason) return reason
   }
   return null
@@ -170,18 +205,20 @@ export async function grantLearnAssessmentDeliveryForOwner(
   ctx: MutationCtx,
   userId: string,
   request: { assessmentOpportunityId: Id<'learnAssessmentOpportunities'>; expectedRevision: number; idempotencyKey: string; flow: 'today' | 'canvas' },
+  onOpenAdmission?: () => void,
 ): Promise<LearnV2DeliveryGrant> {
   ctx = measurementReadContext(ctx, userId)
   const { flow, ...input } = request
   parsePublicLearnRequest(grantAssessmentDeliverySchema, { version: LEARN_V2_PUBLIC_API_VERSION, ...input })
-  const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow)
+  const authority = await deliveryAuthority(ctx, userId, request.assessmentOpportunityId, flow, onOpenAdmission)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const { row } = authority
   const key = `assessment-delivery:${await privacyDigest(request.idempotencyKey)}`
   const fingerprint = await privacyDigest({ command, ...input, flow })
   const prior = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', userId).eq('idempotencyKey', key)).unique()
   if (prior && (prior.command !== command || prior.requestFingerprint !== fingerprint)) return unavailable('idempotency_conflict')
-  if (!await assessmentProjection(ctx, userId, row)) return unavailable('evidence_unavailable')
+  const projection = await assessmentProjection(ctx, userId, row)
+  if (!projection) return unavailable('evidence_unavailable')
   if (prior) {
     const saved: unknown = JSON.parse(prior.response)
     if (!saved || typeof saved !== 'object' || !('deliveryGrantId' in saved) || saved.deliveryGrantId !== row.deliveryGrantId) return unavailable('disclosure_unknown')
@@ -192,6 +229,7 @@ export async function grantLearnAssessmentDeliveryForOwner(
     assessmentOpportunityId: row._id, deliveryGrantId: row.deliveryGrantId, revision: row.revision, phase: 'test_open' }
   const reason = await assessmentGrantReason(ctx, userId, row, request.expectedRevision)
   if (reason) return unavailable(reason)
+  await retainLearnAssessmentPlanPin(ctx, row, { sourceSnapshotIds: projection.sourceSnapshotIds })
   const pins = row.assessmentPins
   const now = Date.now()
   const deliveryGrantId = await ctx.db.insert('learnAssessmentExposures', {
@@ -210,6 +248,11 @@ export async function grantLearnAssessmentDeliveryForOwner(
   })
   await ctx.db.patch(row._id, { deliveryGrantId, phase: 'test_open', revision: row.revision + 1,
     deliveryPins: row.deliveryPins ?? { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
+  if (await usesTodayAdmission(ctx, row)) {
+    if (!await transitionTodayAdmission(ctx, userId, { kind: 'grant', id: row._id, grantId: deliveryGrantId }))
+      throw new Error('Learn Today grant authority changed')
+  }
+  if (pins.kind === 'measurement') await invalidateTodayAuthority(ctx, userId, [pins.itemPins.caseId], now, row._id)
   if (row.assignmentId) {
     const assignment = await ctx.db.get(row.assignmentId)
     if (assignment?.status === 'admitted') await writeMeasurementOpportunityFact(ctx, assignment, (await ctx.db.get(row._id))!)
@@ -221,18 +264,20 @@ export async function grantLearnAssessmentDeliveryForOwner(
   return result
 }
 
-export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow): Promise<LearnV2AssessmentDelivery> {
+export async function readLearnAssessmentForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
+  onOpenAdmission?: () => void): Promise<LearnV2AssessmentDelivery> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, onOpenAdmission)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   const projection = await assessmentProjection(ctx, userId, authority.row)
   if (!projection || !authority.context) return unavailable('evidence_unavailable')
   return projectDeliveredAssessment(projection, authority.context)
 }
 
-export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow): Promise<LearnV2AssessmentState> {
+export async function readLearnAssessmentStateForOwner(ctx: ReadCtx, userId: string, id: Id<'learnAssessmentOpportunities'>, flow: Flow,
+  onOpenAdmission?: () => void): Promise<LearnV2AssessmentState> {
   ctx = measurementReadContext(ctx, userId)
-  const authority = await deliveryAuthority(ctx, userId, id, flow)
+  const authority = await deliveryAuthority(ctx, userId, id, flow, onOpenAdmission)
   if (authority.reasonCode) return authority.reasonCode === 'disabled' ? disabledLearnV2Result() : unavailable(authority.reasonCode)
   if (!authority.context) return unavailable('disclosure_unknown')
   const { row, context } = authority

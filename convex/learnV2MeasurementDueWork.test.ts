@@ -1,3 +1,4 @@
+import { getLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
@@ -12,11 +13,14 @@ import { deleteMeasurementVoidBatch } from './lib/learnV2MeasurementRetention'
 import { enqueueLearnDueWork, hasUnresolvedLearnDueWork, learnDueWorkRecoveryBackoff, LEARN_DUE_WORK_MAX_ATTEMPTS, LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS } from './lib/learnV2DueWorkQueue'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
+import { readLearnMeasurementWatermarkSnapshot } from './lib/learnV2MeasurementFacts'
+import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../shared/learn-v2-measurement-report'
 
-const policy = vi.hoisted(() => ({ protocol: null as unknown }))
+const policy = vi.hoisted(() => ({ protocol: null as unknown, responses: true, delivery: true, reports: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, responses: true, enrollment: true, delivery: true } }
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return policy.responses }, get delivery() { return policy.delivery }, get reports() { return policy.reports }, enrollment: true } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -25,7 +29,10 @@ vi.mock('./lib/learnV2MeasurementAssignment', async original => {
 const START = Date.parse('2027-03-07T15:00:00Z')
 const userId = deliveryIdentity.tokenIdentifier
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(START); policy.protocol = syntheticDeliveryProtocol(START) })
+beforeEach(() => {
+  vi.useFakeTimers(); vi.setSystemTime(START)
+  Object.assign(policy, { protocol: syntheticDeliveryProtocol(START), responses: true, delivery: true, reports: false })
+})
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
 async function fixture(options: Parameters<typeof assessmentDeliveryFixture>[0] = {}) {
@@ -69,7 +76,7 @@ test('#569 finding 1: a cleared access block is retried and opens before closure
   expect((await f.work()).some(row => row._id === pending._id)).toBe(false)
   vi.setSystemTime(slot.closeAt)
   await runLearnDueCron(f.t)
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
 })
 
 test('#569 finding 2: enrollment in the completed sweep millisecond retains its first work', async () => {
@@ -94,14 +101,44 @@ test('enrollment and its due records roll back together when their mutation fail
     const enrolled = await ctx.runMutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId,
       familyId: f.begun.familyId, entryPoint: 'today' })
     expect(enrolled).toMatchObject({ status: 'admitted' })
-    expect(await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).take(8)).toHaveLength(4)
+    const work = await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).take(8)
+    expect(work.filter(row => row.kind !== 'plan_pin_release')).toHaveLength(4)
+    expect(work.filter(row => row.kind === 'plan_pin_release')).toEqual([expect.objectContaining({ state: 'maintenance', duringRollback: true })])
     throw new Error('synthetic_enrollment_failure')
   })).rejects.toThrow('synthetic_enrollment_failure')
   expect(await f.work()).toEqual([])
+  expect(await f.t.run(ctx => ctx.db.query('learnPlanWorkPins').first())).toBeNull()
   expect(await f.opportunities()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementAssignments').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])
   expect(await f.enroll()).toMatchObject({ status: 'admitted' })
   expect((await f.work()).filter(row => row.kind === 'owner' || row.kind === 'assignment')).toHaveLength(2)
+})
+
+test.each(['responses', 'delivery', 'catalog'] as const)('legacy enrollment with %s off keeps the result and creates no plan pins', async gate => {
+  const f = await fixture({ transactionLimits: true })
+  if (gate === 'catalog') await f.t.run(ctx => ctx.db.patch(f.graph.catalogId, { measurementCapability: { enabled: false } }))
+  else policy[gate] = false
+  const result = await f.enroll()
+  expect(result).toMatchObject({ status: 'admitted', reasonCodes: [] })
+  expect(await f.enroll()).toEqual(result)
+  expect((await f.opportunities()).find(row => row.purpose.kind === 'measurement_cold')).toMatchObject({ phase: 'ready' })
+  expect(await f.t.run(ctx => ctx.db.query('learnPlanWorkPins').first())).toBeNull()
+  expect((await f.work()).filter(row => row.kind === 'plan_pin_release')).toEqual([])
+})
+
+test.each([true, false])('materializing delayed opportunities follows catalog pin authority enabled=%s', async enabled => {
+  const f = await fixture({ transactionLimits: true })
+  expect(await f.enroll()).toMatchObject({ status: 'admitted' })
+  await f.t.run(ctx => ctx.db.patch(f.graph.catalogId, { measurementCapability: { enabled } }))
+  await runLearnDueCron(f.t)
+  const delayed = (await f.opportunities()).filter(row => row.purpose.kind === 'measurement_delayed')
+  expect(delayed).toHaveLength(2)
+  for (const row of delayed) {
+    if (enabled) {
+      expect(row.workPlanPinId).toBeDefined()
+      expect(await f.t.run(ctx => ctx.db.get(row.workPlanPinId!))).toMatchObject({ releasedAt: expect.any(Number) })
+    } else expect(row.workPlanPinId).toBeUndefined()
+  }
 })
 
 test('an opportunity first materialized after openAt is drained in the same recovery chain', async () => {
@@ -157,7 +194,7 @@ test('a non-returning learner is materialized, opened and closed by the register
     expect(ready.deliveryGrantId).toBeUndefined()
     vi.setSystemTime(slot.closeAt)
     await runLearnDueCron(f.t)
-    expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+    expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   }
   expect(await f.work()).toEqual([])
 })
@@ -188,6 +225,51 @@ test('the first enabled tick after downtime drains more than one page without a 
   expect((await f.opportunities()).filter(row => row.horizonDays)).toHaveLength(2)
 })
 
+test('the due sweep gives each leased Today owner a separate execution transaction', async () => {
+  const f = await fixture({ transactionLimits: true })
+  const followingOwner = 'https://due.example|following-owner'
+  await f.t.run(async ctx => {
+    await enqueueLearnDueWork(ctx, { userId, key: 'today-admission-retry', kind: 'today_retry', dueAt: START })
+    await ctx.db.insert('users', { tokenIdentifier: followingOwner, name: 'Following owner' })
+  })
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: followingOwner, enabled: false })
+  expect(await tick(f)).toMatchObject({ scheduledLearners: 2, visited: 2 })
+  const leased = await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_inFlight', q => q.eq('inFlight', true)).take(2))
+  expect(new Set(leased.map(work => work.scheduledFunctionId)).size).toBe(2)
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+  expect(await f.work()).toEqual([])
+  expect(await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', followingOwner)).first())).toBeNull()
+  expect(Date.now() - START).toBeLessThan(60_000)
+})
+
+test.each(['marked', 'legacy'] as const)('the rollback dispatcher retires an obsolete %s Today retry from report coverage', async state => {
+  const f = await fixture({ transactionLimits: true })
+  const runId = await f.t.run(async ctx => {
+    await enqueueLearnDueWork(ctx, { userId, key: 'today-admission-retry', kind: 'today_retry', dueAt: START })
+    if (state === 'legacy') {
+      const retry = (await ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_key', q =>
+        q.eq('userId', userId).eq('key', 'today-admission-retry')).unique())!
+      await ctx.db.patch(retry._id, { duringRollback: undefined })
+    }
+    await ctx.db.insert('learnMeasurementSourceWatermarks', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: START,
+      sourceVersion: LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, sequence: 0, dueWorkThrough: START, historyCoverage: 'complete', updatedAt: START })
+    return await ctx.db.insert('learnMeasurementReportRuns', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: START,
+      reportVersion: LEARN_V2_MEASUREMENT_REPORT_VERSION, queryVersion: LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, cohortVersion: 'fixture.v1',
+      epoch: 'fixture.v1', protocolVersion: 'fixture.v1', baselineSha: 'fixture', adapterVersion: 'fixture.v1', codeVersion: 'fixture.v1', rosterDigest: 'fixture',
+      cutoff: START, enrollmentStartAt: START - 1, enrollmentEndAt: START, status: 'building', extractionStartedAt: START,
+      sourceCoverage: 'complete', rowCount: 0, inputBytes: 0, bootstrapSeed: 'fixture', bootstrapReplicates: 10000 })
+  })
+  const opportunities = await f.opportunities()
+  policy.responses = false
+  policy.reports = true
+  const watermark = () => f.t.run(ctx => readLearnMeasurementWatermarkSnapshot(ctx, userId, runId))
+  expect(await watermark()).toMatchObject({ dueWorkThrough: null })
+  expect(await runLearnDueCron(f.t)).toMatchObject({ scheduledLearners: 1 })
+  expect(await f.work()).toEqual([])
+  expect(await f.opportunities()).toEqual(opportunities)
+  expect(await watermark()).toMatchObject({ dueWorkThrough: START })
+})
+
 test.each(['archived_void', 'missing_cold_opportunity', 'protocol_pins_mismatch'] as const)(
   'a permanently unavailable %s assignment settles its due work and resolves coverage', async reason => {
     const f = await fixture()
@@ -207,7 +289,7 @@ test.each(['archived_void', 'missing_cold_opportunity', 'protocol_pins_mismatch'
     await runLearnDueCron(f.t)
     const remaining = await f.work()
     expect(remaining.filter(row => row.kind === 'owner' || row.kind === 'assignment')).toEqual([])
-    expect(remaining.every(row => row.state === 'scheduled')).toBe(true)
+    expect(remaining.filter(row => row.kind !== 'plan_pin_release').every(row => row.state === 'scheduled')).toBe(true)
     const watermark = await f.t.run(ctx => ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())
     expect(watermark?.dueWorkThrough).toBe(START + 1)
     expect((await f.opportunities()).filter(row => row.horizonDays)).toHaveLength(reason === 'missing_cold_opportunity' ? 2 : 0)
@@ -244,7 +326,7 @@ test('an access block cleared after more than two hours still opens its check', 
 })
 
 test.each(['not_admitted', 'novel_item_unavailable', 'evidence_unavailable', 'catalogue'] as const)(
-  'a permanent %s block closes with its actual reason and retires pending work', async block => {
+  'a permanent %s block keeps its retry reason and closes without presentation', async block => {
     const f = await materialized()
     const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
     if (block === 'not_admitted') await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -260,7 +342,9 @@ test.each(['not_admitted', 'novel_item_unavailable', 'evidence_unavailable', 'ca
     })
     vi.setSystemTime(slot.openAt)
     await runLearnDueCron(f.t)
-    const reasonCode = block === 'catalogue' ? 'not_admitted' : block
+    const blockReason = block === 'catalogue' ? 'not_admitted' : block
+    expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'preparing', reasonCode: blockReason })
+    const reasonCode = `system_today_${blockReason}_v1`
     while (Date.now() < slot.closeAt) {
       const pending = (await f.work()).find(row => row.key === `${slot._id}:open`)!
       expect(pending).toMatchObject({ state: 'pending', attempts: 0 })
@@ -299,7 +383,7 @@ test('a poisoned recovery cannot block a healthy learner and is parked after bou
   })
   vi.setSystemTime(slot.closeAt)
   await runLearnDueCron(f.t)
-  expect(await f.t.run(ctx => ctx.db.get(healthySlot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(await f.t.run(ctx => ctx.db.get(healthySlot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   expect(await f.t.run(ctx => ctx.db.get(slot._id))).toEqual(before)
   let parked = (await f.work()).find(row => row._id === poisoned._id)!
   expect(parked).toMatchObject({ state: 'parked', recoveryAttempts: 1 })
@@ -312,10 +396,11 @@ test('a poisoned recovery cannot block a healthy learner and is parked after bou
   expect(parked).toMatchObject({ state: 'terminal', nextAttemptAt: Date.now() + learnDueWorkRecoveryBackoff(LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS + 1) })
   expect(failure.mock.calls.filter(call => call[3]._id === slot._id)).toHaveLength(LEARN_DUE_WORK_MAX_RECOVERY_ATTEMPTS)
   vi.setSystemTime(Date.now() + 3_600_000)
-  expect(await tick(f)).toMatchObject({ scheduledLearners: 0 })
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(poisoned._id))).toEqual(parked)
   failure.mockRestore()
   await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   expect((await f.work()).some(row => row._id === poisoned._id)).toBe(false)
 })
 
@@ -332,7 +417,7 @@ test('assignment faults preserve unopened checks and an in-progress check, then 
     entryPoint: 'today', idempotencyKey: 'assignment_fault_live_check' })).toMatchObject({ status: 'assessment' })
   const before = await f.opportunities()
   expect(before.find(row => row._id === slot._id)).toMatchObject({ phase: 'test_open' })
-  const session = await f.t.run(ctx => ctx.db.get(sessionId))
+  const session = await f.t.run(ctx => getLearnSession(ctx, sessionId))
   expect(session).toMatchObject({ status: 'in_progress' })
   await f.t.run(ctx => enqueueLearnDueWork(ctx, { userId, assignmentId: slot.assignmentId, learningVoidId: slot.learningVoidId,
     key: `assignment:${slot.assignmentId}`, kind: 'assignment', dueAt: Date.now() }))
@@ -344,7 +429,7 @@ test('assignment faults preserve unopened checks and an in-progress check, then 
     work = (await f.work()).find(row => row.kind === 'assignment')!
     expect(work.attempts).toBe(attempt)
     expect(await f.opportunities()).toEqual(before)
-    expect(await f.t.run(ctx => ctx.db.get(sessionId))).toEqual(session)
+    expect(await f.t.run(ctx => getLearnSession(ctx, sessionId))).toEqual(session)
   }
   expect(work).toMatchObject({ state: 'parked', reasonCode: 'retries_exhausted' })
   expect(before.find(row => row.horizonDays === 30)!.openAt).toBeGreaterThan(Date.now())
@@ -458,8 +543,9 @@ test.each([false, true])('faults after a cleared block retry hourly in the windo
   expect((await f.work()).filter(row => row.assessmentOpportunityId === slot._id)).toEqual([])
 })
 
-test.each([['cleared', 'system_due_work_late'], ['changed', 'evidence_unavailable'], ['held', 'not_admitted']] as const)(
-  'a block %s just before close is re-evaluated at closure', async (change, reasonCode) => {
+test.each(['cleared', 'changed', 'held'] as const)(
+  'a block %s just before close retains the recorded opening decision', async change => {
+    const reasonCode = 'system_today_not_admitted_v1'
     const f = await materialized()
     const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
     await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -664,7 +750,7 @@ test.each(['cron', 'owner', 'fact', 'takeover'] as const)('a wrapper failure bef
   expect((await f.work()).filter(row => row.assessmentOpportunityId === slot._id)).toEqual([])
 })
 
-test('a successful wrapper job with a continuing block keeps its block reason at close', async () => {
+test('a successful wrapper job with a continuing block closes with the opening reason', async () => {
   const f = await materialized()
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -681,11 +767,11 @@ test('a successful wrapper job with a continuing block keeps its block reason at
   await f.t.run(ctx => ctx.db.patch(opening._id, { scheduledFunctionId: dispatched.scheduledFunctionId, nextAttemptAt: dispatched.nextAttemptAt }))
   vi.setSystemTime(slot.closeAt)
   await runLearnDueCron(f.t)
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'not_admitted' })
-  expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'not_admitted' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_not_admitted_v1' })
+  expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_today_not_admitted_v1' })
 })
 
-test.each([60_000, 0])('an unresolved opening receipt scheduled %s ms before close is attributed before retirement', async beforeClose => {
+test.each([60_000, 0])('retirement checks the exclusive deadline for an opening receipt scheduled %s ms before close', async beforeClose => {
   const f = await materialized()
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
@@ -701,9 +787,41 @@ test.each([60_000, 0])('an unresolved opening receipt scheduled %s ms before clo
   })
   vi.setSystemTime(slot.closeAt)
   await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_due_work_late' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({
+    phase: 'abandoned', reasonCode: beforeClose > 0 ? 'system_due_work_late' : 'system_today_not_admitted_v1',
+  })
   expect((await f.work()).filter(row => row.assessmentOpportunityId === slot._id)).toEqual([])
   await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+})
+
+test.each(['opening', 'close'] as const)('opening dispatched inside the window is late when %s runs first at the deadline', async first => {
+  const f = await materialized({ transactionLimits: true })
+  const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
+  await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: false })
+  vi.setSystemTime(slot.openAt)
+  await runLearnDueCron(f.t)
+  const opening = (await f.work()).find(row => row.key === `${slot._id}:open`)!
+  vi.setSystemTime(slot.closeAt - 60_000)
+  await f.t.run(ctx => ctx.db.patch(opening._id, { nextAttemptAt: Date.now() }))
+  await tick(f)
+  const dispatched = (await f.work()).find(row => row._id === opening._id)!
+  expect(dispatched.lastDispatchedAt).toBe(slot.closeAt - 60_000)
+  vi.setSystemTime(slot.closeAt)
+  const finishOpening = () => f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:processDelayedCheckWork'), {
+    userId, workId: dispatched._id, generation: dispatched.generation, recovering: false,
+  })
+  const close = () => f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
+  if (first === 'opening') {
+    await finishOpening()
+    await close()
+  } else {
+    await close()
+    await finishOpening()
+  }
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({
+    todayWindowOutcome: { closedAt: slot.closeAt, reasonCode: 'system_due_work_late' },
+  })
+  expect((await slotFacts(f, slot._id)).at(-1)?.fact).toMatchObject({ status: 'abandoned', reasonCode: 'system_due_work_late' })
 })
 
 type InterruptedOpening = 'gc' | 'cancelled' | 'dropped' | 'unrecorded_success' | 'unknown'
@@ -806,7 +924,7 @@ test.each(['owner', 'cron'] as const)('successful blocked processing survives re
   expect(await f.t.run(ctx => ctx.db.system.get(dispatched.scheduledFunctionId!))).toBeNull()
   if (path === 'cron') await runLearnDueCron(f.t)
   else await f.t.mutation(makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'), { userId })
-  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'not_admitted' })
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_not_admitted_v1' })
 })
 
 test('a later successful blocked dispatch cannot erase an earlier cancelled dispatch', async () => {
@@ -822,6 +940,17 @@ test('a later successful blocked dispatch cannot erase an earlier cancelled disp
   await runLearnDueCron(f.t)
   expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ phase: 'abandoned', reasonCode: 'system_due_work_late' })
 })
+
+test('rollback close preserves the recorded fault from an interrupted Today opening', async () => {
+  const { f, slot, allowWorker } = await interruptedOpening('cancelled')
+  expect((await f.t.run(ctx => ctx.db.get(slot._id)))?.todayAdmission).toBeDefined()
+  allowWorker()
+  policy.responses = false
+  vi.setSystemTime(slot.closeAt)
+  await runLearnDueCron(f.t)
+  expect(await f.t.run(ctx => ctx.db.get(slot._id))).toMatchObject({ todayAdmission: 'closed',
+    todayWindowOutcome: { closedAt: slot.closeAt, reasonCode: 'system_due_work_late' } })
+}, 30_000)
 
 test('a dispatch and its durable evidence roll back together', async () => {
   const f = await materialized()
@@ -897,7 +1026,7 @@ test('a legacy dispatch without optional outcome fields cannot claim successful 
 
 test('direct retirement is inert before the scheduler gate', async () => {
   const f = await materialized()
-  const work = (await f.work())[0]!
+  const work = (await f.work()).find(row => row.kind === 'open')!
   const { retireLearnMeasurementDueWork } = await import('./lib/learnV2Measurement')
   vi.stubEnv('LEARN_V2_ENABLED', 'false')
   const metrics = await f.t.mutation(async ctx => {

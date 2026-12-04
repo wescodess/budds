@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { readTeachingDisclosureChecks } from './learnV2HelpAdmission'
@@ -11,7 +12,7 @@ export async function lessonTeachingScope(ctx: QueryCtx, userId: string, studySe
 }
 
 export async function lessonBaselineSessionContent(ctx: ReadCtx, userId: string, studySessionId: Id<'studySessions'>) {
-  const session = await ctx.db.get(studySessionId)
+  const session = await getLearnSession(ctx, studySessionId)
   return session?.userId === userId && session.status === 'in_progress' && session.assessmentPurpose === 'independent_application'
     ? session.startedSessionContentId ?? null : null
 }

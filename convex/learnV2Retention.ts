@@ -1,3 +1,4 @@
+import { deleteLearnSession, getLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, revokeMeasurementReports, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { internalMutation, type MutationCtx } from './_generated/server'
@@ -27,8 +28,8 @@ const REJECTION_RECEIPT_BATCH_BYTES = 4 * 1024 * 1024
 // Older jobs omit this field. Null means the caller handled revocation and cache scheduling.
 const reportRevokedAtArg = { reportRevokedAt: v.optional(v.union(v.number(), v.null())) }
 
-async function scheduleReportCacheInvalidation(ctx: MutationCtx, userId: string, reportRevokedAt: number | null | undefined) {
-  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId) : reportRevokedAt
+async function scheduleReportCacheInvalidation(ctx: MutationCtx, userId: string, reportRevokedAt: number | null | undefined, dependencies?: readonly string[]) {
+  const revokedAt = reportRevokedAt === undefined ? await revokeMeasurementReports(ctx, userId, dependencies) : reportRevokedAt
   if (revokedAt !== null) await ctx.scheduler.runAfter(0, internal.learnV2Retention.invalidateReportRows, { userId, revokedAt })
 }
 
@@ -72,7 +73,8 @@ export const purgeResponseCopies = internalMutation({
       if (response.bodyAvailability !== 'purged') {
         const previous = await ctx.db.query('learnResponseIntegrityEvents').withIndex('by_userId_and_submissionId_and_sequence', q => q.eq('userId', args.userId).eq('submissionId', response._id)).order('desc').first()
         const epoch = 'measurementContext' in response && response.measurementContext.status === 'admitted' ? response.measurementContext.baselineEpoch : null
-        const sourceFactSequence = epoch ? (await nextLearnMeasurementSourceSequence(ctx, args.userId)).sequence : 0
+        const sourceSequence = epoch ? await nextLearnMeasurementSourceSequence(ctx, args.userId) : undefined
+        const sourceFactSequence = sourceSequence?.sequence ?? 0
         const sequence = (previous?.sequence ?? 0) + 1
         if (!Number.isSafeInteger(sequence)) throw new Error('Learn integrity sequence exhausted')
         const integrityEventId = await ctx.db.insert('learnResponseIntegrityEvents', { userId: args.userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -80,7 +82,7 @@ export const purgeResponseCopies = internalMutation({
           sequence, kind: 'body_purged', reasonCode: 'evidence_unavailable', effectiveAt: now, policyVersion: 'learn-v2.response-purge.v1', sourceFactSequence })
         if (epoch) await appendLearnMeasurementFact(ctx, args.userId, { epoch, learningVoidId: response.scopeKind === 'v2' ? response.learningVoidId : undefined,
           occurredAt: now, expectedSequence: sourceFactSequence, fact: { kind: 'integrity', submissionId: response._id, integrityEventId,
-            currentEligibility: 'excluded', evidenceAvailable: false, bodyAvailability: 'purged' } })
+            currentEligibility: 'excluded', evidenceAvailable: false, bodyAvailability: 'purged' } }, sourceSequence)
       }
       await ctx.db.patch(response._id, { evidenceStatus: 'evidence_unavailable', invalidatedAt: response.invalidatedAt ?? now,
         bodyAvailability: 'purged', bodyUnavailableReason: 'evidence_unavailable', bodyPurgedAt: response.bodyPurgedAt ?? now, currentEligibility: 'excluded' })
@@ -162,7 +164,7 @@ async function jobDependsOnSource(ctx: MutationCtx, job: Doc<'learnJobs'>, sourc
   }
   let objectiveId: Id<'learnObjectives'> | null = null
   if (job.studySessionId) {
-    const session = await ctx.db.get(job.studySessionId)
+    const session = await getLearnSession(ctx, job.studySessionId)
     if (session?.userId === job.userId) objectiveId = session.primaryObjectiveId
   }
   for (const encoded of [job.checkpoint, job.requestFingerprint]) {
@@ -183,7 +185,7 @@ async function jobDependsOnSource(ctx: MutationCtx, job: Doc<'learnJobs'>, sourc
 }
 
 async function startedContentUsesSource(ctx: MutationCtx, job: Doc<'learnJobs'>, sourceSnapshotId: Id<'learnSourceSnapshots'>) {
-  const session = job.studySessionId && await ctx.db.get(job.studySessionId)
+  const session = job.studySessionId && await getLearnSession(ctx, job.studySessionId)
   if (!session || session.userId !== job.userId || !session.startedSessionContentId) return true
   const contentId = session.startedSessionContentId
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', job.userId).eq('sessionContentId', contentId)).take(33)
@@ -205,9 +207,9 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
   const scoringContinues = !terminal && job.type === 'mastery_scoring' && !await startedContentUsesSource(ctx, job, sourceSnapshotId)
   const stopsGeneration = !terminal && job.status !== 'blocked' && job.type === 'session_content_generation'
   if (stopsGeneration && job.studySessionId) {
-    const session = await ctx.db.get(job.studySessionId)
+    const session = await getLearnSession(ctx, job.studySessionId)
     if (session?.userId === job.userId && session.status === 'planned' && session.revision === job.expectedSessionRevision) {
-      await ctx.db.patch(session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
+      await patchLearnSession(ctx, session._id, { status: 'blocked', revision: session.revision + 1, auditReasonCode: 'evidence_unavailable' })
     }
   }
   await ctx.db.patch(job._id, {
@@ -401,8 +403,8 @@ export const purgeExpiredResponseRejections = internalMutation({
   },
 })
 
-async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
-  if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId)) return true
+async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>, hasTodayAuthorities?: true) {
+  if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId, hasTodayAuthorities)) return true
 
   const reservations = await ctx.db.query('searchReservations')
     .withIndex('by_userId_and_learningVoidId', q => q
@@ -506,14 +508,15 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   if (await removeRows(ctx, planReceipts)) return true
 
+  const planBatchSize = LEARN_MEASUREMENT_CAPABILITIES.responses || hasTodayAuthorities ? 1 : BATCH_SIZE
   const plans = await ctx.db.query('studyPlans')
-    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
+    .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(planBatchSize)
   for (const plan of plans) {
     const planRevisions = await ctx.db.query('studyPlanRevisions')
-      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).take(BATCH_SIZE)
+      .withIndex('by_userId_and_studyPlanId_and_revision', q => q.eq('userId', userId).eq('studyPlanId', plan._id)).take(planBatchSize)
     for (const planRevision of planRevisions) {
       const sessions = await ctx.db.query('studySessions')
-        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', userId).eq('studyPlanRevisionId', planRevision._id)).take(BATCH_SIZE)
+        .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', userId).eq('studyPlanRevisionId', planRevision._id)).take(planBatchSize)
       for (const session of sessions) {
         const retrievalObjectives = await ctx.db.query('studySessionRetrievalObjectives')
           .withIndex('by_userId_and_studySessionId_and_order', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(BATCH_SIZE)
@@ -533,7 +536,7 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
         }
         if (await removeRows(ctx, projections)) return true
         const contents = await ctx.db.query('sessionContent')
-          .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(BATCH_SIZE)
+          .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).take(planBatchSize)
         for (const content of contents) {
           const blocks = await ctx.db.query('sessionContentBlocks')
             .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(BATCH_SIZE)
@@ -550,7 +553,8 @@ async function deleteVoidFoundation(ctx: MutationCtx, userId: string, learningVo
           await ctx.db.delete(content._id)
           return true
         }
-        await ctx.db.delete(session._id)
+        if (session.hasCompactState || session.workPlanPinId) await deleteLearnSession(ctx, session, userId)
+        else await ctx.db.delete(session._id)
         return true
       }
       await ctx.db.delete(planRevision._id)
@@ -640,7 +644,7 @@ export const deleteFolderFoundation = internalMutation({
         await ctx.scheduler.runAfter(60_000, internal.learnV2Retention.deleteFolderFoundation, args)
         return { deleted: 0, hasMore: true }
       }
-      await deleteVoidFoundation(ctx, args.userId, learningVoid._id)
+      await deleteVoidFoundation(ctx, args.userId, learningVoid._id, learningVoid.hasTodayAuthorities)
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, args)
       return { deleted: 1, hasMore: true }
     }
@@ -699,7 +703,7 @@ export const purgeSourceEvidence = internalMutation({
       .take(BATCH_SIZE)
     const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
     if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
-      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+      await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.sourceIdentityId])
     }
     const args = { ...input, reportRevokedAt: null }
     // Snapshot ownership is the cleanup authority. A denormalized identity can
@@ -714,7 +718,7 @@ export const purgeSourceEvidence = internalMutation({
         title: undefined,
         publicLocator: undefined,
         privateLocator: undefined,
-        tombstonedAt: Date.now(),
+        tombstonedAt: identity.tombstonedAt ?? Date.now(),
       })
     }
     const reason = args.reason === 'access_lost' || args.reason === 'policy_denied'
@@ -820,7 +824,7 @@ export const purgeSourceEvidence = internalMutation({
 export const purgeFolderDocumentSources = internalMutation({
   args: { userId: v.string(), documentId: v.id('documents'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.documentId])
     const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'document', id: args.documentId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderDocumentSources, args)
@@ -906,7 +910,7 @@ export const purgeFolderDocumentManifestHeaders = internalMutation({
 export const purgeFolderManifestFolder = internalMutation({
   args: { userId: v.string(), folderId: v.id('folders'), ...reportRevokedAtArg },
   handler: async (ctx, input) => {
-    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt)
+    await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.folderId])
     const args = { ...input, reportRevokedAt: null }
     if (await purgeResponseSourceBatch(ctx, args.userId, { kind: 'folder', id: args.folderId })) {
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeFolderManifestFolder, args)

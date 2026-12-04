@@ -1,3 +1,10 @@
+import { readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
+import { resolveStoredMeasurementWork } from './lib/learnV2StoredWork'
+import { matchesLearnCanvasActivity } from './lib/learnV2CanvasBinding'
+import { readLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
+import { getLearnSession } from './lib/learnV2SessionStates'
+import { isLearnReadIncomplete, learnReadContext } from './lib/learnV2AuthorityReads'
+import { recordTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -1021,48 +1028,102 @@ async function requireLifecycleAnchor(ctx: MutationCtx, thread: Doc<'learningThr
     || activity.activityClass === 'factual' && activity.learningVoidId !== learningVoid._id) {
     throw new Error('Thread mission anchor is unavailable')
   }
+  return activity
+}
+
+class CanvasLifecycleVerificationIncomplete extends Error {}
+
+async function canvasLifecycleBinding(ctx: MutationCtx, thread: Doc<'learningThreads'>, activity: Doc<'learningThreadActivities'> | undefined,
+  revision: number, resume: boolean) {
+  const responses = LEARN_MEASUREMENT_CAPABILITIES.responses
+  if (activity?.activityClass !== 'factual' || !activity.sessionContentId
+    || !responses && !thread.workPlanPinId && !thread.hasTodayAuthorities && activity.reasonCode !== 'assessment_check') return undefined
+  ctx = learnReadContext(ctx)
+  try {
+    const content = await ctx.db.get(activity.sessionContentId)
+    const session = content?.userId === thread.userId ? await getLearnSession(ctx, content.studySessionId) : null
+    const owned = session?.userId === thread.userId ? session : null
+    const opportunity = owned && await readLearnSessionAssessment(ctx, owned)
+    const pins = opportunity?.contextPins
+    const bound = opportunity && pins?.canvas && matchesLearnCanvasActivity(opportunity, thread.userId, pins, thread, activity)
+      ? opportunity : null
+    const work = bound && await resolveStoredMeasurementWork(ctx, { userId: thread.userId, assessment: bound, session: owned, canvas: { thread, activity } })
+    const stored = resume && (thread.workPlanPinId !== undefined || !!work)
+    if (resume && (responses || stored)) {
+      const plan = owned && await ctx.db.get(owned.studyPlanRevisionId)
+      if (!owned || !plan || content?.studyPlanRevisionId !== plan._id || plan.learningVoidId !== thread.learningVoidId
+        || stored && !bound && (!thread.workPlanPinId || owned.workPlanPinId !== thread.workPlanPinId)
+        || !await readLearnActiveWorkPlan(ctx, thread.userId, plan, bound ?? owned, !!work)) {
+        throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
+      }
+    }
+    if (bound?.contextPins.canvas) {
+      return { activityId: activity._id, revision, boundRevision: bound.contextPins.canvas.threadRevision }
+    }
+  } catch (error) {
+    if (!isLearnReadIncomplete(error)) throw error
+    throw new CanvasLifecycleVerificationIncomplete()
+  }
+}
+
+async function withCanvasLifecycleVerification<T>(run: () => Promise<T>) {
+  try { return await run() }
+  catch (error) {
+    if (!(error instanceof CanvasLifecycleVerificationIncomplete)) throw error
+    return { kind: 'blocked' as const, code: 'verification_incomplete', message: 'Thread mission anchor is unavailable', retryable: true }
+  }
 }
 
 export const leaveThread = mutation({
   args: lifecycleArgs,
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
+  handler: async (ctx, args) => await withCanvasLifecycleVerification(() => executeAdaptiveThreadCommand(ctx, {
     ...args, commandName: 'leaveThread', payload: {}, returnBlockedWhenDeleting: true,
     apply: async (commandCtx, thread, userId) => {
-      await requireLifecycleAnchor(commandCtx, thread, userId)
+      const activity = await requireLifecycleAnchor(commandCtx, thread, userId)
       if (thread.lifecycle === 'paused' || thread.lifecycle === 'ended' || thread.lifecycle === 'rollback') {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread cannot be left in its current lifecycle')
       }
       const previousLifecycle = thread.lifecycle
       const changedAt = Date.now()
       const revision = thread.revision + 1
+      const binding = await canvasLifecycleBinding(commandCtx, thread, activity, revision, false)
+      if (binding && thread.hasTodayAuthorities && activity) {
+        await recordTodayDeliveryInterruption(commandCtx, {
+          surface: 'canvas', threadId: thread._id,
+          activity: { id: activity._id, revision: activity.planRevision, threadRevision: thread.revision, boundRevision: binding.boundRevision },
+        })
+      }
       await commandCtx.db.patch(thread._id, {
         lifecycle: 'paused', lifecycleBeforePause: previousLifecycle, lifecycleChangedAt: changedAt,
         revision, updatedAt: changedAt,
+        ...(binding ? { canvasLifecycleBinding: binding } : {}),
       })
       return { value: { lifecycle: 'paused' as const, previousLifecycle, changedAt }, revision }
     },
-  }),
+  })),
 })
 
 export const resumeThread = mutation({
   args: lifecycleArgs,
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
+  handler: async (ctx, args) => await withCanvasLifecycleVerification(() => executeAdaptiveThreadCommand(ctx, {
     ...args, commandName: 'resumeThread', payload: {}, returnBlockedWhenDeleting: true,
     apply: async (commandCtx, thread, userId) => {
-      await requireLifecycleAnchor(commandCtx, thread, userId)
+      const activity = await requireLifecycleAnchor(commandCtx, thread, userId)
       if (thread.lifecycle !== 'paused' || !thread.lifecycleBeforePause) {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
       }
       const lifecycle = thread.lifecycleBeforePause
       const changedAt = Date.now()
       const revision = thread.revision + 1
+      const binding = await canvasLifecycleBinding(commandCtx, thread, activity, revision, true)
       await commandCtx.db.patch(thread._id, {
         lifecycle, lifecycleBeforePause: undefined, lifecycleChangedAt: changedAt,
         revision, updatedAt: changedAt,
+        ...(binding ? { canvasLifecycleBinding: binding } : {}),
       })
       return { value: { lifecycle, changedAt }, revision }
     },
-  }),
+  })),
 })
 
 export const endThread = mutation({
@@ -1089,6 +1150,7 @@ export const endThread = mutation({
         semanticKey: `thread:${String(thread._id)}:explicit_end`, occurredAt: changedAt,
         reasonCode: 'learner_ended_thread', outcomeCode: 'ended', metadata: {},
       })
+      await releaseLearnPlanPin(commandCtx, thread.workPlanPinId, userId, { threadId: thread._id, sessionOnly: true })
       return { value: { lifecycle: 'ended' as const, changedAt }, revision }
     },
   }),
@@ -1458,6 +1520,7 @@ export function toAdaptiveSubmissionAdmission(result: MasteryAttemptActionResult
 export const submitResponse = action({
   args: {
     threadId: v.id('learningThreads'), activityId: v.string(), submissionId: v.optional(v.id('learnResponses')),
+    assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
     studySessionId: v.optional(masteryAttemptArgs.studySessionId), expectedSessionRevision: v.optional(masteryAttemptArgs.expectedSessionRevision),
     expectedContentRevision: v.optional(masteryAttemptArgs.expectedContentRevision), expectedPlanRecordRevision: v.optional(masteryAttemptArgs.expectedPlanRecordRevision),
     expectedBlueprintRecordRevision: v.optional(masteryAttemptArgs.expectedBlueprintRecordRevision), response: v.optional(masteryAttemptArgs.response),
@@ -1473,7 +1536,7 @@ export const submitResponse = action({
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) return { kind: 'denied' as const, code: 'adaptive_gate_unavailable', message: 'Adaptive Learn is unavailable.', retryable: false, fallbackRoute: CLASSIC_LEARN_FALLBACK_ROUTE }
     if (args.submissionId !== undefined) {
-      if ([args.studySessionId, args.expectedSessionRevision, args.expectedContentRevision, args.expectedPlanRecordRevision,
+      if ([args.assessmentOpportunityId, args.studySessionId, args.expectedSessionRevision, args.expectedContentRevision, args.expectedPlanRecordRevision,
         args.expectedBlueprintRecordRevision, args.response, args.confidence].some(value => value !== undefined)) {
         throw new Error('Saved Canvas scoring accepts only a submission reference')
       }
@@ -1499,11 +1562,8 @@ export const submitResponse = action({
       || expectedPlanRecordRevision === undefined || expectedBlueprintRecordRevision === undefined || response === undefined || confidence === undefined) throw new Error('Canvas scoring request is incomplete')
     const result = await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, {
       studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey,
-    }, {
-      threadId,
-      activityId,
-      manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '',
-    })
+    }, { assessmentOpportunityId: args.assessmentOpportunityId,
+      adaptiveAdmission: { threadId, activityId, manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '' } })
     const admission = toAdaptiveSubmissionAdmission(result)
     if (admission.kind === 'denied' && admission.code === 'adaptive_gate_unavailable') {
       const status: AdaptiveLearnPublicStatus = await ctx.runQuery(api.learnAdaptiveAccess.adaptiveStatus, {})

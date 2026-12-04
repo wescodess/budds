@@ -1,0 +1,140 @@
+{
+  "actions": [
+    {
+      "patch": "0000000000000010155studySessions",
+      "value": {
+        "revision": 2,
+        "startedSessionContentId": {
+          "$undefined": true
+        },
+        "startedSessionContentRevision": {
+          "$undefined": true
+        },
+        "status": "ready"
+      }
+    },
+    {
+      "patch": "00010158learningThreadActivities",
+      "value": {
+        "canonicalInputSnapshot": "{\"accessibilityMetadata\":{\"focusTargetTestId\":\"learn-primitive-independent-application\",\"heading\":\"Assigned check\",\"instructions\":\"Submit your response.\",\"liveRegionMode\":\"polite\"},\"activityClass\":\"factual\",\"activityId\":\"assessment:10164learnAssessmentOpportunities\",\"assessmentReference\":{\"assessmentOpportunityId\":\"10164learnAssessmentOpportunities\",\"claims\":[{\"claimDigest\":\"sha256:d48f8d99049dc79e4b4eb2ebde9b2681c1449854bbc891fad645065e8e9ab139\",\"claimId\":\"0000010028learnMeasurementClaims\",\"revision\":1},{\"claimDigest\":\"sha256:13fb74233c3446a8a7ff5dd6c5a5844a9e6b9a302c7a3da4bda42c5d5165133f\",\"claimId\":\"0000010030learnMeasurementClaims\",\"revision\":1},{\"claimDigest\":\"sha256:f796e2e519731cc5c6d83b7a19ea217a71ffee441a3b66e3270903e3491b9d3b\",\"claimId\":\"0000010032learnMeasurementClaims\",\"revision\":1}],\"deliveryGrantId\":null,\"item\":{\"itemId\":\"00000010026learnMeasurementItems\",\"itemRevision\":1,\"promptDigest\":\"sha256:4805603378245ae242998b2da774f76726f67cf9461b2263e02755d39dbdc0c1\"},\"responseSpec\":{\"kind\":\"bounded_rubric\",\"maxCodeUnits\":12000,\"version\":\"response.v1\"},\"version\":\"learn-adaptive.assessment-plan.v1\"},\"boundaryOrdinal\":1,\"contractVersion\":\"learn-adaptive.activity-contract.v1\",\"decisionInputs\":{\"assistance\":\"none\",\"availableTime\":\"15\",\"confidence\":null,\"intentRevision\":1,\"priorActivityId\":null,\"priorAttemptId\":null,\"priorOutcome\":null,\"routerVersion\":\"learn-adaptive.assessment-plan.v1\",\"sourceInputs\":[],\"sourceState\":\"ready\"},\"evaluationContract\":{\"kind\":\"server_scored\",\"passingScorePercent\":80,\"responseFormat\":\"short_text\",\"version\":\"learn-adaptive.evaluation.v1\"},\"evidenceReferences\":[],\"fallback\":{\"body\":\"This activity could not be replayed safely.\",\"kind\":\"text_card\",\"primaryAction\":{\"label\":\"Continue safely\",\"type\":\"continue_safe\"},\"testId\":\"learn-activity-fallback\",\"title\":\"Activity unavailable\",\"version\":\"learn-adaptive.text-card-fallback.v1\"},\"fallbackVersion\":\"learn-adaptive.text-card-fallback.v1\",\"generationInputs\":{\"generatorVersion\":\"learn-v2.canvas-preparation.v1\",\"sessionContentInputDigest\":\"sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e\",\"sessionContentRevision\":2},\"intent\":\"master\",\"objectiveId\":\"00000000000010005learnObjectives\",\"pins\":{\"blueprintRevisionId\":\"000010004learnBlueprintRevisions\",\"learningVoidId\":\"0000000000000010002learningVoids\",\"objectiveId\":\"00000000000010005learnObjectives\",\"sessionContentId\":\"000000000000010156sessionContent\"},\"planRevision\":1,\"planVersion\":\"learn-adaptive.activity-plan.v1\",\"primitivePlan\":[],\"purpose\":\"Complete the assigned check.\",\"reasonCode\":\"assessment_check\",\"rendererVersion\":\"learn-adaptive.renderer.v1\",\"replacesActivityId\":null,\"replayVersion\":\"learn-adaptive.activity-replay.v1\",\"requiredAction\":{\"kind\":\"submit_response\",\"label\":\"Submit response\"},\"sequenceValidationVersion\":\"learn-adaptive.primitive-sequence-validation.v1\",\"threadId\":\"00000000000010157learningThreads\",\"validationVersion\":\"learn-adaptive.primitive-validation.v1\"}",
+        "inputDigest": "sha256:e3d098b4804facfd02574dd9e56fa30008e70d2359b294b4080317d2204f9114",
+        "status": "eligible"
+      }
+    },
+    {
+      "patch": "10159learnMeasurementAssignments",
+      "value": {
+        "allocation": {
+          "cold": {
+            "caseId": "000000010025learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "B",
+            "itemId": "00000010026learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:4805603378245ae242998b2da774f76726f67cf9461b2263e02755d39dbdc0c1",
+            "publicationValidationId": "10051learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:f7cf22f47f96e102c470a49d5efdcac431e1c7ea285bfc2b411e45f900fbc5fd",
+            "scoringSpecId": "10027learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "day30": {
+            "caseId": "000000010016learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "A",
+            "itemId": "00000010017learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:c83e6ab14c2bae7228582de8b2d02bc777bd61af6298c8303bd16a53a65e8ad0",
+            "publicationValidationId": "10047learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:3cb7a77474d74a8804499835703087a4f57f88d71b0ccf8c3fe23ee73e9dfd00",
+            "scoringSpecId": "10018learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "day7": {
+            "caseId": "000000010034learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "C",
+            "itemId": "00000010035learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:757f9af651e26370014e75377bb42a485d43b89459fe71d30a1bfb14e46317c2",
+            "publicationValidationId": "10055learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:246662b9984575f47bb44db6410f2d14621acab7c0032a8fff31f7e9efdd003b",
+            "scoringSpecId": "10036learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "kind": "three_case",
+          "order": "BCA"
+        },
+        "randomizationSeed": "9877c56f",
+        "sequenceIndex": 3
+      }
+    },
+    {
+      "patch": "10164learnAssessmentOpportunities",
+      "value": {
+        "assessmentPins": {
+          "itemPins": {
+            "caseId": "000000010025learnAssessmentCases",
+            "equivalenceVersion": "equivalence.v1",
+            "familyId": "00010014learnMeasurementFamilies",
+            "familyRevision": 1,
+            "formLabel": "B",
+            "itemId": "00000010026learnMeasurementItems",
+            "itemRevision": 1,
+            "noveltyPolicyVersion": "learn-v2.instructional-case.v1",
+            "promptDigest": "sha256:4805603378245ae242998b2da774f76726f67cf9461b2263e02755d39dbdc0c1",
+            "publicationValidationId": "10051learnMeasurementValidations",
+            "scoringSpecDigest": "sha256:f7cf22f47f96e102c470a49d5efdcac431e1c7ea285bfc2b411e45f900fbc5fd",
+            "scoringSpecId": "10027learnMeasurementScoringSpecs",
+            "scoringSpecRevision": 1,
+            "supportManifestDigest": "sha256:376e738b720a244474852e5e2ac426b23b946e4e9a67a140b1a26c0d710f2115"
+          },
+          "kind": "measurement"
+        },
+        "contextPins": {
+          "canvas": {
+            "activityId": "00010158learningThreadActivities",
+            "activityRevision": 1,
+            "evaluationVersion": "learn-adaptive.evaluation.v1",
+            "pilotConfigurationVersion": "adaptive-v2-pilot.v1",
+            "planVersion": "learn-adaptive.activity-plan.v1",
+            "rendererVersion": "learn-adaptive.renderer.v1",
+            "replayVersion": "learn-adaptive.activity-replay.v1",
+            "threadId": "00000000000010157learningThreads",
+            "threadRevision": 1
+          },
+          "contentInputDigest": "sha256:eded55d7e41a2588326d8d22105fd9633c7d86260437ed4dcfe08f097d87913e",
+          "contentRevision": 2,
+          "generatorVersion": "learn-v2.canvas-preparation.v1",
+          "kind": "session",
+          "planRecordRevision": 1,
+          "planRevision": 1,
+          "sessionContentId": "000000000000010156sessionContent",
+          "sessionRevision": 2,
+          "studyPlanId": "0000000000000000010006studyPlans",
+          "studyPlanRevisionId": "00000000010007studyPlanRevisions",
+          "studySessionId": "0000000000000010155studySessions"
+        },
+        "deliveryGrantId": {
+          "$undefined": true
+        },
+        "phase": "ready",
+        "revision": 1
+      }
+    },
+    {
+      "remove": "00010169learnAssessmentExposures"
+    }
+  ]
+}

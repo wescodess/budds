@@ -1,10 +1,16 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 
 const modules = import.meta.glob('./**/*.ts')
+const measurement = vi.hoisted(() => ({ enabled: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (original) => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
+    get responses() { return measurement.enabled }, get enrollment() { return measurement.enabled }, get delivery() { return measurement.enabled } } }
+})
 
 const TEST_IDENTITY = {
   tokenIdentifier: 'https://auth.example.com|user_123',
@@ -405,6 +411,28 @@ describe('folders.renameFolder', () => {
 })
 
 describe('folders.deleteFolder', () => {
+  it.each([false, true])('deletes 333 folders at the native scheduling limit with responses enabled=%s', async enabled => {
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const asUser = t.withIdentity(TEST_IDENTITY)
+    const root = await asUser.mutation(api.folders.createFolder, { name: 'Large folder tree' })
+    await t.run(async ctx => {
+      for (let index = 0; index < 332; index++)
+        await ctx.db.insert('folders', { userId: TEST_IDENTITY.tokenIdentifier, parentId: root, name: `Folder ${index}`, documentCount: 0 })
+    })
+    measurement.enabled = enabled
+    try {
+      const deleted = await asUser.mutation(async ctx => ({
+        value: await ctx.runMutation(api.folders.deleteFolder, { id: root }), metrics: await ctx.meta.getTransactionMetrics(),
+      }))
+      expect(deleted.value).toEqual({ deletedFolders: 333, deletedDocuments: 0 })
+      expect(deleted.metrics.functionsScheduled.used).toBe(1000)
+      expect(await asUser.query(api.folders.listAllFolders, {})).toEqual([])
+      const queued = await t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q =>
+        q.eq('userId', TEST_IDENTITY.tokenIdentifier)).take(2))
+      expect(queued).toEqual([])
+    } finally { measurement.enabled = false }
+  }, 30_000)
+
   it('[P0] should delete a leaf folder', async () => {
     const t = convexTest(schema, modules)
     const asUser = t.withIdentity(TEST_IDENTITY)

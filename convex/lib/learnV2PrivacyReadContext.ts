@@ -4,7 +4,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server'
 type ReadCtx = QueryCtx | MutationCtx
 export const RESPONSE_PRIVACY_READ_BUDGET = 3072
 const scopeKey = Symbol('responsePrivacyReadScope')
-class PrivacyReadBudgetExceeded extends Error {}
+export class PrivacyReadBudgetExceeded extends Error {}
 type Scope = { memo: Map<string, Promise<unknown>>, exhausted: () => boolean, remaining: () => number, throwOnBudgetExhaustion: boolean, invalidate: () => void, requireStrict: () => void }
 
 function readScope(ctx: ReadCtx): Scope | undefined {
@@ -47,7 +47,7 @@ export function createResponsePrivacyReadContext<T extends ReadCtx>(ctx: T, user
         return result
       }
       if (property === 'query') return (...args: unknown[]) => {
-        charge()
+        if (args[0] !== 'learnSessionStates') charge()
         return Reflect.apply(method, target, args)
       }
       return method.bind(target)

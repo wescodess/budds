@@ -1,4 +1,7 @@
-import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
+import { getLearnSession } from './learnV2SessionStates'
+import { invalidateTodayAuthority } from './learnV2TodayAdmission'
+import { appendTodayDependencyEvent } from './learnV2TodayWindow'
+import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits, assertMeasurementEvidenceRows, MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
@@ -163,7 +166,7 @@ export async function requireFamilyJob(ctx: QueryCtx | MutationCtx, userId: stri
   if (!job || job.userId !== userId || job.type !== MEASUREMENT_JOB_TYPE || job.leaseToken !== leaseToken || job.revision !== revision
     || !['leased', 'running'].includes(job.status) || (job.leaseExpiresAt ?? 0) <= Date.now() || !job.familyId || !job.studySessionId) fail('measurement_lease_unavailable')
   const family = await ctx.db.get(job.familyId)
-  const session = await ctx.db.get(job.studySessionId)
+  const session = await getLearnSession(ctx, job.studySessionId)
   if (!family || family.userId !== userId || !session || session.userId !== userId || session.revision !== job.expectedSessionRevision
     || session.status !== 'planned') fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
@@ -176,7 +179,7 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
   coreFormCount: 2 | 3, equivalenceVersion: string, equivalenceDescriptorJson: string, idempotencyKey: string,
 }) {
   const catalog = await requireMeasurementCapability(ctx, userId)
-  const session = await ctx.db.get(args.studySessionId)
+  const session = await getLearnSession(ctx, args.studySessionId)
   if (!session || session.userId !== userId || session.status !== 'planned' || session.revision !== args.expectedSessionRevision) fail('pins_mismatch')
   const { scope, plan } = await sessionMeasurementScope(ctx, userId, session)
   parseLearnContract(z.strictObject({ familyKey: learnVersionSchema, revision: z.number().int().positive(), equivalenceVersion: learnVersionSchema,
@@ -277,11 +280,7 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
       const supports: Support[] = []
       for (const row of rows) {
         if (row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined || row.itemId !== item._id || row.scoringSpecId !== spec._id) fail('evidence_unavailable')
-        const pin = learnMeasurementSupportSchema.parse({ sourceSnapshotId: row.sourceSnapshotId, sourceSnapshotRevision: row.sourceSnapshotRevision,
-          sourceRecordRevision: row.sourceRecordRevision, sourceContentHash: row.sourceContentHash, sourceRevision: row.sourceRevision,
-          sourceExcerptId: row.sourceExcerptId, excerptDigest: row.excerptDigest, locatorDigest: row.locatorDigest, supportRevision: row.supportRevision,
-          supportDigest: row.supportDigest, rightsStatus: row.rightsStatus, accessStatus: row.accessStatus, conflictStatus: row.conflictStatus,
-          entailment: row.entailment, verifierVersion: row.verifierVersion, verifierModel: row.verifierModel })
+        const pin = learnMeasurementSupportSchema.parse(measurementSupportPins(row))
         const { supportDigest, supportRevision: _revision, verifierVersion: _version, verifierModel: _model, ...evidencePins } = pin
         const { supportDigest: _digest, ...supportFields } = pin
         if (await measurementDigest(supportFields) !== supportDigest) fail('support_pins_mismatch')
@@ -445,6 +444,8 @@ export async function publishMeasurementFamily(ctx: MutationCtx, job: Doc<'learn
 }
 export async function quarantineMeasurementFamily(ctx: MutationCtx, family: Doc<'learnMeasurementFamilies'>, reason: string, retire = false) {
   await ctx.db.patch(family._id, { status: retire ? 'retired' : 'quarantined', reasonCode: reason, recordRevision: family.recordRevision + 1 })
+  await appendTodayDependencyEvent(ctx, family.userId, { learningVoidId: family.learningVoidId, invalidatedFamilyId: family._id }, Date.now())
+  if (family.hasTodayAuthorities) await invalidateTodayAuthority(ctx, family.userId, [family._id])
   const items = await ctx.db.query('learnMeasurementItems').withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q => q.eq('userId', family.userId).eq('familyId', family._id).eq('familyRevision', family.revision)).take(7)
   for (const item of items) await ctx.db.patch(item._id, { status: retire ? 'retired' : 'quarantined' })
 }

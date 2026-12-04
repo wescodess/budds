@@ -49,7 +49,8 @@ export const todayCheckPointersValidator = v.object({
   status: literals(['available', 'unavailable', 'disabled', 'restart_required']), reasonCode: nullableString, checks: v.array(todayCheckPointerValidator),
   isDone: v.boolean(), continueCursor: nullableString,
 })
-export const canvasCheckReadArgs = { threadId: v.id('learningThreads'), checkReference: v.optional(v.string()) }
+export const canvasCheckReadArgs = { threadId: v.id('learningThreads'), checkReference: v.optional(v.string()),
+  assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')) }
 export const responseTargetValidator = v.union(
   v.object({ responseSlotId: v.id('learnResponseSlots') }),
   v.object({ assessmentOpportunityId: v.id('learnAssessmentOpportunities') }),
@@ -83,6 +84,7 @@ export const acceptMasterySubmissionSchema = z.strictObject({
 })
 export const responseReceiptValidator = v.union(
   v.object({ kind: v.literal('rejected'), version: v.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION), reasonCode: literals(LEARN_V2_RESPONSE_REJECTION_CODES) }),
+  v.object({ kind: v.literal('retryable'), version: v.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION), reasonCode: v.literal('verification_incomplete') }),
   v.object({ kind: v.literal('accepted'), version: v.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION), target: responseTargetValidator,
     submissionId: v.id('learnResponses'), acceptedAt: v.number(), revision: v.number(),
     phase: literals(['accepted', 'submitted_sealed']), bodyAvailability: v.literal('available') }),
@@ -98,6 +100,9 @@ export function disabledLearnV2Result(): LearnV2Unavailable {
 export function disabledResponseReceipt(): z.infer<typeof learnResponseReceiptSchema> {
   return { kind: 'rejected', version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: 'disabled' }
 }
+
+export const retryableResponseReceipt = { kind: 'retryable', version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+  reasonCode: 'verification_incomplete' } as const
 
 export const responseStateArgs = {
   version: v.literal(LEARN_V2_PUBLIC_API_VERSION), target: responseTargetValidator,

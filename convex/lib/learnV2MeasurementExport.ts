@@ -9,6 +9,9 @@ type ReportSnapshotCollection = Extract<typeof LEARN_MEASUREMENT_STORAGE_MANIFES
 
 const metadataFields = {
   learnMeasurementDueWork: [],
+  learnMeasurementTodayLedgers: [],
+  learnMeasurementTodayAuthorities: [],
+  learnMeasurementTodayWindowEvents: [],
   learnPostSealTeachingSources: ['assessmentOpportunityId', 'submissionId', 'attemptId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealPracticeBindings: ['assessmentOpportunityId', 'submissionId', 'responseSlotId', 'evidenceStatus', 'invalidatedAt'],
   learnPostSealHelpReceipts: ['submissionId', 'responseSlotId', 'expectedRevision', 'kind', 'authorizationId', 'deliveredAt', 'assistanceSequence', 'evidenceStatus', 'invalidatedAt'],
@@ -114,7 +117,7 @@ export async function exportMeasurementPage(
   paginationOpts: { cursor: string | null, numItems: number },
 ) {
   if (collection === 'learnMeasurementReportCells' || collection === 'learnMeasurementReportRows'
-    || collection === 'learnMeasurementReportRuns') {
+    || collection === 'learnMeasurementReportRuns' || collection === 'learnMeasurementTodayWindowEvents') {
     return { page: [], isDone: true, continueCursor: '' }
   }
   const result = await ctx.db.query(collection)
@@ -123,7 +126,8 @@ export async function exportMeasurementPage(
   const page: ExportRow[] = []
   for (const row of result.page) {
     // Grant provisioning is operational access data, not a personal report.
-    if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork') continue
+    if (collection === 'learnMeasurementReportViewerGrants' || collection === 'learnMeasurementDueWork'
+      || collection === 'learnMeasurementTodayAuthorities' || collection === 'learnMeasurementTodayLedgers') continue
     const projected: ExportRow = collection === 'learnMeasurementSourceWatermarks'
       ? { _id: row._id } : { _id: row._id, _creationTime: row._creationTime, createdAt: row.createdAt }
     const record = row as unknown as Record<string, unknown>

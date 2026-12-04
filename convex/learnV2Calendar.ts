@@ -1,3 +1,4 @@
+import { getLearnSession } from './lib/learnV2SessionStates'
 import { v } from 'convex/values'
 import { action, internalMutation, internalQuery, query } from './_generated/server'
 import { internal } from './_generated/api'
@@ -77,7 +78,7 @@ export const getProjectionInput = internalQuery({
     if (!v2CalendarEnabled() || !(await hasLearnV2Access(ctx, args.userId))) throw new Error('Learn V2 calendar access denied')
     const connection = await ctx.db.query('calendarConnections').withIndex('by_userId', q => q.eq('userId', args.userId)).first()
     if (!connection || !hasRequiredConsent(connection)) throw new Error('Google Calendar re-consent is required')
-    const session = await ctx.db.get(args.studySessionId)
+    const session = await getLearnSession(ctx, args.studySessionId)
     if (!session || session.userId !== args.userId) throw new Error('Study session not found')
     if (isDedicatedLearnCheck(session)) return { kind: 'unavailable' as const, reasonCode: 'fixed_assessment_window', studySessionId: session._id }
     if (!['planned', 'ready'].includes(session.status) || session.scheduledStartAt <= Date.now()) throw new Error('Study session is not eligible for calendar projection')
@@ -94,7 +95,7 @@ export const reserveProjection = internalMutation({
     if (!v2CalendarEnabled() || !(await hasLearnV2Access(ctx, args.userId))) throw new Error('Learn V2 calendar access denied')
     const connection = await ctx.db.query('calendarConnections').withIndex('by_userId', q => q.eq('userId', args.userId)).first()
     if (!connection || !hasRequiredConsent(connection)) throw new Error('Google Calendar re-consent is required')
-    const session = await ctx.db.get(args.studySessionId)
+    const session = await getLearnSession(ctx, args.studySessionId)
     if (session?.userId === args.userId && isDedicatedLearnCheck(session))
       return { kind: 'unavailable' as const, reasonCode: 'fixed_assessment_window', studySessionId: session._id }
     if (!session || session.userId !== args.userId || !['planned', 'ready'].includes(session.status) || session.scheduledStartAt <= Date.now()) throw new Error('Study session is not eligible for calendar projection')

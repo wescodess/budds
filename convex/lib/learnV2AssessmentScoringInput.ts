@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import type { Doc } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
 import type { BaselineMasteryScoringInput } from '../../server/utils/learn-v2-mastery-scorer'
@@ -49,7 +50,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
     if (opportunity.contextPins.kind === 'session') {
       const pins = opportunity.contextPins
       const content = await ctx.db.get(pins.sessionContentId)
-      const session = await ctx.db.get(pins.studySessionId)
+      const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
         || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
       rubricSnapshot = content.assessmentRubricSnapshot ?? null

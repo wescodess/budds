@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { CalendarDateTime, toZoned } from '@internationalized/date'
 import { addCalendarDays, localDateAt } from '../../shared/learn-v2-mastery'
-import { learnAssessmentClockSchema } from '../../shared/learn-v2-delayed-check'
+import { LEARN_TODAY_MINIMUM_PLAYABLE_MS, LEARN_TODAY_PRESENTATION_POLICY, learnAssessmentClockSchema } from '../../shared/learn-v2-delayed-check'
 import {
   LEARN_V2_FORM_ORDERS, learnMeasurementAllocationSchema, learnMeasurementFlowSchema,
   learnMeasurementHorizonSchema, learnScorerBindingSchema, type LearnMeasurementItemPins,
@@ -25,6 +25,10 @@ export const learnMeasurementProtocolSchema = z.strictObject({
   flows: z.array(learnMeasurementFlowSchema).min(1).max(2),
   anchorKind: z.enum(['enrollment', 'sealed_cold']),
   coldWindowMs: z.number().int().positive().max(31 * 86_400_000),
+  todayPresentation: z.strictObject({
+    version: z.literal(LEARN_TODAY_PRESENTATION_POLICY),
+    minimumPlayableMs: z.number().int().positive().max(31 * 86_400_000),
+  }).optional(),
   disambiguation: z.enum(['earlier', 'later', 'reject']),
   replacementReasons: z.array(z.enum(['novel_item_unavailable', 'evidence_unavailable', 'contaminated', 'abandoned'])).max(4),
   windows: z.array(windowSchema).min(1).max(2), scoringBinding: learnScorerBindingSchema,
@@ -36,8 +40,17 @@ export type LearnMeasurementProtocol = z.infer<typeof learnMeasurementProtocolSc
 // Owner protocol #362 has not been frozen. No request can supply a protocol.
 export function getFrozenLearnMeasurementProtocol(): LearnMeasurementProtocol | null { return null }
 
+export function todayPresentationPolicy(protocol: LearnMeasurementProtocol) {
+  return protocol.todayPresentation ?? { version: LEARN_TODAY_PRESENTATION_POLICY, minimumPlayableMs: LEARN_TODAY_MINIMUM_PLAYABLE_MS }
+}
+
 export async function measurementWindowPolicyDigest(protocol: LearnMeasurementProtocol) {
-  return await privacyDigest(parseLearnContract(learnMeasurementProtocolSchema, protocol))
+  return await privacyDigest(parseLearnContract(learnMeasurementProtocolSchema, { ...protocol, todayPresentation: todayPresentationPolicy(protocol) }))
+}
+
+export async function matchesLearnMeasurementWindowPolicy(protocol: LearnMeasurementProtocol, digest: string) {
+  return digest === await measurementWindowPolicyDigest(protocol)
+    || protocol.todayPresentation === undefined && digest === await privacyDigest(parseLearnContract(learnMeasurementProtocolSchema, protocol))
 }
 
 export function allocateLearnMeasurementItems(items: LearnMeasurementItemPins[], horizonDays?: 7 | 30) {

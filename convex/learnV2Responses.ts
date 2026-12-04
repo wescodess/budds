@@ -1,13 +1,15 @@
-import { mutation, query, type MutationCtx } from './_generated/server'
+import { makeFunctionReference } from 'convex/server'
+import { internalMutation, mutation, query, type MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import {
-  acceptResponseArgs, parsePublicLearnRequest,
-  responseReceiptValidator, responseStateArgs, responseStateSchema, responseStateValidator,
+  acceptResponseArgs, LEARN_V2_PUBLIC_API_VERSION, parsePublicLearnRequest,
+  responseReceiptValidator, retryableResponseReceipt, responseStateArgs, responseStateSchema, responseStateValidator,
   terminalizeResponseArgs, terminalizeResponseSchema, terminalizeResponseValidator,
   type LearnV2AcceptResponseCommand, type LearnV2ResponseState, type LearnV2Terminalization,
 } from './lib/learnV2PublicContract'
 import type { LearnResponseReceipt } from '../shared/learn-v2-responses'
 import { acceptLearnResponseForOwner, getLearnResponseStateForOwner, terminalizeLearnResponseForOwner } from './lib/learnV2Responses'
+import { budgetLearnMutation } from './lib/learnV2AuthorityReads'
 
 export async function acceptResponseForOwner(
   ctx: MutationCtx, tokenIdentifier: string, input: LearnV2AcceptResponseCommand,
@@ -15,14 +17,16 @@ export async function acceptResponseForOwner(
   return await acceptLearnResponseForOwner(ctx, tokenIdentifier, input)
 }
 
-export const acceptResponse = mutation({
-  args: acceptResponseArgs, returns: responseReceiptValidator,
+const slotResponse = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Responses:acceptResponseWithinBudget'), args), {
+  args: acceptResponseArgs.fields,
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx)
     if (!('responseSlotId' in args.response.target)) throw new Error('Invalid Learn request')
     return await acceptResponseForOwner(ctx, userId, args)
   },
-})
+}, retryableResponseReceipt)
+export const acceptResponseWithinBudget = internalMutation({ ...slotResponse.internal, returns: responseReceiptValidator })
+export const acceptResponse = mutation({ ...slotResponse.public, returns: responseReceiptValidator })
 
 export const getResponseState = query({
   args: responseStateArgs, returns: responseStateValidator,
@@ -33,11 +37,14 @@ export const getResponseState = query({
   },
 })
 
-export const terminalizeResponse = mutation({
-  args: terminalizeResponseArgs, returns: terminalizeResponseValidator,
+const terminalization = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2Responses:terminalizeResponseWithinBudget'), args), {
+  args: terminalizeResponseArgs,
   handler: async (ctx, args): Promise<LearnV2Terminalization> => {
     const userId = await requireAuth(ctx)
     const request = parsePublicLearnRequest(terminalizeResponseSchema, args)
     return await terminalizeLearnResponseForOwner(ctx, userId, request)
   },
-})
+}, { version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable', reasonCodes: ['unavailable'] } satisfies LearnV2Terminalization)
+
+export const terminalizeResponseWithinBudget = internalMutation({ ...terminalization.internal, returns: terminalizeResponseValidator })
+export const terminalizeResponse = mutation({ ...terminalization.public, returns: terminalizeResponseValidator })
