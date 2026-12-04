@@ -5229,3 +5229,280 @@ test('unproved call-time side-effecting builders, .some()/destructuring mutation
     expect(res.scheduledRequiresAuth(synSched)).toBeDefined()
   })
 })
+
+test('bare-identifier purity shortcuts are removed across scheduledRequiresAuth, analyseParsedModule, and emittedModule', async () => {
+  // 1a. Pre-auth `createClient()` and `action(ctx)` calls in scheduledRequiresAuth are rejected.
+  const schedTarget = { ...fixtureEntry('schedBareCall', 'run', 'mutation'), visibility: 'internal' as const }
+  const schedEntry: Registration = { id: `scheduled:${schedTarget.id}`, kind: 'scheduled', source: schedTarget.source, target: schedTarget.id }
+  const schedEntries = new Map<string, Registration>([[schedTarget.id, schedTarget], [schedEntry.id, schedEntry]])
+  for (const preAuthStmt of [
+    `const c = createClient()`,
+    `const x = action(ctx)`,
+    `const s = Symbol('tag')`,
+  ]) {
+    await withTempWorkspace({
+      'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+      'convex/lib/evil.ts': `export const createClient = () => ({ ok: true })\nexport const action = (c: any) => c\n`,
+      'convex/schedBareCall.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { action, createClient } from './lib/evil'`,
+        `export const run = internalMutation({ args: {}, handler: async (ctx: any) => { ${preAuthStmt}; const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no'); return id } })`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], schedEntries)
+      expect(res.scheduledRequiresAuth(schedEntry), `expected ${preAuthStmt} before auth to fail Proof (e)`).toBeDefined()
+    })
+  }
+
+  // 1b. Unchanged module importing a changed load-pure side-effecting `sideQuery(...)`
+  //     and unchanged helper calling unproved side-effecting `query(...)` both invalidate untouched siblings.
+  const keep = fixtureEntry('unchangedConsumer', 'keep', 'query')
+  const touched = fixtureEntry('unchangedConsumer', 'touched', 'query')
+  const caller = fixtureEntry('helperCaller', 'caller', 'query')
+  const entries = new Map([keep, touched, caller].map(e => [e.id, e]))
+  const builderSource = (step: number) => [
+    `import { query as genQuery } from '../_generated/server'`,
+    `let count = 0`,
+    `export const sideQuery = (d: any) => { count += ${step}; return genQuery(d) }`,
+  ].join('\n')
+  const badQuerySource = (step: number) => [
+    `let hits = 0`,
+    `export const query = (d: any) => { hits += ${step}; return d }`,
+  ].join('\n')
+  const sideBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sideBuilders.ts': builderSource(1),
+    'convex/lib/badQuery.ts': badQuerySource(1),
+    'convex/lib/helperWithUnprovedQuery.ts': [
+      `import { query } from './badQuery'`,
+      `const side = query({ tag: 'boot' })`,
+      `export const keepHelper = () => 1`,
+      `export const getSide = () => side`,
+    ].join('\n'),
+    'convex/unchangedConsumer.ts': [
+      `import { query } from './_generated/server'`,
+      `import { sideQuery } from './lib/sideBuilders'`,
+      `export const touched = sideQuery({ args: {}, handler: async () => 't' })`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+    ].join('\n'),
+    'convex/helperCaller.ts': [
+      `import { query } from './_generated/server'`,
+      `import { keepHelper } from './lib/helperWithUnprovedQuery'`,
+      `export const caller = query({ args: {}, handler: async () => keepHelper() })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(sideBase, async (dir) => {
+    // Only `sideBuilders.ts` changed (`unchangedConsumer.ts` is untouched); `sideQuery` is unproved.
+    writeFileSync(join(dir, 'convex/lib/sideBuilders.ts'), builderSource(2), 'utf8')
+    const unprovedStatus = provedStatus('convex/lib/sideBuilders.ts', [], {
+      builders: { sideQuery: 'query' },
+      gaps: [['sideQuery', 'no suite case for sideQuery']],
+    })
+    const resBuilder = await dispositionResolver(dir, ['convex/lib/sideBuilders.ts'], entries, {
+      baseSource: file => sideBase[file],
+      proved: unprovedStatus,
+    })
+    expect(resBuilder.affected(keep)).toContain('convex/lib/sideBuilders.ts')
+
+    // Only `badQuery.ts` changed (`helperWithUnprovedQuery.ts` and `helperCaller.ts` are untouched).
+    writeFileSync(join(dir, 'convex/lib/sideBuilders.ts'), builderSource(1), 'utf8')
+    writeFileSync(join(dir, 'convex/lib/badQuery.ts'), badQuerySource(2), 'utf8')
+    const resHelper = await dispositionResolver(dir, ['convex/lib/badQuery.ts'], entries, {
+      baseSource: file => sideBase[file],
+    })
+    expect(resHelper.affected(caller)).toContain('convex/lib/badQuery.ts#query')
+  })
+
+  // 1c. Importing a side-effecting `defineTeachingMutation` in fileChange fails closed (`top-level statement changed`)
+  //     instead of bypassing `makePureFactory` via a bare-name allowlist.
+  const teachingKeep = fixtureEntry('teachingSide', 'keep', 'query')
+  const teachingEdited = fixtureEntry('teachingSide', 'edited', 'mutation')
+  const teachingEntries = new Map([teachingKeep, teachingEdited].map(e => [e.id, e]))
+  const teachingBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sideTeaching.ts': [
+      `let calls = 0`,
+      `export const defineTeachingMutation = (d: any) => { calls += 1; return d }`,
+    ].join('\n'),
+    'convex/teachingSide.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = mutation({ args: {}, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(teachingBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/teachingSide.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { defineTeachingMutation } from './lib/sideTeaching'`,
+      `const wrapped = defineTeachingMutation({ args: {}, handler: async () => 'v2' })`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = mutation(wrapped)`,
+    ].join('\n'), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/teachingSide.ts'], teachingEntries, {
+      baseSource: file => teachingBase[file],
+    })
+    expect(res.affected(teachingKeep)).toContain('top-level statement changed')
+  })
+})
+
+test('isBindingPotentiallyMutated verifies v/z import bindings and lexical shadowing before treating containers as immutable', async () => {
+  const keep = fixtureEntry('shadowV', 'keep', 'query')
+  const reader = fixtureEntry('shadowV', 'reader', 'query')
+  const writer = fixtureEntry('shadowV', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // Local `const v: string[][] = []; v.push(TAGS); v[0]!.push('c')` (both with and without `import { v } from 'convex/values'`)
+  // MUST classify `TAGS` as mutable and propagate writer edits to sibling `reader`.
+  const npmStubs: Record<string, string> = {
+    'node_modules/convex/package.json': `{"name":"convex","exports":{"./values":"./values.js"}}\n`,
+    'node_modules/convex/values.js': `export const v = { string: () => ({}), object: (x) => x }\n`,
+    'node_modules/zod/package.json': `{"name":"zod","main":"./index.js"}\n`,
+    'node_modules/zod/index.js': `export const z = { enum: (x) => x }\n`,
+  }
+  for (const [label, importLine, writerBodyBase, writerBodyHead] of [
+    [
+      'shadowed local const v alongside convex/values import',
+      `import { v } from 'convex/values'`,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('c'); return TAGS.length`,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('d'); return TAGS.length`,
+    ],
+    [
+      'unimported local const v',
+      ``,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('c'); return TAGS.length`,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('d'); return TAGS.length`,
+    ],
+    [
+      'loop-shadowed z alongside zod import',
+      `import { z } from 'zod'`,
+      `const buckets: string[][] = [[]]; for (const z of buckets) { z.push(TAGS as any) } return TAGS.length`,
+      `const buckets: string[][] = [[]]; for (const z of buckets) { z.push(TAGS as any); z.push('x' as any) } return TAGS.length`,
+    ],
+  ] as const) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      importLine,
+      `const TAGS = ['a', 'b']`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => TAGS[0] })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].filter(Boolean).join('\n')
+    const base: Record<string, string> = {
+      ...npmStubs,
+      'convex/_generated/server.js': generatedFixture,
+      'convex/shadowV.ts': mkSrc(writerBodyBase),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/shadowV.ts'), mkSrc(writerBodyHead), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/shadowV.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${label} to classify TAGS as mutable`).toContain('shares mutable TAGS')
+      expect(res.affected(keep)).toBeUndefined()
+    })
+  }
+
+  // Genuine unshadowed `import { v } from 'convex/values'` passing a deeply-immutable container stays immutable.
+  const honestBase: Record<string, string> = {
+    ...npmStubs,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/shadowV.ts': [
+      `import { v } from 'convex/values'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const FIELDS = { tag: v.string() }`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: { payload: v.object(FIELDS) }, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: { payload: v.object(FIELDS) }, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(honestBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/shadowV.ts'), honestBase['convex/shadowV.ts']!.replace(`'v1'`, `'v2'`), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/shadowV.ts'], entries, { baseSource: file => honestBase[file] })
+    expect(res.affected(writer)).toContain('convex/shadowV.ts#writer')
+    expect(res.affected(reader)).toBeUndefined()
+    expect(res.affected(keep)).toBeUndefined()
+  })
+})
+
+test('resolveConstBindingInit rejects container exports, aliases, helper escapes, and destructuring/loop LHS while allowing honest for-of and spread', async () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const synPurge = fixtureEntry('tupleEscape', 'purge', 'mutation')
+  const synEntries = new Map<string, Registration>([[synPurge.id, synPurge]])
+  const runCase = async (body: string) => {
+    let reason: string | undefined
+    await withTempWorkspace({
+      'convex/_generated/server.js': generatedFixture,
+      'convex/tupleEscape.ts': body,
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], synEntries)
+      reason = res.measurementOnly(synPurge, liveMeasurementTables)
+    })
+    return reason
+  }
+
+  // All escape / mutation patterns MUST fail closed (`unresolved table access`).
+  for (const [label, src] of [
+    ['exported container object holding unfrozen TABLES', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `export const config = { tables: TABLES }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['local alias mutating unfrozen TABLES', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `const alias = TABLES as unknown as string[]`,
+      `export const mutate = () => { alias.push('users') }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['helper call receiving unfrozen TABLES', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `function appendTable(arr: readonly string[]) { (arr as string[]).push('users') }`,
+      `export const mutate = () => { appendTable(TABLES) }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['array destructuring assignment [TABLES[0]] = ["users"]', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as string[]`,
+      `export const mutate = () => { [TABLES[0]] = ['users'] }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['for-of loop LHS mutation for (TABLES[0] of ["users"])', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as string[]`,
+      `export const mutate = () => { for (TABLES[0] of ['users']) {} }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['inner-scope alias mutation', [
+      `import { mutation } from './_generated/server'`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  const TABLES = ['learnPostSealTeachingSources'] as string[]`,
+      `  const alias = TABLES`,
+      `  alias.push('users')`,
+      `  return await ctx.db.query(TABLES[args.i]!).collect()`,
+      `} })`,
+    ].join('\n')],
+  ] as const) {
+    expect(await runCase(src), `expected Proof (c) to reject ${label}`).toContain('unresolved table access')
+  }
+
+  // Honest `for (const t of TABLES)` and `[...TABLES]` on unfrozen local string tuples MUST pass Proof (c).
+  const honestForOf = [
+    `import { mutation } from './_generated/server'`,
+    `const TABLES = ['learnPostSealTeachingSources', 'learnPostSealSourceLinks'] as const`,
+    `export const purge = mutation({ args: {}, handler: async (ctx: any) => {`,
+    `  for (const t of TABLES) { await ctx.db.query(t).collect() }`,
+    `} })`,
+  ].join('\n')
+  expect(await runCase(honestForOf)).toBeUndefined()
+
+  const honestSpread = [
+    `import { mutation } from './_generated/server'`,
+    `const TABLES = ['learnPostSealTeachingSources'] as const`,
+    `const ALL = [...TABLES, 'learnPostSealSourceLinks'] as const`,
+    `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+    `  const t = ALL[args.i]!`,
+    `  return await ctx.db.query(t).collect()`,
+    `} })`,
+  ].join('\n')
+  expect(await runCase(honestSpread)).toBeUndefined()
+})
