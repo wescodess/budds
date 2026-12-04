@@ -57,10 +57,10 @@ const options: VoidOption[] = [
   },
   {
     type: 'course',
-    title: 'Course',
+    title: 'Learn',
     subtitle: 'Structured learning from your knowledge',
     icon: BookOpen,
-    ctaLabel: 'Create course void',
+    ctaLabel: 'Create Void',
   },
 ]
 

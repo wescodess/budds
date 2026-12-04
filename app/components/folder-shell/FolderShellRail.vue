@@ -116,7 +116,7 @@ const voids = computed<VoidItem[]>(() => {
   const courseItems = ((coursesData.value as Doc<'courses'>[] | undefined) ?? []).map<VoidItem>(c => ({
     id: c._id as string,
     type: 'course',
-    title: c.title?.trim() || 'Course',
+    title: c.title?.trim() || 'Void',
     updatedAt: (c.updatedAt as number) ?? (c.createdAt as number) ?? (c._creationTime as number) ?? 0,
   }))
   return [...chats, ...flashes, ...audioRooms, ...quizs, ...courseItems].sort((a, b) => b.updatedAt - a.updatedAt)
@@ -340,7 +340,7 @@ useHorizontalSwipeGesture({
                     <div class="border-b border-border/60 px-3 py-2">
                       <p class="truncate text-sm font-medium text-foreground">{{ v.title }}</p>
                       <p class="mt-0.5 text-[11px] uppercase tracking-wide text-muted-foreground">
-                        {{ v.type === 'chat' ? 'Chat' : v.type === 'flashcards' ? 'Flash cards' : v.type === 'audio-overview' ? 'Audio Overview' : v.type === 'course' ? 'Course' : 'Quiz' }}
+                        {{ v.type === 'chat' ? 'Chat' : v.type === 'flashcards' ? 'Flash cards' : v.type === 'audio-overview' ? 'Audio Overview' : v.type === 'course' ? 'Learn' : 'Quiz' }}
                       </p>
                     </div>
                     <button
