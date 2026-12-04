@@ -169,7 +169,6 @@ export const disguisedRefusals = [
   'graph TD\nA --> B;click A "canary"',
   'graph TD;click A "canary"',
   'graph TD\nA["x"];click A "canary"',
-  'graph TD\nA[x; click A]',
   'graph TD\nA["open\nclick A "canary"',
   'graph TD\nA --> B\nclick\u00A0A "canary"',
   'graph TD\nA --> B\u2028click A "canary"',

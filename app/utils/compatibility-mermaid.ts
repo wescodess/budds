@@ -26,7 +26,7 @@ const comment = /^%%[^{}]*$/
 
 const refusedAnywhere = [
   /%%/, /^-{3,}$/,
-  /:::/, /::\s*icon\b/i, /@\s*\{/, /\bfa[a-z]*\s*:\s*fa-/i,
+  /:::/, /::\s*icon\b/i, /@\s*\{|\bacc(?:Title|Descr)\s*\{/i, /\bfa[a-z]*\s*:\s*fa-/i,
   /\$\$/, /"\s*`/, /&#?\w+;|#\w+;/,
   /:\/\/|\/\/\S|\bwww\.|\b(?:javascript|vbscript|mailto)\s*:|\bdata:[\w-]+\/|\burl\s*\(/i,
 ]
@@ -72,6 +72,8 @@ const nodeCharacter = /[A-Za-z0-9!"#$%&'*+.`?\\_/]/
 const idBreak = /[\s"[\](){}|]/
 type EdgeFamily = 'solid' | 'thick' | 'dotted'
 type Frame = 'text' | 'trapezoid' | 'ellipse'
+type FlowStatement = { text: string; code: string; labels: string[] }
+const describes = /acc(?:Title|Descr)\s*:/y
 
 function runLengths(code: string, char: string): Int32Array {
   const runs = new Int32Array(code.length + 2)
@@ -80,15 +82,16 @@ function runLengths(code: string, char: string): Int32Array {
 }
 
 /**
- * Separates what Mermaid reads as label text from the identifiers and operators
- * around it, in one left-to-right pass that follows Mermaid's flowchart lexer:
- * a string, an edge label or a shape's text runs to its own closing token, and
- * nothing inside it can open another. A construct left open, or text Mermaid
- * cannot lex, refuses the statement: Mermaid would read it into the next one.
+ * Splits a line into statements and separates what Mermaid reads as label text
+ * from the identifiers and operators around it, in one left-to-right pass that
+ * follows Mermaid's flowchart lexer: a string, an edge label or a shape's text
+ * runs to its own closing token, nothing inside it can open another, and only
+ * a `;` outside all of them ends a statement. A construct left open, or text
+ * Mermaid cannot lex, refuses the line.
  */
-function flowchartView(statement: string, tally: Tally): { code: string; labels: string[] } | null {
-  spend(tally, FLOW_PASSES * statement.length)
-  const s = statement
+function flowchartStatements(line: string, tally: Tally): FlowStatement[] | null {
+  spend(tally, FLOW_PASSES * line.length)
+  const s = line
   const n = s.length
   const dashes = runLengths(s, '-')
   const equals = runLengths(s, '=')
@@ -98,10 +101,20 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
   for (let i = n - 1; i >= 0; i--) {
     nextQuote[i] = s[i] === '"' ? i : nextQuote[i + 1]!
     const breaks = idBreak.test(s[i]!)
-    lastAt[i] = breaks ? -1 : lastAt[i + 1]! >= 0 ? lastAt[i + 1]! : s[i] === '@' ? i : -1
+    // Mermaid's edge identifier ends at an `@` followed by anything but `{`, `"` or the end.
+    const endsId = s[i] === '@' && i + 1 < n && !charIn('{"', s[i + 1])
+    lastAt[i] = breaks ? -1 : lastAt[i + 1]! >= 0 ? lastAt[i + 1]! : endsId ? i : -1
   }
-  const labels: string[] = []
-  const code: string[] = []
+  const statements: FlowStatement[] = []
+  let labels: string[] = []
+  let code: string[] = []
+  let statementStart = 0
+  const endStatement = (end: number) => {
+    statements.push({ text: s.slice(statementStart, end), code: code.join(''), labels })
+    labels = []
+    code = []
+    statementStart = end + 1
+  }
 
   const prefixed = (at: number) => charIn('xo<', s[at]) ? at + 1 : at
   // A run of three, or two then `x`, `o` or `>`, closes a link; two alone open a labelled edge.
@@ -179,6 +192,13 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
   let at = 0
   scan: while (at < n) {
     const char = s[at]!
+    describes.lastIndex = at
+    if (char === 'a' && describes.test(s)) {
+      // Mermaid reads the rest of the line as the title or description, `;` included.
+      endStatement(at)
+      statements.push({ text: s.slice(at), code: '', labels: [] })
+      return statements
+    }
     if (char === '"') {
       const end = stringEnd(at)
       if (!end) return null
@@ -205,7 +225,12 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
       at = end
       continue
     }
-    if (charIn('#:&;,*', char)) {
+    if (char === ';') {
+      endStatement(at)
+      at++
+      continue
+    }
+    if (charIn('#:&,*', char)) {
       code.push(char)
       at++
       continue
@@ -273,17 +298,19 @@ function flowchartView(statement: string, tally: Tally): { code: string; labels:
     code.push(s.slice(at, end))
     at = end
   }
-  return { code: code.join(''), labels }
+  endStatement(n)
+  return statements
 }
 
-function flowchartStatement(statement: string, tally: Tally): boolean {
+function flowchartStatement(statement: string, tally: Tally, view?: FlowStatement): boolean {
   const opensSubgraph = /^subgraph(?:\s|$)/i.test(statement)
   if (opensSubgraph ? statement.includes('\\') : statement.replace(slantedShape, '').includes('\\')) return false
-  const view = flowchartView(statement, tally)
-  if (!view) return false
-  const { code, labels } = view
-  // Any `>` left outside a link would open label text Mermaid draws without it.
-  if (tagLike.test(code) || labels.some(flowLabelRefused) || code.replace(flowLink, ' ').includes('>')) return false
+  const lexed = view ?? flowchartStatements(statement, tally)?.[0]
+  if (!lexed || lexed.text.trim() !== statement) return false
+  const { code, labels } = lexed
+  // Any `>` left outside a link would open label text Mermaid draws without it, and
+  // a `;` left in code (inside an edge identifier) would hide a statement from these checks.
+  if (tagLike.test(code) || labels.some(flowLabelRefused) || /[>;]/.test(code.replace(flowLink, ' '))) return false
   if (flowDirection.test(statement)) return true
   if (statement === 'end') return --tally.depth >= 0
   if (opensSubgraph) {
@@ -406,7 +433,7 @@ function mindmapStatement(statement: string, tally: Tally): boolean {
   return !tagLike.test(statement)
 }
 
-const statementHandlers: Record<Family, (statement: string, tally: Tally) => boolean> = {
+const statementHandlers: Record<Family, (statement: string, tally: Tally, view?: FlowStatement) => boolean> = {
   flowchart: flowchartStatement, sequence: sequenceStatement, class: classStatement, mindmap: mindmapStatement,
 }
 
@@ -417,24 +444,17 @@ function familyOf(header: string): Family | null {
   return header === 'mindmap' ? 'mindmap' : null
 }
 
-function splitOutsideQuotes(line: string): string[] {
-  const parts = ['']
-  let quoted = false
-  for (const char of line) {
-    if (char === '"') quoted = !quoted
-    if (char === ';' && !quoted) parts.push('')
-    else parts[parts.length - 1] += char
-  }
-  return parts
-}
-
 const accessibility = /^acc(title|descr)\s*:\s*(.*)$/i
+// Mermaid's flowchart lexer is case-sensitive, so `ACCDESCR:` there is a node.
+const flowchartAccessibility = /^acc(Title|Descr)\s*:\s*(.*)$/
 
-function statementsOf(line: string, family: Family): string[] | null {
-  if (family === 'mindmap') return [line]
-  if (family !== 'flowchart' || accessibility.test(line)) return line.split(';')
-  // A label's closing quote may be on another line, where this scan cannot tell text from statements.
-  return (line.match(/"/g)?.length ?? 0) % 2 ? null : splitOutsideQuotes(line)
+function statementsOf(line: string, family: Family, tally: Tally): { text: string; view?: FlowStatement }[] | null {
+  if (family === 'flowchart') {
+    // A label still open at the line end would carry on into the next line, where this pass cannot follow it.
+    return flowchartStatements(line, tally)?.map(view => ({ text: view.text, view })) ?? null
+  }
+  spend(tally, 2 * (line.length + 1))
+  return family === 'mindmap' ? [{ text: line }] : line.split(';').map(text => ({ text }))
 }
 
 /**
@@ -471,15 +491,14 @@ function validate(source: string, tally: Tally): { description: string } | null 
 
   const [, ...firstLine] = lines[0]!.split(';')
   for (const line of [firstLine.join(';'), ...lines.slice(1)]) {
-    spend(tally, 2 * (line.length + 1))
-    const statements = statementsOf(line, family)
+    const statements = statementsOf(line, family, tally)
     if (!statements) return null
-    for (const part of statements) {
-      const statement = part.trim()
+    for (const { text, view } of statements) {
+      const statement = text.trim()
       if (!statement) continue
       spend(tally, STATEMENT_PASSES * (statement.length + 1))
       if (opensRefusedStatement(statement, family)) return null
-      const described = family === 'mindmap' || tally.classBody ? null : accessibility.exec(statement)
+      const described = family === 'mindmap' || tally.classBody ? null : (family === 'flowchart' ? flowchartAccessibility : accessibility).exec(statement)
       if (described) {
         const text = described[2]!.trim()
         if (/[<>\\]/.test(text) || text.length > MERMAID_LIMITS.description) return null
@@ -489,7 +508,7 @@ function validate(source: string, tally: Tally): { description: string } | null 
         }
         continue
       }
-      if (!statementHandlers[family](statement, tally)) return null
+      if (!statementHandlers[family](statement, tally, view)) return null
       if (tally.edges > MERMAID_LIMITS.edges || tally.entities.size > MERMAID_LIMITS.entities) return null
     }
   }

@@ -68,10 +68,23 @@ export function citationSegments(value: string, sourceCount = 0): GeneratedTextS
 // Spaces belong only to the following `>`, so nested quotes cannot backtrack exponentially.
 const quotePrefix = String.raw`(?:(?: {0,3}>)+[ \t]?)?`
 const indentedCode = new RegExp(`^${quotePrefix}(?: {4}|\\t)`)
-const fenceOpening = new RegExp(String.raw`^${quotePrefix}(?: {0,3}(?:[-+*]|\d+[.)]) )? {0,3}(\`{3,}|~{3,})[^\r\n]*(?:\r\n?|\n|$)`)
-const fenceClosing = new RegExp(String.raw`^${quotePrefix} {0,3}(\`+|~+)\s*$`)
-const referenceDefinition = String.raw`^${quotePrefix} {0,3}\[([^\]\r\n]+)\]:`
+const fenceOpening = new RegExp(String.raw`^(${quotePrefix})((?: {0,3}(?:[-+*]|\d+[.)]) )? {0,3})(?:(\`{3,})[^\`\r\n]*|(~{3,})[^\r\n]*)(?:\r\n?|\n|$)`)
+const fenceClosing = /^ {0,3}(`+|~+)[ \t]*(?:\r\n?|\n)?$/
+const referenceDefinition = String.raw`^${quotePrefix} {0,3}\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]:`
 const literalLine = new RegExp(String.raw`<[a-z/!?]|(?:^|\s):+[\w-]+|${referenceDefinition}`, 'i')
+
+// A fence inside a quote or list item ends with its container: a line without
+// every `>`, or a non-blank line indented less than the item's content.
+function insideContainer(line: string, depth: number, indent: string): string | null {
+  let rest = line
+  for (let level = 0; level < depth; level++) {
+    const marker = /^ {0,3}>[ \t]?/.exec(rest)
+    if (!marker) return null
+    rest = rest.slice(marker[0].length)
+  }
+  if (!indent || !rest.trim()) return rest
+  return rest.startsWith(indent) ? rest.slice(indent.length) : null
+}
 
 const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
 export const referenceLabels = (source: string) => new Set(Array.from(source.matchAll(new RegExp(referenceDefinition, 'gm')), match => referenceKey(match[1]!)))
@@ -102,6 +115,16 @@ function bracketEnds(source: string, escaped: Uint8Array): Uint32Array {
 }
 
 const backtickRun = /`+/y
+const firstAfter = (sorted: number[], at: number) => {
+  let low = 0
+  let high = sorted.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (sorted[middle]! > at) high = middle
+    else low = middle + 1
+  }
+  return sorted[low]
+}
 const lineBreak = /\r\n?|\n/g
 
 /** For each offset, the first index at or after it whose character is in `chars` and not escaped, or -1. */
@@ -213,6 +236,23 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     return match ? match.index + match[0].length : source.length
   }
   const lineStart = (at: number) => at === 0 || source[at - 1] === '\n' || (source[at - 1] === '\r' && source[at] !== '\n')
+  let runs: { closers: Map<number, number[]>; fenceLines: number[] } | undefined
+  const codeRuns = () => {
+    if (runs) return runs
+    const closers = new Map<number, number[]>()
+    for (const match of source.matchAll(/`+/g)) {
+      const starts = closers.get(match[0].length)
+      if (starts) starts.push(match.index)
+      else closers.set(match[0].length, [match.index])
+    }
+    const fenceLines: number[] = []
+    for (let at = 0; at < source.length;) {
+      const next = lineEnd(at)
+      if (fenceOpening.test(source.slice(at, next))) fenceLines.push(at)
+      at = next
+    }
+    return runs = { closers, fenceLines }
+  }
   let cursor = 0
   if (/^\uFEFF?---/.test(source)) {
     const closing = /^---\s*$/gm
@@ -230,11 +270,15 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
       }
       const boundary = fenceOpening.exec(line)
       if (boundary) {
-        const fence = boundary[1]!
+        const fence = boundary[3] ?? boundary[4]!
+        const depth = boundary[1]!.split('>').length - 1
+        const indent = /\S/.test(boundary[2]!) ? ' '.repeat(boundary[2]!.length) : ''
         let end = cursor + boundary[0].length
         while (end < source.length) {
           const next = lineEnd(end)
-          const closing = fenceClosing.exec(source.slice(end, next))?.[1]
+          const rest = insideContainer(source.slice(end, next), depth, indent)
+          if (rest === null) break
+          const closing = fenceClosing.exec(rest)?.[1]
           end = next
           if (closing && closing[0] === fence[0] && closing.length >= fence.length) break
         }
@@ -243,14 +287,12 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     }
     if (source[cursor] === '`') {
       backtickRun.lastIndex = cursor
-      const ticks = backtickRun.exec(source)![0]
-      const closing = /`+/g
-      closing.lastIndex = cursor + ticks.length
-      let match: RegExpExecArray | null
-      let end = source.length
-      while ((match = closing.exec(source))) {
-        if (match[0] === ticks) { end = match.index + ticks.length; break }
-      }
+      const runEnd = cursor + backtickRun.exec(source)![0].length
+      const { closers, fenceLines } = codeRuns()
+      const close = firstAfter(closers.get(runEnd - cursor) ?? [], runEnd - 1)
+      // A fence line ends the paragraph, and any span still open, before its closing run.
+      const paragraphEnd = firstAfter(fenceLines, cursor) ?? source.length
+      const end = close === undefined || close >= paragraphEnd ? paragraphEnd : close + runEnd - cursor
       protect(cursor, end); cursor = end; continue
     }
     if (source[cursor] === '\\' && source[cursor + 1] !== '\n' && source[cursor + 1] !== '\r') { cursor += 2; continue }

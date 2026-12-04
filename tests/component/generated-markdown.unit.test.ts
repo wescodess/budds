@@ -100,6 +100,41 @@ describe('passive generated content policy', () => {
   })
 
   it.each([
+    '[Source 1][a\\]b]\n\n[a\\]b]: javascript:alert(1)',
+    '[a\\]b]: https://example.invalid "Source 1"\n\n[Source 2][a\\]b]',
+  ])('reads a reference label with an escaped bracket as defined in %j', async (source) => {
+    expect(await richCitations(source)).toEqual([])
+    expect(fallbackCitations(source)).toEqual([])
+    expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it.each([
+
+    ['- ```\nfoo\n```\nSource 2', []],
+    ['> ```\nfoo\n```\nSource 2', []],
+    ['- ```\nfoo\n- Source 1\n```', [1]],
+    ['> ```\nfoo\n\nSource 1', [1]],
+    ['> > ```\n> > foo\n> Source 1\n```', [1]],
+    ['1. ```\n   foo\n\n   Source 1\n   ```\nSource 2', [2]],
+    ['`a\n```\nSource 1`', []],
+  ])('ends a fence or code span where CommonMark ends it in %j', async (source, citations) => {
+    expect(await richCitations(source)).toEqual(citations)
+    expect(fallbackCitations(source)).toEqual(citations)
+    const normalized = normalizeAssistantCitations(source)
+    expect(normalizeAssistantCitations(normalized)).toBe(normalized)
+    if (!citations.length) expect(normalized).toBe(source)
+  })
+
+  // An unmatched backtick run keeps the rest of its paragraph literal, as everywhere in the fallback.
+  it.each([
+    '```a`b\nSource 1\n```\nSource 2',
+    '---\n---\n```a`b\nfoo\n```\nSource 2',
+  ])('reads a backtick run with a backtick in its info string as text up to the next fence in %j', (source) => {
+    expect(fallbackCitations(source)).toEqual([])
+    expect(normalizeAssistantCitations(source)).toBe(source)
+  })
+
+  it.each([
     ['[Source 1](<1\\\nSource 2>)', '[1](<1\\\n[2]>)'],
     ['[Source 1](<1\\\rSource 2>)', '[1](<1\\\r[2]>)'],
     // A line containing `<a` stays literal as possible HTML, so only the next line is cited.
@@ -491,6 +526,48 @@ describe('V1 and chat Mermaid source grammar', () => {
     ['flowchart TD\nA[/one | two/] --> B(-three-)', { description: 'Diagram' }],
   ])('reads every asymmetric node label in %j', (source, expected) => {
     expect(validateCompatibilityMermaid(source)).toEqual(expected)
+  })
+
+  it.each([
+    'flowchart TD\naccDescr { " } A --- B; style A fill:red; classDef bad fill:blue; class A bad; click A "/internal/path"; accDescr { " }',
+    'flowchart TD\nA[/a"/];click A "/admin/delete";B[/b"/]',
+    'flowchart TD\nA[/a"/];style A fill:red;B[/b"/]',
+    `flowchart TD\na";${Array.from({ length: 100 }, (_, i) => `n${i}`).join(';')};b"`,
+    `flowchart TD\na";${Array.from({ length: 8 }, (_, i) => `subgraph s${i}`).join(';')};X;${Array(8).fill('end').join(';')};b"`,
+    'flowchart TD\nA e1;click@--> B',
+  ])('ends statements only where Mermaid does in %j', (source) => {
+    expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it('reads statements Mermaid separates with a semicolon outside every label', () => {
+    expect(validateCompatibilityMermaid('flowchart TD\nA["a;b"] --> B[/c/];B -- d;e --> C;C(f;g)')).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid('graph TD\nA[x; click A]')).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(`flowchart TD\n${Array.from({ length: 33 }, (_, i) => `n${i}`).join(';')}`)).toBeNull()
+  })
+
+  it.each([
+    'flowchart TD\nA--@"" ==> B --> C',
+    'flowchart TD\nA==@"" --> B ==> C',
+    'flowchart TD\nA-.@"" --> B .-> C',
+    `flowchart TD\nA--@"" (a --- ${Array.from({ length: 70 }, (_, i) => `n${i}`).join(' --- ')} == b) === Z`,
+  ])('reads an @ before a quote as text, not an edge identifier, in %j', (source) => {
+    expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it.each([
+    'flowchart TD\nA --> B\naccDescr: a; b --> c',
+    'flowchart TD\nA --> B\n""accDescr: d-->x',
+    'flowchart TD\nA --> B;accTitle: <b>t</b>',
+  ])('reads the rest of the line after an accessibility keyword as its text in %j', (source) => {
+    expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it('keeps a semicolon inside a description', () => {
+    expect(validateCompatibilityMermaid('flowchart TD\nA --> B;accDescr: one; two')).toEqual({ description: 'one; two' })
+  })
+
+  it('admits an edge identifier', () => {
+    expect(validateCompatibilityMermaid('flowchart TD\nA e1@--> B')).toEqual({ description: 'Diagram' })
   })
 
   it.each(['--=', '--.', '==-'])('reads text after %s as one edge label, however many words it has', (opener) => {
