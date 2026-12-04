@@ -73,8 +73,28 @@ describe('passive generated content policy', () => {
     '[Source 1: a\rfoo]',
     '[Source 1: a\nfoo]',
     'Fact\r```\rSource 1\r```\rTail Source 2',
+    ' \tSource 2',
+    '1.      Source 1',
+    '-  \t    Source 1',
+    ' Source 1 \r\n    \n \tSource 2',
+    'hello\n\t1) ```a\nSource 1```',
+    '\t```\nSource 1',
+    '  \t```\nSource 1',
+    '    ```\nSource 1',
+    '- a\n\n        ```\n  Source 1',
+    '>      ```\n> Source 1',
+    '1234567890. ~~~\n            Source 1',
   ])('grants the same fallback citations as the rich render for %j', async (source) => {
     expect(fallbackCitations(source)).toEqual(await richCitations(source))
+  })
+
+  it.each([
+    'Source 1\r\n    [a\\]b][a    foo`[a\nb]: https://e.invalid>Source 1 \t1. ',
+    '(Source 1)\n    `a\nSource 2`',
+    'Source 1: https://example.invalid\n    Source 2',
+  ])('reads paragraph text the same before and after normalization in %j', (source) => {
+    const once = normalizeAssistantCitations(source)
+    expect(normalizeAssistantCitations(once)).toBe(once)
   })
 
   it.each([
@@ -102,14 +122,36 @@ describe('passive generated content policy', () => {
   it.each([
     '[Source 1][a\\]b]\n\n[a\\]b]: javascript:alert(1)',
     '[a\\]b]: https://example.invalid "Source 1"\n\n[Source 2][a\\]b]',
-  ])('reads a reference label with an escaped bracket as defined in %j', async (source) => {
+    '[a\nb]: https://example.com\n\n[Source 1][a\nb]',
+    '[a\rb]: https://example.com\r\r[Source 1][a\rb]',
+    '[a\r\nb]: https://example.com\r\n\r\n[Source 1][a\r\nb]',
+    '[a\nb\nc]: https://example.com\n[Source 1][a b c]',
+  ])('reads a reference label with an escaped bracket or a line break as defined in %j', async (source) => {
     expect(await richCitations(source)).toEqual([])
     expect(fallbackCitations(source)).toEqual([])
     expect(normalizeAssistantCitations(source)).toBe(source)
   })
 
   it.each([
+    ['nested quotes', '> '.repeat(30_000) + 'Deep content'],
+    ['nested quotes before a list item', '> '.repeat(30_000) + '- x'],
+    ['nested list items before a fence', '- '.repeat(30_000) + '```\nSource 1'],
+    ['a fence in a list item followed by tab-indented lines', '1. ```\n' + '\tSource 1\n'.repeat(5_000)],
+    ['reference labels spanning lines without a bracket', '[a\n'.repeat(20_000)],
+    ['ordered items after paragraph text', 'hello\n' + '2. ```\n'.repeat(9_000)],
+  ])('keeps the fallback linear on %s', (_name, source) => {
+    const started = performance.now()
+    generatedTextFallback(source, 2)
+    expect(performance.now() - started).toBeLessThan(250)
+  })
 
+  it('ends a reference label at a blank line, as CommonMark does', async () => {
+    const source = '[a\n\nb]: https://example.com\n\n[Source 1][a\n\nb]'
+    expect(await richCitations(source)).toEqual([1])
+    expect(fallbackCitations(source)).toEqual([1])
+  })
+
+  it.each([
     ['- ```\nfoo\n```\nSource 2', []],
     ['> ```\nfoo\n```\nSource 2', []],
     ['- ```\nfoo\n- Source 1\n```', [1]],
@@ -117,6 +159,26 @@ describe('passive generated content policy', () => {
     ['> > ```\n> > foo\n> Source 1\n```', [1]],
     ['1. ```\n   foo\n\n   Source 1\n   ```\nSource 2', [2]],
     ['`a\n```\nSource 1`', []],
+    ['- ```\n\tfoo\n  Source 1\n  ```', []],
+    ['1. ```\n\tfoo\n   Source 1\n   ```', []],
+    ['- ```\n \tfoo\n  Source 1\n  ```', []],
+    ['-\t```\n  foo\n  ```\nSource 2', []],
+    ['`a\n2. ```\nSource 1`', []],
+    ['`a\n1234567890. ```\nSource 1`', []],
+    ['`a\n2. ~~~\nSource 1`', []],
+    ['hello\n2. ```\n   foo\n   ```\nSource 2', []],
+    ['hello\n2. foo\n   ```\n   Source 1', []],
+    ['# T\n2. ```\n   Source 1\n   ```', []],
+    ['1. foo\nbar\n2. ```\n   Source 1\n   ```', []],
+    ['- a\n\n  b\n2. ```\n   Source 1\n   ```', []],
+    ['`a\n\n2. ```\n   x`\n   Source 1\n   ```', []],
+    ['- > ~~~\n  > Source 1\n  > ~~~', []],
+    ['1. > ~~~\n   > Source 1\n   > ~~~', []],
+    ['> - > ~~~\n>   > Source 1\n>   > ~~~', []],
+    ['1. > ~~~\n   >\n   > Source 1\n   > ~~~', []],
+    ['> - ```\n>   Source 1\n>   ```\nSource 2', [2]],
+    ['- ```\n\n  Source 1\n  ```\nSource 2', [2]],
+    ['-    ```\n     Source 1\n     ```\nSource 2', [2]],
   ])('ends a fence or code span where CommonMark ends it in %j', async (source, citations) => {
     expect(await richCitations(source)).toEqual(citations)
     expect(fallbackCitations(source)).toEqual(citations)
@@ -564,6 +626,52 @@ describe('V1 and chat Mermaid source grammar', () => {
 
   it('keeps a semicolon inside a description', () => {
     expect(validateCompatibilityMermaid('flowchart TD\nA --> B;accDescr: one; two')).toEqual({ description: 'one; two' })
+  })
+
+  it.each([
+    'flowchart TD\naccDescr\n{ " } A --- B; style A fill:red; click A "/internal/path" " }',
+    'flowchart TD\naccDescr\n%% comment\n{ " } A --- B; style A fill:red " }',
+    'classDiagram\naccDescr\n{ x }\nclass A',
+    'classDiagram\naccDescr\n%% comment\n{ x }\nclass A',
+    'sequenceDiagram\naccDescr\n{ x }\nA->>B: hi',
+    'sequenceDiagram\naccDescr\n%% comment\n{ x }\nA->>B: hi',
+    'flowchart TD\nA --> B\naccDescr\n: a --> b',
+    'flowchart TD\nA --> B\naccDescr:\nA --> B',
+    'classDiagram\nclass A\naccTitle:\nclass B',
+    'sequenceDiagram\nA->>B: hi\naccDescr: good; >',
+    'classDiagram\nclass A\naccDescr: good; >',
+  ])('reads an accessibility block, an empty title or description and a semicolon in one as Mermaid does in %j', (source) => {
+    expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it('keeps a semicolon inside a sequence description', () => {
+    expect(validateCompatibilityMermaid('sequenceDiagram\nA->>B: hi\naccDescr: one; two')).toEqual({ description: 'one; two' })
+  })
+
+  it.each([
+    'flowchart TD\nsubgraph a\nA; end; direction TD\nend',
+    'flowchart TD\nA; subgraph f1; direction TD\nend',
+    `flowchart TD\n${'subgraph s\n'.repeat(4)}${'A; end; direction TD\nsubgraph t\n'.repeat(4)}X\n${'end\n'.repeat(4)}`,
+    'flowchart TD\nA["direction LR"] --> B',
+    'flowchart TD\nsubgraph a\ndirection\nTB end\nend',
+  ])('refuses a direction Mermaid would read to the line end in %j', (source) => {
+    expect(validateCompatibilityMermaid(source)).toBeNull()
+  })
+
+  it.each([
+    'flowchart TD\nsubgraph a\ndirection LR\nA --> B\nend',
+    'classDiagram\ndirection LR\nclass A',
+  ])('admits a direction on its own line in %j', (source) => {
+    expect(validateCompatibilityMermaid(source)).toEqual({ description: 'Diagram' })
+  })
+
+  it('counts half-arrow sequence messages and every edge of an endpoint group', () => {
+    expect(validateCompatibilityMermaid('sequenceDiagram\nA -// B: hi\nA -|/ B: x\nB /|- A: y\nB /|-- A: z')).toEqual({ description: 'Diagram' })
+    expect(validateCompatibilityMermaid(`sequenceDiagram\n${Array.from({ length: 70 }, (_, i) => `P${i} -// Q${i}: m${i}`).join('\n')}`)).toBeNull()
+    expect(validateCompatibilityMermaid('sequenceDiagram\nA->>B: hi\nA -/ B')).toBeNull()
+    expect(validateCompatibilityMermaid('flowchart TD\nA & B --> C & D')).toEqual({ description: 'Diagram' })
+    const side = (name: string) => Array.from({ length: 16 }, (_, i) => `${name}${i}`).join(' & ')
+    expect(validateCompatibilityMermaid(`flowchart TD\n${side('A')} --> ${side('B')}`)).toBeNull()
   })
 
   it('admits an edge identifier', () => {

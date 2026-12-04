@@ -67,27 +67,153 @@ export function citationSegments(value: string, sourceCount = 0): GeneratedTextS
 
 // Spaces belong only to the following `>`, so nested quotes cannot backtrack exponentially.
 const quotePrefix = String.raw`(?:(?: {0,3}>)+[ \t]?)?`
-const indentedCode = new RegExp(`^${quotePrefix}(?: {4}|\\t)`)
-const fenceOpening = new RegExp(String.raw`^(${quotePrefix})((?: {0,3}(?:[-+*]|\d+[.)]) )? {0,3})(?:(\`{3,})[^\`\r\n]*|(~{3,})[^\r\n]*)(?:\r\n?|\n|$)`)
 const fenceClosing = /^ {0,3}(`+|~+)[ \t]*(?:\r\n?|\n)?$/
-const referenceDefinition = String.raw`^${quotePrefix} {0,3}\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]:`
+// A label may span lines but not a blank line, holds no unescaped bracket, and has at most 999 characters.
+const referenceDefinition = String.raw`^${quotePrefix} {0,3}\[((?:\\[^\r\n]|[^[\]\\\r\n]|(?:\r\n?|\n)(?![ \t]*[\r\n]))+)\]:`
 const literalLine = new RegExp(String.raw`<[a-z/!?]|(?:^|\s):+[\w-]+|${referenceDefinition}`, 'i')
 
-// A fence inside a quote or list item ends with its container: a line without
-// every `>`, or a non-blank line indented less than the item's content.
-function insideContainer(line: string, depth: number, indent: string): string | null {
-  let rest = line
-  for (let level = 0; level < depth; level++) {
-    const marker = /^ {0,3}>[ \t]?/.exec(rest)
-    if (!marker) return null
-    rest = rest.slice(marker[0].length)
+// A container is a `>` marker (QUOTE) or a list item's content width in columns.
+const QUOTE = -1
+const listMarker = /(?:[-+*]|(\d{1,9})[.)])(?= )/y
+const fenceRun = /(?:(`{3,})[^`\r\n]*|(~{3,})[^\r\n]*)(?:\r\n?|\n)?$/y
+const listLine = /^(?: {0,3}>)* {0,4}(?:[-+*]|\d{1,9}[.)])(?: |\r|\n|$)/
+const orderedFrom = /^ {0,3}(\d{1,9})[.)](?: |\r|\n|$)/
+// Citation normalization turns `Source 1` or `(Source 1)` into `[1]`, so text starting
+// with `[` or `(` reads the same, except a definition no normalization writes.
+const paragraphText = /^ {0,3}[\p{L}\p{N}`[(]/u
+const namedDefinition = /^ {0,3}\[(?!\d+\]:)(?:\\.|[^[\]\\\r\n])+\]:/
+
+// Tabs advance to the next multiple of four columns, as CommonMark reads indentation.
+function expandTabs(line: string): string {
+  if (!line.includes('\t')) return line
+  let expanded = ''
+  for (const char of line) expanded += char === '\t' ? ' '.repeat(4 - (expanded.length % 4)) : char
+  return expanded
+}
+
+const skipIndent = (line: string, at: number) => {
+  const start = at
+  while (line[at] === ' ' && at - start < 3) at++
+  return at
+}
+
+/** The quotes and list items opening a tab-expanded line, read in one pass, and where its content starts. */
+function openingContainers(line: string): { at: number; containers: number[]; renumbered: boolean } | null {
+  const containers: number[] = []
+  let renumbered = false
+  let at = 0
+  while (containers.length <= GENERATED_MARKDOWN_LIMITS.containers) {
+    const start = at
+    at = skipIndent(line, at)
+    if (line[at] === '>') {
+      at += line[at + 1] === ' ' ? 2 : 1
+      containers.push(QUOTE)
+      continue
+    }
+    listMarker.lastIndex = at
+    const marker = listMarker.exec(line)
+    if (!marker) return { at, containers, renumbered }
+    if (!containers.length && marker[1] !== undefined && Number(marker[1]) !== 1) renumbered = true
+    const markerEnd = at + marker[0].length
+    let content = markerEnd
+    while (line[content] === ' ') content++
+    if (content - markerEnd > 4) content = markerEnd + 1
+    containers.push(content - start)
+    at = content
   }
-  if (!indent || !rest.trim()) return rest
-  return rest.startsWith(indent) ? rest.slice(indent.length) : null
+  return null
+}
+
+// The rich parser disables indented code, so a fence opens after any indentation.
+function fenceOpening(line: string): { fence: string; containers: number[]; renumbered: boolean } | null {
+  const opening = openingContainers(line)
+  if (!opening) return null
+  while (line[opening.at] === ' ') opening.at++
+  fenceRun.lastIndex = opening.at
+  const fence = fenceRun.exec(line)
+  return fence ? { fence: fence[1] ?? fence[2]!, containers: opening.containers, renumbered: opening.renumbered } : null
+}
+
+// Four columns of indentation after any containers. Without a container, a
+// line continuing paragraph text is that paragraph's text instead.
+const indentedCode = (line: string, continuesText: boolean) => {
+  const opening = openingContainers(line)
+  if (!opening) return true
+  return line[opening.at] === ' ' && /\S/.test(line.slice(opening.at)) && !(continuesText && !opening.containers.length)
+}
+
+/** The line inside every container, or null where a missing `>` or a short indent ends one. */
+function insideContainers(line: string, containers: number[]): string | null {
+  let last = line.length - 1
+  while (last >= 0 && /\s/.test(line[last]!)) last--
+  let at = 0
+  for (const container of containers) {
+    if (container === QUOTE) {
+      at = skipIndent(line, at)
+      if (line[at] !== '>') return null
+      at += line[at + 1] === ' ' ? 2 : 1
+    } else if (at <= last) {
+      for (const end = at + container; at < end; at++) if (line[at] !== ' ') return null
+    }
+  }
+  return line.slice(at)
+}
+
+/**
+ * Code blocks by start offset, read line by line as CommonMark reads them.
+ * Neither indented code nor a list numbered other than 1 can interrupt a
+ * paragraph, so after paragraph text both are text, unless a list is open.
+ */
+function codeBlocks(source: string, from: number, lineEnd: (offset: number) => number): Map<number, { end: number; fence: boolean }> {
+  const blocks = new Map<number, { end: number; fence: boolean }>()
+  let paragraph: 'none' | 'text' | 'other' = 'none'
+  let inText = false
+  let listOpen = false
+  for (let at = from; at < source.length;) {
+    const next = lineEnd(at)
+    const line = expandTabs(source.slice(at, next))
+    const continues = paragraph === 'text' && !listOpen
+    const open = fenceOpening(line)
+    if (open && !(open.renumbered && continues)) {
+      let end = next
+      while (end < source.length) {
+        const following = lineEnd(end)
+        const rest = insideContainers(expandTabs(source.slice(end, following)), open.containers)
+        if (rest === null) break
+        end = following
+        const closing = fenceClosing.exec(rest)?.[1]
+        if (closing && closing[0] === open.fence[0] && closing.length >= open.fence.length) break
+      }
+      blocks.set(at, { end, fence: true })
+      listOpen ||= open.containers.some(container => container !== QUOTE)
+      paragraph = 'other'
+      inText = false
+      at = end
+      continue
+    }
+    if (indentedCode(line, inText)) {
+      blocks.set(at, { end: next, fence: false })
+      paragraph = 'other'
+      inText = false
+      at = next
+      continue
+    }
+    const text = paragraphText.test(line) && !namedDefinition.test(line)
+    inText = text || (inText && /^ {4}\s*\S/.test(line))
+    const ordered = orderedFrom.exec(line)
+    if (!/\S/.test(line)) paragraph = 'none'
+    else if (listLine.test(line) && !(ordered && Number(ordered[1]) !== 1 && continues)) {
+      listOpen = true
+      paragraph = 'other'
+    } else paragraph = paragraph !== 'other' && text ? 'text' : 'other'
+    at = next
+  }
+  return blocks
 }
 
 const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
-export const referenceLabels = (source: string) => new Set(Array.from(source.matchAll(new RegExp(referenceDefinition, 'gm')), match => referenceKey(match[1]!)))
+const referenceDefinitions = new RegExp(referenceDefinition, 'gm')
+export const referenceLabels = (source: string) => new Set(Array.from(source.matchAll(referenceDefinitions), match => match[1]!).filter(label => label.length <= 999).map(referenceKey))
 
 // A backslash before a line ending is a hard break, not an escape.
 function escapedOffsets(source: string): Uint8Array {
@@ -245,13 +371,7 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
       if (starts) starts.push(match.index)
       else closers.set(match[0].length, [match.index])
     }
-    const fenceLines: number[] = []
-    for (let at = 0; at < source.length;) {
-      const next = lineEnd(at)
-      if (fenceOpening.test(source.slice(at, next))) fenceLines.push(at)
-      at = next
-    }
-    return runs = { closers, fenceLines }
+    return runs = { closers, fenceLines: [...blocks].filter(([, block]) => block.fence).map(([start]) => start) }
   }
   let cursor = 0
   if (/^\uFEFF?---/.test(source)) {
@@ -261,29 +381,11 @@ export function generatedTextFallback(source: string, sourceCount = 0, reference
     cursor = end ? lineEnd(end.index) : source.length
     protect(0, cursor)
   }
+  const blocks = codeBlocks(source, cursor, lineEnd)
   while (cursor < source.length) {
-    if (lineStart(cursor)) {
-      const end = lineEnd(cursor)
-      const line = source.slice(cursor, end)
-      if (indentedCode.test(line)) {
-        protect(cursor, end); cursor = end; continue
-      }
-      const boundary = fenceOpening.exec(line)
-      if (boundary) {
-        const fence = boundary[3] ?? boundary[4]!
-        const depth = boundary[1]!.split('>').length - 1
-        const indent = /\S/.test(boundary[2]!) ? ' '.repeat(boundary[2]!.length) : ''
-        let end = cursor + boundary[0].length
-        while (end < source.length) {
-          const next = lineEnd(end)
-          const rest = insideContainer(source.slice(end, next), depth, indent)
-          if (rest === null) break
-          const closing = fenceClosing.exec(rest)?.[1]
-          end = next
-          if (closing && closing[0] === fence[0] && closing.length >= fence.length) break
-        }
-        protect(cursor, end); cursor = end; continue
-      }
+    const block = lineStart(cursor) ? blocks.get(cursor) : undefined
+    if (block) {
+      protect(cursor, block.end); cursor = block.end; continue
     }
     if (source[cursor] === '`') {
       backtickRun.lastIndex = cursor

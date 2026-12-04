@@ -24,9 +24,13 @@ const isSpace = (char: string | undefined) => char !== undefined && space.test(c
 const hiddenCharacter = /(?![ \t\n‌‍])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}]/u
 const comment = /^%%[^{}]*$/
 
+// Read over the whole comment-free source, as Mermaid's lexers match across line breaks.
+// Mermaid matches `accDescr {` across lines and lets an empty `accDescr:` take the next line.
+// Its `direction` rule takes the rest of the line from any token, hiding a `subgraph` or `end` there.
 const refusedAnywhere = [
-  /%%/, /^-{3,}$/,
-  /:::/, /::\s*icon\b/i, /@\s*\{|\bacc(?:Title|Descr)\s*\{/i, /\bfa[a-z]*\s*:\s*fa-/i,
+  /%%/, /^-{3,}$/m,
+  /:::|^(?!direction[ \t]+(?:TB|BT|RL|LR|TD)$).*direction\s+(?:TB|BT|RL|LR|TD)/m,
+  /::\s*icon\b/i, /@\s*\{|\bacc(?:Title|Descr)(?:\s*\{|[ \t]*\n\s*:)/i, /\bfa[a-z]*\s*:\s*fa-/i,
   /\$\$/, /"\s*`/, /&#?\w+;|#\w+;/,
   /:\/\/|\/\/\S|\bwww\.|\b(?:javascript|vbscript|mailto)\s*:|\bdata:[\w-]+\/|\burl\s*\(/i,
 ]
@@ -317,7 +321,9 @@ function flowchartStatement(statement: string, tally: Tally, view?: FlowStatemen
     tally.entities.add(`subgraph:${statement}`)
     return ++tally.depth <= MAX_BLOCK_DEPTH
   }
-  tally.edges += code.match(flowLink)?.length ?? 0
+  // `A & B --> C & D` draws an edge from every node on one side to every node on the other.
+  const groups = code.split(flowLink).map(group => group.split('&').length)
+  for (let at = 1; at < groups.length; at++) tally.edges += groups[at - 1]! * groups[at]!
   for (const id of code.replace(flowLink, ' ').split(/[\s&\0]+/)) {
     if (flowchartKeywords.has(id)) return false
     if (id) tally.entities.add(id)
@@ -325,7 +331,8 @@ function flowchartStatement(statement: string, tally: Tally, view?: FlowStatemen
   return true
 }
 
-const sequenceArrow = /<<-->>|<<->>|-->>|->>|-->|->|--x|-x|--\)|-\)/
+const sequenceArrow = /<<-->>|<<->>|\/\/--|\/\|--|-->>|--\/\/|--\|\/|->>|-->|-\/\/|-\|\/|->|--x|-x|--\)|-\)|\/\/-|\/\|-/
+const sequenceCommand = /^(?:autonumber|activate|deactivate|destroy|else|and|option|title)\b/i
 const sequenceNote = /^(note\s+(?:left of|right of|over)\s+)([^:]*):(.*)$/iu
 const sequenceDeclarationHead = /^(?:create\s+)?(?:participant|actor)\s+/iuy
 const sequenceAlias = /as\s/iuy
@@ -394,7 +401,8 @@ function sequenceStatement(statement: string, tally: Tally): boolean {
     tally.entities.add(message[0]).add(message[1])
     return !tagLike.test(message[0]) && !tagLike.test(message[1]) && !labelHasMarkup(message[2])
   }
-  return !tagLike.test(statement)
+  // Anything else could be a message this scan does not count, so only known commands pass.
+  return sequenceCommand.test(statement) && !tagLike.test(statement)
 }
 
 const classAnnotation = /<<\w+>>/g
@@ -444,9 +452,10 @@ function familyOf(header: string): Family | null {
   return header === 'mindmap' ? 'mindmap' : null
 }
 
-const accessibility = /^acc(title|descr)\s*:\s*(.*)$/i
-// Mermaid's flowchart lexer is case-sensitive, so `ACCDESCR:` there is a node.
-const flowchartAccessibility = /^acc(Title|Descr)\s*:\s*(.*)$/
+// Mermaid's flowchart and class lexers are case-sensitive, so `ACCDESCR:` there is a node.
+const accessibility: Record<Family, RegExp | null> = {
+  flowchart: /^acc(Title|Descr)\s*:\s*(.*)$/, class: /^acc(Title|Descr)\s*:\s*(.*)$/, sequence: /^acc(title|descr)\s*:\s*(.*)$/i, mindmap: null,
+}
 
 function statementsOf(line: string, family: Family, tally: Tally): { text: string; view?: FlowStatement }[] | null {
   if (family === 'flowchart') {
@@ -454,7 +463,12 @@ function statementsOf(line: string, family: Family, tally: Tally): { text: strin
     return flowchartStatements(line, tally)?.map(view => ({ text: view.text, view })) ?? null
   }
   spend(tally, 2 * (line.length + 1))
-  return family === 'mindmap' ? [{ text: line }] : line.split(';').map(text => ({ text }))
+  if (family === 'mindmap') return [{ text: line }]
+  // A title or description runs to the line end, `;` included.
+  const parts = line.split(';')
+  const described = parts.findIndex(part => accessibility[family]!.test(part.trimStart()))
+  const statements = described < 0 ? parts : [...parts.slice(0, described), parts.slice(described).join(';')]
+  return statements.map(text => ({ text }))
 }
 
 /**
@@ -482,10 +496,9 @@ function validate(source: string, tally: Tally): { description: string } | null 
   const header = lines[0]?.split(';')[0] ?? ''
   const family = familyOf(header.trim())
   if (!family) return null
-  for (const line of lines) {
-    spend(tally, refusedAnywhere.length * (line.length + 1))
-    if (refusedAnywhere.some(pattern => pattern.test(line))) return null
-  }
+  const joined = lines.join('\n')
+  spend(tally, refusedAnywhere.length * (joined.length + 1))
+  if (refusedAnywhere.some(pattern => pattern.test(joined))) return null
   if ((family === 'class' || family === 'mindmap') && header !== lines[0]) return null
   if (family !== 'flowchart' && normalized.includes('\\')) return null
 
@@ -498,10 +511,10 @@ function validate(source: string, tally: Tally): { description: string } | null 
       if (!statement) continue
       spend(tally, STATEMENT_PASSES * (statement.length + 1))
       if (opensRefusedStatement(statement, family)) return null
-      const described = family === 'mindmap' || tally.classBody ? null : (family === 'flowchart' ? flowchartAccessibility : accessibility).exec(statement)
+      const described = tally.classBody ? null : accessibility[family]?.exec(statement)
       if (described) {
         const text = described[2]!.trim()
-        if (/[<>\\]/.test(text) || text.length > MERMAID_LIMITS.description) return null
+        if (!text || /[<>\\]/.test(text) || text.length > MERMAID_LIMITS.description) return null
         if (described[1]!.toLowerCase() === 'descr') {
           if (tally.description) return null
           tally.description = text
