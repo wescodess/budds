@@ -66,11 +66,16 @@ const TEACHING_DELIVERY_PATH = 'server/utils/teaching-delivery.ts'
 
 type ReceiverRole = 'ctx' | 'db' | 'storage' | 'scheduler' | 'client' | 'generated' | 'reflect' | 'global'
 
+type InitSource =
+  | { kind: 'expr', expr: ts.Expression }
+  | { kind: 'arraySlice', elements: readonly ts.Expression[] }
+
 type BindingInfo = {
   roles: Set<ReceiverRole>
   isConstSymbol: boolean
   isConst: boolean
   constInit?: ts.Expression
+  initSources?: InitSource[]
   fnNode?: ts.FunctionLikeDeclarationBase
   mutated: boolean
 }
@@ -267,8 +272,9 @@ function bindingKey(node: ts.BindingElement): { key?: string, computedDynamic?: 
       return { key: node.propertyName.text }
     }
     if (ts.isComputedPropertyName(node.propertyName)) {
-      if (ts.isStringLiteralLike(node.propertyName.expression)) {
-        return { key: node.propertyName.expression.text }
+      const expr = unwrapExpression(node.propertyName.expression)
+      if (ts.isStringLiteralLike(expr)) {
+        return { key: expr.text }
       }
       return { computedDynamic: true }
     }
@@ -387,6 +393,9 @@ function isPureSymbolDeclaration(node: ts.VariableDeclaration, scope: Scope) {
   while (current) {
     if (ts.isBlock(current) || ts.isSourceFile(current)) {
       if (statementListDeclaresName(current.statements, 'Symbol')) return false
+    }
+    if (ts.isCaseBlock(current) && current.clauses.some(c => statementListDeclaresName(c.statements, 'Symbol'))) {
+      return false
     }
     if (ts.isCatchClause(current) && current.variableDeclaration) {
       const names: string[] = []
@@ -650,6 +659,63 @@ function isUnshadowedInTrap(scope: Scope, trap: ProxyGetTrap, name: string): boo
   return found.scope.owner === trap.fn
 }
 
+function hasPropertyMutationInSubtree(root: ts.Node, name: string): boolean {
+  let mutated = false
+  const mutatingObjectMethods = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'])
+  const mutatingReflectMethods = new Set(['set', 'defineProperty', 'deleteProperty', 'setPrototypeOf'])
+  function isRootedAtName(expr: ts.Expression): boolean {
+    let cur = unwrapExpression(expr)
+    while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      cur = unwrapExpression(cur.expression)
+    }
+    return ts.isIdentifier(cur) && cur.text === name
+  }
+  function scan(node: ts.Node) {
+    if (mutated) return
+    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+      const left = unwrapExpression(node.left)
+      if ((ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) && isRootedAtName(left)) {
+        mutated = true
+        return
+      }
+    }
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === SK.PlusPlusToken || node.operator === SK.MinusMinusToken)) {
+      const op = unwrapExpression(node.operand)
+      if ((ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) && isRootedAtName(op)) {
+        mutated = true
+        return
+      }
+    }
+    if (ts.isDeleteExpression(node)) {
+      const op = unwrapExpression(node.expression)
+      if ((ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) && isRootedAtName(op)) {
+        mutated = true
+        return
+      }
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpression(node.expression)
+      if (ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrapExpression(callee.expression)
+        if (ts.isIdentifier(recv) && (
+          (recv.text === 'Object' && mutatingObjectMethods.has(callee.name.text))
+          || (recv.text === 'Reflect' && mutatingReflectMethods.has(callee.name.text))
+        )) {
+          const targetArg = node.arguments[0]
+          if (targetArg && isRootedAtName(targetArg)) {
+            mutated = true
+            return
+          }
+        }
+      }
+    }
+    forEachChild(node, scan)
+  }
+  scan(root)
+  return mutated
+}
+
 function forwardedReflectGetReceiver(
   call: ts.CallExpression,
   trap: ProxyGetTrap,
@@ -667,15 +733,21 @@ function forwardedReflectGetReceiver(
   if (rootName === trap.targetParam) {
     if (!isUnshadowedInTrap(scope, trap, trap.targetParam) || isNameMutatedInSubtree(trap.body, trap.targetParam)) return undefined
     // Forwarding directly to `target` preserves the Proxy's target roles; forwarding to a sub-property (e.g. `target.w`)
-    // requires known non-empty roles so the Proxy expression inherits them.
-    if (chain.length > 1 && inferExprRoles(arg0, scope).size === 0) return undefined
+    // requires known non-empty roles and no property mutation on `target` inside the trap.
+    if (chain.length > 1) {
+      if (hasPropertyMutationInSubtree(trap.body, trap.targetParam)) return undefined
+      if (inferExprRoles(arg0, scope).size === 0) return undefined
+    }
     return arg0
   }
   // Allow forwarding to a delegated non-mutated const receiver (e.g., `reads.ctx.db`, `reads.ctx`)
-  // ONLY when its receiver roles are known (non-empty) so the Proxy expression inherits them.
+  // ONLY when its receiver roles are known (non-empty) and its properties are not mutated.
   const rootBinding = lookupBinding(scope, rootName)
   if (!rootBinding || !rootBinding.info.isConst || rootBinding.info.mutated) return undefined
   if (isNameMutatedInSubtree(trap.body, rootName)) return undefined
+  if (chain.length > 1 && rootBinding.scope.owner && hasPropertyMutationInSubtree(rootBinding.scope.owner, rootName)) {
+    return undefined
+  }
   if (inferExprRoles(arg0, scope).size === 0) return undefined
   return arg0
 }
@@ -800,7 +872,10 @@ function rolesFromTypeDecl(
 function subRolesForProperty(sourceRoles: Set<ReceiverRole>, prop: string): Set<ReceiverRole> {
   const out = new Set<ReceiverRole>()
   if (sourceRoles.has('generated')) out.add('generated')
-  if (sourceRoles.has('global') && prop === 'Reflect') out.add('reflect')
+  if (sourceRoles.has('global')) {
+    if (prop === 'Reflect') out.add('reflect')
+    else if (globalIdentifiers.has(prop)) out.add('global')
+  }
   if (prop === 'db') out.add('db')
   else if (prop === 'storage') out.add('storage')
   else if (prop === 'scheduler') out.add('scheduler')
@@ -808,62 +883,29 @@ function subRolesForProperty(sourceRoles: Set<ReceiverRole>, prop: string): Set<
   return out
 }
 
-function hasPropertyOrBindingMutation(root: ts.Node, name: string): boolean {
-  if (isNameMutatedInSubtree(root, name)) return true
-  let mutated = false
-  const mutatingObjectMethods = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'])
-  const mutatingReflectMethods = new Set(['set', 'defineProperty', 'deleteProperty', 'setPrototypeOf'])
-  function isRootedAtName(expr: ts.Expression): boolean {
-    let cur = unwrapExpression(expr)
-    while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-      cur = unwrapExpression(cur.expression)
-    }
-    return ts.isIdentifier(cur) && cur.text === name
-  }
+function hasDisallowedBindingReference(file: ts.SourceFile, decl: ts.VariableDeclaration, name: string): boolean {
+  let disallowed = false
   function scan(node: ts.Node) {
-    if (mutated) return
-    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
-      const left = unwrapExpression(node.left)
-      if ((ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) && isRootedAtName(left)) {
-        mutated = true
+    if (disallowed || isTypeSyntaxNode(node)) return
+    if (node.kind === SK.Identifier && (node as ts.Identifier).text === name) {
+      const parent = node.parent
+      const isOwnDeclName = parent === decl && decl.name === node
+      const isBareExportSpecifier = Boolean(
+        parent && parent.kind === SK.ExportSpecifier
+        && ((parent as ts.ExportSpecifier).name === node || (parent as ts.ExportSpecifier).propertyName === node)
+        && parent.parent && parent.parent.kind === SK.NamedExports
+        && parent.parent.parent && parent.parent.parent.kind === SK.ExportDeclaration
+        && !(parent.parent.parent as ts.ExportDeclaration).moduleSpecifier,
+      )
+      if (!isOwnDeclName && !isBareExportSpecifier) {
+        disallowed = true
         return
-      }
-    }
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === SK.PlusPlusToken || node.operator === SK.MinusMinusToken)) {
-      const op = unwrapExpression(node.operand)
-      if ((ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) && isRootedAtName(op)) {
-        mutated = true
-        return
-      }
-    }
-    if (ts.isDeleteExpression(node)) {
-      const op = unwrapExpression(node.expression)
-      if ((ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op)) && isRootedAtName(op)) {
-        mutated = true
-        return
-      }
-    }
-    if (ts.isCallExpression(node)) {
-      const callee = unwrapExpression(node.expression)
-      if (ts.isPropertyAccessExpression(callee)) {
-        const recv = unwrapExpression(callee.expression)
-        if (ts.isIdentifier(recv) && (
-          (recv.text === 'Object' && mutatingObjectMethods.has(callee.name.text))
-          || (recv.text === 'Reflect' && mutatingReflectMethods.has(callee.name.text))
-        )) {
-          const targetArg = node.arguments[0]
-          if (targetArg && isRootedAtName(targetArg)) {
-            mutated = true
-            return
-          }
-        }
       }
     }
     forEachChild(node, scan)
   }
-  scan(root)
-  return mutated
+  scan(file)
+  return disallowed
 }
 
 function extractCapabilityFlagsFromParsed(parsed: ParsedModule): Readonly<Record<string, boolean>> | undefined {
@@ -875,7 +917,8 @@ function extractCapabilityFlagsFromParsed(parsed: ParsedModule): Readonly<Record
   if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer) return undefined
   const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
     && (decl.parent.flags & NF.Const) !== 0)
-  if (!isConst || hasPropertyOrBindingMutation(parsed.file, 'LEARN_MEASUREMENT_CAPABILITIES')) return undefined
+  // Strict allowlist: reject if `LEARN_MEASUREMENT_CAPABILITIES` is referenced anywhere outside its own declaration name and bare export specifier.
+  if (!isConst || hasDisallowedBindingReference(parsed.file, decl, 'LEARN_MEASUREMENT_CAPABILITIES')) return undefined
   const init = unwrapExpression(decl.initializer)
   if (!ts.isObjectLiteralExpression(init)) return undefined
   const flags: Record<string, boolean> = {}
@@ -1455,64 +1498,167 @@ function analyseParsedModule(
     return changed
   }
 
-  function resolveInitExpression(initExpr: ts.Expression | undefined, scope: Scope): ts.Expression | undefined {
-    if (!initExpr) return undefined
-    let cur = unwrapExpression(initExpr)
-    if (cur.kind === SK.Identifier) {
-      const bound = lookupBinding(scope, (cur as ts.Identifier).text)
-      if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit) {
-        cur = unwrapExpression(bound.info.constInit)
-      }
-    }
-    return cur
+  function exprSources(expr: ts.Expression | undefined): InitSource[] {
+    return expr ? [{ kind: 'expr', expr }] : []
   }
 
-  function objectLiteralPropertyInit(initExpr: ts.Expression | undefined, key: string, scope: Scope): ts.Expression | undefined {
-    const resolved = resolveInitExpression(initExpr, scope)
-    if (!resolved || resolved.kind !== SK.ObjectLiteralExpression) return undefined
-    for (const prop of (resolved as ts.ObjectLiteralExpression).properties) {
-      if (prop.kind === SK.ShorthandPropertyAssignment && (prop as ts.ShorthandPropertyAssignment).name.text === key) {
-        return (prop as ts.ShorthandPropertyAssignment).name
+  function resolveInitSources(sources: readonly InitSource[], scope: Scope, seen = new Set<ts.Node>()): InitSource[] {
+    const out: InitSource[] = []
+    for (const source of sources) {
+      if (source.kind === 'arraySlice') {
+        out.push(source)
+        continue
       }
-      if (prop.kind === SK.PropertyAssignment) {
-        const pa = prop as ts.PropertyAssignment
-        const pName = pa.name.kind === SK.Identifier || TS.isStringLiteralLike(pa.name)
-          ? (pa.name as ts.Identifier | ts.StringLiteralLike).text
-          : pa.name.kind === SK.ComputedPropertyName && TS.isStringLiteralLike((pa.name as ts.ComputedPropertyName).expression)
-            ? ((pa.name as ts.ComputedPropertyName).expression as ts.StringLiteralLike).text
-            : undefined
-        if (pName === key) return pa.initializer
-      }
-    }
-  }
-
-  function arrayLiteralElementInit(initExpr: ts.Expression | undefined, index: number, scope: Scope): { expr?: ts.Expression, spreadRoles?: Set<ReceiverRole> } {
-    const resolved = resolveInitExpression(initExpr, scope)
-    if (!resolved || resolved.kind !== SK.ArrayLiteralExpression) return {}
-    const elements = (resolved as ts.ArrayLiteralExpression).elements
-    let sawSpread = false
-    const spreadRoles = new Set<ReceiverRole>()
-    for (let i = 0; i < elements.length; i++) {
-      const el = elements[i]!
-      if (el.kind === SK.SpreadElement) {
-        sawSpread = true
-        const spreadTarget = resolveInitExpression((el as ts.SpreadElement).expression, scope)
-        if (spreadTarget && spreadTarget.kind === SK.ArrayLiteralExpression) {
-          for (const sub of (spreadTarget as ts.ArrayLiteralExpression).elements) {
-            if (sub.kind !== SK.OmittedExpression) {
-              const inner = sub.kind === SK.SpreadElement ? (sub as ts.SpreadElement).expression : sub
-              unionInto(spreadRoles, inferRoles(inner, scope))
-            }
+      const cur = unwrapExpression(source.expr)
+      if (seen.has(cur)) continue
+      seen.add(cur)
+      if (cur.kind === SK.Identifier) {
+        const bound = lookupBinding(scope, (cur as ts.Identifier).text)
+        if (bound?.info.isConst && !bound.info.mutated) {
+          if (bound.info.initSources?.length) {
+            out.push(...resolveInitSources(bound.info.initSources, bound.scope, seen))
+            continue
+          }
+          if (bound.info.constInit) {
+            out.push(...resolveInitSources([{ kind: 'expr', expr: bound.info.constInit }], bound.scope, seen))
+            continue
           }
         }
-      } else if (!sawSpread && i === index) {
-        if (el.kind === SK.OmittedExpression) return {}
-        return { expr: el }
-      } else if (sawSpread && el.kind !== SK.OmittedExpression) {
-        unionInto(spreadRoles, inferRoles(el, scope))
+      } else if (cur.kind === SK.PropertyAccessExpression) {
+        const pa = cur as ts.PropertyAccessExpression
+        const nested = objectLiteralPropertyInits([{ kind: 'expr', expr: pa.expression }], pa.name.text, scope, seen)
+        if (nested.length) {
+          out.push(...resolveInitSources(nested.map(expr => ({ kind: 'expr' as const, expr })), scope, seen))
+          continue
+        }
+      }
+      out.push({ kind: 'expr', expr: cur })
+    }
+    return out
+  }
+
+  function objectLiteralPropertyInits(
+    sources: readonly InitSource[],
+    key: string,
+    scope: Scope,
+    seen = new Set<ts.Node>(),
+  ): ts.Expression[] {
+    const matches: ts.Expression[] = []
+    for (const source of resolveInitSources(sources, scope, new Set(seen))) {
+      if (source.kind !== 'expr' || source.expr.kind !== SK.ObjectLiteralExpression) continue
+      const obj = source.expr as ts.ObjectLiteralExpression
+      if (seen.has(obj)) continue
+      seen.add(obj)
+      for (const prop of obj.properties) {
+        if (prop.kind === SK.ShorthandPropertyAssignment && (prop as ts.ShorthandPropertyAssignment).name.text === key) {
+          matches.push((prop as ts.ShorthandPropertyAssignment).name)
+        } else if (prop.kind === SK.PropertyAssignment) {
+          const pa = prop as ts.PropertyAssignment
+          let pName: string | undefined
+          if (pa.name.kind === SK.Identifier || TS.isStringLiteralLike(pa.name)) {
+            pName = (pa.name as ts.Identifier | ts.StringLiteralLike).text
+          } else if (pa.name.kind === SK.ComputedPropertyName) {
+            const cExpr = unwrapExpression((pa.name as ts.ComputedPropertyName).expression)
+            if (TS.isStringLiteralLike(cExpr)) pName = cExpr.text
+          }
+          if (pName === key) matches.push(pa.initializer)
+        } else if (prop.kind === SK.SpreadAssignment) {
+          matches.push(...objectLiteralPropertyInits([{ kind: 'expr', expr: (prop as ts.SpreadAssignment).expression }], key, scope, seen))
+        }
+      }
+      seen.delete(obj)
+    }
+    return matches
+  }
+
+  function expandArrayElements(
+    source: InitSource,
+    scope: Scope,
+    seen = new Set<ts.Node>(),
+  ): { items: Array<ts.Expression | undefined>, spreadRoles: Set<ReceiverRole>, opaqueSpreadAt?: number } {
+    const spreadRoles = new Set<ReceiverRole>()
+    const rawElements: readonly ts.Expression[] = source.kind === 'arraySlice'
+      ? source.elements
+      : source.expr.kind === SK.ArrayLiteralExpression
+        ? (source.expr as ts.ArrayLiteralExpression).elements
+        : []
+    const items: Array<ts.Expression | undefined> = []
+    let opaqueSpreadAt: number | undefined
+    for (const el of rawElements) {
+      if (el.kind === SK.OmittedExpression) {
+        items.push(undefined)
+      } else if (el.kind === SK.SpreadElement) {
+        const inner = (el as ts.SpreadElement).expression
+        const resolvedSpreads = resolveInitSources([{ kind: 'expr', expr: inner }], scope, new Set(seen))
+        let expanded = false
+        for (const sp of resolvedSpreads) {
+          if (sp.kind === 'arraySlice' || (sp.kind === 'expr' && sp.expr.kind === SK.ArrayLiteralExpression && !seen.has(sp.expr))) {
+            if (sp.kind === 'expr') seen.add(sp.expr)
+            const sub = expandArrayElements(sp, scope, seen)
+            items.push(...sub.items)
+            unionInto(spreadRoles, sub.spreadRoles)
+            if (sub.opaqueSpreadAt !== undefined && opaqueSpreadAt === undefined) {
+              opaqueSpreadAt = items.length - sub.items.length + sub.opaqueSpreadAt
+            }
+            expanded = true
+          }
+        }
+        if (!expanded) {
+          if (opaqueSpreadAt === undefined) opaqueSpreadAt = items.length
+          unionInto(spreadRoles, inferRoles(inner, scope))
+        }
+      } else {
+        items.push(el)
+        if (opaqueSpreadAt !== undefined) unionInto(spreadRoles, inferRoles(el, scope))
       }
     }
-    return spreadRoles.size ? { spreadRoles } : {}
+    return { items, spreadRoles, opaqueSpreadAt }
+  }
+
+  function arrayLiteralElementInits(
+    sources: readonly InitSource[],
+    index: number,
+    scope: Scope,
+  ): { exprs: ts.Expression[], spreadRoles: Set<ReceiverRole> } {
+    const exprs: ts.Expression[] = []
+    const spreadRoles = new Set<ReceiverRole>()
+    for (const source of resolveInitSources(sources, scope)) {
+      if (source.kind !== 'arraySlice' && source.expr.kind !== SK.ArrayLiteralExpression) continue
+      const expanded = expandArrayElements(source, scope)
+      unionInto(spreadRoles, expanded.spreadRoles)
+      if (expanded.opaqueSpreadAt === undefined || index < expanded.opaqueSpreadAt) {
+        const el = expanded.items[index]
+        if (el) exprs.push(el)
+      } else {
+        for (const el of expanded.items.slice(expanded.opaqueSpreadAt)) {
+          if (el) unionInto(spreadRoles, inferRoles(el, scope))
+        }
+      }
+    }
+    return { exprs, spreadRoles }
+  }
+
+  function arrayLiteralRemainingInits(
+    sources: readonly InitSource[],
+    startIndex: number,
+    scope: Scope,
+  ): { restSources: InitSource[], spreadRoles: Set<ReceiverRole> } {
+    const restSources: InitSource[] = []
+    const spreadRoles = new Set<ReceiverRole>()
+    for (const source of resolveInitSources(sources, scope)) {
+      if (source.kind !== 'arraySlice' && source.expr.kind !== SK.ArrayLiteralExpression) continue
+      const expanded = expandArrayElements(source, scope)
+      unionInto(spreadRoles, expanded.spreadRoles)
+      if (expanded.opaqueSpreadAt === undefined || startIndex <= expanded.opaqueSpreadAt) {
+        const slice = expanded.items.slice(startIndex).filter((e): e is ts.Expression => e !== undefined)
+        if (slice.length) restSources.push({ kind: 'arraySlice', elements: slice })
+      } else {
+        for (const el of expanded.items.slice(expanded.opaqueSpreadAt)) {
+          if (el) unionInto(spreadRoles, inferRoles(el, scope))
+        }
+      }
+    }
+    return { restSources, spreadRoles }
   }
 
   function bindPattern(
@@ -1523,7 +1669,7 @@ function analyseParsedModule(
     isConstSymbol: boolean,
     constInit?: ts.Expression,
     fnNode?: ts.FunctionLikeDeclarationBase,
-    initExpr?: ts.Expression,
+    initSources: readonly InitSource[] = [],
   ) {
     if (ts.isIdentifier(pattern)) {
       const mergedRoles = new Set(sourceRoles)
@@ -1534,6 +1680,7 @@ function analyseParsedModule(
         isConstSymbol,
         isConst,
         constInit,
+        initSources: isConst && initSources.length ? [...initSources] : undefined,
         fnNode,
         mutated: false,
       })
@@ -1542,24 +1689,29 @@ function analyseParsedModule(
     if (ts.isObjectBindingPattern(pattern)) {
       for (const element of pattern.elements) {
         if (element.dotDotDotToken) {
-          bindPattern(element.name, new Set(sourceRoles), scope, isConst, false)
+          const restConstInit = initSources.length === 1 && initSources[0]!.kind === 'expr' ? initSources[0]!.expr : undefined
+          bindPattern(element.name, new Set(sourceRoles), scope, isConst, false, isConst ? restConstInit : undefined, undefined, initSources)
           continue
         }
         const { key } = bindingKey(element)
         const elemRoles = key ? subRolesForProperty(sourceRoles, key) : new Set<ReceiverRole>()
-        const propInit = key ? objectLiteralPropertyInit(initExpr, key, scope) : undefined
-        if (propInit) unionInto(elemRoles, inferRoles(propInit, scope))
-        if (element.initializer) unionInto(elemRoles, inferRoles(element.initializer, scope))
-        const childInit = propInit ?? element.initializer
+        const propInits = key ? objectLiteralPropertyInits(initSources, key, scope) : []
+        const childSources: InitSource[] = propInits.map(expr => ({ kind: 'expr', expr }))
+        for (const propInit of propInits) unionInto(elemRoles, inferRoles(propInit, scope))
+        if (element.initializer) {
+          childSources.push({ kind: 'expr', expr: element.initializer })
+          unionInto(elemRoles, inferRoles(element.initializer, scope))
+        }
+        const singleExpr = childSources.length === 1 && childSources[0]!.kind === 'expr' ? childSources[0]!.expr : undefined
         bindPattern(
           element.name,
           elemRoles,
           scope,
           isConst,
           false,
-          isConst ? childInit : undefined,
-          extractFnInit(childInit),
-          childInit,
+          isConst ? singleExpr : undefined,
+          extractFnInit(singleExpr),
+          childSources,
         )
       }
       return
@@ -1567,28 +1719,33 @@ function analyseParsedModule(
     pattern.elements.forEach((element, index) => {
       if (!ts.isBindingElement(element)) return
       const elemRoles = new Set<ReceiverRole>()
-      let childInit: ts.Expression | undefined
-      if (!element.dotDotDotToken) {
-        const fromArr = arrayLiteralElementInit(initExpr, index, scope)
-        if (fromArr.expr) {
-          childInit = fromArr.expr
-          unionInto(elemRoles, inferRoles(fromArr.expr, scope))
+      const childSources: InitSource[] = []
+      if (element.dotDotDotToken) {
+        const fromRest = arrayLiteralRemainingInits(initSources, index, scope)
+        childSources.push(...fromRest.restSources)
+        unionInto(elemRoles, fromRest.spreadRoles)
+      } else {
+        const fromArr = arrayLiteralElementInits(initSources, index, scope)
+        for (const expr of fromArr.exprs) {
+          childSources.push({ kind: 'expr', expr })
+          unionInto(elemRoles, inferRoles(expr, scope))
         }
-        if (fromArr.spreadRoles) unionInto(elemRoles, fromArr.spreadRoles)
+        unionInto(elemRoles, fromArr.spreadRoles)
       }
       if (element.initializer) {
-        if (!childInit) childInit = element.initializer
+        childSources.push({ kind: 'expr', expr: element.initializer })
         unionInto(elemRoles, inferRoles(element.initializer, scope))
       }
+      const singleExpr = childSources.length === 1 && childSources[0]!.kind === 'expr' ? childSources[0]!.expr : undefined
       bindPattern(
         element.name,
         elemRoles,
         scope,
         isConst,
         false,
-        isConst ? childInit : undefined,
-        extractFnInit(childInit),
-        childInit,
+        isConst ? singleExpr : undefined,
+        extractFnInit(singleExpr),
+        childSources,
       )
     })
   }
@@ -1697,6 +1854,25 @@ function analyseParsedModule(
       const baseRoles = inferRoles(current.expression, scope, seenProxy)
       const prop = current.name.text
       unionInto(out, subRolesForProperty(baseRoles, prop))
+      if (!seenProxy.has(current)) {
+        seenProxy.add(current)
+        for (const propInit of objectLiteralPropertyInits([{ kind: 'expr', expr: current.expression }], prop, scope)) {
+          unionInto(out, inferRoles(propInit, scope, seenProxy))
+        }
+        seenProxy.delete(current)
+      }
+      return out
+    }
+    if (ts.isObjectLiteralExpression(current)) {
+      if (!seenProxy.has(current)) {
+        seenProxy.add(current)
+        for (const prop of current.properties) {
+          if (ts.isSpreadAssignment(prop)) {
+            unionInto(out, inferRoles(prop.expression, scope, seenProxy))
+          }
+        }
+        seenProxy.delete(current)
+      }
       return out
     }
     if (ts.isNewExpression(current)) {
@@ -1746,7 +1922,7 @@ function analyseParsedModule(
     }
     if (ts.isBinaryExpression(current)) {
       const opKind = current.operatorToken.kind
-      if (opKind === SK.EqualsToken) {
+      if (opKind === SK.EqualsToken || opKind === SK.CommaToken) {
         return inferRoles(current.right, scope, seenProxy)
       }
       if (opKind === SK.QuestionQuestionToken || opKind === SK.BarBarToken || opKind === SK.AmpersandAmpersandToken
@@ -1764,6 +1940,7 @@ function analyseParsedModule(
     sourceRoles: Set<ReceiverRole>,
     scope: Scope,
     report?: (label: string, node: ts.Node) => void,
+    initSources: readonly InitSource[] = [],
   ) {
     const expr = unwrapExpression(target)
     if (expr.kind === SK.Identifier) {
@@ -1779,7 +1956,7 @@ function analyseParsedModule(
       const binExpr = expr as ts.BinaryExpression
       const combined = new Set(sourceRoles)
       unionInto(combined, inferRoles(binExpr.right, scope))
-      propagateAssignmentTarget(binExpr.left, combined, scope, report)
+      propagateAssignmentTarget(binExpr.left, combined, scope, report, [...initSources, { kind: 'expr', expr: binExpr.right }])
       return
     }
     if (expr.kind === SK.ObjectLiteralExpression) {
@@ -1795,6 +1972,9 @@ function analyseParsedModule(
             }
           }
           const childRoles = subRolesForProperty(sourceRoles, name)
+          for (const propInit of objectLiteralPropertyInits(initSources, name, scope)) {
+            unionInto(childRoles, inferRoles(propInit, scope))
+          }
           if (sp.objectAssignmentInitializer) unionInto(childRoles, inferRoles(sp.objectAssignmentInitializer, scope))
           const bound = lookupBinding(scope, name)
           if (bound) {
@@ -1806,7 +1986,7 @@ function analyseParsedModule(
           const prop = property as ts.PropertyAssignment
           let propName: string | undefined
           if (prop.name.kind === SK.ComputedPropertyName) {
-            const cExpr = (prop.name as ts.ComputedPropertyName).expression
+            const cExpr = unwrapExpression((prop.name as ts.ComputedPropertyName).expression)
             if (TS.isStringLiteralLike(cExpr)) propName = cExpr.text
             else if (report && sourceRoles.size > 0) report('Unresolved computed destructuring', prop)
           } else if (prop.name.kind === SK.Identifier || TS.isStringLiteralLike(prop.name)) {
@@ -1820,18 +2000,40 @@ function analyseParsedModule(
             }
           }
           const childRoles = propName ? subRolesForProperty(sourceRoles, propName) : new Set<ReceiverRole>()
-          propagateAssignmentTarget(prop.initializer, childRoles, scope, report)
+          const propInits = propName ? objectLiteralPropertyInits(initSources, propName, scope) : []
+          for (const propInit of propInits) unionInto(childRoles, inferRoles(propInit, scope))
+          propagateAssignmentTarget(
+            prop.initializer,
+            childRoles,
+            scope,
+            report,
+            propInits.map(e => ({ kind: 'expr', expr: e })),
+          )
         } else if (property.kind === SK.SpreadAssignment) {
-          propagateAssignmentTarget((property as ts.SpreadAssignment).expression, sourceRoles, scope, report)
+          propagateAssignmentTarget((property as ts.SpreadAssignment).expression, sourceRoles, scope, report, initSources)
         }
       }
       return
     }
     if (expr.kind === SK.ArrayLiteralExpression) {
-      for (const el of (expr as ts.ArrayLiteralExpression).elements) {
-        const inner = el.kind === SK.SpreadElement ? (el as ts.SpreadElement).expression : el
-        propagateAssignmentTarget(inner, new Set(), scope, report)
-      }
+      (expr as ts.ArrayLiteralExpression).elements.forEach((el, index) => {
+        if (el.kind === SK.OmittedExpression) return
+        if (el.kind === SK.SpreadElement) {
+          const fromRest = arrayLiteralRemainingInits(initSources, index, scope)
+          propagateAssignmentTarget((el as ts.SpreadElement).expression, fromRest.spreadRoles, scope, report, fromRest.restSources)
+          return
+        }
+        const fromArr = arrayLiteralElementInits(initSources, index, scope)
+        const elemRoles = new Set<ReceiverRole>(fromArr.spreadRoles)
+        for (const itemExpr of fromArr.exprs) unionInto(elemRoles, inferRoles(itemExpr, scope))
+        propagateAssignmentTarget(
+          el,
+          elemRoles,
+          scope,
+          report,
+          fromArr.exprs.map(e => ({ kind: 'expr', expr: e })),
+        )
+      })
     }
   }
 
@@ -1861,7 +2063,7 @@ function analyseParsedModule(
       if (!param.type && ts.isIdentifier(param.name)) {
         unionInto(roles, rolesFromAmbientName(param.name.text))
       }
-      bindPattern(param.name, roles, fnScope, false, false, undefined, undefined, param.initializer)
+      bindPattern(param.name, roles, fnScope, false, false, undefined, undefined, exprSources(param.initializer))
     })
     return fnScope
   }
@@ -1974,7 +2176,7 @@ function analyseParsedModule(
           isConst && isPureSymbolDeclaration(decl, scope),
           isConst ? decl.initializer : undefined,
           extractFnInit(decl.initializer),
-          decl.initializer,
+          exprSources(decl.initializer),
         )
         return
       }
@@ -1982,7 +2184,7 @@ function analyseParsedModule(
         const bin = node as ts.BinaryExpression
         if (isAssignmentOperator(bin.operatorToken.kind)) {
           collectLocalRoles(bin.right, scope, currentReturnRoles)
-          propagateAssignmentTarget(bin.left, inferRoles(bin.right, scope), scope)
+          propagateAssignmentTarget(bin.left, inferRoles(bin.right, scope), scope, undefined, [{ kind: 'expr', expr: bin.right }])
           collectLocalRoles(bin.left, scope, currentReturnRoles)
           return
         }
@@ -2021,7 +2223,7 @@ function analyseParsedModule(
   }
 
   if (!parsed.localParamRoles || !parsed.localReturnRoles || !parsed.localScopeRoles) {
-    for (let pass = 0; pass < 3; pass++) {
+    for (let pass = 0; pass < 16; pass++) {
       passState.changed = false
       const passScope = buildRootScope()
       seedScopeFromConverged(passScope)
@@ -2148,14 +2350,14 @@ function analyseParsedModule(
     pattern: ts.BindingName,
     sourceRoles: Set<ReceiverRole>,
     scope: Scope,
-    initExpr?: ts.Expression,
+    initSources: readonly InitSource[] = [],
   ) {
     if (ts.isIdentifier(pattern)) return
     if (ts.isObjectBindingPattern(pattern)) {
       for (const element of pattern.elements) {
         if (element.dotDotDotToken) {
           if (sourceRoles.has('generated')) unknown('Unresolved generated API reference', element, true)
-          checkBindingPattern(element.name, new Set(sourceRoles), scope)
+          checkBindingPattern(element.name, new Set(sourceRoles), scope, initSources)
           continue
         }
         const { key, computedDynamic } = bindingKey(element)
@@ -2169,31 +2371,38 @@ function analyseParsedModule(
           unknown(`Unresolved destructured dispatch/write property ${key}`, element, true)
         }
         const childRoles = key ? subRolesForProperty(sourceRoles, key) : new Set<ReceiverRole>()
-        const propInit = key ? objectLiteralPropertyInit(initExpr, key, scope) : undefined
-        if (propInit) unionInto(childRoles, inferRoles(propInit, scope))
-        if (element.initializer) unionInto(childRoles, inferRoles(element.initializer, scope))
-        const childInit = propInit ?? element.initializer
-        checkBindingPattern(element.name, childRoles, scope, childInit)
+        const propInits = key ? objectLiteralPropertyInits(initSources, key, scope) : []
+        const childSources: InitSource[] = propInits.map(expr => ({ kind: 'expr', expr }))
+        for (const propInit of propInits) unionInto(childRoles, inferRoles(propInit, scope))
+        if (element.initializer) {
+          childSources.push({ kind: 'expr', expr: element.initializer })
+          unionInto(childRoles, inferRoles(element.initializer, scope))
+        }
+        checkBindingPattern(element.name, childRoles, scope, childSources)
       }
       return
     }
     pattern.elements.forEach((element, index) => {
       if (!ts.isBindingElement(element)) return
       const childRoles = new Set<ReceiverRole>()
-      let childInit: ts.Expression | undefined
-      if (!element.dotDotDotToken) {
-        const fromArr = arrayLiteralElementInit(initExpr, index, scope)
-        if (fromArr.expr) {
-          childInit = fromArr.expr
-          unionInto(childRoles, inferRoles(fromArr.expr, scope))
+      const childSources: InitSource[] = []
+      if (element.dotDotDotToken) {
+        const fromRest = arrayLiteralRemainingInits(initSources, index, scope)
+        childSources.push(...fromRest.restSources)
+        unionInto(childRoles, fromRest.spreadRoles)
+      } else {
+        const fromArr = arrayLiteralElementInits(initSources, index, scope)
+        for (const expr of fromArr.exprs) {
+          childSources.push({ kind: 'expr', expr })
+          unionInto(childRoles, inferRoles(expr, scope))
         }
-        if (fromArr.spreadRoles) unionInto(childRoles, fromArr.spreadRoles)
+        unionInto(childRoles, fromArr.spreadRoles)
       }
       if (element.initializer) {
-        if (!childInit) childInit = element.initializer
+        childSources.push({ kind: 'expr', expr: element.initializer })
         unionInto(childRoles, inferRoles(element.initializer, scope))
       }
-      checkBindingPattern(element.name, childRoles, scope, childInit)
+      checkBindingPattern(element.name, childRoles, scope, childSources)
     })
   }
 
@@ -2290,7 +2499,7 @@ function analyseParsedModule(
             const fromCall = propagated?.get(index)
             if (fromCall) unionInto(pRoles, fromCall)
             if (param.initializer) unionInto(pRoles, inferRoles(param.initializer, fnScope))
-            checkBindingPattern(param.name, pRoles, fnScope, param.initializer)
+            checkBindingPattern(param.name, pRoles, fnScope, exprSources(param.initializer))
           }
         })
         if (fn.body) visit(fn.body, fnScope, writeActive)
@@ -2327,8 +2536,9 @@ function analyseParsedModule(
           unionInto(initRoles, inferRoles(decl.initializer, scope))
         }
         visitBindingPattern(decl.name, scope, writeActive)
+        const declSources = exprSources(decl.initializer)
         if (decl.name.kind !== SK.Identifier) {
-          checkBindingPattern(decl.name, initRoles, scope, decl.initializer)
+          checkBindingPattern(decl.name, initRoles, scope, declSources)
         }
         if (scope !== rootScope || decl.name.kind !== SK.Identifier) {
           bindPattern(
@@ -2339,7 +2549,7 @@ function analyseParsedModule(
             isConst && isPureSymbolDeclaration(decl, scope),
             isConst ? decl.initializer : undefined,
             extractFnInit(decl.initializer),
-            decl.initializer,
+            declSources,
           )
         } else {
           const existing = rootScope.bindings.get((decl.name as ts.Identifier).text)
@@ -2364,6 +2574,7 @@ function analyseParsedModule(
             rhsRoles,
             scope,
             opKind === SK.EqualsToken ? (label, n) => unknown(label, n, true) : undefined,
+            [{ kind: 'expr', expr: bin.right }],
           )
         }
         break
@@ -2436,8 +2647,9 @@ function analyseParsedModule(
         const ea = node as ts.ElementAccessExpression
         const receiver = unwrapExpression(ea.expression)
         const recvRoles = inferRoles(receiver, scope)
-        if (TS.isStringLiteralLike(ea.argumentExpression)) {
-          const key = ea.argumentExpression.text
+        const argExpr = unwrapExpression(ea.argumentExpression)
+        if (TS.isStringLiteralLike(argExpr)) {
+          const key = argExpr.text
           if ((recvRoles.has('reflect') && reflectMethods.has(key))
             || recvRoles.has('generated')
             || (recvRoles.size > 0 && (sensitiveProps.has(key) || key === 'db' || key === 'storage' || key === 'scheduler'))
@@ -2715,6 +2927,8 @@ export async function dispositionResolver(
       } else if (exp?.kind === 'local') {
         const fn = extractExportedFunctionNode(parsed, exportName)
         if (fn) {
+          const precomputed = parsed.localReturnRoles?.get(fn)
+          if (precomputed) unionInto(roles, precomputed)
           const seenLocalTypes = new Set<string>()
           const resolveLocalType = (name: string): Set<ReceiverRole> | undefined => {
             if (seenLocalTypes.has(name)) return undefined
@@ -2746,7 +2960,102 @@ export async function dispositionResolver(
             }
           }
           unionInto(roles, rolesFromTypeNode(fn.type, parsed.typeAliases, fnScope, resolveLocalType))
-          const inferSimple = (expr: ts.Expression | undefined, scope: Scope): Set<ReceiverRole> => {
+          const inferSimpleProxyHandler = (
+            handlerExpr: ts.Expression,
+            targetRoles: Set<ReceiverRole>,
+            scope: Scope,
+            seenProxy: Set<ts.Node>,
+          ): Set<ReceiverRole> => {
+            const handlerRoles = new Set<ReceiverRole>()
+            let current = unwrapExpression(handlerExpr)
+            if (current.kind === SK.Identifier) {
+              const bound = lookupBinding(scope, (current as ts.Identifier).text)
+              if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit) {
+                current = unwrapExpression(bound.info.constInit)
+              }
+            }
+            if (seenProxy.has(current) || current.kind !== SK.ObjectLiteralExpression) return handlerRoles
+            seenProxy.add(current)
+            for (const prop of (current as ts.ObjectLiteralExpression).properties) {
+              let trapFn: ts.FunctionLikeDeclarationBase | undefined
+              let propName: string | undefined
+              if (prop.kind === SK.MethodDeclaration && TS.isIdentifier((prop as ts.MethodDeclaration).name)) {
+                trapFn = prop as ts.MethodDeclaration
+                propName = ((prop as ts.MethodDeclaration).name as ts.Identifier).text
+              } else if (prop.kind === SK.PropertyAssignment && TS.isIdentifier((prop as ts.PropertyAssignment).name)) {
+                const init = unwrapExpression((prop as ts.PropertyAssignment).initializer)
+                if (init.kind === SK.ArrowFunction || init.kind === SK.FunctionExpression) {
+                  trapFn = init as ts.FunctionLikeDeclarationBase
+                  propName = ((prop as ts.PropertyAssignment).name as ts.Identifier).text
+                } else if (init.kind === SK.Identifier) {
+                  trapFn = lookupBinding(scope, (init as ts.Identifier).text)?.info.fnNode
+                  propName = ((prop as ts.PropertyAssignment).name as ts.Identifier).text
+                }
+              } else if (prop.kind === SK.ShorthandPropertyAssignment && (prop as ts.ShorthandPropertyAssignment).name.text === 'get') {
+                propName = 'get'
+                trapFn = lookupBinding(scope, 'get')?.info.fnNode
+              }
+              if (!trapFn || propName !== 'get' || !trapFn.body) continue
+              const trapScope = createScope(scope, trapFn)
+              trapFn.parameters.forEach((param, index) => {
+                if (ts.isIdentifier(param.name)) {
+                  trapScope.bindings.set(param.name.text, {
+                    roles: index === 0 ? new Set(targetRoles) : new Set(),
+                    isConstSymbol: false,
+                    isConst: false,
+                    mutated: false,
+                  })
+                }
+              })
+              const scanTrap = (n: ts.Node, s: Scope) => {
+                if (isTypeSyntaxNode(n)) return
+                if (n.kind === SK.Block) {
+                  const bs = createScope(s, n)
+                  for (const stmt of (n as ts.Block).statements) scanTrap(stmt, bs)
+                  return
+                }
+                if (n.kind === SK.VariableDeclaration) {
+                  const d = n as ts.VariableDeclaration
+                  const isConst = Boolean(d.parent && d.parent.kind === SK.VariableDeclarationList
+                    && ((d.parent as ts.VariableDeclarationList).flags & NF.Const) !== 0)
+                  const dRoles = rolesFromTypeNode(d.type, parsed.typeAliases, s, resolveLocalType)
+                  if (d.initializer) {
+                    scanTrap(d.initializer, s)
+                    unionInto(dRoles, inferSimple(d.initializer, s, seenProxy))
+                  }
+                  if (ts.isIdentifier(d.name)) {
+                    const init = d.initializer ? unwrapExpression(d.initializer) : undefined
+                    const fnInit = init && (init.kind === SK.ArrowFunction || init.kind === SK.FunctionExpression)
+                      ? init as ts.FunctionLikeDeclarationBase
+                      : undefined
+                    s.bindings.set(d.name.text, {
+                      roles: dRoles,
+                      isConstSymbol: false,
+                      isConst,
+                      constInit: isConst ? d.initializer : undefined,
+                      fnNode: fnInit,
+                      mutated: false,
+                    })
+                  }
+                  return
+                }
+                if (n.kind === SK.CallExpression) {
+                  const call = n as ts.CallExpression
+                  const callee = unwrapExpression(call.expression)
+                  if (callee.kind === SK.PropertyAccessExpression) {
+                    const pa = callee as ts.PropertyAccessExpression
+                    if (pa.name.text === 'get' && inferSimple(pa.expression, s, seenProxy).has('reflect') && call.arguments[0]) {
+                      unionInto(handlerRoles, inferSimple(call.arguments[0], s, seenProxy))
+                    }
+                  }
+                }
+                forEachChild(n, child => scanTrap(child, s))
+              }
+              scanTrap(trapFn.body, trapScope)
+            }
+            return handlerRoles
+          }
+          const inferSimple = (expr: ts.Expression | undefined, scope: Scope, seenProxy = new Set<ts.Node>()): Set<ReceiverRole> => {
             const out = new Set<ReceiverRole>()
             if (!expr) return out
             let cur = expr
@@ -2760,18 +3069,31 @@ export async function dispositionResolver(
             if (ts.isIdentifier(cur)) {
               const bound = lookupBinding(scope, cur.text)
               if (bound) unionInto(out, bound.info.roles)
+              else if (cur.text === 'Reflect') out.add('reflect')
+              else if (globalIdentifiers.has(cur.text)) out.add('global')
               else unionInto(out, rolesFromAmbientName(cur.text))
               return out
             }
             if (ts.isPropertyAccessExpression(cur)) {
-              unionInto(out, subRolesForProperty(inferSimple(cur.expression, scope), cur.name.text))
+              unionInto(out, subRolesForProperty(inferSimple(cur.expression, scope, seenProxy), cur.name.text))
+              return out
+            }
+            if (ts.isObjectLiteralExpression(cur)) {
+              for (const prop of cur.properties) {
+                if (ts.isSpreadAssignment(prop)) unionInto(out, inferSimple(prop.expression, scope, seenProxy))
+              }
               return out
             }
             if (ts.isNewExpression(cur)) {
               const callee = unwrapExpression(cur.expression)
               if (ts.isIdentifier(callee)) {
-                if (callee.text === 'Proxy' && cur.arguments?.[0]) unionInto(out, inferSimple(cur.arguments[0], scope))
-                else if (clientTypeNames.has(callee.text)) out.add('client')
+                if (callee.text === 'Proxy' && cur.arguments?.[0]) {
+                  const targetRoles = inferSimple(cur.arguments[0], scope, seenProxy)
+                  unionInto(out, targetRoles)
+                  if (cur.arguments[1]) {
+                    unionInto(out, inferSimpleProxyHandler(cur.arguments[1], targetRoles, scope, seenProxy))
+                  }
+                } else if (clientTypeNames.has(callee.text)) out.add('client')
               }
               return out
             }
@@ -2781,7 +3103,7 @@ export async function dispositionResolver(
                 if (clientFactories.has(callee.text)) out.add('client')
                 else if (ctxFactories.has(callee.text)) {
                   out.add('ctx')
-                  if (cur.arguments[0]) unionInto(out, inferSimple(cur.arguments[0], scope))
+                  if (cur.arguments[0]) unionInto(out, inferSimple(cur.arguments[0], scope, seenProxy))
                 } else if (parsed.imports.has(callee.text)) {
                   const imp = parsed.imports.get(callee.text)!
                   const targetFile = resolveInFile(imp.specifier)
@@ -2793,18 +3115,20 @@ export async function dispositionResolver(
               return out
             }
             if (ts.isConditionalExpression(cur)) {
-              unionInto(out, inferSimple(cur.whenTrue, scope))
-              unionInto(out, inferSimple(cur.whenFalse, scope))
+              unionInto(out, inferSimple(cur.whenTrue, scope, seenProxy))
+              unionInto(out, inferSimple(cur.whenFalse, scope, seenProxy))
               return out
             }
-            if (ts.isBinaryExpression(cur) && [
-              SK.QuestionQuestionToken,
-              SK.BarBarToken,
-              SK.AmpersandAmpersandToken,
-            ].includes(cur.operatorToken.kind)) {
-              unionInto(out, inferSimple(cur.left, scope))
-              unionInto(out, inferSimple(cur.right, scope))
-              return out
+            if (ts.isBinaryExpression(cur)) {
+              const opKind = cur.operatorToken.kind
+              if (opKind === SK.EqualsToken || opKind === SK.CommaToken) {
+                return inferSimple(cur.right, scope, seenProxy)
+              }
+              if (opKind === SK.QuestionQuestionToken || opKind === SK.BarBarToken || opKind === SK.AmpersandAmpersandToken) {
+                unionInto(out, inferSimple(cur.left, scope, seenProxy))
+                unionInto(out, inferSimple(cur.right, scope, seenProxy))
+                return out
+              }
             }
             return out
           }
@@ -2822,10 +3146,23 @@ export async function dispositionResolver(
                 }
                 if (n.kind === SK.VariableDeclaration) {
                   const d = n as ts.VariableDeclaration
+                  const isConst = Boolean(d.parent && d.parent.kind === SK.VariableDeclarationList
+                    && ((d.parent as ts.VariableDeclarationList).flags & NF.Const) !== 0)
                   const dRoles = rolesFromTypeNode(d.type, parsed.typeAliases, s, resolveLocalType)
                   if (d.initializer) unionInto(dRoles, inferSimple(d.initializer, s))
                   if (ts.isIdentifier(d.name)) {
-                    s.bindings.set(d.name.text, { roles: dRoles, isConstSymbol: false, isConst: false, mutated: false })
+                    const init = d.initializer ? unwrapExpression(d.initializer) : undefined
+                    const fnInit = init && (init.kind === SK.ArrowFunction || init.kind === SK.FunctionExpression)
+                      ? init as ts.FunctionLikeDeclarationBase
+                      : undefined
+                    s.bindings.set(d.name.text, {
+                      roles: dRoles,
+                      isConstSymbol: false,
+                      isConst,
+                      constInit: isConst ? d.initializer : undefined,
+                      fnNode: fnInit,
+                      mutated: false,
+                    })
                   }
                   return
                 }

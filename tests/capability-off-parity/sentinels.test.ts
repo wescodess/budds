@@ -1219,6 +1219,15 @@ test('anchors capability manifest and verifies server/utils/teaching-delivery.ts
     )
     const assignMutatedManifestResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
     expect(assignMutatedManifestResolver.mayWrite(routeEntry)).toBe(true)
+
+    // Strict manifest allowlist: any non-type reference (e.g. aliasing or passing to a helper) also fails closed.
+    writeFileSync(
+      join(dir, 'shared/learn-v2-measurement-storage-manifest.ts'),
+      'export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\nconst alias = LEARN_MEASUREMENT_CAPABILITIES\nvoid alias\n',
+      'utf8',
+    )
+    const aliasedManifestResolver = await dispositionResolver(dir, [], localRegs, { unimport: noopUnimport })
+    expect(aliasedManifestResolver.mayWrite(routeEntry)).toBe(true)
   })
 })
 
@@ -1538,9 +1547,10 @@ test('visits destructuring defaults/computed keys, tracks rest/nested/Reflect pa
   expect(nestedReflectDestructure.unresolved.size).toBeGreaterThan(0)
   expect(nestedReflectDestructure.writes).toBe(true)
 
-  // P1 #2: delegated Proxy Reflect.get with empty-role receiver fails closed.
-  const opaqueBoxProxy = analyseSource(
-    'convex/proxy-opaque-box.ts',
+  // P1 #2: delegated Proxy Reflect.get catches unmutated object-literal box.w (inheriting 'db'),
+  // and fails closed on opaque or property-mutated delegated receivers.
+  const trackedBoxProxy = analyseSource(
+    'convex/proxy-tracked-box.ts',
     `
       export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
         const box = { w: ctx.db }
@@ -1551,8 +1561,38 @@ test('visits destructuring defaults/computed keys, tracks rest/nested/Reflect pa
     () => undefined,
     registrations,
   )
+  expect(trackedBoxProxy.writes).toBe(true)
+
+  const opaqueBoxProxy = analyseSource(
+    'convex/proxy-opaque-box.ts',
+    `
+      export function run(box: any, id: Id<'rateLimitBuckets'>) {
+        const ref = box
+        const p = new Proxy({}, { get(_t, prop) { return Reflect.get(ref.w, prop) } })
+        return (p as any).delete(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
   expect(opaqueBoxProxy.unresolved.size).toBeGreaterThan(0)
   expect(opaqueBoxProxy.writes).toBe(true)
+
+  const mutatedBoxProxy = analyseSource(
+    'convex/proxy-mutated-box.ts',
+    `
+      export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) {
+        const box: any = { w: ctx.db }
+        box.w = ctx.db
+        const p = new Proxy({}, { get(_t, prop) { return Reflect.get(box.w, prop) } })
+        return (p as any).delete(id)
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(mutatedBoxProxy.unresolved.size).toBeGreaterThan(0)
+  expect(mutatedBoxProxy.writes).toBe(true)
 
   const opaqueTargetPropProxy = analyseSource(
     'convex/proxy-opaque-target-prop.ts',
@@ -1662,4 +1702,168 @@ test('visits destructuring defaults/computed keys, tracks rest/nested/Reflect pa
     registrations,
   )
   expect(chainedAssignment.writes).toBe(true)
+})
+
+test('tracks cross-module delegated Proxy returns, multi-source defaults/spreads/rests, assignment destructuring, and edge-case syntax', async () => {
+  // Cross-module delegated Proxy factory preserves handler Reflect.get receiver roles.
+  const proxyConsumer: Registration = {
+    id: 'convex:proxyConsumer:run',
+    kind: 'convex',
+    path: 'proxyConsumer:run',
+    source: 'convex/proxyConsumer.ts',
+    visibility: 'public',
+    functionKind: 'action',
+  }
+  const crossRegs = new Map<string, Registration>([[proxyConsumer.id, proxyConsumer]])
+  await withTempWorkspace({
+    'convex/proxyFactory.ts': `
+      export function wrapDb(ctx: MutationCtx) {
+        const d = ctx.db
+        return new Proxy({}, { get(_t, prop) { return Reflect.get(d, prop) } })
+      }
+    `,
+    'convex/proxyConsumer.ts': `
+      import { wrapDb } from './proxyFactory'
+      export function run(ctx: MutationCtx, id: any) { return (wrapDb(ctx) as any).delete(id) }
+    `,
+  }, async (dir) => {
+    const resolver = await dispositionResolver(dir, [], crossRegs)
+    expect(resolver.mayWrite(proxyConsumer)).toBe(true)
+  })
+
+  // Both propInit AND element.initializer are inspected when both exist.
+  const bothPropAndDefault = analyseSource(
+    'convex/both-prop-and-default.ts',
+    `export function run(ctx: MutationCtx) { const { a: [{ insert }] = [ctx.db] } = { a: undefined as any }; return insert('rateLimitBuckets', {}) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(bothPropAndDefault.unresolved.size).toBeGreaterThan(0)
+  expect(bothPropAndDefault.writes).toBe(true)
+
+  // Array rest slicing forwards remaining elements to both nested patterns and later destructuring.
+  const arrayRestNested = analyseSource(
+    'convex/array-rest-nested.ts',
+    `export function run(ctx: MutationCtx) { const [, ...[{ insert }]] = [1, ctx.db]; return insert('rateLimitBuckets', {}) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(arrayRestNested.unresolved.size).toBeGreaterThan(0)
+  expect(arrayRestNested.writes).toBe(true)
+
+  const arrayRestFollowup = analyseSource(
+    'convex/array-rest-followup.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const [, ...rest] = [1, ctx.db]; const [d] = rest; return (d as any).delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(arrayRestFollowup.writes).toBe(true)
+
+  // Object spread, duplicate keys, object rest init propagation, and direct const object property access.
+  const spreadObjDb = analyseSource(
+    'convex/object-spread-db.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const d = { ...ctx.db }; return (d as any).delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(spreadObjDb.writes).toBe(true)
+
+  const dupKeyAndRest = analyseSource(
+    'convex/object-dup-and-rest.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const { ...r } = { a: 1, a: ctx.db }; const { a } = r; return (a as any).delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(dupKeyAndRest.writes).toBe(true)
+
+  const constBoxPropAccess = analyseSource(
+    'convex/const-box-prop.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { const box = { w: ctx.db }; return box.w.delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(constBoxPropAccess.writes).toBe(true)
+
+  // Assignment destructuring threads bin.right through object and array targets.
+  const assignArrayDestructure = analyseSource(
+    'convex/assign-array-destructure.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { let d: any; [d] = [ctx.db]; return d.delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(assignArrayDestructure.writes).toBe(true)
+
+  const assignArrayObjectDestructure = analyseSource(
+    'convex/assign-array-obj-destructure.ts',
+    `export function run(ctx: MutationCtx) { let fn: any; [{ insert: fn }] = [ctx.db]; return fn('rateLimitBuckets', {}) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(assignArrayObjectDestructure.unresolved.size).toBeGreaterThan(0)
+  expect(assignArrayObjectDestructure.writes).toBe(true)
+
+  const assignObjectPropDestructure = analyseSource(
+    'convex/assign-object-prop-destructure.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { let a: any; ({ a } = { a: ctx.db }); return a.delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(assignObjectPropDestructure.writes).toBe(true)
+
+  // CaseBlock Symbol shadowing, comma operator, wrapped computed key/element access, and globalThis.globalThis.Reflect.
+  const caseBlockSymbol = analyseSource(
+    'convex/symbol-case-block.ts',
+    `
+      export function run(ctx: MutationCtx, n: number) {
+        switch (n) {
+          case 1:
+            const Symbol = (x: string) => x
+            void Symbol
+            break
+          case 2:
+            const sym = Symbol('runMutation')
+            return Reflect.get(ctx, sym)
+        }
+      }
+    `,
+    () => undefined,
+    registrations,
+  )
+  expect(caseBlockSymbol.unresolved.size).toBeGreaterThan(0)
+  expect(caseBlockSymbol.writes).toBe(true)
+
+  const commaAndWrappedKeys = analyseSource(
+    'convex/comma-and-wrapped.ts',
+    `export function run(ctx: MutationCtx, id: Id<'rateLimitBuckets'>) { return (0, ctx.db).delete(id) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(commaAndWrappedKeys.writes).toBe(true)
+
+  const wrappedComputedDestructure = analyseSource(
+    'convex/wrapped-computed-destructure.ts',
+    `export function run(ctx: MutationCtx) { const { [('insert' as const)]: fn } = ctx.db; return fn('rateLimitBuckets', {}) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(wrappedComputedDestructure.unresolved.size).toBeGreaterThan(0)
+  expect(wrappedComputedDestructure.writes).toBe(true)
+
+  const wrappedElementAccess = analyseSource(
+    'convex/wrapped-element-access.ts',
+    `export function run(ctx: MutationCtx) { return (ctx.db as any)[('insert' as const)]('rateLimitBuckets', {}) }`,
+    () => undefined,
+    registrations,
+  )
+  expect(wrappedElementAccess.unresolved.size).toBeGreaterThan(0)
+  expect(wrappedElementAccess.writes).toBe(true)
+
+  const nestedGlobalThisReflect = analyseSource(
+    'convex/nested-globalthis-reflect.ts',
+    `export function run(ctx: MutationCtx) { return globalThis.globalThis.Reflect.get(ctx, 'runMutation') }`,
+    () => undefined,
+    registrations,
+  )
+  expect(nestedGlobalThisReflect.unresolved.size).toBeGreaterThan(0)
+  expect(nestedGlobalThisReflect.writes).toBe(true)
 })
