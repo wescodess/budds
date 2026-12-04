@@ -8,26 +8,38 @@ export type FolderReadContext = {
   }
 }
 
+export type FolderAncestryState = 'live' | 'missing' | 'foreign' | 'cycle'
+
+export async function inspectFolderAncestry(
+  ctx: FolderReadContext,
+  userId: string,
+  folder: Doc<'folders'>,
+  knownFolders?: ReadonlyMap<string, Doc<'folders'>>,
+): Promise<FolderAncestryState> {
+  if (folder.userId !== userId) return 'foreign'
+  let current: Id<'folders'> | undefined = folder.parentId
+  const seen = new Set<string>([String(folder._id)])
+  while (current) {
+    const key = String(current)
+    if (seen.has(key) || seen.size >= MAX_FOLDER_ANCESTRY_DEPTH) {
+      return 'cycle'
+    }
+    seen.add(key)
+    const ancestor = knownFolders?.get(key) ?? await ctx.db.get(current)
+    if (!ancestor) return 'missing'
+    if (ancestor.userId !== userId) return 'foreign'
+    current = ancestor.parentId
+  }
+  return 'live'
+}
+
 export async function isFolderAncestryLive(
   ctx: FolderReadContext,
   userId: string,
   folder: Doc<'folders'>,
   knownFolders?: ReadonlyMap<string, Doc<'folders'>>,
 ): Promise<boolean> {
-  if (folder.userId !== userId) return false
-  let current: Id<'folders'> | undefined = folder.parentId
-  const seen = new Set<string>([String(folder._id)])
-  while (current) {
-    const key = String(current)
-    if (seen.has(key) || seen.size >= MAX_FOLDER_ANCESTRY_DEPTH) {
-      return false
-    }
-    seen.add(key)
-    const ancestor = knownFolders?.get(key) ?? await ctx.db.get(current)
-    if (!ancestor || ancestor.userId !== userId) return false
-    current = ancestor.parentId
-  }
-  return true
+  return (await inspectFolderAncestry(ctx, userId, folder, knownFolders)) === 'live'
 }
 
 export async function getLiveFolder(

@@ -3,7 +3,7 @@ import { paginationOptsValidator } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection } from '../shared/learn-v2-measurement-storage-manifest'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
-import { mutation, query } from './_generated/server'
+import { mutation, query, type QueryCtx } from './_generated/server'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
@@ -35,6 +35,14 @@ function exportPublicLocator(value: string | undefined) {
   catch {
     return undefined
   }
+}
+
+async function hasActiveFolderDeletion(ctx: QueryCtx, userId: string): Promise<boolean> {
+  const job = await ctx.db
+    .query('folderDeletionJobs')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .first()
+  return job !== null
 }
 
 export const getExportMetadata = query({
@@ -117,7 +125,7 @@ export const getUserDataPage = query({
       const collection = args.collection as keyof typeof PERSONAL_METADATA
       const result = await ctx.db.query(collection).withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       let rows = result.page
-      if (collection === 'learningVoids') {
+      if (collection === 'learningVoids' && await hasActiveFolderDeletion(ctx, userId)) {
         const liveFolders = createLiveFolderChecker(ctx, userId)
         const liveRows = []
         for (const row of rows) {
@@ -137,9 +145,13 @@ export const getUserDataPage = query({
       }
       case 'documents': {
         const page = await ctx.db.query('documents').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const sanitized = page.page.map(({ hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document }) => document)
+        if (!(await hasActiveFolderDeletion(ctx, userId))) {
+          return { ...page, page: sanitized }
+        }
         const liveFolders = createLiveFolderChecker(ctx, userId)
         const liveDocs = []
-        for (const { hasTodayAuthorities: _authority, indexingStartedAt: _indexing, ...document } of page.page) {
+        for (const document of sanitized) {
           if (await liveFolders.isFolderIdLive(document.folderId)) liveDocs.push(document)
         }
         return { ...page, page: liveDocs }
@@ -231,9 +243,13 @@ export const getUserDataPage = query({
         return await ctx.db.query('audioOverviewJobTurns').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
       case 'audioOverviews': {
         const result = await ctx.db.query('audioOverviews').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const sanitized = result.page.map(({ shareToken: _shareToken, ...overview }) => overview)
+        if (!(await hasActiveFolderDeletion(ctx, userId))) {
+          return { ...result, page: sanitized }
+        }
         const liveFolders = createLiveFolderChecker(ctx, userId)
         const liveOverviews = []
-        for (const { shareToken: _shareToken, ...overview } of result.page) {
+        for (const overview of sanitized) {
           if (await liveFolders.isFolderIdLive(overview.folderId)) liveOverviews.push(overview)
         }
         return {
@@ -292,9 +308,13 @@ export const getUserDataPage = query({
       // provider identifiers, quota details, and job internals out of export.
       case 'learningVoids': {
         const result = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).paginate(paginationOpts)
+        const sanitized = result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row)
+        if (!(await hasActiveFolderDeletion(ctx, userId))) {
+          return { ...result, page: sanitized }
+        }
         const liveFolders = createLiveFolderChecker(ctx, userId)
         const liveVoids = []
-        for (const { hasWorkPlanPins: _pinned, ...row } of result.page) {
+        for (const row of sanitized) {
           if (await liveFolders.isFolderIdLive(row.folderId)) liveVoids.push(row)
         }
         return { ...result, page: liveVoids }

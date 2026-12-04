@@ -47,7 +47,7 @@ const SINGLE_ROOT_FOLDER_READ: FolderLivenessReadDelta = { bytes: 160, documents
 const folderLivenessReadDeltas: Readonly<Record<string, FolderLivenessReadDelta>> = {
   'GET /api/audio-overview/media/:artifactId': SINGLE_ROOT_FOLDER_READ,
   'GET /api/audio-overview/public/:token/media': SINGLE_ROOT_FOLDER_READ,
-  'GET /api/export/me': { bytes: 640, documents: 4, ranges: 4 },
+  'GET /api/export/me': { bytes: 0, documents: 0, ranges: 4 },
   'POST /api/audio-overview/generate': SINGLE_ROOT_FOLDER_READ,
   'POST /api/audio-overview/interject': SINGLE_ROOT_FOLDER_READ,
   'audioOverviewInterjections:create': SINGLE_ROOT_FOLDER_READ,
