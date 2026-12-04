@@ -2273,19 +2273,28 @@ describe('Canvas check', () => {
       expect(announcers('Scoring stopped before it finished')).toHaveLength(1)
     })
 
-    it('settles feedback that stays publishing after three attempts to a plain line, and lets Not yet go back to Today', async () => {
+    async function mountWithHeldPublish() {
+      let release!: () => void
+      publishFeedbackCommand.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(teachingData.value) }))
+      const wrapper = await mountCheck()
+      await flushPromises()
+      expect(publishFeedbackCommand).toHaveBeenCalledOnce()
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      return { wrapper, release }
+    }
+
+    it('settles feedback that stays publishing after three attempts to a plain line, and lets Not yet go back to Today', async () => {
       try {
         assessmentData.value = scored('scored_fail')
         resultData.value = result(['needs_review'])
         workData.value = workState()
         teachingData.value = publishingRead()
         publishFeedbackCommand.mockImplementation(async () => teachingData.value)
-        const wrapper = await mountCheck()
-        await flushPromises()
-        expect(publishFeedbackCommand).toHaveBeenCalledOnce()
+        const { wrapper, release } = await mountWithHeldPublish()
         expect(wrapper.get('[data-testid="learn-canvas-check-feedback-publishing"]').text()).toBe('Getting feedback on your answer.')
         expect(wrapper.find('[data-testid="learn-canvas-check-receipt"] [data-testid="learn-canvas-check-leave"]').exists()).toBe(false)
+        release()
+        await flushPromises()
         await vi.advanceTimersByTimeAsync(2000)
         expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
         await vi.advanceTimersByTimeAsync(4000)
@@ -2312,23 +2321,66 @@ describe('Canvas check', () => {
     })
 
     it('stops retrying publication once it settles, without spending the remaining attempts', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       try {
         assessmentData.value = scored('scored_pass')
         resultData.value = result(['pass'])
         workData.value = workState()
         teachingData.value = publishingRead()
-        publishFeedbackCommand.mockImplementationOnce(async () => teachingData.value).mockImplementation(async () => {
+        publishFeedbackCommand.mockImplementation(async () => {
           teachingData.value = teachingAvailable({ lesson: null, practice: null })
           return teachingData.value
         })
-        const wrapper = await mountCheck()
+        const { wrapper, release } = await mountWithHeldPublish()
+        release()
         await flushPromises()
         await vi.advanceTimersByTimeAsync(2000)
         await flushPromises()
         expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
         expect(wrapper.find('[data-testid="learn-canvas-check-feedback"]').exists()).toBe(true)
         await vi.advanceTimersByTimeAsync(60_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
+      }
+      finally { vi.useRealTimers() }
+    })
+
+    it('never schedules or sends publication after the check unmounts with a request in flight', async () => {
+      try {
+        assessmentData.value = scored('scored_pass')
+        resultData.value = result(['pass'])
+        workData.value = workState()
+        teachingData.value = publishingRead()
+        publishFeedbackCommand.mockImplementation(async () => teachingData.value)
+        const { wrapper, release } = await mountWithHeldPublish()
+        wrappers.splice(wrappers.indexOf(wrapper), 1)
+        followers.delete(wrapper)
+        wrapper.unmount()
+        release()
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledOnce()
+      }
+      finally { vi.useRealTimers() }
+    })
+
+    it('drops a pending publication retry when the learner goes offline, and resumes once back online', async () => {
+      try {
+        assessmentData.value = scored('scored_pass')
+        resultData.value = result(['pass'])
+        workData.value = workState()
+        teachingData.value = publishingRead()
+        publishFeedbackCommand.mockImplementation(async () => teachingData.value)
+        const { wrapper, release } = await mountWithHeldPublish()
+        release()
+        await flushPromises()
+        expect(vi.getTimerCount()).toBe(1)
+        isOnline.value = false
+        await flushPromises()
+        expect(vi.getTimerCount()).toBe(0)
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(publishFeedbackCommand).toHaveBeenCalledOnce()
+        expect(wrapper.find('[data-testid="learn-canvas-check-feedback-publishing"]').exists()).toBe(true)
+        isOnline.value = true
+        await flushPromises()
         expect(publishFeedbackCommand).toHaveBeenCalledTimes(2)
       }
       finally { vi.useRealTimers() }

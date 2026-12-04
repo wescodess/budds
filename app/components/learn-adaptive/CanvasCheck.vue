@@ -110,13 +110,17 @@ function landsOnHeading(kind: CanvasCheckReceiptKind) {
   return kind === 'invalid' || kind === 'passed' || kind === 'not_yet'
 }
 
+let mountAnnouncementPending = props.announceOnMount
+
 async function announceReceipt(kind: CanvasCheckReceiptKind) {
+  mountAnnouncementPending = false
   notice.value = receiptContent[kind].title
   await nextTick()
   if (!checkHoldsFocus()) void focusOn(receiptHeading)
 }
 
 function checkHoldsFocus() {
+  if (typeof document === 'undefined') return false
   const active = document.activeElement
   return Boolean(active && active !== document.body && root.value?.contains(active))
 }
@@ -151,7 +155,6 @@ watch(viewKey, (next, previous) => {
   if (mountAnnouncementPending && next !== 'loading' && !isReceiptKind(next)) mountAnnouncementPending = false
 })
 
-let mountAnnouncementPending = props.announceOnMount
 watch(receipt, (current) => {
   if (!mountAnnouncementPending || !current) return
   mountAnnouncementPending = false

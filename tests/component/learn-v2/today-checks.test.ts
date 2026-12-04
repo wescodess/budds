@@ -309,6 +309,37 @@ describe('Today check rows', () => {
     expect(rows(wrapper).map((row: any) => row.attributes('data-check-reference'))).toEqual(['c'])
   })
 
+  it('recovers a fresh multi-page Today read after earlier restarts ran out', async () => {
+    const expired = { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null }
+    serve({ cursor: 'stale' }, expired)
+    serve({}, expired)
+    const wrapper = await mountChecks({ envelope: envelope([pointer('a', 'result_ready')], { isDone: false, continueCursor: 'stale' }) })
+    await flushPromises()
+    const firstPageReads = () => pointerArgs().filter(args => !('cursor' in args)).length
+    expect(firstPageReads()).toBe(3)
+    serve({ cursor: 'stale_again' }, expired)
+    serve({}, envelope([pointer('h', 'closed')]))
+    await wrapper.setProps({ envelope: envelope([pointer('g', 'ready')], { isDone: false, continueCursor: 'stale_again' }) })
+    await flushPromises()
+    expect(firstPageReads()).toBe(4)
+    expect(rows(wrapper).map((row: any) => row.attributes('data-check-reference'))).toEqual(['h'])
+  })
+
+  it('starts a fresh first-page read for a read-budget Today after earlier restarts ran out', async () => {
+    const expired = { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null }
+    serve({ cursor: 'stale' }, expired)
+    serve({}, expired)
+    const wrapper = await mountChecks({ envelope: envelope([pointer('a', 'result_ready')], { isDone: false, continueCursor: 'stale' }) })
+    await flushPromises()
+    const firstPageReads = () => pointerArgs().filter(args => !('cursor' in args)).length
+    expect(firstPageReads()).toBe(3)
+    serve({}, envelope([pointer('budget', 'ready')]))
+    await wrapper.setProps({ envelope: { status: 'unavailable', reasonCode: 'pointer_page_budget', checks: [], isDone: false, continueCursor: null } })
+    await flushPromises()
+    expect(firstPageReads()).toBe(4)
+    expect(rows(wrapper).map((row: any) => row.attributes('data-check-reference'))).toEqual(['budget'])
+  })
+
   it('shows no rows when the fresh first page says checks are unavailable', async () => {
     serve({ cursor: 'stale' }, { status: 'restart_required', reasonCode: 'cursor_expired', checks: [], isDone: false, continueCursor: null })
     serve({}, { status: 'unavailable', reasonCode: 'capability_disabled', checks: [], isDone: true, continueCursor: null })

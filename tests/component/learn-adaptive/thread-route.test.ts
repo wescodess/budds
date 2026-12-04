@@ -208,6 +208,9 @@ describe('adaptive thread route isolation', () => {
     expect(wrapper.get('[data-testid="learn-canvas-scoring-safe-action"]').text()).toBe('Back to Learn')
     expect(wrapper.get('[data-testid="learn-canvas-scoring-safe-action"]').classes()).toContain('min-h-11')
     expect(wrapper.text()).not.toContain('Mastery achieved')
+    const push = vi.spyOn(wrapper.vm.$router, 'push').mockResolvedValue(undefined)
+    await wrapper.get('[data-testid="learn-canvas-scoring-safe-action"]').trigger('click')
+    expect(push).toHaveBeenLastCalledWith('/app/learn/void_1')
     wrapper.unmount()
   })
 

@@ -296,6 +296,7 @@ export function useCanvasCheck(options: {
 
   const PUBLISH_RETRY_MS = 2000
   let publishRecoveryPending = false
+  let publishDisposed = false
   let publishRetry: ReturnType<typeof setTimeout> | null = null
 
   function clearPublishRetry() {
@@ -312,11 +313,12 @@ export function useCanvasCheck(options: {
     if (publishAttempts.value >= MAX_PUBLISH_ATTEMPTS) return
     publishAttempts.value += 1
     feedbackPublishBusy.value = true
-    try { await publishFeedbackMutation.mutate(teachingReference.value).catch(() => undefined) }
+    try { await Promise.resolve().then(() => publishFeedbackMutation.mutate(teachingReference.value)).catch(() => undefined) }
     finally {
       feedbackPublishBusy.value = false
-      if (publishRecoveryPending) requestPublication()
-      else if (feedbackPublishing.value && submissionId.value === id && publishAttempts.value < MAX_PUBLISH_ATTEMPTS) {
+      if (publishDisposed) clearPublishRetry()
+      else if (publishRecoveryPending) requestPublication()
+      else if (feedbackPublishing.value && submissionId.value === id && options.isOnline.value && publishAttempts.value < MAX_PUBLISH_ATTEMPTS) {
         publishRetry = setTimeout(() => {
           publishRetry = null
           requestPublication()
@@ -326,9 +328,11 @@ export function useCanvasCheck(options: {
   }
 
   function requestPublication() {
+    if (publishDisposed) return
     const id = submissionId.value
     if (!feedbackPublishing.value || !id || !options.isOnline.value) {
       publishRecoveryPending = false
+      clearPublishRetry()
       return
     }
     if (feedbackPublishBusy.value) {
@@ -340,7 +344,11 @@ export function useCanvasCheck(options: {
   }
 
   watch([feedbackPublishing, submissionId, options.isOnline], requestPublication, { flush: 'post', immediate: true })
-  onScopeDispose(clearPublishRetry)
+  onScopeDispose(() => {
+    publishDisposed = true
+    publishRecoveryPending = false
+    clearPublishRetry()
+  })
 
   const practiceAnswer = ref('')
   const practiceMissing = ref(false)

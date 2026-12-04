@@ -48,7 +48,10 @@ function open(index: number, cursor: string | null) {
 function restart() {
   restarting.value = true
   truncate(0)
-  if (restarts >= MAX_RESTARTS) return
+  if (restarts >= MAX_RESTARTS) {
+    fresh = false
+    return
+  }
   restarts += 1
   fresh = true
   open(0, null)
@@ -73,15 +76,20 @@ function advance(index: number) {
 watch(() => envelope, (head) => {
   if (!head) {
     fresh = false
+    restarts = 0
     restarting.value = false
     lastFirstPage.value = null
     return truncate(0)
   }
   if (head.status === 'unavailable' && head.reasonCode === 'pointer_page_budget') {
-    if (!fresh) restart()
+    if (!fresh) {
+      restarts = 0
+      restart()
+    }
     return
   }
   fresh = false
+  restarts = 0
   setLink(0, { token: {}, cursor: null, page: head, stop: () => {} })
   advance(0)
 }, { immediate: true })
