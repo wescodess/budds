@@ -51,14 +51,14 @@ function goToCreate() {
       <div v-else-if="!hasCourses" class="flex min-h-[40vh] items-center justify-center" data-testid="folder-learn-empty">
         <div class="text-center">
           <p class="mb-4 text-lg text-muted-foreground">No Voids in this folder yet.</p>
-          <button
+          <UiButton
             type="button"
-            class="text-sm text-primary hover:text-primary/80"
+            class="min-h-11 px-5"
             data-testid="folder-learn-create-link"
             @click="goToCreate"
           >
             Create a Void from this folder
-          </button>
+          </UiButton>
         </div>
       </div>
 

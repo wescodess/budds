@@ -29,6 +29,7 @@ const id = useId()
 const notice = ref('')
 const questionHeading = ref<HTMLElement | null>(null)
 const receiptHeading = ref<HTMLElement | null>(null)
+const unavailableHeading = ref<HTMLElement | null>(null)
 const answerField = ref<HTMLTextAreaElement | null>(null)
 const confidenceChoices = ref<HTMLInputElement[]>([])
 const practiceExpanded = ref(false)
@@ -129,6 +130,7 @@ watch(viewKey, (next, previous) => {
     void focusOn(questionHeading)
   }
   else if (next !== 'loading' && next !== 'entry') questionFocusPending = false
+  if (next === 'unavailable' && previous === 'open' && checkHoldsFocus()) void focusOn(unavailableHeading)
   if (next === 'saved' && previous === 'open') {
     notice.value = 'Answer saved and locked'
     void focusOn(receiptHeading)
@@ -188,7 +190,7 @@ async function openPractice() {
     </div>
 
     <section v-else-if="view.kind === 'unavailable'" data-testid="learn-canvas-check-unavailable" :aria-labelledby="`${id}-unavailable`" :class="card">
-      <h2 :id="`${id}-unavailable`" class="font-dm-sans text-xl font-semibold text-foreground focus:outline-none">Your check isn’t ready yet</h2>
+      <h2 :id="`${id}-unavailable`" ref="unavailableHeading" tabindex="-1" class="font-dm-sans text-xl font-semibold text-foreground focus:outline-none">Your check isn’t ready yet</h2>
       <p class="mt-2 max-w-xl text-[15px] leading-7 text-muted-foreground">This check isn’t available right now. Keep studying as usual.</p>
       <div class="mt-6 flex flex-wrap gap-3"><button type="button" data-testid="learn-canvas-check-leave" :class="primaryAction" @click="emit('leave')">Back to Learn<ChevronRight class="h-4 w-4 shrink-0" aria-hidden="true" /></button></div>
     </section>

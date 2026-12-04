@@ -7,12 +7,74 @@ function hexToRgb(hex: string): Rgb {
   return { r: (int >> 16) & 255, g: (int >> 8) & 255, b: int & 255 }
 }
 
-function mix(a: Rgb, b: Rgb, t: number, alpha?: number) {
+function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
   const ch = (x: number, y: number) => Math.round(x * (1 - t) + y * t)
-  return `rgb(${ch(a.r, b.r)} ${ch(a.g, b.g)} ${ch(a.b, b.b)}${alpha === undefined ? '' : ` / ${alpha}`})`
+  return { r: ch(a.r, b.r), g: ch(a.g, b.g), b: ch(a.b, b.b) }
+}
+
+function rgb({ r, g, b }: Rgb, alpha?: number) {
+  return `rgb(${r} ${g} ${b}${alpha === undefined ? '' : ` / ${alpha}`})`
+}
+
+function mix(a: Rgb, b: Rgb, t: number, alpha?: number) {
+  return rgb(mixRgb(a, b, t), alpha)
 }
 
 const DARK_INPUT_ALPHA = 0.41
+const DARK_LABEL: Rgb = { r: 11, g: 11, b: 11 }
+const LIGHT_LABEL: Rgb = { r: 255, g: 255, b: 255 }
+const LABEL_TARGET = 4.6
+const HOVER_ALPHA = 0.9
+const FILL_STEP = 0.02
+
+function linear(channel: number) {
+  const c = channel / 255
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+}
+
+function relativeLuminance({ r, g, b }: Rgb) {
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+function contrastRatio(a: Rgb, b: Rgb) {
+  const [high, low] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x) as [number, number]
+  return (high + 0.05) / (low + 0.05)
+}
+
+function blend(top: Rgb, alpha: number, bottom: Rgb): Rgb {
+  const ch = (x: number, y: number) => x * alpha + y * (1 - alpha)
+  return { r: ch(top.r, bottom.r), g: ch(top.g, bottom.g), b: ch(top.b, bottom.b) }
+}
+
+function toHex({ r, g, b }: Rgb) {
+  return `#${[r, g, b].map(c => Math.round(c).toString(16).padStart(2, '0')).join('')}`
+}
+
+function primaryLabelStates(fill: Rgb, label: Rgb, surfaces: Rgb[]) {
+  return [
+    contrastRatio(label, fill),
+    ...surfaces.flatMap((surface) => {
+      const hoverFill = blend(fill, HOVER_ALPHA, surface)
+      return [contrastRatio(label, hoverFill), contrastRatio(blend(label, HOVER_ALPHA, surface), hoverFill)]
+    }),
+  ]
+}
+
+function readablePrimary(hex: string, surfaces: Rgb[]) {
+  const tint = hexToRgb(hex)
+  const options = [DARK_LABEL, LIGHT_LABEL].map((label) => {
+    const pole = label === DARK_LABEL ? LIGHT_LABEL : DARK_LABEL
+    let step = 0
+    let fill = tint
+    while (Math.min(...primaryLabelStates(fill, label, surfaces)) < LABEL_TARGET && step * FILL_STEP < 1) {
+      step += 1
+      fill = mixRgb(tint, pole, step * FILL_STEP)
+    }
+    return { fill, label, step }
+  })
+  const best = options.reduce((a, b) => b.step < a.step || (b.step === a.step && contrastRatio(b.label, tint) > contrastRatio(a.label, tint)) ? b : a)
+  return { fill: toHex(best.fill), foreground: toHex(best.label) }
+}
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
@@ -59,31 +121,38 @@ export function folderThemeVars(hex: string, isDarkMode: boolean): Record<string
         sidebarMix: clamp(0.09 + ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.04, 0.09, 0.16),
         borderMix: clamp(0.14 + ((0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255) * 0.04, 0.14, 0.22),
       }
-  const luminance = (0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b) / 255
-  const fg = luminance > 0.55 ? '#0b0b0b' : '#ffffff'
   const text = isDarkMode ? '#fbfbf8' : '#221f1b'
   const mutedText = isDarkMode ? '#aca294' : '#6c645f'
+  const surfaces = {
+    background: mixRgb(palette.background, tint, palette.backgroundMix),
+    card: mixRgb(palette.card, tint, palette.cardMix),
+    popover: mixRgb(palette.popover, tint, palette.cardMix),
+    secondary: mixRgb(palette.secondary, tint, palette.mutedMix),
+    muted: mixRgb(palette.muted, tint, palette.mutedMix),
+    sidebar: mixRgb(palette.sidebar, tint, palette.sidebarMix),
+  }
+  const primary = readablePrimary(hex, Object.values(surfaces))
   return {
     '--foreground': text,
-    '--primary': hex,
-    '--primary-foreground': fg,
+    '--primary': primary.fill,
+    '--primary-foreground': primary.foreground,
     '--ring': hex,
     '--card-foreground': text,
     '--popover-foreground': text,
-    '--secondary': mix(palette.secondary, tint, palette.mutedMix),
+    '--secondary': rgb(surfaces.secondary),
     '--secondary-foreground': text,
-    '--sidebar-primary': hex,
-    '--sidebar-primary-foreground': fg,
+    '--sidebar-primary': primary.fill,
+    '--sidebar-primary-foreground': primary.foreground,
     '--sidebar-ring': hex,
-    '--background': mix(palette.background, tint, palette.backgroundMix),
-    '--card': mix(palette.card, tint, palette.cardMix),
-    '--popover': mix(palette.popover, tint, palette.cardMix),
-    '--muted': mix(palette.muted, tint, palette.mutedMix),
+    '--background': rgb(surfaces.background),
+    '--card': rgb(surfaces.card),
+    '--popover': rgb(surfaces.popover),
+    '--muted': rgb(surfaces.muted),
     '--muted-foreground': mutedText,
     '--accent': mix(palette.accent, tint, palette.accentMix),
     '--accent-foreground': text,
     '--input': mix(palette.input, tint, palette.inputMix, isDarkMode ? DARK_INPUT_ALPHA : undefined),
-    '--sidebar': mix(palette.sidebar, tint, palette.sidebarMix),
+    '--sidebar': rgb(surfaces.sidebar),
     '--sidebar-foreground': text,
     '--sidebar-accent': mix(palette.sidebarAccent, tint, palette.accentMix),
     '--sidebar-accent-foreground': text,
