@@ -163,12 +163,12 @@
     "implement": {
       "source": "./.agents/skills/implement",
       "sourceType": "local",
-      "computedHash": "d26d3edd158464b70ebb9b19c99e3d582d075a3559a6f7a40d71e0a682c51ab7"
+      "computedHash": "415518263a53cb0610e4e18fdfceb60eb1a3c646595c60cdf5e8af194f36da3d"
     },
     "implement-spec": {
       "source": "./.agents/skills/implement-spec",
       "sourceType": "local",
-      "computedHash": "96e4297316b182fa345ba564962ae1f818aa1e9f22a85fad50bd405435580def"
+      "computedHash": "7606dfb3bbd8d4a8bba0c7fe22da4b8f4b69af3602c5967e173023456c460234"
     },
     "improve-codebase-architecture": {
       "source": "mattpocock/skills",
