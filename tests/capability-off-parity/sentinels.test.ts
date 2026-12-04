@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import http, { get as httpGet, request as httpRequest } from 'node:http'
+import https, { get as httpsGet, request as httpsRequest } from 'node:https'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -26,7 +28,7 @@ import {
   selectEffortsForCheck,
 } from './compare'
 import { CLOCK, CONVEX, environment, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
-import { createNitroFetchContext, installFetch, withCaseClock } from './execution'
+import { createNitroFetchContext, executeFromSnapshot, installFetch, withCaseClock } from './execution'
 import { runGate } from './gate.mjs'
 import { assertInertReplay, inertProof, isBoundedEmptyMeasurementRead, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
@@ -7213,4 +7215,410 @@ test('AWS SDK / Node env vars are pinned to null and Nitro execution context att
       await eventContext.cloudflare.env.AUDIO_OVERVIEW_WORKFLOW.fetch(new Request('https://audio-overview-worker.internal/start', { method: 'POST' }))
     })).rejects.toThrow('Parity gates use synthetic transports')
   })
+})
+
+test('installFetch intercepts @aws-sdk/client-s3 PutObject/DeleteObject/CopyObject deterministically and fails closed without OS DNS', async () => {
+  const { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand } = await import('@aws-sdk/client-s3')
+  const responders: OutboundResponder[] = [
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=PutObject',
+      status: 200,
+      headers: { etag: '"put-etag"' },
+    },
+    {
+      method: 'DELETE',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=DeleteObject',
+      status: 204,
+    },
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1-copy.md?x-id=CopyObject',
+      status: 200,
+      headers: { 'content-type': 'application/xml' },
+      body: '<CopyObjectResult><ETag>"copy-etag"</ETag></CopyObjectResult>',
+    },
+  ]
+  const def: Case = { id: 's3-node-http-sentinel', entry: 'convex:documentActions:ingestText', mode: 'success' }
+
+  async function runS3Session(): Promise<Observation> {
+    return await withCaseClock(async () => {
+      const t = live.head.backend()
+      installFetch(live.head, t, { outbound: responders })
+      const { result, trace } = await observe(async () => {
+        const client = new S3Client({
+          region: 'auto',
+          endpoint: process.env.R2_ENDPOINT,
+          credentials: {
+            accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+            secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+          },
+        })
+        const put = await client.send(new PutObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          Key: 'learner-1/folder-1/doc-1.md',
+          Body: '# Study Notes\nDeterministic R2 upload',
+          ContentType: 'text/markdown',
+        }))
+        const del = await client.send(new DeleteObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          Key: 'learner-1/folder-1/doc-1.md',
+        }))
+        const copy = await client.send(new CopyObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          CopySource: `${process.env.R2_BUCKET_NAME}/learner-1/folder-1/doc-1.md`,
+          Key: 'learner-1/folder-1/doc-1-copy.md',
+        }))
+        return {
+          putStatus: put.$metadata.httpStatusCode ?? 0,
+          putEtag: put.ETag ?? null,
+          deleteStatus: del.$metadata.httpStatusCode ?? 0,
+          copyStatus: copy.$metadata.httpStatusCode ?? 0,
+          copyEtag: copy.CopyObjectResult?.ETag ?? null,
+        }
+      })
+      return {
+        outcome: { kind: 'return', value: result },
+        reads: trace.reads,
+        outbound: trace.outbound,
+        writes: trace.writes,
+        scheduled: trace.scheduled,
+        fields: [],
+        queue: [],
+      }
+    })
+  }
+
+  const first = await runS3Session()
+  const second = await runS3Session()
+  expect(first.outcome).toEqual({
+    kind: 'return',
+    value: {
+      putStatus: 200,
+      putEtag: '"put-etag"',
+      deleteStatus: 204,
+      copyStatus: 200,
+      copyEtag: '"copy-etag"',
+    },
+  })
+  expect(first.outbound).toHaveLength(3)
+  expect(first.outbound.map(item => [item.method, item.url])).toEqual([
+    ['PUT', 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=PutObject'],
+    ['DELETE', 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1.md?x-id=DeleteObject'],
+    ['PUT', 'https://ci-only-r2-bucket.r2.parity.invalid/learner-1/folder-1/doc-1-copy.md?x-id=CopyObject'],
+  ])
+  expect(Buffer.from(first.outbound[0]!.body, 'base64').toString('utf8')).toBe('# Study Notes\nDeterministic R2 upload')
+  expect(new Map(first.outbound[0]!.headers).get('amz-sdk-invocation-id')).toBe('713ae309-2f7a-44ab-8036-f86728f11d28')
+  expect(new Map(first.outbound[0]!.headers).get('x-amz-date')).toBe('20261001T120000Z')
+  expect(second.outbound).toEqual(first.outbound)
+  expect(() => compareObservation(def, second, first)).not.toThrow()
+
+  // Unconfigured S3Client request fails closed into trace.unsupported with zero OS DNS lookups.
+  await withCaseClock(async () => {
+    const t = live.head.backend()
+    installFetch(live.head, t, {})
+    let caughtMessage = ''
+    await expect(observe(async () => {
+      const client = new S3Client({
+        region: 'auto',
+        endpoint: process.env.R2_ENDPOINT,
+        credentials: {
+          accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+          secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+        },
+      })
+      try {
+        await client.send(new PutObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME,
+          Key: 'learner-1/folder-1/unconfigured.md',
+          Body: 'blocked',
+        }))
+      } catch (error) {
+        caughtMessage = error instanceof Error ? error.message : String(error)
+        return 'swallowed'
+      }
+      return 'unexpected'
+    })).rejects.toThrow('unconfigured outbound request to https://ci-only-r2-bucket.r2.parity.invalid')
+    expect(caughtMessage).toBe('Parity gates use synthetic transports')
+  })
+})
+
+test('installFetch routes direct node:http and node:https requests identically to fetch and restores cleanly on teardown', async () => {
+  const originalHttpReq = http.request
+  const originalHttpGetFn = http.get
+  const originalHttpsReq = https.request
+  const originalHttpsGetFn = https.get
+  const originalFetch = globalThis.fetch
+  const fakeRegistry = { entries: new Map(), http: { lookup: () => undefined } } as unknown as Parameters<typeof installFetch>[0]
+  const fakeBackend = {} as Backend
+
+  function collectNodeResponse(req: http.ClientRequest): Promise<{
+    statusCode: number | undefined
+    statusMessage: string | undefined
+    headers: http.IncomingHttpHeaders
+    rawHeaders: string[]
+    body: string
+  }> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      req.once('error', rejectPromise)
+      req.once('response', (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+        res.once('error', rejectPromise)
+        res.once('end', () => resolvePromise({
+          statusCode: res.statusCode,
+          statusMessage: res.statusMessage,
+          headers: res.headers,
+          rawHeaders: res.rawHeaders,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }))
+      })
+    })
+  }
+
+  const responders: OutboundResponder[] = [
+    {
+      method: 'POST',
+      url: 'http://ingest.parity.invalid:8080/v1/chunks?mode=stream&v=1',
+      bodyIncludes: '"part":"two"',
+      once: true,
+      status: 201,
+      headers: { 'content-type': 'application/json', 'x-reply': 'chunked-ok' },
+      body: '{"accepted":true}',
+    },
+    {
+      method: 'GET',
+      url: 'https://ingest.parity.invalid/v1/status?check=1',
+      once: true,
+      status: 200,
+      headers: { 'content-type': 'text/plain', 'x-transport': 'https-get' },
+      body: 'healthy',
+    },
+    {
+      method: 'POST',
+      url: 'https://shared.parity.invalid/v1/queue',
+      bodyIncludes: '"slot":"first"',
+      once: true,
+      status: 200,
+      body: 'slot-1',
+    },
+    {
+      method: 'POST',
+      url: 'https://shared.parity.invalid/v1/queue',
+      bodyIncludes: '"slot":"second"',
+      once: true,
+      status: 200,
+      body: 'slot-2',
+    },
+  ]
+
+  // Re-installing installFetch without intermediate restore is idempotent and does not stack spies.
+  const staleCleanup = installFetch(fakeRegistry, fakeBackend, { outbound: [] })
+  const cleanup = installFetch(fakeRegistry, fakeBackend, { outbound: responders })
+  try {
+    expect(http.request).not.toBe(originalHttpReq)
+    expect(httpRequest).toBe(http.request)
+    expect(httpGet).toBe(http.get)
+    expect(httpsRequest).toBe(https.request)
+    expect(httpsGet).toBe(https.get)
+
+    // Calling the superseded cleanup must not disturb the active installation.
+    staleCleanup()
+    expect(httpsRequest).toBe(https.request)
+
+    const { result, trace } = await observe(async () => {
+      // Direct node:http request with multiple write() chunks (string + Uint8Array) + end(Buffer) + query string + headers.
+      const postReq = httpRequest({
+        hostname: 'ingest.parity.invalid',
+        port: 8080,
+        path: '/v1/chunks?mode=stream&v=1',
+        method: 'POST',
+        headers: { 'X-Custom': 'alpha', 'Content-Type': 'application/json' },
+      })
+      const postPromise = collectNodeResponse(postReq)
+      postReq.write('{"part":"one",')
+      postReq.write(new TextEncoder().encode('"part":"two"'))
+      postReq.end(Buffer.from('}'))
+      const postRes = await postPromise
+
+      // Direct node:https get() with URL instance and query string.
+      const getPromise = collectNodeResponse(httpsGet(new URL('https://ingest.parity.invalid/v1/status?check=1'), {
+        headers: { 'X-Check': 'yes' },
+      }))
+      const getRes = await getPromise
+
+      // Shared consumed Set across fetch() and https.request() with once + bodyIncludes.
+      const fetchRes = await fetch('https://shared.parity.invalid/v1/queue', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"slot":"first"}',
+      })
+      const nodeSecondReq = https.request('https://shared.parity.invalid/v1/queue', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+      })
+      const nodeSecondPromise = collectNodeResponse(nodeSecondReq)
+      nodeSecondReq.end('{"slot":"second"}')
+      const nodeSecondRes = await nodeSecondPromise
+
+      return {
+        postRes,
+        getRes,
+        sharedBodies: [await fetchRes.text(), nodeSecondRes.body],
+      }
+    })
+
+    expect(result.postRes.statusCode).toBe(201)
+    expect(result.postRes.statusMessage).toBe('Created')
+    expect(result.postRes.headers['x-reply']).toBe('chunked-ok')
+    expect(result.postRes.body).toBe('{"accepted":true}')
+    expect(result.getRes.statusCode).toBe(200)
+    expect(result.getRes.headers['x-transport']).toBe('https-get')
+    expect(result.getRes.body).toBe('healthy')
+    expect(result.sharedBodies).toEqual(['slot-1', 'slot-2'])
+    expect(trace.outbound).toHaveLength(4)
+    expect(trace.outbound[0]).toEqual({
+      method: 'POST',
+      url: 'http://ingest.parity.invalid:8080/v1/chunks?mode=stream&v=1',
+      headers: [['content-type', 'application/json'], ['x-custom', 'alpha']],
+      body: Buffer.from('{"part":"one","part":"two"}').toString('base64'),
+    })
+    expect(trace.outbound[1]).toEqual({
+      method: 'GET',
+      url: 'https://ingest.parity.invalid/v1/status?check=1',
+      headers: [['x-check', 'yes']],
+      body: '',
+    })
+
+    // Consumed once responders fail closed for both node:https and unconfigured origins.
+    let nodeError = ''
+    await expect(observe(async () => {
+      const req = https.request('https://shared.parity.invalid/v1/queue', { method: 'POST' })
+      const pending = collectNodeResponse(req)
+      req.end('{"slot":"second"}')
+      try {
+        await pending
+      } catch (error) {
+        nodeError = error instanceof Error ? error.message : String(error)
+        return 'swallowed'
+      }
+      return 'unexpected'
+    })).rejects.toThrow('unconfigured outbound request to https://shared.parity.invalid')
+    expect(nodeError).toBe('Parity gates use synthetic transports')
+  } finally {
+    cleanup()
+  }
+
+  // Returned cleanup restores node:http, node:https (default + ESM live bindings), and globalThis.fetch.
+  expect(http.request).toBe(originalHttpReq)
+  expect(http.get).toBe(originalHttpGetFn)
+  expect(https.request).toBe(originalHttpsReq)
+  expect(https.get).toBe(originalHttpsGetFn)
+  expect(httpRequest).toBe(originalHttpReq)
+  expect(httpGet).toBe(originalHttpGetFn)
+  expect(httpsRequest).toBe(originalHttpsReq)
+  expect(httpsGet).toBe(originalHttpsGetFn)
+  expect(globalThis.fetch).toBe(originalFetch)
+
+  // Automatic restoration via vi.restoreAllMocks() (as used by withCaseClock) also restores ESM bindings cleanly.
+  installFetch(fakeRegistry, fakeBackend, { outbound: [] })
+  expect(httpsRequest).not.toBe(originalHttpsReq)
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  expect(http.request).toBe(originalHttpReq)
+  expect(http.get).toBe(originalHttpGetFn)
+  expect(https.request).toBe(originalHttpsReq)
+  expect(https.get).toBe(originalHttpsGetFn)
+  expect(httpRequest).toBe(originalHttpReq)
+  expect(httpGet).toBe(originalHttpGetFn)
+  expect(httpsRequest).toBe(originalHttpsReq)
+  expect(httpsGet).toBe(originalHttpsGetFn)
+  expect(globalThis.fetch).toBe(originalFetch)
+})
+
+test('consumer smoke: real documentActions:ingestText uploads to synthetic R2, updates status to indexing, and schedules startDocumentIndexing', async () => {
+  const userId = 'learner-r2-smoke'
+  const filename = 'notes.md'
+  const text = '# Parity Smoke\nSynthetic R2 upload body.'
+  const { initial, documentId, folderId, taskId } = await withCaseClock(async () => {
+    const t = live.head.backend()
+    const state = backendState(t)
+    const seeded = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', {
+        userId,
+        name: 'Smoke Folder',
+        documentCount: 1,
+        updatedAt: CLOCK,
+      })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'document-ingestion',
+        status: 'pending',
+        title: `Ingesting ${filename}`,
+        progress: 'Preparing…',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      const documentId = await ctx.db.insert('documents', {
+        userId,
+        folderId,
+        filename,
+        status: 'processing',
+        fileSize: Buffer.byteLength(text, 'utf8'),
+        sourceType: 'file',
+        mimeType: 'text/markdown',
+        taskId,
+      })
+      return { documentId, folderId, taskId }
+    })
+    return { initial: await state.snapshot(), ...seeded }
+  })
+
+  const expectedR2Key = `${userId}/${folderId}/${documentId}.md`
+  const expectedUrl = `https://ci-only-r2-bucket.r2.parity.invalid/${expectedR2Key}?x-id=PutObject`
+  const def: Case = { id: 'document-ingest-text-smoke', entry: 'convex:documentActions:ingestText', mode: 'success' }
+  const input = {
+    args: {
+      documentId,
+      userId,
+      folderId,
+      filename,
+      text,
+      taskId,
+    },
+    outbound: [{
+      method: 'PUT',
+      url: expectedUrl,
+      status: 200,
+      headers: { etag: '"ingest-text-etag"' },
+    }],
+  }
+
+  const baseObs = await executeFromSnapshot(live.head, def, initial, input)
+  const headObs = await executeFromSnapshot(live.head, def, initial, input)
+
+  expect(baseObs.outcome).toEqual({ kind: 'return', value: null })
+  expect(baseObs.outbound).toHaveLength(1)
+  expect(baseObs.outbound[0]?.method).toBe('PUT')
+  expect(baseObs.outbound[0]?.url).toBe(expectedUrl)
+  expect(Buffer.from(baseObs.outbound[0]!.body, 'base64').toString('utf8')).toBe(text)
+
+  const statusChange = baseObs.fields.find(change =>
+    change.at[0] === '' && change.at[1] === 'documents' && change.at[2] === documentId && change.at[3] === 'status')
+  expect(statusChange).toEqual({
+    at: ['', 'documents', documentId, 'status'],
+    before: 'processing',
+    after: 'indexing',
+  })
+  const failureChange = baseObs.fields.find(change =>
+    change.at[0] === '' && change.at[1] === 'documents' && change.at[2] === documentId && change.at[3] === 'failureReason')
+  expect(failureChange).toBeUndefined()
+
+  expect(baseObs.scheduled).toBe(1)
+  expect(baseObs.queue.some(change =>
+    change.at[0] === 'destination' && typeof change.after === 'object' && change.after !== null
+    && 'udfPath' in change.after && change.after.udfPath === 'documentActions:startDocumentIndexing')).toBe(true)
+
+  expect(() => compareObservation(def, headObs, baseObs)).not.toThrow()
 })

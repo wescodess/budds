@@ -1,4 +1,9 @@
 import { Buffer } from 'node:buffer'
+import nodeCrypto from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
+import { syncBuiltinESMExports } from 'node:module'
+import { Readable, Writable } from 'node:stream'
 import { isDeepStrictEqual } from 'node:util'
 import { type FunctionReference, makeFunctionReference } from 'convex/server'
 import { ConvexError, convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/values'
@@ -11,7 +16,458 @@ import { createSyntheticCloudflarePlatform } from './nitro-runtime'
 import type { discover } from './registry'
 
 type Registry = Awaited<ReturnType<typeof discover>>
+type SyntheticFetch = (incoming: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 const transportHeaders = new Set(['connection', 'keep-alive', 'transfer-encoding'])
+
+// Bind a delegator before @smithy/uuid caches `node:crypto.randomUUID.bind(crypto)`
+// so AWS SDK invocation IDs stay deterministic inside `withCaseClock`.
+const originalNodeRandomUUID = nodeCrypto.randomUUID
+let activeRandomUUID: (() => `${string}-${string}-${string}-${string}-${string}`) | null = null
+const delegatedNodeRandomUUID: typeof nodeCrypto.randomUUID = function randomUUID(options) {
+  if (activeRandomUUID) return activeRandomUUID()
+  return originalNodeRandomUUID(options)
+}
+nodeCrypto.randomUUID = delegatedNodeRandomUUID
+syncBuiltinESMExports()
+
+const originalHttpRequest = http.request
+const originalHttpGet = http.get
+const originalHttpsRequest = https.request
+const originalHttpsGet = https.get
+
+type ActiveNodeHttp = {
+  fetch: SyntheticFetch
+  previousFetch: typeof globalThis.fetch
+}
+let activeNodeHttp: ActiveNodeHttp | null = null
+
+const originalRestoreHook = () => {}
+const restoreAnchor = { hook: originalRestoreHook }
+let restoringNodeHttp = false
+let restoreSpy: ReturnType<typeof vi.spyOn> | null = null
+
+function restoreNodeHttp() {
+  if (restoringNodeHttp) return
+  restoringNodeHttp = true
+  try {
+    activeNodeHttp = null
+    const spy = restoreSpy
+    restoreSpy = null
+    if (spy) spy.mockRestore()
+    http.request = originalHttpRequest
+    http.get = originalHttpGet
+    https.request = originalHttpsRequest
+    https.get = originalHttpsGet
+    syncBuiltinESMExports()
+  } finally {
+    restoringNodeHttp = false
+  }
+}
+
+const restoreProxy = new Proxy(restoreAnchor, {
+  defineProperty(target, prop, descriptor) {
+    const ok = Reflect.defineProperty(target, prop, descriptor)
+    if (prop === 'hook' && descriptor.value === originalRestoreHook) {
+      restoreNodeHttp()
+    }
+    return ok
+  },
+})
+
+function abortReason(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason
+  const error = new Error(signal.reason !== undefined ? String(signal.reason) : 'The operation was aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function splitHostAndPort(host: string): { hostname: string, port?: string } {
+  if (host.startsWith('[')) {
+    const close = host.indexOf(']')
+    if (close !== -1) {
+      const hostname = host.slice(1, close)
+      const rest = host.slice(close + 1)
+      return rest.startsWith(':') ? { hostname, port: rest.slice(1) } : { hostname }
+    }
+  }
+  const firstColon = host.indexOf(':')
+  if (firstColon !== -1 && firstColon === host.lastIndexOf(':')) {
+    return { hostname: host.slice(0, firstColon), port: host.slice(firstColon + 1) }
+  }
+  return { hostname: host }
+}
+
+function parseNodeRequestArgs(defaultProtocol: 'http:' | 'https:', args: unknown[]): {
+  url: URL
+  options: http.RequestOptions
+  callback?: (res: http.IncomingMessage) => void
+} {
+  let index = 0
+  let baseUrl: URL | undefined
+  const first = args[0]
+  if (typeof first === 'string') {
+    baseUrl = new URL(first)
+    index = 1
+  } else if (first instanceof URL) {
+    baseUrl = new URL(first.href)
+    index = 1
+  }
+  let userOptions: http.RequestOptions = {}
+  let callback: ((res: http.IncomingMessage) => void) | undefined
+  const next = args[index]
+  if (typeof next === 'function') {
+    callback = next as (res: http.IncomingMessage) => void
+  } else {
+    if (next && typeof next === 'object') userOptions = next as http.RequestOptions
+    if (typeof args[index + 1] === 'function') callback = args[index + 1] as (res: http.IncomingMessage) => void
+  }
+
+  const hasExplicitHost = userOptions.host !== undefined && userOptions.hostname === undefined
+  const explicitHostPort = hasExplicitHost && typeof userOptions.host === 'string'
+    ? splitHostAndPort(userOptions.host).port
+    : undefined
+  const merged: http.RequestOptions = baseUrl
+    ? {
+        protocol: baseUrl.protocol,
+        ...(!hasExplicitHost
+          ? {
+              hostname: baseUrl.hostname.startsWith('[') && baseUrl.hostname.endsWith(']')
+                ? baseUrl.hostname.slice(1, -1)
+                : baseUrl.hostname,
+            }
+          : {}),
+        ...(!explicitHostPort && baseUrl.port ? { port: Number(baseUrl.port) } : {}),
+        path: `${baseUrl.pathname}${baseUrl.search}`,
+        ...(baseUrl.username || baseUrl.password
+          ? { auth: `${decodeURIComponent(baseUrl.username)}:${decodeURIComponent(baseUrl.password)}` }
+          : {}),
+        ...userOptions,
+      }
+    : { ...userOptions }
+
+  const rawProtocol = merged.protocol ?? defaultProtocol
+  const protocol = rawProtocol.endsWith(':') ? rawProtocol : `${rawProtocol}:`
+
+  let hostname = 'localhost'
+  let port: string | number | null | undefined = merged.port ?? merged.defaultPort
+  if (typeof merged.hostname === 'string' && merged.hostname.length > 0) {
+    hostname = merged.hostname.startsWith('[') && merged.hostname.endsWith(']')
+      ? merged.hostname.slice(1, -1)
+      : merged.hostname
+  } else if (typeof merged.host === 'string' && merged.host.length > 0) {
+    const parsedHost = splitHostAndPort(merged.host)
+    hostname = parsedHost.hostname || 'localhost'
+    if (merged.port === undefined && parsedHost.port !== undefined) port = parsedHost.port
+  }
+
+  const formattedHost = hostname.includes(':') ? `[${hostname}]` : hostname
+  const portSuffix = port !== undefined && port !== null && String(port) !== '' ? `:${port}` : ''
+  const rawPath = merged.path ?? '/'
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  const url = new URL(`${protocol}//${formattedHost}${portSuffix}${path}`)
+  return { url, options: merged, callback }
+}
+
+class SyntheticIncomingMessage extends Readable {
+  readonly statusCode: number
+  readonly statusMessage: string
+  readonly httpVersion = '1.1'
+  readonly httpVersionMajor = 1
+  readonly httpVersionMinor = 1
+  readonly headers: http.IncomingHttpHeaders
+  readonly rawHeaders: string[]
+  readonly trailers: Record<string, string> = {}
+  readonly rawTrailers: string[] = []
+  complete = false
+  aborted = false
+  socket = null
+  private body: Buffer | null
+
+  constructor(response: Response, body: Buffer) {
+    super()
+    this.statusCode = response.status
+    this.statusMessage = response.statusText || http.STATUS_CODES[response.status] || ''
+    const headers: http.IncomingHttpHeaders = {}
+    const rawHeaders: string[] = []
+    for (const [key, value] of response.headers.entries()) {
+      const lower = key.toLowerCase()
+      if (lower === 'set-cookie') continue
+      headers[lower] = value
+      rawHeaders.push(key, value)
+    }
+    const cookies = response.headers.getSetCookie()
+    if (cookies.length) {
+      headers['set-cookie'] = cookies
+      for (const cookie of cookies) rawHeaders.push('set-cookie', cookie)
+    }
+    this.headers = headers
+    this.rawHeaders = rawHeaders
+    this.body = body.byteLength > 0 ? body : null
+    this.once('end', () => {
+      this.complete = true
+    })
+  }
+
+  setTimeout(_msecs: number, _callback?: () => void) {
+    return this
+  }
+
+  override _read() {
+    if (this.body) {
+      const chunk = this.body
+      this.body = null
+      this.push(chunk)
+    }
+    this.push(null)
+  }
+}
+
+class SyntheticClientRequest extends Writable {
+  readonly method: string
+  readonly path: string
+  readonly host: string
+  readonly protocol: string
+  socket = null
+  aborted = false
+  reusedSocket = false
+  maxHeadersCount: number | null = null
+  private readonly url: URL
+  private readonly socketPath?: string
+  private readonly signal?: AbortSignal
+  private readonly syntheticFetch: SyntheticFetch
+  private readonly headerStore = new Map<string, { name: string, value: string | string[] }>()
+  private readonly chunks: Buffer[] = []
+  private response: SyntheticIncomingMessage | null = null
+
+  constructor(url: URL, options: http.RequestOptions, syntheticFetch: SyntheticFetch) {
+    super({ autoDestroy: false })
+    this.url = url
+    this.method = (options.method ?? 'GET').toUpperCase()
+    this.path = `${url.pathname}${url.search}`
+    this.host = url.host
+    this.protocol = url.protocol
+    this.socketPath = options.socketPath
+    this.signal = options.signal
+    this.syntheticFetch = syntheticFetch
+
+    if (Array.isArray(options.headers)) {
+      for (let i = 0; i + 1 < options.headers.length; i += 2) {
+        this.appendHeader(String(options.headers[i]), String(options.headers[i + 1]))
+      }
+    } else if (options.headers) {
+      for (const [key, value] of Object.entries(options.headers)) {
+        if (value === undefined) continue
+        this.setHeader(key, Array.isArray(value) ? value.map(String) : String(value))
+      }
+    }
+    if (options.auth && !this.hasHeader('authorization')) {
+      this.setHeader('authorization', `Basic ${Buffer.from(options.auth).toString('base64')}`)
+    }
+
+    if (this.signal) {
+      const signal = this.signal
+      if (signal.aborted) {
+        queueMicrotask(() => {
+          if (!this.destroyed) this.destroy(abortReason(signal))
+        })
+      } else {
+        const onAbort = () => {
+          if (!this.destroyed) this.destroy(abortReason(signal))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        this.once('close', () => signal.removeEventListener('abort', onAbort))
+      }
+    }
+
+    const expectHeader = this.getHeader('expect')
+    if (typeof expectHeader === 'string' && expectHeader.toLowerCase() === '100-continue') {
+      queueMicrotask(() => {
+        if (!this.destroyed && !this.writableFinished) this.emit('continue')
+      })
+    }
+  }
+
+  setHeader(name: string, value: number | string | readonly string[]) {
+    const normalized = Array.isArray(value) ? value.map(String) : String(value)
+    this.headerStore.set(name.toLowerCase(), { name, value: normalized })
+    return this
+  }
+
+  appendHeader(name: string, value: number | string | readonly string[]) {
+    const lower = name.toLowerCase()
+    const incoming = Array.isArray(value) ? value.map(String) : [String(value)]
+    const existing = this.headerStore.get(lower)
+    if (!existing) {
+      this.headerStore.set(lower, { name, value: incoming.length === 1 ? incoming[0]! : incoming })
+    } else {
+      const prior = Array.isArray(existing.value) ? existing.value : [existing.value]
+      this.headerStore.set(lower, { name: existing.name, value: [...prior, ...incoming] })
+    }
+    return this
+  }
+
+  getHeader(name: string) {
+    return this.headerStore.get(name.toLowerCase())?.value
+  }
+
+  getHeaderNames() {
+    return [...this.headerStore.keys()]
+  }
+
+  getHeaders() {
+    const record: http.OutgoingHttpHeaders = {}
+    for (const [key, entry] of this.headerStore) record[key] = entry.value
+    return record
+  }
+
+  hasHeader(name: string) {
+    return this.headerStore.has(name.toLowerCase())
+  }
+
+  removeHeader(name: string) {
+    this.headerStore.delete(name.toLowerCase())
+  }
+
+  setTimeout(_msecs: number, _callback?: () => void) {
+    return this
+  }
+
+  setNoDelay(_noDelay?: boolean) {
+    return this
+  }
+
+  setSocketKeepAlive(_enable?: boolean, _initialDelay?: number) {
+    return this
+  }
+
+  flushHeaders() {}
+
+  abort() {
+    this.aborted = true
+    this.destroy()
+  }
+
+  override _write(chunk: Buffer | string | Uint8Array, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+    const buffer = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === 'string'
+        ? Buffer.from(chunk, encoding === ('buffer' as BufferEncoding) ? 'utf8' : encoding)
+        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    this.chunks.push(buffer)
+    callback()
+  }
+
+  override _final(callback: (error?: Error | null) => void) {
+    callback()
+    if (this.destroyed || this.signal?.aborted) return
+    void this.dispatch()
+  }
+
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void) {
+    if (this.response && !this.response.complete && !this.response.destroyed) {
+      this.response.aborted = true
+      this.response.destroy()
+    }
+    callback(error)
+  }
+
+  private buildHeaders() {
+    const headers = new Headers()
+    for (const [key, entry] of this.headerStore) {
+      if (Array.isArray(entry.value)) {
+        for (const item of entry.value) headers.append(key, item)
+      } else {
+        headers.set(key, entry.value)
+      }
+    }
+    return headers
+  }
+
+  private async dispatch() {
+    await Promise.resolve()
+    if (this.destroyed || this.signal?.aborted) return
+    try {
+      if (this.socketPath) {
+        currentTrace()?.unsupported.push(`unconfigured outbound unix socket request to ${this.socketPath}`)
+        throw new Error('Parity gates use synthetic transports')
+      }
+      const body = this.chunks.length ? Buffer.concat(this.chunks) : undefined
+      const init: RequestInit = {
+        method: this.method,
+        headers: this.buildHeaders(),
+        ...(body && body.byteLength > 0 && this.method !== 'GET' && this.method !== 'HEAD' ? { body } : {}),
+      }
+      const request = new Request(this.url, init)
+      const response = await this.syntheticFetch(request)
+      if (this.destroyed || this.signal?.aborted) return
+      const responseBody = Buffer.from(await response.arrayBuffer())
+      if (this.destroyed || this.signal?.aborted) return
+      const incoming = new SyntheticIncomingMessage(response, responseBody)
+      this.response = incoming
+      incoming.once('close', () => {
+        if (!this.destroyed) this.destroy()
+      })
+      this.emit('response', incoming)
+    } catch (error) {
+      if (this.destroyed) return
+      const failure = error instanceof Error ? error : new Error(String(error))
+      this.destroy(failure)
+    }
+  }
+}
+
+function createSyntheticNodeRequest(
+  defaultProtocol: 'http:' | 'https:',
+  autoEnd: boolean,
+  syntheticFetch: SyntheticFetch,
+  args: unknown[],
+): http.ClientRequest {
+  const parsed = parseNodeRequestArgs(defaultProtocol, args)
+  const request = new SyntheticClientRequest(parsed.url, parsed.options, syntheticFetch)
+  if (parsed.callback) request.once('response', parsed.callback)
+  if (autoEnd) request.end()
+  return request as unknown as http.ClientRequest
+}
+
+const interceptedHttpRequest: typeof http.request = function request(this: unknown, ...args: unknown[]) {
+  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+    return createSyntheticNodeRequest('http:', false, activeNodeHttp.fetch, args)
+  }
+  return Reflect.apply(originalHttpRequest, this, args)
+}
+
+const interceptedHttpGet: typeof http.get = function get(this: unknown, ...args: unknown[]) {
+  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+    return createSyntheticNodeRequest('http:', true, activeNodeHttp.fetch, args)
+  }
+  return Reflect.apply(originalHttpGet, this, args)
+}
+
+const interceptedHttpsRequest: typeof https.request = function request(this: unknown, ...args: unknown[]) {
+  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+    return createSyntheticNodeRequest('https:', false, activeNodeHttp.fetch, args)
+  }
+  return Reflect.apply(originalHttpsRequest, this, args)
+}
+
+const interceptedHttpsGet: typeof https.get = function get(this: unknown, ...args: unknown[]) {
+  if (activeNodeHttp && globalThis.fetch === activeNodeHttp.fetch) {
+    return createSyntheticNodeRequest('https:', true, activeNodeHttp.fetch, args)
+  }
+  return Reflect.apply(originalHttpsGet, this, args)
+}
+
+function installNodeHttpInterception(syntheticFetch: SyntheticFetch, previousFetch: typeof globalThis.fetch) {
+  activeNodeHttp = { fetch: syntheticFetch, previousFetch }
+  if (!restoreSpy || restoreAnchor.hook === originalRestoreHook) {
+    restoreSpy = vi.spyOn(restoreProxy, 'hook')
+  }
+  http.request = interceptedHttpRequest
+  http.get = interceptedHttpGet
+  https.request = interceptedHttpsRequest
+  https.get = interceptedHttpsGet
+  syncBuiltinESMExports()
+}
 
 function reference<Kind extends FunctionKind>(registration: RegisteredFunction) {
   if (!registration.component) return makeFunctionReference<Kind>(registration.path)
@@ -55,7 +511,8 @@ function convexHttpEntry(registry: Registry, pathname: string, method: string) {
 export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Backend, input: Input) {
   validateOutboundResponders(input.outbound)
   const consumed = new Set<number>()
-  vi.stubGlobal('fetch', async (incoming: RequestInfo | URL, init?: RequestInit) => {
+  const previousFetch = activeNodeHttp ? activeNodeHttp.previousFetch : globalThis.fetch
+  const syntheticFetch: SyntheticFetch = async (incoming: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(incoming, init)
     const uri = new URL(request.url)
     if (uri.origin !== CONVEX) {
@@ -92,7 +549,17 @@ export function installFetch(registry: Pick<Registry, 'entries' | 'http'>, t: Ba
     return t.fetch(uri.pathname + uri.search, {
       method: request.method, headers: request.headers, body: request.body ? await request.arrayBuffer() : undefined,
     })
-  })
+  }
+  vi.stubGlobal('fetch', syntheticFetch)
+  installNodeHttpInterception(syntheticFetch, previousFetch)
+  return () => {
+    if (activeNodeHttp?.fetch !== syntheticFetch) return
+    const restoreFetch = activeNodeHttp.previousFetch
+    restoreNodeHttp()
+    if (globalThis.fetch === syntheticFetch) {
+      globalThis.fetch = restoreFetch
+    }
+  }
 }
 
 export function createNitroFetchContext(pending: Promise<unknown>[]) {
@@ -154,10 +621,14 @@ export async function withCaseClock<T>(run: () => Promise<T>) {
     for (let i = 0; i < bytes.length; i++) bytes[i] = byte()
     return values
   })
-  vi.spyOn(crypto, 'randomUUID').mockReturnValue('713ae309-2f7a-44ab-8036-f86728f11d28')
+  const fixedUuid = '713ae309-2f7a-44ab-8036-f86728f11d28' as const
+  vi.spyOn(crypto, 'randomUUID').mockReturnValue(fixedUuid)
+  const previousRandomUUID = activeRandomUUID
+  activeRandomUUID = () => fixedUuid
   try {
     return await withPinnedEnvironment(run)
   } finally {
+    activeRandomUUID = previousRandomUUID
     vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
