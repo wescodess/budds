@@ -138,6 +138,729 @@
           "tokenIdentifier": "https://fixture.invalid|today-learner"
         }
       }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "return",
+            "value": {
+              "enabled": false
+            }
+          },
+          "reads": []
+        },
+        "entry": "convex:learnV2Access:setTodayDeliveryAvailability",
+        "id": "access-availability-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "return",
+            "value": {
+              "enabled": false
+            }
+          },
+          "reads": []
+        },
+        "entry": "scheduled:convex:learnV2Access:setTodayDeliveryAvailability",
+        "id": "scheduled-access-availability-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "return",
+            "value": null
+          },
+          "reads": []
+        },
+        "entry": "convex:learnV2Access:recordTodayDeliveryCoverage",
+        "id": "access-coverage-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {}
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "return",
+            "value": null
+          },
+          "reads": []
+        },
+        "entry": "scheduled:convex:learnV2Access:recordTodayDeliveryCoverage",
+        "id": "scheduled-access-coverage-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "0",
+        "components": {
+          "": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {}
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "return",
+            "value": {
+              "status": "disabled"
+            }
+          },
+          "reads": [
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "accountDeletionJobs.by_userId"
+            },
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "accountDeletionJobs.by_userId"
+            },
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "learnMeasurementTodayLedgers.by_userId"
+            },
+            {
+              "bytes": 190,
+              "component": "",
+              "documents": 1,
+              "range": true,
+              "source": "users.by_tokenIdentifier"
+            }
+          ]
+        },
+        "entry": "convex:learnV2Today:recordPresentationWithinBudget",
+        "id": "presentation-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "assessmentOpportunityId": "99999learnAssessmentOpportunities",
+          "ledgerRevision": 1
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|today-learner"
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Learn V2 access denied"
+          },
+          "reads": []
+        },
+        "entry": "scheduled:convex:learnV2Today:recordPresentationWithinBudget",
+        "id": "scheduled-presentation-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "assessmentOpportunityId": "99999learnAssessmentOpportunities",
+          "ledgerRevision": 1
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Learning Void not found"
+          },
+          "reads": [
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "accountDeletionJobs.by_userId"
+            },
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "learnPlanCommandReceipts.by_userId_and_idempotencyKey"
+            },
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "learningVoids.by_id"
+            },
+            {
+              "bytes": 190,
+              "component": "",
+              "documents": 1,
+              "range": true,
+              "source": "users.by_tokenIdentifier"
+            }
+          ]
+        },
+        "entry": "convex:learnV2Plans:markExpiredWithinBudget",
+        "id": "plan-expiry-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-plan-expiry",
+          "learningVoidId": "99999learningVoids"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|today-learner"
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Learn V2 access denied"
+          },
+          "reads": []
+        },
+        "entry": "scheduled:convex:learnV2Plans:markExpiredWithinBudget",
+        "id": "scheduled-plan-expiry-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "idempotencyKey": "parity-plan-expiry",
+          "learningVoidId": "99999learningVoids"
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Study Session not found"
+          },
+          "reads": [
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "accountDeletionJobs.by_userId"
+            },
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "studySessions.by_id"
+            },
+            {
+              "bytes": 190,
+              "component": "",
+              "documents": 1,
+              "range": true,
+              "source": "users.by_tokenIdentifier"
+            }
+          ]
+        },
+        "entry": "convex:learnV2Plans:markSessionMissedWithinBudget",
+        "id": "session-missed-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-session-missed",
+          "studySessionId": "99999studySessions"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|today-learner"
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Learn V2 access denied"
+          },
+          "reads": []
+        },
+        "entry": "scheduled:convex:learnV2Plans:markSessionMissedWithinBudget",
+        "id": "scheduled-session-missed-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedSessionRevision": 1,
+          "idempotencyKey": "parity-session-missed",
+          "studySessionId": "99999studySessions"
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Study-plan revision not found"
+          },
+          "reads": [
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "accountDeletionJobs.by_userId"
+            },
+            {
+              "bytes": 0,
+              "component": "",
+              "documents": 0,
+              "range": true,
+              "source": "studyPlanRevisions.by_id"
+            },
+            {
+              "bytes": 190,
+              "component": "",
+              "documents": 1,
+              "range": true,
+              "source": "users.by_tokenIdentifier"
+            }
+          ]
+        },
+        "entry": "convex:learnV2Plans:reflowWithinBudget",
+        "id": "plan-reflow-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedPlanRecordRevision": 1,
+          "idempotencyKey": "parity-plan-reflow",
+          "studyPlanRevisionId": "99999studyPlanRevisions"
+        },
+        "identity": {
+          "name": "Ordinary learner",
+          "tokenIdentifier": "https://fixture.invalid|today-learner"
+        }
+      }
+    },
+    {
+      "base": null,
+      "definition": {
+        "disabled": {
+          "outcome": {
+            "kind": "error",
+            "name": "Error",
+            "value": "Learn V2 access denied"
+          },
+          "reads": []
+        },
+        "entry": "scheduled:convex:learnV2Plans:reflowWithinBudget",
+        "id": "scheduled-plan-reflow-budget-disabled",
+        "mode": "disabled"
+      },
+      "initial": {
+        "commitTime": "1790856000000000001",
+        "components": {
+          "": {
+            "lastCreationTime": 1790856000000,
+            "nextDocId": 10001,
+            "nextQueryId": 5,
+            "storage": {},
+            "tables": {
+              "users": {
+                "000000000000000000000010000users": {
+                  "_creationTime": 1790856000000,
+                  "_id": "000000000000000000000010000users",
+                  "learnV2Entitlement": {
+                    "enabled": true,
+                    "updatedAt": 1790856000000
+                  },
+                  "name": "Ordinary learner",
+                  "tokenIdentifier": "https://fixture.invalid|today-learner"
+                }
+              }
+            }
+          },
+          "betterAuth": {
+            "lastCreationTime": 0,
+            "nextDocId": 10000,
+            "nextQueryId": 1,
+            "storage": {},
+            "tables": {}
+          }
+        },
+        "scheduledTargets": {}
+      },
+      "input": {
+        "args": {
+          "expectedPlanRecordRevision": 1,
+          "idempotencyKey": "parity-plan-reflow",
+          "studyPlanRevisionId": "99999studyPlanRevisions"
+        }
+      }
     }
   ],
   "environment": "a1e97c151a0b294996c73132f01b103a294cd540f2699302ebf9910a4c81c4b5",

@@ -7,5 +7,47 @@
       { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
       { "component": "", "source": "learnMeasurementTodayLedgers.by_userId", "range": true, "documents": 0, "bytes": 0 },
       { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
-    ] } }
+    ] } },
+  { "id": "access-availability-disabled", "entry": "convex:learnV2Access:setTodayDeliveryAvailability", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "enabled": false } }, "reads": [] } },
+  { "id": "scheduled-access-availability-disabled", "entry": "scheduled:convex:learnV2Access:setTodayDeliveryAvailability", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "enabled": false } }, "reads": [] } },
+  { "id": "access-coverage-disabled", "entry": "convex:learnV2Access:recordTodayDeliveryCoverage", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "scheduled-access-coverage-disabled", "entry": "scheduled:convex:learnV2Access:recordTodayDeliveryCoverage", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "presentation-budget-disabled", "entry": "convex:learnV2Today:recordPresentationWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "status": "disabled" } }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnMeasurementTodayLedgers.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
+    ] } },
+  { "id": "scheduled-presentation-budget-disabled", "entry": "scheduled:convex:learnV2Today:recordPresentationWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } },
+  { "id": "plan-expiry-budget-disabled", "entry": "convex:learnV2Plans:markExpiredWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learning Void not found" }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnPlanCommandReceipts.by_userId_and_idempotencyKey", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learningVoids.by_id", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
+    ] } },
+  { "id": "scheduled-plan-expiry-budget-disabled", "entry": "scheduled:convex:learnV2Plans:markExpiredWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } },
+  { "id": "session-missed-budget-disabled", "entry": "convex:learnV2Plans:markSessionMissedWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Study Session not found" }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "studySessions.by_id", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
+    ] } },
+  { "id": "scheduled-session-missed-budget-disabled", "entry": "scheduled:convex:learnV2Plans:markSessionMissedWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } },
+  { "id": "plan-reflow-budget-disabled", "entry": "convex:learnV2Plans:reflowWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Study-plan revision not found" }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "studyPlanRevisions.by_id", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
+    ] } },
+  { "id": "scheduled-plan-reflow-budget-disabled", "entry": "scheduled:convex:learnV2Plans:reflowWithinBudget", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "error", "name": "Error", "value": "Learn V2 access denied" }, "reads": [] } }
 ]
