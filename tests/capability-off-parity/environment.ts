@@ -5,6 +5,7 @@ import type { OutboundRequest, OutboundResponder } from './model'
 export const SITE = 'https://budds.parity.invalid'
 export const CONVEX = 'https://backend.parity.invalid'
 export const CLOCK = Date.UTC(2026, 9, 1, 12)
+const TEST_CALENDAR_TOKEN_KEY = Buffer.alloc(32, 0).toString('base64')
 
 // Nitro's locked platform detector probes these even in the in-process
 // runtime. Each platform is explicitly absent for the fixture.
@@ -55,7 +56,7 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   LEARN_V2_BLUEPRINT_MODEL: null,
   LEARN_V2_CALENDAR_WEBHOOK_URL: `${CONVEX}/learn-v2/calendar/webhook`,
   ADAPTIVE_ROUTING_EXPERIMENT_ENABLED: 'false',
-  LEARN_ADAPTIVE_V2_PILOT_MANIFEST: null,
+  LEARN_ADAPTIVE_V2_PILOT_MANIFEST: 'adaptive-v2-pilot.v1',
   BUDDS_E2E_MODE: 'false',
   BUDDS_E2E_AUTH_TOKEN: null,
   NUXT_TELEMETRY_DISABLED: '1',
@@ -84,12 +85,14 @@ export const environment: Readonly<Record<string, string | null>> = Object.freez
   R2_SECRET_ACCESS_KEY: null,
   NUXT_R2_BUCKET_NAME: null,
   R2_BUCKET_NAME: null,
-  NUXT_CALENDAR_TOKEN_ENCRYPTION_KEY: null,
-  CALENDAR_TOKEN_ENCRYPTION_KEY: null,
-  NUXT_AUDIO_OVERVIEW_JOB_SECRET: null,
-  AUDIO_OVERVIEW_JOB_SECRET: null,
-  NUXT_QUIZ_ASSESSMENT_WRITE_SECRET: null,
-  QUIZ_ASSESSMENT_WRITE_SECRET: null,
+  NUXT_CALENDAR_TOKEN_ENCRYPTION_KEY: TEST_CALENDAR_TOKEN_KEY,
+  CALENDAR_TOKEN_ENCRYPTION_KEY: TEST_CALENDAR_TOKEN_KEY,
+  NUXT_AUDIO_OVERVIEW_JOB_SECRET: 'ci-only-audio-job-secret-000000000000',
+  AUDIO_OVERVIEW_JOB_SECRET: 'ci-only-audio-job-secret-000000000000',
+  NUXT_AUDIO_OVERVIEW_WORKER_TOKEN: 'ci-only-worker-token-0000000000000000',
+  AUDIO_OVERVIEW_WORKER_TOKEN: 'ci-only-worker-token-0000000000000000',
+  NUXT_QUIZ_ASSESSMENT_WRITE_SECRET: 'ci-only-quiz-assessment-write-secret-0000',
+  QUIZ_ASSESSMENT_WRITE_SECRET: 'ci-only-quiz-assessment-write-secret-0000',
   NUXT_DIA_SERVER_URL: null,
   DIA_SERVER_URL: null,
   NUXT_DIA_START_FUNCTION_URL: null,

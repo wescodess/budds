@@ -33,7 +33,13 @@ type Setup = (backend: Backend) => Promise<Input>
 const setups = import.meta.glob<{ setup: Record<string, Setup> }>('./efforts/*/setup.ts')
 const suites = import.meta.glob<{ provedModules: ProvedModule[] }>('./efforts/*/proved.ts')
 const sources = import.meta.glob<Record<string, unknown>>([
-  '../../convex/**/*.{ts,js,mts,mjs,cts,cjs}', '../../shared/**/*.{ts,js,mts,mjs,cts,cjs}', '!**/*.test.*', '!**/_generated/**',
+  '../../convex/**/*.{ts,js,mts,mjs,cts,cjs}',
+  '../../shared/**/*.{ts,js,mts,mjs,cts,cjs}',
+  '../../server/**/*.{ts,js,mts,mjs,cts,cjs}',
+  '!**/*.test.*',
+  '!**/_generated/**',
+  '!../../server/plugins/**',
+  '!../../server/modules/**',
 ])
 const request = JSON.parse(process.env.PARITY_TASK ?? '{}') as Run
 const dir = resolve(import.meta.dirname, 'efforts', request.effort ?? '')
@@ -121,8 +127,16 @@ test('capture or replay registered capability-off cases', async () => {
       const item: CapturedCase = { definition, initial, input, base }
       if (definition.inertWhileOff && entry && base) {
         const target = functionTarget(entry, registry.entries)
-        item.inert = inertProof({ item, args: invocationArgs(entry, input.args), observed: base, validator: target && registry.validators.get(target.id),
-          tables, measurementOnly: () => graph.measurementOnly(entry, tables) })
+        item.inert = inertProof({
+          item,
+          args: invocationArgs(entry, input.args),
+          observed: base,
+          validator: target && registry.validators.get(target.id),
+          tables,
+          measurementOnly: () => graph.measurementOnly(entry, tables),
+          readOnly: () => graph.readOnly(entry),
+          scheduledRequiresAuth: () => graph.scheduledRequiresAuth(entry),
+        })
       }
       evidence.push(item)
     }
@@ -146,7 +160,7 @@ test('capture or replay registered capability-off cases', async () => {
   for (const captured of artifact.proved ?? []) {
     const summary = summaries.find(item => item.module === captured.module)!
     // A recorded base predates a wrapper or builder export its effort introduced; the effort's own head run proved it.
-    if (!head && summary.builders?.[captured.case.export]) {
+    if (!head && (summary.builders?.[captured.case.export] || summary.routeWrappers?.includes(captured.case.export))) {
       const loaded = await loadSource(summary.module)
       if (!loaded || !Object.hasOwn(loaded, captured.case.export)) continue
     }
@@ -155,10 +169,11 @@ test('capture or replay registered capability-off cases', async () => {
     proved.compareProof(summary, captured.case, actual, captured.base)
   }
   const statuses = proved.provedStatuses(summaries, artifact.proved ?? [])
+  const schemaChanges = describeSchemaChanges(artifact.schema, registry.schemas)
   const resolver = await dispositionResolver(process.cwd(), request.changed ?? [], registry.entries, {
     unimport,
     nitroRuntime: nitroRuntime ?? undefined,
-    schemaChanges: describeSchemaChanges(artifact.schema, registry.schemas),
+    schemaChanges,
     baseRegistrations: before,
     proved: statuses,
     baseSource: file => baseFile(request.base, file),
@@ -169,12 +184,19 @@ test('capture or replay registered capability-off cases', async () => {
     if (!head && !base) continue
     const entry = registry.entries.get(definition.entry)
     const actual = await execution.executeFromSnapshot(registry, definition, initial, input)
-    if (base) compareObservation(definition, actual, base, entry ? resolver.charges(entry) : [])
+    if (base) compareObservation(definition, actual, base, entry ? resolver.charges(entry) : [], { addedIndexes: schemaChanges.addedIndexes })
     else assertDisabled(definition, actual)
     if (definition.inertWhileOff && entry) {
       const target = functionTarget(entry, registry.entries)
-      assertInertReplay({ item, actual, validator: target && registry.validators.get(target.id), tables,
-        measurementOnly: () => resolver.measurementOnly(entry, tables) })
+      assertInertReplay({
+        item,
+        actual,
+        validator: target && registry.validators.get(target.id),
+        tables,
+        measurementOnly: () => resolver.measurementOnly(entry, tables),
+        readOnly: () => resolver.readOnly(entry),
+        scheduledRequiresAuth: () => resolver.scheduledRequiresAuth(entry),
+      })
     }
     evidence.push(item)
   }

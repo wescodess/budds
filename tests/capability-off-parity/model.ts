@@ -74,19 +74,28 @@ export type CompactRangeAllowance = {
   source: string
   maxExtra?: number
 }
+export type IndexSubstitutionAllowance = {
+  component?: string
+  from: string
+  to: string
+}
 export type Case = {
   id: string
   entry: string
   mode: 'success' | 'refusal' | 'disabled'
   compactRange?: CompactRangeAllowance | CompactRangeAllowance[]
   allowReadSavings?: { reason: string }
+  allowIndexSubstitution?: IndexSubstitutionAllowance[]
   inertWhileOff?: { reason: string }
   disabled?: { outcome: Outcome, reads: ReadTrace[] }
 }
 export type InertProof =
   | { kind: 'disabled-response' }
-  | { kind: 'measurement-id', path: string[], table: string }
+  | { kind: 'disabled-error', message: string }
+  | { kind: 'measurement-id', path: string[], table: string, array?: boolean }
   | { kind: 'measurement-only' }
+  | { kind: 'read-only-call-graph' }
+  | { kind: 'scheduled-requires-auth' }
 export type CapturedCase = {
   definition: Case
   initial: Snapshot
@@ -100,6 +109,7 @@ export type ProvedCaseSummary = { id: string, export: string, kind?: BuilderKind
 export type ProvedModuleSummary = {
   module: string
   builders?: Record<string, BuilderKind>
+  routeWrappers?: string[]
   extraRead?: ExtraRead
   cases: ProvedCaseSummary[]
 }
