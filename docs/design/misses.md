@@ -32,6 +32,14 @@ A promotion is done when the new rule, check or surface entry fails or shows the
 
 ## Log
 
+### 2026-12-03 app-wide: input borders below 3:1 non-text contrast
+
+- Source: [#659](https://github.com/wescodess/budds/issues/659), owner decision in [learn-session-flow](learn-session-flow/decision.md#round-2-decisions)
+- Words: "Raise the shared `--input` border token so that text-field and input borders reach at least 3:1 against both card and page backgrounds, in light and dark themes."
+- Type: measurable
+- Judges: not run
+- Promotion: the [input border contrast test](../../tests/component/global/input-border-contrast.test.ts) fails on the old tokens: light `oklch(0.87 0.006 73.6)` measured 1.28:1 on `--card` and 1.36:1 on `--background`, dark `oklch(1 0 0 / 15%)` 1.58:1 and 1.51:1, and the folder-tinted `--input` fell to 1.06:1 (Cerulean on dark `--muted`). It now checks the global page, card, popover, muted, secondary and sidebar surfaces and all 20 folder-tinted ones in both themes. Worst cases after: light 3.09:1 on `--muted`, dark 3.55:1 on the page, folder light 3.11:1 (Mantis on `--muted`), folder dark 3.10:1 (Persimmon on `--muted`). Folder dark `--input` is now translucent, white tinted toward the folder colour at 41% alpha, so dark field fills composite like the global token. Dark fills drop from `bg-input/30` and `/50` to `/8` and `/12`. An opaque folder `--input` with `/12` and `/20` fills had pulled placeholder text to 3.91:1 (Saffron, hover). The test pins those opacities in `app/` and checks placeholder `--muted-foreground` at 4.5:1 or above on filled fields on the global page and card and on all 20 folder colours. Placeholder text on folder-tinted dark `--muted` is already 4.27:1 with no fill (Saffron), which is older debt the test leaves out. Folder-tinted `--accent` hover fills are not a resting surface and stay below 3:1. `IconSelect` triggers and light outline buttons now use `border-input` too
+
 ### 2026-12-03 folder Learn and Learn home: Void wording for courses
 
 - Source: [#399](https://github.com/wescodess/budds/issues/399), owner decision [#644](https://github.com/wescodess/budds/issues/644) item 12A

@@ -44,6 +44,8 @@ The owner accepted the recommendations on the three open questions:
 
 Ratios are computed for the `--card` and `--background` values in `app/assets/css/tailwind.css`, with the dark border composited over each surface. The proposed `--input` sits in the same hue family as the light surfaces. The token PR should check other uses of `--input` in both themes, such as the outline button’s dark `bg-input/30` fill.
 
+The token shipped in [#659](https://github.com/wescodess/budds/issues/659) with light `oklch(0.61 0.008 73.6)` (`#86827e`), one lightness step darker than proposed. The proposed `0.62` measured 2.96:1 against light `--muted` and `--secondary`; `0.61` gives 3.28:1 on the card, 3.48:1 on the page and 3.09:1 on `--muted`. Dark ships as proposed.
+
 ## Product decisions carried into the build
 
 - The new case’s question is not in the page until the server opens the case. “Opening a new case…” shows while it opens.

@@ -77,7 +77,7 @@ function selectIcon(key: string) {
           type="button"
           :disabled="props.disabled"
           data-testid="folder-icon-select"
-          class="flex h-10 w-full items-center justify-between gap-2 rounded-xl border bg-transparent px-3 py-2 text-sm shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 dark:hover:bg-input/50"
+          class="flex h-10 w-full items-center justify-between gap-2 rounded-xl border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/8 dark:hover:bg-input/12"
         >
           <span class="flex min-w-0 items-center gap-2 overflow-hidden">
             <span
@@ -148,7 +148,7 @@ function selectIcon(key: string) {
         type="button"
         :disabled="props.disabled"
         data-testid="folder-icon-select"
-        class="flex h-10 w-full items-center justify-between gap-2 rounded-xl border bg-transparent px-3 py-2 text-sm shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 dark:hover:bg-input/50"
+        class="flex h-10 w-full items-center justify-between gap-2 rounded-xl border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/8 dark:hover:bg-input/12"
       >
         <span class="flex min-w-0 items-center gap-2 overflow-hidden">
           <span

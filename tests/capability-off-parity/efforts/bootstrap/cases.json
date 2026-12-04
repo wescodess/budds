@@ -1,0 +1,12 @@
+[
+  { "id": "consume-rate-limit", "entry": "convex:rateLimits:consume", "mode": "success" },
+  { "id": "refuse-anonymous-rate-limit", "entry": "convex:rateLimits:consume", "mode": "refusal" },
+  { "id": "cron-cleans-expired-buckets", "entry": "cron:cleanup distributed rate limits", "mode": "success" },
+  { "id": "scheduled-cleanup", "entry": "scheduled:convex:rateLimits:cleanupExpired", "mode": "success" },
+  { "id": "auth-component-user-create", "entry": "component:betterAuth/adapter:create", "mode": "success" },
+  { "id": "legacy-thread-middleware-redirect", "entry": "middleware:/:server/middleware/0.learn-thread-redirect.ts", "mode": "success" },
+  { "id": "auth-proxy-session-read", "entry": "middleware:/:server/middleware/auth-proxy.ts", "mode": "success" },
+  { "id": "section-cache-refuses-anonymous", "entry": "nitro:GET /api/learn/section-cache-payload", "mode": "refusal" },
+  { "id": "calendar-webhook-accepted", "entry": "convex-http:POST /learn-v2/calendar/webhook", "mode": "success" },
+  { "id": "calendar-webhook-refused", "entry": "convex-http:POST /learn-v2/calendar/webhook", "mode": "refusal" }
+]

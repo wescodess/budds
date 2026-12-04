@@ -43,7 +43,7 @@ A **Void** is a dedicated, full-screen workspace for a single learning interacti
 | `--accent-foreground` | `#1c1917` | `oklch(0.168 0.008 49.0)` | Text on accent |
 | `--destructive` | `#fb7185` | `oklch(0.704 0.165 11.2)` | Delete actions, error states |
 | `--border` | `rgba(250, 250, 249, 0.12)` | `oklch(1 0 0 / 12%)` | Dividers, component borders |
-| `--input` | `rgba(250, 250, 249, 0.15)` | `oklch(1 0 0 / 15%)` | Input field borders |
+| `--input` | `rgba(255, 255, 255, 0.38)` | `oklch(1 0 0 / 38%)` | Input and control borders, at least 3:1 on every surface. Light: `oklch(0.61 0.008 73.6)` (`#86827e`) |
 | `--ring` | `#f59e0b` | `oklch(0.769 0.163 75.8)` | Focus ring, amber |
 
 ### Functional Colors
@@ -254,7 +254,9 @@ All buttons use `--radius-lg` (12px). Hover states darken/lighten by ~10%.
 ### Inputs
 
 - Background: `--card`
-- Border: 1px `--input`
+- Border: 1px `--input`, at least 3:1 against the page, cards, `--muted`, `--secondary` and every folder-tinted surface in both themes (WCAG 1.4.11). The [input border contrast test](tests/component/global/input-border-contrast.test.ts) enforces it, including the folder palette in `app/utils/folder-theme.ts`
+- Folder-tinted dark `--input` is translucent like the global token: white tinted toward the folder colour at 41% alpha (`rgb(r g b / 0.41)`)
+- Dark fills use `dark:bg-input/8` and `dark:hover:bg-input/12`, so placeholder `--muted-foreground` stays at 4.5:1 or above on filled fields on the page, cards and every folder colour
 - Focus: 2px ring in `--ring` (amber)
 - Radius: `--radius-lg`
 - Placeholder text: `--muted-foreground`
