@@ -3,7 +3,8 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import http, { get as httpGet, request as httpRequest } from 'node:http'
 import https, { get as httpsGet, request as httpsRequest } from 'node:https'
-import { tmpdir } from 'node:os'
+import { platform, release, tmpdir } from 'node:os'
+import process from 'node:process'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { convexTest } from 'convex-test'
@@ -27,7 +28,7 @@ import {
   nitroRoutesCanOverlap,
   selectEffortsForCheck,
 } from './compare'
-import { CLOCK, CONVEX, environment, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
+import { CLOCK, CONVEX, environment, matchOutboundResponse, serializeOutboundRequest, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import { createNitroFetchContext, executeFromSnapshot, installFetch, withCaseClock } from './execution'
 import { runGate } from './gate.mjs'
 import { assertInertReplay, inertProof, isBoundedEmptyMeasurementRead, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
@@ -8145,4 +8146,157 @@ test('consumer smoke: real documentActions:ingestText uploads to synthetic R2, u
     && 'udfPath' in change.after && change.after.udfPath === 'documentActions:startDocumentIndexing')).toBe(true)
 
   expect(() => compareObservation(def, headObs, baseObs)).not.toThrow()
+})
+
+test('serializeOutboundRequest normalizes host OS/Node/arch/exec-env tokens in AWS SDK user-agent while preserving non-AWS user-agent verbatim', async () => {
+  const { S3Client, PutObjectCommand, DeleteObjectCommand, CopyObjectCommand } = await import('@aws-sdk/client-s3')
+  const responders: OutboundResponder[] = [
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/ua-check/doc.md?x-id=PutObject',
+      status: 200,
+      headers: { etag: '"ua-put-etag"' },
+    },
+    {
+      method: 'DELETE',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/ua-check/doc.md?x-id=DeleteObject',
+      status: 204,
+    },
+    {
+      method: 'PUT',
+      url: 'https://ci-only-r2-bucket.r2.parity.invalid/ua-check/doc-copy.md?x-id=CopyObject',
+      status: 200,
+      headers: { 'content-type': 'application/xml' },
+      body: '<CopyObjectResult><ETag>"ua-copy-etag"</ETag></CopyObjectResult>',
+    },
+  ]
+
+  const outbound = await withCaseClock(async () => {
+    const t = live.head.backend()
+    installFetch(live.head, t, { outbound: responders })
+    const { trace } = await observe(async () => {
+      const client = new S3Client({
+        region: 'auto',
+        endpoint: process.env.R2_ENDPOINT,
+        credentials: {
+          accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+          secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+        },
+      })
+      await client.send(new PutObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME,
+        Key: 'ua-check/doc.md',
+        Body: 'host-independent payload',
+        ContentType: 'text/markdown',
+      }))
+      await client.send(new DeleteObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME,
+        Key: 'ua-check/doc.md',
+      }))
+      await client.send(new CopyObjectCommand({
+        Bucket: process.env.R2_BUCKET_NAME,
+        CopySource: `${process.env.R2_BUCKET_NAME}/ua-check/doc.md`,
+        Key: 'ua-check/doc-copy.md',
+      }))
+      return null
+    })
+    return trace.outbound
+  })
+
+  expect(outbound).toHaveLength(3)
+  const hostTokens = [platform(), release(), process.versions.node, process.arch]
+  for (const request of outbound) {
+    const headerMap = new Map(request.headers)
+    const userAgent = headerMap.get('user-agent')
+    const xAmzUserAgent = headerMap.get('x-amz-user-agent')
+    const authorization = headerMap.get('authorization')
+
+    expect(userAgent).toBeDefined()
+    expect(userAgent).toMatch(/^aws-sdk-js\/\S+/u)
+    expect(userAgent).toContain(' os/<parity> ')
+    expect(userAgent).toContain(' md/nodejs#<parity> ')
+    for (const token of hostTokens) {
+      expect(userAgent).not.toContain(token)
+      expect(xAmzUserAgent).not.toContain(token)
+      expect(authorization).not.toContain(token)
+    }
+    expect(xAmzUserAgent).toMatch(/^aws-sdk-js\/\S+$/u)
+    const signedHeaders = /SignedHeaders=([^,]+)/u.exec(authorization ?? '')?.[1]?.split(';') ?? []
+    expect(signedHeaders.length).toBeGreaterThan(0)
+    expect(signedHeaders).not.toContain('user-agent')
+    expect(signedHeaders).toContain('x-amz-user-agent')
+  }
+
+  // Direct serializeOutboundRequest comparison: macOS vs Linux AWS SDK user-agent values serialize byte-identically.
+  const macRequest = new Request('https://ci-only-r2-bucket.r2.parity.invalid/doc.md?x-id=PutObject', {
+    method: 'PUT',
+    headers: {
+      'user-agent': 'aws-sdk-js/3.1029.0 ua/2.1 os/darwin#25.5.0 lang/js md/nodejs#24.20.0 md/arch#arm64 exec-env/AWS_Lambda_nodejs24.x md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e',
+      'x-amz-user-agent': 'aws-sdk-js/3.1029.0',
+    },
+    body: 'same-body',
+  })
+  const linuxRequest = new Request('https://ci-only-r2-bucket.r2.parity.invalid/doc.md?x-id=PutObject', {
+    method: 'PUT',
+    headers: {
+      'user-agent': 'aws-sdk-js/3.1029.0 ua/2.1 os/linux#6.8.0-1021-azure lang/js md/nodejs#22.14.0 md/arch#x64 exec-env/AWS_ECS_FARGATE md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e',
+      'x-amz-user-agent': 'aws-sdk-js/3.1029.0',
+    },
+    body: 'same-body',
+  })
+  const macSerialized = await serializeOutboundRequest(macRequest)
+  const linuxSerialized = await serializeOutboundRequest(linuxRequest)
+  expect(canonicalJson(macSerialized)).toBe(canonicalJson(linuxSerialized))
+  expect(new Map(macSerialized.headers).get('user-agent')).toBe(
+    'aws-sdk-js/3.1029.0 ua/2.1 os/<parity> lang/js md/nodejs#<parity> md/arch#<parity> exec-env/<parity> md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e',
+  )
+
+  // Real AWS SDK metadata drift (e.g. SDK version or feature flags) is still detected.
+  const driftedAwsRequest = await serializeOutboundRequest(new Request('https://ci-only-r2-bucket.r2.parity.invalid/doc.md?x-id=PutObject', {
+    method: 'PUT',
+    headers: {
+      'user-agent': 'aws-sdk-js/3.1030.0 ua/2.1 os/linux#6.8.0-1021-azure lang/js md/nodejs#22.14.0 md/arch#x64 exec-env/AWS_ECS_FARGATE md/tsc#5.9.3 api/s3#3.1030.0 m/N,Z,b,U,E,e',
+      'x-amz-user-agent': 'aws-sdk-js/3.1029.0',
+    },
+    body: 'same-body',
+  }))
+  expect(canonicalJson(driftedAwsRequest)).not.toBe(canonicalJson(macSerialized))
+
+  // Non-AWS custom user-agent headers (even containing os/... or md/nodejs#... tokens) are preserved verbatim and still diff.
+  const customV1 = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/1.0' },
+  }))
+  const customV2 = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/2.0' },
+  }))
+  const customWithOsDarwin = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/1.0 os/darwin#1 md/nodejs#24.20.0' },
+  }))
+  const customWithOsLinux = await serializeOutboundRequest(new Request('https://api.parity.invalid/v1/items', {
+    method: 'GET',
+    headers: { 'user-agent': 'Budds/1.0 os/linux#6.8.0 md/nodejs#22.14.0' },
+  }))
+
+  expect(new Map(customV1.headers).get('user-agent')).toBe('Budds/1.0')
+  expect(new Map(customV2.headers).get('user-agent')).toBe('Budds/2.0')
+  expect(new Map(customWithOsDarwin.headers).get('user-agent')).toBe('Budds/1.0 os/darwin#1 md/nodejs#24.20.0')
+  expect(new Map(customWithOsLinux.headers).get('user-agent')).toBe('Budds/1.0 os/linux#6.8.0 md/nodejs#22.14.0')
+
+  const obs = (outboundItem: typeof customV1): Observation => ({
+    outcome: { kind: 'return', value: null },
+    reads: [],
+    outbound: [outboundItem],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  })
+  const uaDef: Case = { id: 'outbound-user-agent-sentinel', entry: 'convex:documentActions:ingestText', mode: 'success' }
+  expect(() => compareObservation(uaDef, obs(linuxSerialized), obs(macSerialized))).not.toThrow()
+  expect(() => compareObservation(uaDef, obs(driftedAwsRequest), obs(macSerialized))).toThrow('outbound differs')
+  expect(() => compareObservation(uaDef, obs(customV2), obs(customV1))).toThrow('outbound differs')
+  expect(() => compareObservation(uaDef, obs(customWithOsLinux), obs(customWithOsDarwin))).toThrow('outbound differs')
 })
