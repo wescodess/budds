@@ -1,0 +1,11 @@
+[
+  { "id": "coverage-cron-disabled", "entry": "cron:record Learn V2 delivery coverage", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": null }, "reads": [] } },
+  { "id": "check-presentation-disabled", "entry": "convex:learnV2Today:recordCheckPresentation", "mode": "disabled",
+    "disabled": { "outcome": { "kind": "return", "value": { "status": "disabled" } }, "reads": [
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "accountDeletionJobs.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "learnMeasurementTodayLedgers.by_userId", "range": true, "documents": 0, "bytes": 0 },
+      { "component": "", "source": "users.by_tokenIdentifier", "range": true, "documents": 1, "bytes": 190 }
+    ] } }
+]
