@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { JSONValue } from 'convex/values'
 import type { ReadTrace, Snapshot } from './convex-test-adapter'
-import type { Artifact, CapturedCase, Case, CompactRangeAllowance, ExtraRead, FieldChange, Golden, Observation, Registration } from './model'
+import type { Artifact, CapturedCase, Case, CompactRangeAllowance, ExtraRead, FieldChange, Golden, IndexSubstitutionAllowance, Observation, Registration } from './model'
 
 function ordered(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(ordered)
@@ -94,6 +94,71 @@ function validateReadSavings(definition: Case) {
   }
 }
 
+const indexSourcePattern = /^([^.]+)\.([^.]+)$/u
+const disallowedSubIndexes = new Set(['by_id', 'by_creation_time', 'read_for_write'])
+
+type NormalizedIndexSub = { component: string, from: string, to: string, table: string, toIndex: string }
+
+function normalizeIndexSubstitutions(list: IndexSubstitutionAllowance[] | undefined): NormalizedIndexSub[] {
+  if (!list) return []
+  if (!Array.isArray(list) || !list.length || list.length > MAX_COMPACT_RANGE_ENTRIES) {
+    throw new Error('allowIndexSubstitution must be a non-empty array of at most 16 entries')
+  }
+  const seenTargets = new Set<string>()
+  return list.map((item) => {
+    const component = item.component ?? ''
+    if (typeof component !== 'string' || component !== '') {
+      throw new Error(`Invalid allowIndexSubstitution component: ${String(component)}`)
+    }
+    const fromMatch = typeof item.from === 'string' ? indexSourcePattern.exec(item.from) : null
+    const toMatch = typeof item.to === 'string' ? indexSourcePattern.exec(item.to) : null
+    if (!fromMatch || !toMatch) {
+      throw new Error(`Invalid allowIndexSubstitution source format: ${item.from} -> ${item.to}`)
+    }
+    const [, fromTable, fromIndex] = fromMatch
+    const [, toTable, toIndex] = toMatch
+    if (fromTable !== toTable) {
+      throw new Error(`allowIndexSubstitution must stay on the same table: ${item.from} -> ${item.to}`)
+    }
+    if (fromIndex === toIndex || disallowedSubIndexes.has(fromIndex!) || disallowedSubIndexes.has(toIndex!)) {
+      throw new Error(`Invalid allowIndexSubstitution index names: ${item.from} -> ${item.to}`)
+    }
+    const targetKey = `${component}\u0000${item.to}`
+    if (seenTargets.has(targetKey)) {
+      throw new Error(`Duplicate allowIndexSubstitution target: ${item.to}`)
+    }
+    seenTargets.add(targetKey)
+    return { component, from: item.from, to: item.to, table: toTable!, toIndex: toIndex! }
+  })
+}
+
+function applyIndexSubstitutions(
+  definition: Case,
+  reads: ReadTrace[],
+  addedIndexes?: ReadonlyMap<string, readonly string[]>,
+): ReadTrace[] {
+  const subs = normalizeIndexSubstitutions(definition.allowIndexSubstitution)
+  if (!subs.length) return reads
+  const byTarget = new Map(subs.map(sub => [`${sub.component}\u0000${sub.to}`, sub]))
+  let applied = false
+  const rewritten = reads.map((read) => {
+    if (!read.range) return read
+    const sub = byTarget.get(`${read.component}\u0000${read.source}`)
+    if (!sub) return read
+    const added = addedIndexes?.get(sub.table)
+    if (!added?.includes(sub.toIndex)) {
+      throw new Error(`${definition.id} allowIndexSubstitution target ${sub.to} is not a newly added additive index on ${sub.table}`)
+    }
+    applied = true
+    return { ...read, source: sub.from }
+  })
+  if (!applied) return reads
+  return rewritten.sort((a, b) => {
+    const left = canonicalJson(a), right = canonicalJson(b)
+    return left < right ? -1 : left > right ? 1 : 0
+  })
+}
+
 function readGroupKey(read: ReadTrace) {
   return `${read.component}\u0000${read.source}\u0000${read.range ? '1' : '0'}`
 }
@@ -140,8 +205,14 @@ function isNonIncreasingSubset(actual: ReadTrace[], baseline: ReadTrace[]): bool
   return true
 }
 
-export function compareObservation(definition: Case, actual: Observation, expected: Observation, charges: readonly ExtraRead[] = []) {
-  const { reads, ...sample } = actual
+export function compareObservation(
+  definition: Case,
+  actual: Observation,
+  expected: Observation,
+  charges: readonly ExtraRead[] = [],
+  options?: { addedIndexes?: ReadonlyMap<string, readonly string[]> },
+) {
+  const { reads: rawReads, ...sample } = actual
   const { reads: baseline, ...pinned } = expected
   for (const key of ['outcome', 'outbound', 'fields', 'queue', 'writes', 'scheduled'] as const) {
     if (!isDeepStrictEqual(sample[key], pinned[key])) {
@@ -151,6 +222,8 @@ export function compareObservation(definition: Case, actual: Observation, expect
       throw new Error(`${definition.id} ${key} differs from the pinned evidence${mismatch ? ` at ${mismatch.at.join('/')}` : ''}`)
     }
   }
+  if (isDeepStrictEqual(rawReads, baseline)) return
+  const reads = applyIndexSubstitutions(definition, rawReads, options?.addedIndexes)
   if (isDeepStrictEqual(reads, baseline)) return
   validateReadSavings(definition)
   const allowances = withCharges(normalizeCompactRanges(definition.compactRange), charges)
@@ -202,7 +275,7 @@ export function compareObservation(definition: Case, actual: Observation, expect
 }
 
 export function assertDisabled(definition: Case, actual: Observation) {
-  if (!definition.disabled || definition.compactRange || definition.allowReadSavings || definition.mode !== 'disabled')
+  if (!definition.disabled || definition.compactRange || definition.allowReadSavings || definition.allowIndexSubstitution || definition.mode !== 'disabled')
     throw new Error(`${definition.id} needs exact disabled evidence`)
   if (definition.disabled.reads.length > 16 || definition.disabled.reads.reduce((count, read) => count + read.documents, 0) > 16
     || definition.disabled.reads.reduce((count, read) => count + read.bytes, 0) > 65_536) {
@@ -284,7 +357,7 @@ export function assertInertDefinition(item: Pick<CapturedCase, 'definition'>, ex
     throw new Error(`${definition.id} inertWhileOff requires a non-empty reason`)
   }
   if (!exists || definition.mode === 'disabled' || definition.disabled || definition.compactRange || definition.allowReadSavings
-    || !functionTarget(entry, entries)) {
+    || definition.allowIndexSubstitution || !functionTarget(entry, entries)) {
     throw new Error(`${definition.id} inertWhileOff needs an existing base Convex function and exact evidence`)
   }
 }
@@ -299,11 +372,12 @@ export function assertCaseInventory(definitions: Case[], evidence: CapturedCase[
     assertExact(`Case definition ${definition.id}`, definition, item?.definition)
     const exists = base.has(definition.entry)
     if (exists ? (!item?.base || definition.mode === 'disabled' || definition.disabled) :
-      (item?.base !== null || definition.mode !== 'disabled' || !definition.disabled || definition.compactRange || definition.allowReadSavings)) {
+      (item?.base !== null || definition.mode !== 'disabled' || !definition.disabled || definition.compactRange || definition.allowReadSavings || definition.allowIndexSubstitution)) {
       throw new Error(`Base registration or evidence mismatch for ${definition.id}`)
     }
     normalizeCompactRanges(definition.compactRange)
     validateReadSavings(definition)
+    normalizeIndexSubstitutions(definition.allowIndexSubstitution)
     assertInertDefinition({ definition }, exists, base.get(definition.entry), base)
     ids.add(definition.id)
   }

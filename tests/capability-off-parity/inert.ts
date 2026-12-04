@@ -5,7 +5,9 @@ import type { Snapshot } from './convex-test-adapter'
 import type { CapturedCase, InertProof, Observation, Registration } from './model'
 
 const versionSlot = '<version>'
+const learnV2VersionSlot = '<learn-v2-version>'
 const versionValue = /^[a-z0-9][a-z0-9.:_-]{0,79}$/iu
+const learnV2VersionValue = /^learn-v2\.[a-z0-9-]+\.v\d+$/u
 
 export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[]>([
   { status: 'disabled' },
@@ -19,33 +21,119 @@ export const DISABLED_RESPONSES: readonly JSONValue[] = Object.freeze<JSONValue[
   { version: versionSlot, status: 'disabled', reasonCodes: ['disabled', 'protocol_not_frozen'] },
   { version: versionSlot, status: 'disabled', grants: [], isComplete: true },
   { kind: 'rejected', version: versionSlot, reasonCode: 'disabled' },
+  { kind: 'not_admitted', reasonCode: 'disabled', observations: 'no_observations' },
+  { version: learnV2VersionSlot, status: 'ordinary' },
 ])
+
+export const DISABLED_ERRORS: ReadonlyArray<{ message: string, requireEmptyMeasurementRead: boolean }> = Object.freeze([
+  { message: 'Local Adaptive Learn test control unavailable', requireEmptyMeasurementRead: false },
+  { message: 'measurement_disabled', requireEmptyMeasurementRead: true },
+  { message: 'Learn assessment opportunity unavailable', requireEmptyMeasurementRead: true },
+])
+
+const extraMeasurementPlaneTables = new Set([
+  'learnMeasurementDueWorkCursors',
+  'learnMeasurementReportAccessAudits',
+])
+
+export function isMeasurementPlaneTable(table: string): boolean {
+  return isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table)
+}
 
 function record(value: JSONValue | undefined): value is Record<string, JSONValue> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+function isOrdinaryHelpAdmission(value: JSONValue | undefined): boolean {
+  if (!record(value)) return false
+  const keys = Object.keys(value)
+  return keys.length === 2 && value.status === 'ordinary'
+    && typeof value.version === 'string' && learnV2VersionValue.test(value.version)
+}
+
+function isOrdinaryTeachingDeliveryEnvelope(value: Record<string, JSONValue>): boolean {
+  const keys = Object.keys(value)
+  return keys.length === 2 && Object.hasOwn(value, 'admission') && Object.hasOwn(value, 'value')
+    && isOrdinaryHelpAdmission(value.admission)
+}
+
 export function isDisabledResponse(value: JSONValue) {
   if (!record(value)) return false
+  if (isOrdinaryTeachingDeliveryEnvelope(value)) return true
   return DISABLED_RESPONSES.some((template) => {
-    if (!record(template) || template.version !== versionSlot) return isDeepStrictEqual(template, value)
-    if (typeof value.version !== 'string' || !versionValue.test(value.version)) return false
-    return isDeepStrictEqual({ ...template, version: value.version }, value)
+    if (!record(template)) return isDeepStrictEqual(template, value)
+    if (template.version === versionSlot) {
+      if (typeof value.version !== 'string' || !versionValue.test(value.version)) return false
+      return isDeepStrictEqual({ ...template, version: value.version }, value)
+    }
+    if (template.version === learnV2VersionSlot) {
+      if (typeof value.version !== 'string' || !learnV2VersionValue.test(value.version)) return false
+      return isDeepStrictEqual({ ...template, version: value.version }, value)
+    }
+    return isDeepStrictEqual(template, value)
   })
+}
+
+function sourceTableName(source: string): string | undefined {
+  const dot = source.indexOf('.')
+  return dot > 0 ? source.slice(0, dot) : undefined
+}
+
+export function matchDisabledError(observed: Observation, tables: ReadonlySet<string>): { message: string } | undefined {
+  if (observed.outcome.kind !== 'error' || typeof observed.outcome.value !== 'string') return
+  const message = observed.outcome.value
+  const rule = DISABLED_ERRORS.find(entry => entry.message === message)
+  if (!rule) return
+  if (rule.requireEmptyMeasurementRead) {
+    if (!observed.reads.length) return
+    const allEmptyMeasurement = observed.reads.every((read) => {
+      const table = sourceTableName(read.source)
+      return read.component === '' && read.documents === 0 && Boolean(table && tables.has(table))
+    })
+    if (!allEmptyMeasurement) return
+  } else if (observed.reads.length !== 0) {
+    return
+  }
+  return { message: rule.message }
 }
 
 export function measurementPlaneTables(schemas: JSONValue): Set<string> {
   const root = record(schemas) ? schemas[''] : undefined
   const tables = record(root) && Array.isArray(root.tables) ? root.tables : undefined
   if (!tables?.length) throw new Error('Inert proofs need the root schema tables')
-  return new Set(tables.flatMap(table => record(table) && typeof table.tableName === 'string' && isLearnMeasurementCollection(table.tableName)
+  return new Set(tables.flatMap(table => record(table) && typeof table.tableName === 'string' && isMeasurementPlaneTable(table.tableName)
     ? [table.tableName] : []))
 }
 
-export function requiredMeasurementIds(validator: JSONValue | undefined, tables: ReadonlySet<string>, at: string[] = []): { path: string[], table: string }[] {
+export type RequiredMeasurementId = { path: string[], table: string, array?: boolean }
+
+export function requiredMeasurementIds(validator: JSONValue | undefined, tables: ReadonlySet<string>, at: string[] = []): RequiredMeasurementId[] {
   if (!record(validator)) return []
   if (validator.type === 'id') {
     return at.length && typeof validator.tableName === 'string' && tables.has(validator.tableName) ? [{ path: at, table: validator.tableName }] : []
+  }
+  if (validator.type === 'array') {
+    if (!at.length || !record(validator.value) || validator.value.type !== 'id') return []
+    return typeof validator.value.tableName === 'string' && tables.has(validator.value.tableName)
+      ? [{ path: at, table: validator.value.tableName, array: true }]
+      : []
+  }
+  if (validator.type === 'union') {
+    if (!Array.isArray(validator.value) || !validator.value.length) return []
+    const branches = validator.value.map(branch => requiredMeasurementIds(branch, tables, at))
+    if (branches.some(entries => entries.length === 0)) return []
+    const seen = new Set<string>()
+    const combined: RequiredMeasurementId[] = []
+    for (const entries of branches) {
+      for (const entry of entries) {
+        const key = `${entry.path.join('\u0000')}\u0001${entry.table}\u0001${entry.array ? '1' : '0'}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          combined.push(entry)
+        }
+      }
+    }
+    return combined
   }
   if (validator.type !== 'object' || !record(validator.value)) return []
   return Object.entries(validator.value).flatMap(([key, field]) =>
@@ -85,9 +173,18 @@ function measurementOnlyReason(validator: JSONValue | undefined, tables: Readonl
   return measurementOnly ? measurementOnly() : 'no call-graph analysis'
 }
 
-// Proof (a) is a recognized capability-disabled envelope. Proof (b) is a required
-// v.id() argument of a measurement-plane table whose row ordinary state cannot hold.
+function matchesAbsentMeasurementId(value: JSONValue | undefined, entry: RequiredMeasurementId, initial: Snapshot): boolean {
+  if (entry.array) {
+    return Array.isArray(value) && value.length >= 1 && value.every(item => absentId(item, entry.table, initial))
+  }
+  return absentId(value, entry.table, initial)
+}
+
+// Proof (a) is a recognized capability-disabled envelope or disabled error.
+// Proof (b) is a required v.id() (or union/array thereof) of a measurement-plane table whose row ordinary state cannot hold.
 // Proof (c) is a resolved call graph that only touches measurement-plane tables.
+// Proof (d) is a resolved read-only call graph with zero Convex writes.
+// Proof (e) is a scheduled/cron entry whose handler requires ctx.auth.getUserIdentity() and throws before any read or write.
 export function inertProof(options: {
   item: Pick<CapturedCase, 'definition' | 'initial'>
   args: JSONValue
@@ -95,14 +192,23 @@ export function inertProof(options: {
   validator: JSONValue | undefined
   tables: ReadonlySet<string>
   measurementOnly?: () => string | undefined
+  readOnly?: () => string | undefined
+  scheduledRequiresAuth?: () => string | undefined
 }): InertProof {
   const { item: { definition, initial }, args, observed, validator, tables } = options
   assertWithoutEffects(definition.id, observed, 'base')
   if (observed.outcome.kind === 'return' && isDisabledResponse(observed.outcome.value)) return { kind: 'disabled-response' }
-  const id = requiredMeasurementIds(validator, tables).find(({ path, table }) => absentId(valueAt(args, path), table, initial))
-  if (id) return { kind: 'measurement-id', ...id }
+  const disabledErr = matchDisabledError(observed, tables)
+  if (disabledErr) return { kind: 'disabled-error', message: disabledErr.message }
+  const id = requiredMeasurementIds(validator, tables).find(entry => matchesAbsentMeasurementId(valueAt(args, entry.path), entry, initial))
+  if (id) return { kind: 'measurement-id', path: id.path, table: id.table, ...(id.array ? { array: true } : {}) }
   const reason = measurementOnlyReason(validator, tables, options.measurementOnly)
   if (!reason) return { kind: 'measurement-only' }
+  if (options.readOnly && options.readOnly() === undefined) return { kind: 'read-only-call-graph' }
+  if (observed.outcome.kind === 'error' && observed.reads.length === 0
+    && options.scheduledRequiresAuth && options.scheduledRequiresAuth() === undefined) {
+    return { kind: 'scheduled-requires-auth' }
+  }
   throw new Error(`${definition.id} inertWhileOff needs an allowlisted disabled response, a required measurement-plane id argument, `
     + `or a measurement-only call graph (${reason})`)
 }
@@ -113,6 +219,8 @@ export function assertInertReplay(options: {
   validator: JSONValue | undefined
   tables: ReadonlySet<string>
   measurementOnly?: () => string | undefined
+  readOnly?: () => string | undefined
+  scheduledRequiresAuth?: () => string | undefined
 }) {
   const { item, actual, validator, tables } = options
   if (!item.definition.inertWhileOff) return
@@ -123,10 +231,27 @@ export function assertInertReplay(options: {
   if (proof.kind === 'disabled-response' && !(actual.outcome.kind === 'return' && isDisabledResponse(actual.outcome.value))) {
     throw new Error(`${id} inertWhileOff disabled response changed on the PR`)
   }
+  if (proof.kind === 'disabled-error') {
+    const matched = matchDisabledError(actual, tables)
+    if (!matched || matched.message !== proof.message) {
+      throw new Error(`${id} inertWhileOff disabled error changed on the PR`)
+    }
+  }
   if (proof.kind === 'measurement-id'
-    && !requiredMeasurementIds(validator, tables).some(({ path, table }) => table === proof.table && isDeepStrictEqual(path, proof.path))) {
+    && !requiredMeasurementIds(validator, tables).some(({ path, table, array }) =>
+      table === proof.table && Boolean(array) === Boolean(proof.array) && isDeepStrictEqual(path, proof.path))) {
     throw new Error(`${id} inertWhileOff measurement id is no longer required on the PR`)
   }
   const reason = proof.kind === 'measurement-only' ? measurementOnlyReason(validator, tables, options.measurementOnly) : undefined
   if (reason) throw new Error(`${id} inertWhileOff call graph is no longer measurement-only on the PR (${reason})`)
+  if (proof.kind === 'read-only-call-graph') {
+    const roReason = options.readOnly ? options.readOnly() : 'no call-graph analysis'
+    if (roReason) throw new Error(`${id} inertWhileOff call graph is no longer read-only on the PR (${roReason})`)
+  }
+  if (proof.kind === 'scheduled-requires-auth') {
+    const authReason = options.scheduledRequiresAuth ? options.scheduledRequiresAuth() : 'no call-graph analysis'
+    if (actual.outcome.kind !== 'error' || actual.reads.length !== 0 || authReason) {
+      throw new Error(`${id} inertWhileOff scheduled auth guard changed on the PR${authReason ? ` (${authReason})` : ''}`)
+    }
+  }
 }

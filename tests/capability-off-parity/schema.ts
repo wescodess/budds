@@ -13,6 +13,7 @@ export type SchemaChanges = {
   indexes: ReadonlySet<string>
   components: ReadonlySet<string>
   optionalFields?: ReadonlyMap<string, readonly string[]>
+  addedIndexes?: ReadonlyMap<string, readonly string[]>
 }
 const indexKeys = ['indexes', 'stagedDbIndexes', 'searchIndexes', 'stagedSearchIndexes', 'vectorIndexes', 'stagedVectorIndexes'] as const
 
@@ -75,6 +76,38 @@ function addedOptionalFields(previous: JSONValue, current: JSONValue): string[] 
   return added.every(name => object(nextFields[name])?.optional === true) ? added.sort() : undefined
 }
 
+// Purely additive `.index(...)` additions preserve every existing index verbatim
+// and leave search, vector, staged, and other table metadata untouched.
+function addedDbIndexes(prior: Table, next: Table): string[] | undefined {
+  const { documentType: _priorDoc, indexes: priorRaw, ...priorOther } = prior
+  const { documentType: _nextDoc, indexes: nextRaw, ...nextOther } = next
+  if (!isDeepStrictEqual(priorOther, nextOther)) return
+  if ((priorRaw !== undefined && !Array.isArray(priorRaw)) || (nextRaw !== undefined && !Array.isArray(nextRaw))) return
+  const priorList = priorRaw ?? []
+  const nextList = nextRaw ?? []
+  const isPlainDbIndex = (entry: Record<string, JSONValue>) =>
+    typeof entry.indexDescriptor === 'string'
+    && Array.isArray(entry.fields)
+    && entry.staged !== true
+    && Object.keys(entry).every(key => key === 'indexDescriptor' || key === 'fields' || (key === 'staged' && entry.staged === false))
+  const priorByName = new Map<string, JSONValue>()
+  for (const item of priorList) {
+    const entry = object(item)
+    if (!entry || !isPlainDbIndex(entry) || priorByName.has(entry.indexDescriptor as string)) return
+    priorByName.set(entry.indexDescriptor as string, item)
+  }
+  const nextByName = new Map<string, JSONValue>()
+  for (const item of nextList) {
+    const entry = object(item)
+    if (!entry || !isPlainDbIndex(entry) || nextByName.has(entry.indexDescriptor as string)) return
+    nextByName.set(entry.indexDescriptor as string, item)
+  }
+  for (const [name, item] of priorByName) {
+    if (!isDeepStrictEqual(item, nextByName.get(name))) return
+  }
+  return [...nextByName.keys()].filter(name => !priorByName.has(name)).sort()
+}
+
 export function schemaExport(schema: object): JSONValue {
   const describe = Reflect.get(schema, 'export')
   if (typeof describe !== 'function') throw new Error('Missing Convex deployment schema export')
@@ -105,7 +138,7 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
   try {
     assertAdditiveSchema(before, after)
   } catch {
-    return { additive: false, tables: new Set(), modifiedTables: new Set(), indexes: new Set(), components: new Set(), optionalFields: new Map() }
+    return { additive: false, tables: new Set(), modifiedTables: new Set(), indexes: new Set(), components: new Set(), optionalFields: new Map(), addedIndexes: new Map() }
   }
   const previousSchemas = before as Record<string, Schema>
   const currentSchemas = after as Record<string, Schema>
@@ -114,6 +147,7 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
   const indexes = new Set<string>()
   const components = new Set<string>()
   const optionalFields = new Map<string, string[]>()
+  const addedIndexes = new Map<string, string[]>()
   for (const [component, current] of Object.entries(currentSchemas)) {
     const previous = previousSchemas[component]
     if (component) {
@@ -126,11 +160,11 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
       if (!prior) {
         tables.add(next.tableName)
       } else if (!isDeepStrictEqual(prior, next)) {
-        const { documentType: before, ...priorRest } = prior
-        const { documentType: after, ...nextRest } = next
-        const added = isDeepStrictEqual(priorRest, nextRest) ? addedOptionalFields(before, after) : undefined
-        if (added?.length) {
-          optionalFields.set(next.tableName, added)
+        const addedFields = isDeepStrictEqual(prior.documentType, next.documentType) ? [] : addedOptionalFields(prior.documentType, next.documentType)
+        const addedIdx = addedDbIndexes(prior, next)
+        if (addedIdx?.length) addedIndexes.set(next.tableName, addedIdx)
+        if (addedFields !== undefined && addedIdx !== undefined) {
+          if (addedFields.length) optionalFields.set(next.tableName, addedFields)
           continue
         }
         tables.add(next.tableName)
@@ -148,5 +182,5 @@ export function describeSchemaChanges(before: JSONValue, after: JSONValue): Sche
       }
     }
   }
-  return { additive: true, tables, modifiedTables, indexes, components, optionalFields }
+  return { additive: true, tables, modifiedTables, indexes, components, optionalFields, addedIndexes }
 }
