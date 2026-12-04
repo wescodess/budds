@@ -1,5 +1,5 @@
 {
-  "base": "af38ec7e5e29a3b912aec9dcc7c9c2dc16d4ffaf",
+  "base": "5964f4c6e947ba0257566f91bf4c6ce3396262a6",
   "cases": [
     {
       "base": null,
@@ -140811,12 +140811,12 @@
       "base": {
         "fields": [
           {
-            "after": "getaddrinfo ENOTFOUND ci-only-r2-bucket.r2.parity.invalid",
+            "after": "6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab",
             "at": [
               "",
               "documents",
               "00000000000000000010002documents",
-              "failureReason"
+              "contentHash"
             ]
           },
           {
@@ -140829,7 +140829,16 @@
             ]
           },
           {
-            "after": "failed",
+            "after": "sha256:6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab",
+            "at": [
+              "",
+              "documents",
+              "00000000000000000010002documents",
+              "sourceRevision"
+            ]
+          },
+          {
+            "after": "indexing",
             "at": [
               "",
               "documents",
@@ -140837,51 +140846,87 @@
               "status"
             ],
             "before": "processing"
-          },
-          {
-            "after": {
-              "_creationTime": 1790856000000.003,
-              "_id": "000000000000010003pendingCleanup",
-              "attempts": 0,
-              "documentId": "00000000000000000010002documents",
-              "kind": "r2",
-              "r2Key": "fixture.invalid_today-learner/0000000000000000000010001folders/00000000000000000010002documents.md",
-              "userId": "https://fixture.invalid|today-learner"
-            },
-            "at": [
-              "",
-              "pendingCleanup",
-              "000000000000010003pendingCleanup"
-            ]
-          },
-          {
-            "after": {
-              "_creationTime": 1790856000000.004,
-              "_id": "000000000000010004pendingCleanup",
-              "attempts": 0,
-              "documentId": "00000000000000000010002documents",
-              "kind": "ai-search",
-              "r2Key": "fixture.invalid_today-learner/0000000000000000000010001folders/00000000000000000010002documents.md",
-              "userId": "https://fixture.invalid|today-learner"
-            },
-            "at": [
-              "",
-              "pendingCleanup",
-              "000000000000010004pendingCleanup"
-            ]
           }
         ],
         "outbound": [
           {
-            "body": "",
+            "body": "R3Jhdml0eSBhdHRyYWN0cyBtYXNzZXMgdG93YXJkIGVhY2ggb3RoZXIu",
             "headers": [
               [
+                "amz-sdk-invocation-id",
+                "713ae309-2f7a-44ab-8036-f86728f11d28"
+              ],
+              [
+                "amz-sdk-request",
+                "attempt=1; max=3"
+              ],
+              [
                 "authorization",
-                "Bearer ci-only-ai-search-token-00000000"
+                "AWS4-HMAC-SHA256 Credential=ci-only-r2-access-key-00000000/20261001/auto/s3/aws4_request, SignedHeaders=amz-sdk-invocation-id;amz-sdk-request;content-length;content-type;host;x-amz-checksum-crc32;x-amz-content-sha256;x-amz-date;x-amz-meta-contenthash;x-amz-meta-documentid;x-amz-meta-filename;x-amz-meta-folderid;x-amz-meta-sourcerevision;x-amz-meta-userid;x-amz-sdk-checksum-algorithm;x-amz-user-agent, Signature=42b81da56fd017142707b3a0500a0b43149f74c837bbf613e02b9e7c264101f2"
+              ],
+              [
+                "content-length",
+                "42"
+              ],
+              [
+                "content-type",
+                "text/markdown"
+              ],
+              [
+                "host",
+                "ci-only-r2-bucket.r2.parity.invalid"
+              ],
+              [
+                "user-agent",
+                "aws-sdk-js/3.1029.0 ua/2.1 os/darwin#25.5.0 lang/js md/nodejs#24.20.0 md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e"
+              ],
+              [
+                "x-amz-checksum-crc32",
+                "I2dpUw=="
+              ],
+              [
+                "x-amz-content-sha256",
+                "6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab"
+              ],
+              [
+                "x-amz-date",
+                "20261001T120000Z"
+              ],
+              [
+                "x-amz-meta-contenthash",
+                "6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab"
+              ],
+              [
+                "x-amz-meta-documentid",
+                "00000000000000000010002documents"
+              ],
+              [
+                "x-amz-meta-filename",
+                "notes.md"
+              ],
+              [
+                "x-amz-meta-folderid",
+                "0000000000000000000010001folders"
+              ],
+              [
+                "x-amz-meta-sourcerevision",
+                "sha256:6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab"
+              ],
+              [
+                "x-amz-meta-userid",
+                "https://fixture.invalid|today-learner"
+              ],
+              [
+                "x-amz-sdk-checksum-algorithm",
+                "CRC32"
+              ],
+              [
+                "x-amz-user-agent",
+                "aws-sdk-js/3.1029.0"
               ]
             ],
-            "method": "GET",
-            "url": "https://api.cloudflare.com/client/v4/accounts/ci-only-cf-account-000000000000/ai-search/instances/ci-only-ai-search/items?source=r2%3Aci-only-r2-bucket&metadata_filter=%7B%22userid%22%3A%22https%3A%2F%2Ffixture.invalid%7Ctoday-learner%22%2C%22documentid%22%3A%2200000000000000000010002documents%22%7D&page=1&per_page=50&key=fixture.invalid_today-learner%2F0000000000000000000010001folders%2F00000000000000000010002documents.md"
+            "method": "PUT",
+            "url": "https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_today-learner/0000000000000000000010001folders/00000000000000000010002documents.md?x-id=PutObject"
           }
         ],
         "outcome": {
@@ -140891,14 +140936,14 @@
         "queue": [
           {
             "after": {
-              "_creationTime": 1790856000000.005,
-              "_id": "000000010005_scheduled_functions",
+              "_creationTime": 1790856000000.003,
+              "_id": "000000010003_scheduled_functions",
               "args": [
                 {
-                  "userId": "https://fixture.invalid|today-learner"
+                  "documentId": "00000000000000000010002documents"
                 }
               ],
-              "name": "accountDeletion:drainPendingCleanup",
+              "name": "documentActions:startDocumentIndexing",
               "scheduledTime": 1790856000000,
               "state": {
                 "kind": "pending"
@@ -140907,48 +140952,17 @@
             "at": [
               "",
               "_scheduled_functions",
-              "000000010005_scheduled_functions"
-            ]
-          },
-          {
-            "after": {
-              "_creationTime": 1790856000000.0059,
-              "_id": "000000010006_scheduled_functions",
-              "args": [
-                {
-                  "id": "00000000000000000010002documents"
-                }
-              ],
-              "name": "documents:removeFailedDocument",
-              "scheduledTime": 1790856010000,
-              "state": {
-                "kind": "pending"
-              }
-            },
-            "at": [
-              "",
-              "_scheduled_functions",
-              "000000010006_scheduled_functions"
+              "000000010003_scheduled_functions"
             ]
           },
           {
             "after": {
               "componentPath": "",
-              "udfPath": "accountDeletion:drainPendingCleanup"
+              "udfPath": "documentActions:startDocumentIndexing"
             },
             "at": [
               "destination",
-              ":000000010005_scheduled_functions"
-            ]
-          },
-          {
-            "after": {
-              "componentPath": "",
-              "udfPath": "documents:removeFailedDocument"
-            },
-            "at": [
-              "destination",
-              ":000000010006_scheduled_functions"
+              ":000000010003_scheduled_functions"
             ]
           }
         ],
@@ -140959,17 +140973,10 @@
             "documents": 1,
             "range": false,
             "source": "documents.read_for_write"
-          },
-          {
-            "bytes": 208,
-            "component": "",
-            "documents": 1,
-            "range": true,
-            "source": "documents.by_id"
           }
         ],
-        "scheduled": 2,
-        "writes": 5
+        "scheduled": 1,
+        "writes": 2
       },
       "definition": {
         "entry": "convex:documentActions:ingestText",
@@ -141044,20 +141051,14 @@
         "outbound": [
           {
             "body": "",
+            "bodyIncludes": "Gravity attracts masses toward each other.",
             "headers": {
               "etag": "\"parity-r2-etag\""
             },
             "method": "PUT",
+            "once": true,
             "status": 200,
-            "urlPrefix": "https://ci-only-r2-bucket.r2.parity.invalid/"
-          },
-          {
-            "body": "{\"success\":true,\"result\":{\"job_id\":\"parity-sync-1\"}}",
-            "headers": {
-              "content-type": "application/json"
-            },
-            "status": 200,
-            "urlPrefix": "https://api.cloudflare.com/"
+            "urlPrefix": "https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_today-learner/"
           }
         ]
       }
@@ -141066,12 +141067,12 @@
       "base": {
         "fields": [
           {
-            "after": "getaddrinfo ENOTFOUND ci-only-r2-bucket.r2.parity.invalid",
+            "after": "6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab",
             "at": [
               "",
               "documents",
               "00000000000000000010002documents",
-              "failureReason"
+              "contentHash"
             ]
           },
           {
@@ -141084,7 +141085,16 @@
             ]
           },
           {
-            "after": "failed",
+            "after": "sha256:6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab",
+            "at": [
+              "",
+              "documents",
+              "00000000000000000010002documents",
+              "sourceRevision"
+            ]
+          },
+          {
+            "after": "indexing",
             "at": [
               "",
               "documents",
@@ -141092,51 +141102,87 @@
               "status"
             ],
             "before": "processing"
-          },
-          {
-            "after": {
-              "_creationTime": 1790856000000.003,
-              "_id": "000000000000010003pendingCleanup",
-              "attempts": 0,
-              "documentId": "00000000000000000010002documents",
-              "kind": "r2",
-              "r2Key": "fixture.invalid_today-learner/0000000000000000000010001folders/00000000000000000010002documents.md",
-              "userId": "https://fixture.invalid|today-learner"
-            },
-            "at": [
-              "",
-              "pendingCleanup",
-              "000000000000010003pendingCleanup"
-            ]
-          },
-          {
-            "after": {
-              "_creationTime": 1790856000000.004,
-              "_id": "000000000000010004pendingCleanup",
-              "attempts": 0,
-              "documentId": "00000000000000000010002documents",
-              "kind": "ai-search",
-              "r2Key": "fixture.invalid_today-learner/0000000000000000000010001folders/00000000000000000010002documents.md",
-              "userId": "https://fixture.invalid|today-learner"
-            },
-            "at": [
-              "",
-              "pendingCleanup",
-              "000000000000010004pendingCleanup"
-            ]
           }
         ],
         "outbound": [
           {
-            "body": "",
+            "body": "R3Jhdml0eSBhdHRyYWN0cyBtYXNzZXMgdG93YXJkIGVhY2ggb3RoZXIu",
             "headers": [
               [
+                "amz-sdk-invocation-id",
+                "713ae309-2f7a-44ab-8036-f86728f11d28"
+              ],
+              [
+                "amz-sdk-request",
+                "attempt=1; max=3"
+              ],
+              [
                 "authorization",
-                "Bearer ci-only-ai-search-token-00000000"
+                "AWS4-HMAC-SHA256 Credential=ci-only-r2-access-key-00000000/20261001/auto/s3/aws4_request, SignedHeaders=amz-sdk-invocation-id;amz-sdk-request;content-length;content-type;host;x-amz-checksum-crc32;x-amz-content-sha256;x-amz-date;x-amz-meta-contenthash;x-amz-meta-documentid;x-amz-meta-filename;x-amz-meta-folderid;x-amz-meta-sourcerevision;x-amz-meta-userid;x-amz-sdk-checksum-algorithm;x-amz-user-agent, Signature=42b81da56fd017142707b3a0500a0b43149f74c837bbf613e02b9e7c264101f2"
+              ],
+              [
+                "content-length",
+                "42"
+              ],
+              [
+                "content-type",
+                "text/markdown"
+              ],
+              [
+                "host",
+                "ci-only-r2-bucket.r2.parity.invalid"
+              ],
+              [
+                "user-agent",
+                "aws-sdk-js/3.1029.0 ua/2.1 os/darwin#25.5.0 lang/js md/nodejs#24.20.0 md/tsc#5.9.3 api/s3#3.1029.0 m/N,Z,b,U,E,e"
+              ],
+              [
+                "x-amz-checksum-crc32",
+                "I2dpUw=="
+              ],
+              [
+                "x-amz-content-sha256",
+                "6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab"
+              ],
+              [
+                "x-amz-date",
+                "20261001T120000Z"
+              ],
+              [
+                "x-amz-meta-contenthash",
+                "6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab"
+              ],
+              [
+                "x-amz-meta-documentid",
+                "00000000000000000010002documents"
+              ],
+              [
+                "x-amz-meta-filename",
+                "notes.md"
+              ],
+              [
+                "x-amz-meta-folderid",
+                "0000000000000000000010001folders"
+              ],
+              [
+                "x-amz-meta-sourcerevision",
+                "sha256:6ee0af711abc5b79aa39ae1510eaea12deb79ccfd2c04b7289081430a5bcadab"
+              ],
+              [
+                "x-amz-meta-userid",
+                "https://fixture.invalid|today-learner"
+              ],
+              [
+                "x-amz-sdk-checksum-algorithm",
+                "CRC32"
+              ],
+              [
+                "x-amz-user-agent",
+                "aws-sdk-js/3.1029.0"
               ]
             ],
-            "method": "GET",
-            "url": "https://api.cloudflare.com/client/v4/accounts/ci-only-cf-account-000000000000/ai-search/instances/ci-only-ai-search/items?source=r2%3Aci-only-r2-bucket&metadata_filter=%7B%22userid%22%3A%22https%3A%2F%2Ffixture.invalid%7Ctoday-learner%22%2C%22documentid%22%3A%2200000000000000000010002documents%22%7D&page=1&per_page=50&key=fixture.invalid_today-learner%2F0000000000000000000010001folders%2F00000000000000000010002documents.md"
+            "method": "PUT",
+            "url": "https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_today-learner/0000000000000000000010001folders/00000000000000000010002documents.md?x-id=PutObject"
           }
         ],
         "outcome": {
@@ -141146,14 +141192,14 @@
         "queue": [
           {
             "after": {
-              "_creationTime": 1790856000000.005,
-              "_id": "000000010005_scheduled_functions",
+              "_creationTime": 1790856000000.003,
+              "_id": "000000010003_scheduled_functions",
               "args": [
                 {
-                  "userId": "https://fixture.invalid|today-learner"
+                  "documentId": "00000000000000000010002documents"
                 }
               ],
-              "name": "accountDeletion:drainPendingCleanup",
+              "name": "documentActions:startDocumentIndexing",
               "scheduledTime": 1790856000000,
               "state": {
                 "kind": "pending"
@@ -141162,48 +141208,17 @@
             "at": [
               "",
               "_scheduled_functions",
-              "000000010005_scheduled_functions"
-            ]
-          },
-          {
-            "after": {
-              "_creationTime": 1790856000000.0059,
-              "_id": "000000010006_scheduled_functions",
-              "args": [
-                {
-                  "id": "00000000000000000010002documents"
-                }
-              ],
-              "name": "documents:removeFailedDocument",
-              "scheduledTime": 1790856010000,
-              "state": {
-                "kind": "pending"
-              }
-            },
-            "at": [
-              "",
-              "_scheduled_functions",
-              "000000010006_scheduled_functions"
+              "000000010003_scheduled_functions"
             ]
           },
           {
             "after": {
               "componentPath": "",
-              "udfPath": "accountDeletion:drainPendingCleanup"
+              "udfPath": "documentActions:startDocumentIndexing"
             },
             "at": [
               "destination",
-              ":000000010005_scheduled_functions"
-            ]
-          },
-          {
-            "after": {
-              "componentPath": "",
-              "udfPath": "documents:removeFailedDocument"
-            },
-            "at": [
-              "destination",
-              ":000000010006_scheduled_functions"
+              ":000000010003_scheduled_functions"
             ]
           }
         ],
@@ -141214,17 +141229,10 @@
             "documents": 1,
             "range": false,
             "source": "documents.read_for_write"
-          },
-          {
-            "bytes": 208,
-            "component": "",
-            "documents": 1,
-            "range": true,
-            "source": "documents.by_id"
           }
         ],
-        "scheduled": 2,
-        "writes": 5
+        "scheduled": 1,
+        "writes": 2
       },
       "definition": {
         "entry": "scheduled:convex:documentActions:ingestText",
@@ -141299,20 +141307,14 @@
         "outbound": [
           {
             "body": "",
+            "bodyIncludes": "Gravity attracts masses toward each other.",
             "headers": {
               "etag": "\"parity-r2-etag\""
             },
             "method": "PUT",
+            "once": true,
             "status": 200,
-            "urlPrefix": "https://ci-only-r2-bucket.r2.parity.invalid/"
-          },
-          {
-            "body": "{\"success\":true,\"result\":{\"job_id\":\"parity-sync-1\"}}",
-            "headers": {
-              "content-type": "application/json"
-            },
-            "status": 200,
-            "urlPrefix": "https://api.cloudflare.com/"
+            "urlPrefix": "https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_today-learner/"
           }
         ]
       }

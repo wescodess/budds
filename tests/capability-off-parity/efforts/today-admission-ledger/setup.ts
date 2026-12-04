@@ -931,6 +931,18 @@ async function betterAuthSessionFixture(t: Backend) {
   return { authUserId, cookie }
 }
 
+// PutObjectCommand from uploadToR2AndSync: virtual-hosted bucket on the pinned R2 endpoint,
+// keyed by the sanitized learner segment, carrying the ingested text body.
+const ingestTextR2Put = {
+  method: 'PUT',
+  urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/fixture.invalid_today-learner/',
+  bodyIncludes: 'Gravity attracts masses toward each other.',
+  once: true,
+  status: 200,
+  headers: { etag: '"parity-r2-etag"' },
+  body: '',
+}
+
 export const setup = {
   // Cron & Today
   async 'coverage-cron-disabled'(t) {
@@ -2770,21 +2782,7 @@ export const setup = {
         filename: 'notes.md',
         text: 'Gravity attracts masses toward each other.',
       },
-      outbound: [
-        {
-          method: 'PUT',
-          urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/',
-          status: 200,
-          headers: { etag: '"parity-r2-etag"' },
-          body: '',
-        },
-        {
-          urlPrefix: 'https://api.cloudflare.com/',
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ success: true, result: { job_id: 'parity-sync-1' } }),
-        },
-      ],
+      outbound: [ingestTextR2Put],
     }
   },
   async 'scheduled-doc-actions-ingest-text'(t) {
@@ -2797,21 +2795,7 @@ export const setup = {
         filename: 'notes.md',
         text: 'Gravity attracts masses toward each other.',
       },
-      outbound: [
-        {
-          method: 'PUT',
-          urlPrefix: 'https://ci-only-r2-bucket.r2.parity.invalid/',
-          status: 200,
-          headers: { etag: '"parity-r2-etag"' },
-          body: '',
-        },
-        {
-          urlPrefix: 'https://api.cloudflare.com/',
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ success: true, result: { job_id: 'parity-sync-1' } }),
-        },
-      ],
+      outbound: [ingestTextR2Put],
     }
   },
   async 'nitro-audio-generate'(t) {
