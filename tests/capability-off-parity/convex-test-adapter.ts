@@ -253,14 +253,33 @@ export async function observe<T>(run: () => Promise<T>) {
 }
 
 const measurementPurposes = new Set(['measurement_cold', 'measurement_delayed', 'retained_transfer', 'calibration'])
+const extraMeasurementTables = new Set(['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits'])
+const personalExportPolicyVersion = 'learn-v2.personal-export.v1'
+
+function isOrdinaryPersonalExportExposure(row: JSONValue): boolean {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false
+  const record = row as Record<string, JSONValue>
+  return record.policyVersion === personalExportPolicyVersion
+    && record.provenanceVersion === personalExportPolicyVersion
+    && record.status === 'granted'
+    && record.purpose === 'imported'
+    && record.assessmentOpportunityId === undefined
+    && record.assignmentId === undefined
+    && record.caseId === undefined
+    && record.practiceHelp === undefined
+}
 
 export function assertOrdinaryState(initial: Snapshot) {
   const tables = initial.components['']?.tables ?? {}
   for (const [table, rows] of Object.entries(tables)) {
-    if (isLearnMeasurementCollection(table) && Object.keys(rows).length) {
-      throw new Error(`Ordinary fixtures cannot start with stored measurement work in ${table}`)
+    const entries = Object.values(rows)
+    if ((isLearnMeasurementCollection(table) || extraMeasurementTables.has(table)) && entries.length) {
+      const allowed = table === 'learnAssessmentExposures' && entries.every(isOrdinaryPersonalExportExposure)
+      if (!allowed) {
+        throw new Error(`Ordinary fixtures cannot start with stored measurement work in ${table}`)
+      }
     }
-    for (const row of Object.values(rows)) {
+    for (const row of entries) {
       const { assessmentPurpose, purpose } = row as { assessmentPurpose?: string, purpose?: { kind?: string } | string }
       const kind = typeof purpose === 'string' ? purpose : purpose?.kind
       if (measurementPurposes.has(assessmentPurpose ?? '') || measurementPurposes.has(kind ?? '')) {

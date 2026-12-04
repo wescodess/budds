@@ -1,6 +1,7 @@
-import { existsSync, globSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, globSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { builtinModules } from 'node:module'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import ts from 'typescript'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -37,9 +38,23 @@ const convexHandlerWrappers = new Set([
   'defineTeachingRead', 'defineTeachingMutation',
 ])
 const pureConstructors = new Set(['Set', 'Map', 'RegExp', 'URL', 'TextEncoder', 'TextDecoder'])
-const pureCallees = new Set([
-  'Symbol', 'query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction',
-  'defineTeachingRead', 'defineTeachingMutation', 'disclosureLiterals', 'createClient', 'defineEventHandler', 'defineLearnV2Handler',
+const pureLockedSpecifiers = new Set(['convex/values', 'convex/server', 'zod'])
+const pureReadMethods = new Set([
+  'join', 'trim', 'split', 'slice', 'concat',
+  'has', 'includes', 'startsWith', 'endsWith', 'indexOf', 'toLowerCase', 'toUpperCase', 'at',
+])
+const nonEscapingQueryMethods = new Set([
+  'includes', 'indexOf', 'lastIndexOf', 'join',
+  'has', 'startsWith', 'endsWith', 'trim', 'toLowerCase', 'toUpperCase',
+])
+const safeImmutableReadMethods = new Set([
+  ...nonEscapingQueryMethods,
+  'some', 'every', 'find', 'map', 'filter', 'flatMap',
+  'slice', 'concat', 'entries', 'keys', 'values', 'at', 'test', 'split',
+])
+const mutatingPropertyMethods = new Set([
+  'push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin',
+  'set', 'add', 'delete', 'clear',
 ])
 const builtin = new Set(builtinModules.flatMap(name => [name, `node:${name}`]))
 const runtimeSource = /\.[cm]?[jt]sx?$/u
@@ -80,6 +95,7 @@ type BindingInfo = {
   isConstSymbol: boolean
   isConst: boolean
   constInit?: ts.Expression
+  forOfIterable?: ts.Expression
   initSources?: InitSource[]
   fnNode?: ts.FunctionLikeDeclarationBase
   mutated: boolean
@@ -98,8 +114,10 @@ type ModuleLookup = {
   readModule: (file: string) => { parsed: ParsedModule, resolve: (specifier: string) => string | undefined } | undefined
   capabilityFlags?: () => Readonly<Record<string, boolean>> | undefined
   teachingDeliveryResult?: () => boolean | undefined
+  capabilityPredicateResult?: (file: string, exportName: string) => boolean | undefined
   resolveExportedType?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
   resolveExportedReturnRoles?: (file: string, exportName: string, seen?: Set<string>) => Set<ReceiverRole>
+  isPureCallee?: (file: string, exportName: string) => boolean
   provedModules?: ReadonlyMap<string, ProvedStatus>
 }
 
@@ -120,6 +138,121 @@ export function isRuntimeChange(file: string) {
     && !docOnlyPath.test(file)
     && !/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(file)
     && !/^vitest[.\w-]*\.ts$/u.test(file)
+}
+
+const crossEffortAliasPrefix = /(?:^|\/)tests\/capability-off-parity\/efforts\/(.+)$/u
+
+function resolveRealPath(target: string): string {
+  const tail: string[] = []
+  let cur = resolve(target)
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) return cur
+    tail.push(basename(cur))
+    cur = parent
+  }
+  return tail.length ? join(realpathSync(cur), ...tail.reverse()) : realpathSync(cur)
+}
+
+function isImportMetaNode(node: ts.Expression): boolean {
+  return ts.isMetaProperty(node) && node.keywordToken === SK.ImportKeyword
+}
+
+// Effort folders must stay self-contained so editing one effort cannot silently
+// alter another effort without replaying it.
+export function assertIsolatedEfforts(effortsDir: string) {
+  if (!existsSync(effortsDir)) return
+  const effortsRoot = realpathSync(effortsDir)
+  for (const entry of readdirSync(effortsRoot, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Symlinked effort entry ${entry.name} is forbidden`)
+    }
+    if (!entry.isDirectory()) continue
+    const effort = entry.name
+    const dir = join(effortsRoot, effort)
+    const files = globSync('**/*.{ts,tsx,js,jsx,mts,mjs,cts,cjs}', { cwd: dir }).sort()
+    for (const relInEffort of files) {
+      const filePath = join(dir, relInEffort)
+      const label = `${effort}/${relInEffort}`
+      const realFile = realpathSync(filePath)
+      const relToEffort = relative(dir, realFile).replaceAll('\\', '/')
+      if (!relToEffort || relToEffort.startsWith('..') || isAbsolute(relToEffort)) {
+        throw new Error(`Symlink in effort ${label} escapes effort folder`)
+      }
+      const source = readFileSync(filePath, 'utf8')
+      const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true)
+      const checkResolved = (targetPath: string, rawSpec: string) => {
+        const realTarget = resolveRealPath(targetPath)
+        const rel = relative(effortsRoot, realTarget).replaceAll('\\', '/')
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+          const targetEffort = rel.split('/')[0]
+          if (targetEffort && targetEffort !== effort) {
+            throw new Error(`Cross-effort import from ${label} to effort ${targetEffort}: ${rawSpec}`)
+          }
+        }
+      }
+      const checkSpecifier = (spec: string) => {
+        const stripped = spec.replace(/[?#].*$/u, '')
+        if (stripped.startsWith('file://')) {
+          let targetPath: string
+          try {
+            targetPath = fileURLToPath(stripped)
+          } catch {
+            throw new Error(`Invalid file URL import in effort ${label}: ${spec}`)
+          }
+          checkResolved(targetPath, spec)
+          return
+        }
+        if (stripped.startsWith('.') || isAbsolute(stripped)) {
+          checkResolved(resolve(dirname(filePath), stripped), spec)
+          return
+        }
+        const aliasMatch = crossEffortAliasPrefix.exec(stripped.replaceAll('\\', '/'))
+        if (aliasMatch) {
+          checkResolved(resolve(effortsRoot, aliasMatch[1]!), spec)
+        }
+      }
+      const scan = (node: ts.Node) => {
+        if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+          if (ts.isStringLiteralLike(node.moduleSpecifier)) checkSpecifier(node.moduleSpecifier.text)
+          else throw new Error(`Dynamic module specifier in effort ${label} is forbidden`)
+        } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+          if (ts.isStringLiteralLike(node.moduleReference.expression)) checkSpecifier(node.moduleReference.expression.text)
+          else throw new Error(`Dynamic require in effort ${label} is forbidden`)
+        } else if (ts.isImportTypeNode(node)) {
+          if (ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+            checkSpecifier(node.argument.literal.text)
+          }
+        } else if (ts.isCallExpression(node)) {
+          if (node.expression.kind === SK.ImportKeyword) {
+            const arg = node.arguments[0]
+            if (arg && ts.isStringLiteralLike(arg)) checkSpecifier(arg.text)
+            else throw new Error(`Dynamic import in effort ${label} is forbidden`)
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
+            const arg = node.arguments[0]
+            if (arg && ts.isStringLiteralLike(arg)) checkSpecifier(arg.text)
+            else throw new Error(`Dynamic require in effort ${label} is forbidden`)
+          } else if (ts.isPropertyAccessExpression(node.expression)
+            && ts.isIdentifier(node.expression.expression)
+            && node.expression.expression.text === 'require'
+            && node.expression.name.text === 'resolve') {
+            const arg = node.arguments[0]
+            if (arg && ts.isStringLiteralLike(arg)) checkSpecifier(arg.text)
+            else throw new Error(`Dynamic require.resolve in effort ${label} is forbidden`)
+          } else if (ts.isPropertyAccessExpression(node.expression)
+            && (node.expression.name.text === 'glob' || node.expression.name.text === 'globEager')
+            && isImportMetaNode(node.expression.expression)) {
+            throw new Error(`import.meta.glob in effort ${label} is forbidden`)
+          } else if (ts.isElementAccessExpression(node.expression)
+            && isImportMetaNode(node.expression.expression)) {
+            throw new Error(`import.meta.glob in effort ${label} is forbidden`)
+          }
+        }
+        forEachChild(node, scan)
+      }
+      scan(sf)
+    }
+  }
 }
 
 export type EdgeTarget = { file: string, symbol: string }
@@ -229,21 +362,158 @@ function parseEmitted(file: string, source: string): ParsedEmitted | undefined {
 }
 
 // Type-only edits, comments and formatting do not reach the emitted module.
-// Functions and registrations are compared one by one; every other top-level
-// statement is module state compared as a whole.
+// Functions, registrations, and pure top-level const/class bindings are compared
+// one by one; mutable containers (Map/Set), let/var, and side-effecting statements
+// remain module state compared as a whole.
 function emittedModule(
   parsed: ParsedEmitted,
   builder: (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => boolean,
+  pureFactory?: (local: string, binding: { specifier: string, imported: string }) => boolean,
+  isConvexExport?: (name: string) => boolean,
+  readOnlyCallee?: (callee: ts.Identifier, binding: { specifier: string, imported: string } | undefined) => boolean,
 ): EmittedModule | undefined {
   const { emitted, printer, bindings, order, sideEffects } = parsed
   const print = (node: ts.Node) => printer.printNode(ts.EmitHint.Unspecified, node, emitted)
   const module: EmittedModule = { bindings, order, sideEffects, functions: new Map(), state: [], exports: new Map(), wildcard: false }
-  const registration = (node: ts.Expression | undefined, exportedName: string | undefined) => !!node && ts.isCallExpression(node) && ts.isIdentifier(node.expression)
-    && node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0]!) && isPureExpression(node.arguments[0]!)
-    && module.bindings.has(node.expression.text) && builder(node.expression.text, module.bindings.get(node.expression.text)!, exportedName)
-  const addFunction = (name: string, text: string, node: ts.Node) => {
+  const isRegistrationCall = (node: ts.CallExpression, exportedName: string | undefined): boolean => {
+    if (!ts.isIdentifier(node.expression) || node.arguments.length < 1) return false
+    const name = node.expression.text
+    const binding = module.bindings.get(name)
+    if (!binding || isNameShadowedAt(node.expression, name, 'import') || !builder(name, binding, exportedName)) return false
+    return node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+  }
+  const isPureFactoryCall = (node: ts.CallExpression): boolean => {
+    if (!ts.isIdentifier(node.expression)) return false
+    const name = node.expression.text
+    const binding = module.bindings.get(name)
+    if (binding) {
+      return !isNameShadowedAt(node.expression, name, 'import')
+        && Boolean(pureFactory?.(name, binding))
+        && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+    }
+    return name === 'Symbol'
+      && !isNameShadowedAt(node.expression, 'Symbol', 'global')
+      && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+  }
+  const isPureConstValue = (node: ts.Expression): boolean => {
+    const expr = unwrapExpression(node)
+    if (isPrimitiveValueExpr(expr) || ts.isIdentifier(expr)
+      || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+      return true
+    }
+    if (ts.isClassExpression(expr)) return isPureClassLike(expr, isPureConstValue)
+    if (ts.isPrefixUnaryExpression(expr)) {
+      return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken
+        && isPureConstValue(expr.operand)
+    }
+    if (ts.isBinaryExpression(expr)) {
+      return !isAssignmentOperator(expr.operatorToken.kind)
+        && isPureConstValue(expr.left) && isPureConstValue(expr.right)
+    }
+    if (ts.isConditionalExpression(expr)) {
+      return isPureConstValue(expr.condition) && isPureConstValue(expr.whenTrue) && isPureConstValue(expr.whenFalse)
+    }
+    if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => isPureConstValue(span.expression))
+    if (ts.isArrayLiteralExpression(expr)) {
+      return expr.elements.every(el => ts.isSpreadElement(el) ? isPureConstValue(el.expression) : isPureConstValue(el))
+    }
+    if (ts.isObjectLiteralExpression(expr)) {
+      return expr.properties.every((prop) => {
+        if (prop.name && ts.isComputedPropertyName(prop.name) && !isPureConstValue(prop.name.expression)) return false
+        if (ts.isPropertyAssignment(prop)) return isPureConstValue(prop.initializer)
+        if (ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop) || ts.isAccessor(prop)) return true
+        if (ts.isSpreadAssignment(prop)) return isPureConstValue(prop.expression)
+        return false
+      })
+    }
+    if (ts.isPropertyAccessExpression(expr)) return isPureConstValue(expr.expression)
+    if (ts.isElementAccessExpression(expr)) {
+      return isPureConstValue(expr.expression) && isPureConstValue(expr.argumentExpression)
+    }
+    if (ts.isCallExpression(expr)) {
+      if (isPureValidatorChain(expr, isPureConstValue, module.bindings)) return true
+      if (isRegistrationCall(expr, undefined) || isPureFactoryCall(expr)) return true
+      const callee = unwrapExpression(expr.expression)
+      if (ts.isPropertyAccessExpression(callee)) {
+        return isPurePropertyMethodCall(expr, callee, isPureConstValue)
+      }
+    }
+    return false
+  }
+  const isKnownImmutableFactoryCall = (node: ts.CallExpression): boolean => {
+    if (!ts.isIdentifier(node.expression)) return false
+    const name = node.expression.text
+    const binding = module.bindings.get(name)
+    if (binding) {
+      return !isNameShadowedAt(node.expression, name, 'import')
+        && binding.specifier === 'convex/server' && binding.imported === 'makeFunctionReference'
+        && node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+    }
+    if (name === 'Symbol' && !isNameShadowedAt(node.expression, 'Symbol', 'global')) {
+      return node.arguments.every(arg => checkCallArg(arg, isPureConstValue))
+    }
+    return false
+  }
+  const isDeeplyImmutableExpr = (node: ts.Expression): boolean => {
+    const expr = unwrapExpression(node)
+    if (isPrimitiveValueExpr(expr) || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return true
+    if (ts.isCallExpression(expr)) {
+      if (isPureValidatorChain(expr, isPureConstValue, module.bindings)) return true
+      if (isRegistrationCall(expr, undefined) || isKnownImmutableFactoryCall(expr)) return true
+      const callee = unwrapExpression(expr.expression)
+      if (ts.isPropertyAccessExpression(callee)) {
+        const root = unwrapExpression(callee.expression)
+        if (ts.isIdentifier(root) && root.text === 'Object' && callee.name.text === 'freeze' && expr.arguments.length === 1) {
+          const arg = unwrapExpression(expr.arguments[0]!)
+          if (ts.isObjectLiteralExpression(arg)) {
+            return arg.properties.every(prop =>
+              (ts.isPropertyAssignment(prop) && isDeeplyImmutableExpr(prop.initializer))
+              || ts.isMethodDeclaration(prop))
+          }
+          if (ts.isArrayLiteralExpression(arg)) {
+            return arg.elements.every(el => !ts.isSpreadElement(el) && isDeeplyImmutableExpr(el))
+          }
+        }
+      }
+    }
+    return false
+  }
+  const isShallowContainerOfDeeplyImmutable = (node: ts.Expression): boolean => {
+    const expr = unwrapExpression(node)
+    if (ts.isObjectLiteralExpression(expr)) {
+      return expr.properties.every(prop =>
+        (ts.isPropertyAssignment(prop) && isDeeplyImmutableExpr(prop.initializer))
+        || ts.isMethodDeclaration(prop))
+    }
+    if (ts.isArrayLiteralExpression(expr)) {
+      return expr.elements.every(el => !ts.isSpreadElement(el) && isDeeplyImmutableExpr(el))
+    }
+    return false
+  }
+  const isReadOnlyCallee = readOnlyCallee
+    ? (callee: ts.Identifier) => readOnlyCallee(callee, module.bindings.get(callee.text))
+    : undefined
+  const classifyConst = (
+    declaration: ts.VariableDeclaration,
+    exported: boolean,
+  ): 'impure' | 'immutable' | 'mutable-pure' => {
+    if (!ts.isIdentifier(declaration.name) || !declaration.initializer) return 'impure'
+    const name = declaration.name.text
+    const init = unwrapExpression(declaration.initializer)
+    if (exported && isConvexExport?.(name)) {
+      return ts.isCallExpression(init) && isRegistrationCall(init, name) ? 'immutable' : 'impure'
+    }
+    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return 'immutable'
+    if (ts.isCallExpression(init) && isRegistrationCall(init, exported ? name : undefined)) return 'immutable'
+    if (!isPureConstValue(init)) return 'impure'
+    if (isDeeplyImmutableExpr(init)) return 'immutable'
+    const contentsDeeplyImmutable = isShallowContainerOfDeeplyImmutable(init)
+    if (!exported && !isBindingPotentiallyMutated(emitted, name, declaration, contentsDeeplyImmutable, module.bindings, isReadOnlyCallee)) return 'immutable'
+    return 'mutable-pure'
+  }
+  const addUnit = (name: string, text: string, node: ts.Node, mutable = false) => {
     if (module.functions.has(name)) return false
-    module.functions.set(name, { names: [name], text, mutable: false, refs: references(node) })
+    module.functions.set(name, { names: [name], text, mutable, refs: references(node) })
     return true
   }
   for (const statement of emitted.statements) {
@@ -253,20 +523,30 @@ function emittedModule(
     const isDefault = modifiers.some(item => item.kind === SK.DefaultKeyword)
     if (ts.isFunctionDeclaration(statement) && statement.body) {
       const name = statement.name?.text ?? 'default'
-      if (!addFunction(name, print(statement), statement)) return
+      if (!addUnit(name, print(statement), statement, false)) return
       if (exported) module.exports.set(isDefault ? 'default' : name, name)
       continue
     }
-    if (ts.isVariableStatement(statement) && (statement.declarationList.flags & NF.Const)
-      && statement.declarationList.declarations.every(item => ts.isIdentifier(item.name) && item.initializer
-        && (ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer)
-          || registration(item.initializer, exported ? item.name.text : undefined)))) {
-      for (const declaration of statement.declarationList.declarations) {
-        const name = (declaration.name as ts.Identifier).text
-        if (!addFunction(name, `${exported ? 'export ' : ''}const ${print(declaration)}`, declaration)) return
-        if (exported) module.exports.set(name, name)
-      }
+    if (ts.isClassDeclaration(statement) && statement.name && isPureClassLike(statement, isPureConstValue)) {
+      const name = statement.name.text
+      const hasStaticField = statement.members.some(member => ts.isPropertyDeclaration(member) && hasStaticModifier(member))
+      const mutable = hasStaticField || hasPropertyMutationInSubtree(emitted, name)
+      if (!addUnit(name, print(statement), statement, mutable)) return
+      if (exported) module.exports.set(isDefault ? 'default' : name, name)
       continue
+    }
+    if (ts.isVariableStatement(statement) && (statement.declarationList.flags & NF.Const)) {
+      const classifications = statement.declarationList.declarations.map(decl => classifyConst(decl, exported))
+      if (classifications.every(kind => kind !== 'impure')) {
+        for (let i = 0; i < statement.declarationList.declarations.length; i += 1) {
+          const declaration = statement.declarationList.declarations[i]!
+          const name = (declaration.name as ts.Identifier).text
+          const mutable = classifications[i] === 'mutable-pure'
+          if (!addUnit(name, `${exported ? 'export ' : ''}const ${print(declaration)}`, declaration, mutable)) return
+          if (exported) module.exports.set(name, name)
+        }
+        continue
+      }
     }
     const names: string[] = []
     let mutable = !ts.isExpressionStatement(statement) && !ts.isExportDeclaration(statement) && !ts.isExportAssignment(statement)
@@ -478,72 +758,575 @@ function hasDefaultModifier(node: ts.Node) {
   return ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some(modifier => modifier.kind === ts.SyntaxKind.DefaultKeyword))
 }
 
-function isPureExpression(node: ts.Expression): boolean {
+function hasStaticModifier(node: ts.Node) {
+  return ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some(modifier => modifier.kind === SK.StaticKeyword))
+}
+
+function isSimpleHeritageExpr(expr: ts.Expression): boolean {
+  let cur = unwrapExpression(expr)
+  while (ts.isPropertyAccessExpression(cur)) cur = unwrapExpression(cur.expression)
+  return ts.isIdentifier(cur)
+}
+
+function isPureClassLike(node: ts.ClassLikeDeclaration, checkExpr: (expr: ts.Expression) => boolean): boolean {
+  for (const clause of node.heritageClauses ?? []) {
+    if (clause.token === SK.ExtendsKeyword) {
+      for (const item of clause.types) {
+        if (!isSimpleHeritageExpr(item.expression)) return false
+      }
+    }
+  }
+  for (const member of node.members) {
+    if (ts.isClassStaticBlockDeclaration(member)) return false
+    if (member.name && ts.isComputedPropertyName(member.name) && !checkExpr(member.name.expression)) return false
+    if (ts.isPropertyDeclaration(member) && hasStaticModifier(member)) {
+      if (member.initializer && !checkExpr(member.initializer)) return false
+    }
+  }
+  return true
+}
+
+function checkCallArg(arg: ts.Expression, checkExpr: (expr: ts.Expression) => boolean): boolean {
+  return ts.isSpreadElement(arg) ? checkExpr(arg.expression) : checkExpr(arg)
+}
+
+function isPureBindingName(name: ts.BindingName, checkExpr: (expr: ts.Expression) => boolean): boolean {
+  if (ts.isIdentifier(name)) return true
+  return name.elements.every((el) => {
+    if (ts.isOmittedExpression(el)) return true
+    if (el.propertyName && ts.isComputedPropertyName(el.propertyName) && !checkExpr(el.propertyName.expression)) return false
+    if (el.initializer && !checkExpr(el.initializer)) return false
+    return isPureBindingName(el.name, checkExpr)
+  })
+}
+
+function isVerifiedValidatorRoot(
+  rootExpr: ts.Expression,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+): boolean {
+  if (!bindings) return false
+  if (ts.isIdentifier(rootExpr)) {
+    const bound = bindings.get(rootExpr.text)
+    if (!bound || isNameShadowedAt(rootExpr, rootExpr.text, 'import')) return false
+    return (bound.specifier === 'convex/values' && bound.imported === 'v')
+      || (bound.specifier === 'zod' && (bound.imported === 'z' || bound.imported === 'default'))
+  }
+  if (ts.isPropertyAccessExpression(rootExpr) && ts.isIdentifier(rootExpr.expression)) {
+    const ns = rootExpr.expression
+    const bound = bindings.get(ns.text)
+    if (!bound || bound.imported !== '*' || isNameShadowedAt(ns, ns.text, 'import')) return false
+    return (bound.specifier === 'convex/values' && rootExpr.name.text === 'v')
+      || (bound.specifier === 'zod' && rootExpr.name.text === 'z')
+  }
+  return false
+}
+
+function isPureValidatorChain(
+  node: ts.CallExpression,
+  checkExpr: (expr: ts.Expression) => boolean,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+): boolean {
+  let current: ts.Expression = node
+  while (ts.isCallExpression(current)) {
+    if (!current.arguments.every(arg => checkCallArg(arg, checkExpr))) return false
+    const callee = unwrapExpression(current.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return false
+    current = unwrapExpression(callee.expression)
+  }
+  return isVerifiedValidatorRoot(current, bindings)
+}
+
+function isFreshLocalValueExpr(node: ts.Expression): boolean {
   const expr = unwrapExpression(node)
-  if (ts.isStringLiteralLike(expr) || ts.isNumericLiteral(expr) || ts.isBigIntLiteral(expr)
-    || ts.isRegularExpressionLiteral(expr) || ts.isIdentifier(expr)
-    || expr.kind === ts.SyntaxKind.TrueKeyword || expr.kind === ts.SyntaxKind.FalseKeyword
-    || expr.kind === ts.SyntaxKind.NullKeyword || expr.kind === ts.SyntaxKind.UndefinedKeyword
-    || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr) || ts.isClassExpression(expr)) {
-    return true
-  }
-  if (ts.isPrefixUnaryExpression(expr)) return isPureExpression(expr.operand)
-  if (ts.isBinaryExpression(expr)) return isPureExpression(expr.left) && isPureExpression(expr.right)
-  if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => isPureExpression(span.expression))
-  if (ts.isArrayLiteralExpression(expr)) {
-    return expr.elements.every(el => ts.isSpreadElement(el) ? isPureExpression(el.expression) : isPureExpression(el))
-  }
-  if (ts.isObjectLiteralExpression(expr)) {
-    return expr.properties.every((prop) => {
-      if (ts.isPropertyAssignment(prop)) return isPureExpression(prop.initializer)
-      if (ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop) || ts.isAccessor(prop)) return true
-      if (ts.isSpreadAssignment(prop)) return isPureExpression(prop.expression)
-      return false
-    })
-  }
-  if (ts.isPropertyAccessExpression(expr)) return isPureExpression(expr.expression)
+  if (ts.isObjectLiteralExpression(expr) || ts.isArrayLiteralExpression(expr)) return true
   if (ts.isNewExpression(expr)) {
     return ts.isIdentifier(expr.expression) && pureConstructors.has(expr.expression.text)
-      && (expr.arguments ?? []).every(isPureExpression)
+      && !isNameShadowedAt(expr.expression, expr.expression.text, 'global')
   }
   if (ts.isCallExpression(expr)) {
     const callee = unwrapExpression(expr.expression)
-    if (ts.isIdentifier(callee) && pureCallees.has(callee.text)) return expr.arguments.every(isPureExpression)
     if (ts.isPropertyAccessExpression(callee)) {
       const root = unwrapExpression(callee.expression)
-      if (ts.isIdentifier(root) && (root.text === 'v' || root.text === 'z')) return true
-      if (ts.isIdentifier(root) && (root.text === 'Object' || root.text === 'Array')) {
-        return ['freeze', 'fromEntries', 'keys', 'values', 'entries', 'from'].includes(callee.name.text)
-          && expr.arguments.every(isPureExpression)
+      const method = callee.name.text
+      if (ts.isIdentifier(root) && root.text === 'Object' && !isNameShadowedAt(root, 'Object', 'global')) {
+        if (method === 'freeze') return expr.arguments.length === 1 && isFreshLocalValueExpr(expr.arguments[0]!)
+        return ['fromEntries', 'keys', 'values', 'entries'].includes(method)
       }
-      if (['map', 'filter', 'flatMap', 'join', 'trim', 'split', 'slice', 'concat', 'replace'].includes(callee.name.text)) {
-        return isPureExpression(callee.expression) && expr.arguments.every(isPureExpression)
-      }
+      if (ts.isIdentifier(root) && root.text === 'Array' && method === 'from' && !isNameShadowedAt(root, 'Array', 'global')) return true
+      if (['map', 'filter', 'flatMap', 'slice', 'concat'].includes(method)) return true
     }
   }
   return false
 }
 
-function statementListDeclaresName(statements: ts.NodeArray<ts.Statement>, name: string): boolean {
+function isNonCallableReplaceArg(node: ts.Expression, checkExpr: (expr: ts.Expression) => boolean): boolean {
+  const expr = unwrapExpression(node)
+  if (ts.isStringLiteralLike(expr)) return true
+  if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => checkExpr(span.expression))
+  return isPrimitiveValueExpr(expr)
+}
+
+function isPurePropertyMethodCall(
+  expr: ts.CallExpression,
+  callee: ts.PropertyAccessExpression,
+  checkExpr: (expr: ts.Expression) => boolean,
+): boolean {
+  const root = unwrapExpression(callee.expression)
+  const method = callee.name.text
+  if (ts.isIdentifier(root) && root.text === 'Object' && !isNameShadowedAt(root, 'Object', 'global')) {
+    if (method === 'freeze') {
+      return expr.arguments.length === 1 && isFreshLocalValueExpr(expr.arguments[0]!) && checkExpr(expr.arguments[0]!)
+    }
+    if (['fromEntries', 'keys', 'values', 'entries'].includes(method)) {
+      return expr.arguments.every(arg => checkCallArg(arg, checkExpr))
+    }
+  }
+  if (ts.isIdentifier(root) && root.text === 'Array' && method === 'from' && !isNameShadowedAt(root, 'Array', 'global')) {
+    if (expr.arguments.length === 1) return checkExpr(expr.arguments[0]!)
+    if (expr.arguments.length === 2) {
+      return checkExpr(expr.arguments[0]!) && isPureCallback(expr.arguments[1]!, checkExpr)
+    }
+    return false
+  }
+  if (pureReadMethods.has(method)) {
+    return checkExpr(callee.expression) && expr.arguments.every(arg => checkCallArg(arg, checkExpr))
+  }
+  if (method === 'replace' || method === 'replaceAll') {
+    if (expr.arguments.length !== 2) return false
+    const rep = expr.arguments[1]!
+    return checkExpr(callee.expression)
+      && checkExpr(expr.arguments[0]!)
+      && (isNonCallableReplaceArg(rep, checkExpr) || isPureCallback(rep, checkExpr))
+  }
+  if (['map', 'filter', 'flatMap'].includes(method)) {
+    return checkExpr(callee.expression) && expr.arguments.length >= 1
+      && isPureCallback(expr.arguments[0]!, checkExpr)
+      && expr.arguments.slice(1).every(arg => checkCallArg(arg, checkExpr))
+  }
+  return false
+}
+
+function isPureCallback(node: ts.Expression, checkExpr: (expr: ts.Expression) => boolean): boolean {
+  const fn = unwrapExpression(node)
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
+  if (!fn.parameters.every(param => isPureBindingName(param.name, checkExpr) && (!param.initializer || checkExpr(param.initializer)))) {
+    return false
+  }
+  if (!ts.isBlock(fn.body)) return checkExpr(fn.body)
+  return fn.body.statements.every((stmt) => {
+    if (ts.isReturnStatement(stmt)) return !stmt.expression || checkExpr(stmt.expression)
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0) {
+      return stmt.declarationList.declarations.every(d =>
+        isPureBindingName(d.name, checkExpr) && (!d.initializer || checkExpr(d.initializer)))
+    }
+    return false
+  })
+}
+
+function isPureExpression(
+  node: ts.Expression,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+  options?: { allowBareSymbol?: boolean, allowPureCall?: (call: ts.CallExpression) => boolean },
+): boolean {
+  const expr = unwrapExpression(node)
+  if (ts.isStringLiteralLike(expr) || ts.isNumericLiteral(expr) || ts.isBigIntLiteral(expr)
+    || ts.isRegularExpressionLiteral(expr) || ts.isIdentifier(expr)
+    || expr.kind === ts.SyntaxKind.TrueKeyword || expr.kind === ts.SyntaxKind.FalseKeyword
+    || expr.kind === ts.SyntaxKind.NullKeyword || expr.kind === ts.SyntaxKind.UndefinedKeyword
+    || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+    return true
+  }
+  const check = (child: ts.Expression) => isPureExpression(child, bindings, options)
+  if (ts.isClassExpression(expr)) return isPureClassLike(expr, check)
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken
+      && check(expr.operand)
+  }
+  if (ts.isBinaryExpression(expr)) {
+    return !isAssignmentOperator(expr.operatorToken.kind)
+      && check(expr.left) && check(expr.right)
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return check(expr.condition) && check(expr.whenTrue) && check(expr.whenFalse)
+  }
+  if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => check(span.expression))
+  if (ts.isArrayLiteralExpression(expr)) {
+    return expr.elements.every(el => ts.isSpreadElement(el) ? check(el.expression) : check(el))
+  }
+  if (ts.isObjectLiteralExpression(expr)) {
+    return expr.properties.every((prop) => {
+      if (prop.name && ts.isComputedPropertyName(prop.name) && !check(prop.name.expression)) return false
+      if (ts.isPropertyAssignment(prop)) return check(prop.initializer)
+      if (ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop) || ts.isAccessor(prop)) return true
+      if (ts.isSpreadAssignment(prop)) return check(prop.expression)
+      return false
+    })
+  }
+  if (ts.isPropertyAccessExpression(expr)) return check(expr.expression)
+  if (ts.isElementAccessExpression(expr)) {
+    return check(expr.expression) && check(expr.argumentExpression)
+  }
+  if (ts.isNewExpression(expr)) {
+    return ts.isIdentifier(expr.expression) && pureConstructors.has(expr.expression.text)
+      && !isNameShadowedAt(expr.expression, expr.expression.text, 'global')
+      && (expr.arguments ?? []).every(arg => checkCallArg(arg, check))
+  }
+  if (ts.isCallExpression(expr)) {
+    if (isPureValidatorChain(expr, check, bindings)) return true
+    if (options?.allowPureCall?.(expr)) {
+      return expr.arguments.every(arg => checkCallArg(arg, check))
+    }
+    const callee = unwrapExpression(expr.expression)
+    if (ts.isIdentifier(callee)) {
+      if (bindings) {
+        const bound = bindings.get(callee.text)
+        if (bound) {
+          const allowedLocked = (bound.specifier === 'convex/server' && bound.imported === 'makeFunctionReference')
+            || (bound.specifier === '@convex-dev/better-auth' && bound.imported === 'createClient')
+          return allowedLocked
+            && !isNameShadowedAt(callee, callee.text, 'import')
+            && expr.arguments.every(arg => checkCallArg(arg, check))
+        }
+        if (options?.allowBareSymbol && callee.text === 'Symbol' && !isNameShadowedAt(callee, 'Symbol', 'global')) {
+          return expr.arguments.every(arg => checkCallArg(arg, check))
+        }
+      }
+      return false
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      return isPurePropertyMethodCall(expr, callee, check)
+    }
+  }
+  return false
+}
+
+function isImmutableRegex(node: ts.RegularExpressionLiteral): boolean {
+  const slash = node.text.lastIndexOf('/')
+  const flags = slash >= 0 ? node.text.slice(slash + 1) : ''
+  return !flags.includes('g') && !flags.includes('y')
+}
+
+function isPrimitiveValueExpr(node: ts.Expression | undefined): boolean {
+  if (!node) return false
+  const expr = unwrapExpression(node)
+  if (primitive(expr) || ts.isBigIntLiteral(expr) || expr.kind === SK.UndefinedKeyword) return true
+  if (ts.isRegularExpressionLiteral(expr)) return isImmutableRegex(expr)
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken
+      && isPrimitiveValueExpr(expr.operand)
+  }
+  if (ts.isBinaryExpression(expr)) {
+    return !isAssignmentOperator(expr.operatorToken.kind)
+      && isPrimitiveValueExpr(expr.left) && isPrimitiveValueExpr(expr.right)
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return isPrimitiveValueExpr(expr.condition) && isPrimitiveValueExpr(expr.whenTrue) && isPrimitiveValueExpr(expr.whenFalse)
+  }
+  if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => isPrimitiveValueExpr(span.expression))
+  return false
+}
+
+// Conservative check: returns true if a non-exported plain object/array const binding
+// is mutated (directly or via nested properties/elements), passed into a mutating method,
+// or escapes a potentially mutable sub-object reference.
+function isBindingPotentiallyMutated(
+  rootNode: ts.Node,
+  name: string,
+  ownDecl: ts.VariableDeclaration | undefined,
+  contentsDeeplyImmutable: boolean,
+  bindings?: ReadonlyMap<string, { specifier: string, imported: string }>,
+  isReadOnlyCallee?: (callee: ts.Identifier) => boolean,
+): boolean {
+  let risky = false
+  const isTransparentWrapper = (n: ts.Node) =>
+    ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n)
+    || ts.isAsExpression(n) || ts.isSatisfiesExpression(n)
+  const isNonEscapingComparisonOp = (kind: ts.SyntaxKind) => [
+    SK.EqualsEqualsEqualsToken, SK.ExclamationEqualsEqualsToken,
+    SK.EqualsEqualsToken, SK.ExclamationEqualsToken,
+    SK.LessThanToken, SK.LessThanEqualsToken,
+    SK.GreaterThanToken, SK.GreaterThanEqualsToken,
+    SK.InKeyword, SK.InstanceOfKeyword,
+  ].includes(kind)
+  const isInAssignmentOrLoopLhs = (target: ts.Node): boolean => {
+    let cur: ts.Node = target
+    while (cur.parent) {
+      const p = cur.parent
+      if (isTransparentWrapper(p)) {
+        cur = p
+        continue
+      }
+      if (ts.isBinaryExpression(p)) {
+        return isAssignmentOperator(p.operatorToken.kind) && p.left === cur
+      }
+      if ((ts.isForInStatement(p) || ts.isForOfStatement(p)) && p.initializer === cur) return true
+      if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) {
+        cur = p
+        continue
+      }
+      if (ts.isPropertyAssignment(p) && p.initializer === cur && p.parent && ts.isObjectLiteralExpression(p.parent)) {
+        cur = p.parent
+        continue
+      }
+      if (ts.isShorthandPropertyAssignment(p) && p.name === cur && p.parent && ts.isObjectLiteralExpression(p.parent)) {
+        cur = p.parent
+        continue
+      }
+      return false
+    }
+    return false
+  }
+  const isAllowedReadOnlyCallee = (callee: ts.Expression): boolean =>
+    Boolean(isReadOnlyCallee && ts.isIdentifier(callee) && isReadOnlyCallee(callee))
+  const scan = (node: ts.Node) => {
+    if (risky || isTypeSyntaxNode(node)) return
+    if (ts.isIdentifier(node) && node.text === name) {
+      const immediateParent = node.parent
+      if (ownDecl && immediateParent === ownDecl && ownDecl.name === node) return
+      if (immediateParent && ts.isPropertyAccessExpression(immediateParent) && immediateParent.name === node) return
+      if (immediateParent && ts.isPropertyAssignment(immediateParent) && immediateParent.name === node) return
+      if (immediateParent && ts.isBindingElement(immediateParent) && immediateParent.propertyName === node) return
+      if (immediateParent && ts.isImportSpecifier(immediateParent) && immediateParent.propertyName === node) return
+      if (immediateParent && ts.isExportSpecifier(immediateParent)) {
+        risky = true
+        return
+      }
+      // Walk up chained property/element accesses and transparent wrappers (parens, `!`, `as`, `satisfies`).
+      let outer: ts.Node = node
+      let accessDepth = 0
+      while (outer.parent) {
+        const p = outer.parent
+        if (isTransparentWrapper(p)) {
+          outer = p
+          continue
+        }
+        if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outer) {
+          outer = p
+          accessDepth += 1
+          continue
+        }
+        break
+      }
+      const parent = outer.parent
+      if (accessDepth > 0) {
+        // Reject any direct or destructured assignment, update, delete, or for-in/for-of target at any nesting depth.
+        if (isInAssignmentOrLoopLhs(outer)) {
+          risky = true
+          return
+        }
+        if (parent && (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+          && (parent.operator === SK.PlusPlusToken || parent.operator === SK.MinusMinusToken)) {
+          risky = true
+          return
+        }
+        if (parent && ts.isDeleteExpression(parent)) {
+          risky = true
+          return
+        }
+        // Check method calls on the chain (`STATE.items.push('a')`, `ARR.slice()`, `TABLES.includes(...)`).
+        if (parent && ts.isCallExpression(parent) && parent.expression === outer) {
+          const unwrappedOuter = ts.isExpression(outer) ? unwrapExpression(outer) : outer
+          if (!ts.isPropertyAccessExpression(unwrappedOuter)) {
+            risky = true
+            return
+          }
+          const method = unwrappedOuter.name.text
+          if (mutatingPropertyMethods.has(method)) {
+            risky = true
+            return
+          }
+          const allowedMethods = contentsDeeplyImmutable ? safeImmutableReadMethods : nonEscapingQueryMethods
+          if (!allowedMethods.has(method)) {
+            risky = true
+          }
+          return
+        }
+        // Property/element read: safe when contents are deeply immutable; otherwise only safe
+        // for non-escaping primitive inspections (`.length`, `typeof`, `!`, comparison, `if (x)`).
+        if (contentsDeeplyImmutable) return
+        const unwrappedOuter = ts.isExpression(outer) ? unwrapExpression(outer) : outer
+        if (ts.isPropertyAccessExpression(unwrappedOuter) && unwrappedOuter.name.text === 'length') return
+        if (parent && ts.isTypeOfExpression(parent)) return
+        if (parent && ts.isPrefixUnaryExpression(parent)
+          && (parent.operator === SK.ExclamationToken || parent.operator === SK.PlusToken || parent.operator === SK.MinusToken)) {
+          return
+        }
+        if (parent && ts.isBinaryExpression(parent) && isNonEscapingComparisonOp(parent.operatorToken.kind)) return
+        if (parent && ts.isIfStatement(parent) && parent.expression === outer) return
+        risky = true
+        return
+      }
+      // Bare identifier uses (no property/element access chain).
+      if (isInAssignmentOrLoopLhs(outer)) {
+        risky = true
+        return
+      }
+      if (contentsDeeplyImmutable) {
+        if (parent && (ts.isSpreadAssignment(parent) || ts.isSpreadElement(parent))) return
+        if (parent && ts.isForOfStatement(parent) && parent.expression === outer) return
+      }
+      if (parent && ts.isPropertyAssignment(parent) && parent.initializer === outer
+        && parent.parent && ts.isObjectLiteralExpression(parent.parent)) {
+        const gp = parent.parent.parent
+        if (gp && ts.isCallExpression(gp) && isAllowedReadOnlyCallee(unwrapExpression(gp.expression))) return
+      }
+      if (parent && ts.isShorthandPropertyAssignment(parent) && parent.name === outer
+        && parent.parent && ts.isObjectLiteralExpression(parent.parent)) {
+        const gp = parent.parent.parent
+        if (gp && ts.isCallExpression(gp) && isAllowedReadOnlyCallee(unwrapExpression(gp.expression))) return
+      }
+      if (parent && ts.isCallExpression(parent) && parent.arguments.includes(outer as ts.Expression)) {
+        const callee = unwrapExpression(parent.expression)
+        if (isAllowedReadOnlyCallee(callee)) return
+        if (ts.isPropertyAccessExpression(callee)) {
+          const root = unwrapExpression(callee.expression)
+          if (ts.isIdentifier(root) && root.text === 'Object' && callee.name.text === 'keys'
+            && !isNameShadowedAt(root, 'Object', 'global')) {
+            return
+          }
+          if (ts.isIdentifier(root) && root.text === 'Array' && callee.name.text === 'isArray'
+            && !isNameShadowedAt(root, 'Array', 'global')) {
+            return
+          }
+          if (contentsDeeplyImmutable) {
+            if (isVerifiedValidatorRoot(root, bindings)) return
+            if (ts.isIdentifier(root) && root.text === 'Object' && ['values', 'entries'].includes(callee.name.text)
+              && !isNameShadowedAt(root, 'Object', 'global')) {
+              return
+            }
+            if (ts.isIdentifier(root) && root.text === 'Array' && callee.name.text === 'from'
+              && !isNameShadowedAt(root, 'Array', 'global')) {
+              return
+            }
+          }
+        }
+      }
+      risky = true
+      return
+    }
+    forEachChild(node, scan)
+  }
+  scan(rootNode)
+  return risky
+}
+
+const hoistedVarCache = new WeakMap<ts.Node, Map<string, boolean>>()
+const stmtDeclCache = new WeakMap<ts.Node, Map<string, boolean>>()
+const nameMutatedCache = new WeakMap<ts.Node, Map<string, boolean>>()
+
+function varDeclListBindsName(list: ts.VariableDeclarationList, name: string): boolean {
+  return list.declarations.some((d) => {
+    const names: string[] = []
+    collectBoundNames(d.name, names)
+    return names.includes(name)
+  })
+}
+
+function bodyHasHoistedVar(body: ts.Node, name: string): boolean {
+  let byName = hoistedVarCache.get(body)
+  if (byName?.has(name)) return byName.get(name)!
+  let found = false
+  const walk = (n: ts.Node) => {
+    if (found || isTypeSyntaxNode(n)) return
+    if (n !== body && ts.isFunctionLike(n)) return
+    if (ts.isVariableDeclarationList(n) && (n.flags & (NF.Let | NF.Const)) === 0 && varDeclListBindsName(n, name)) {
+      found = true
+      return
+    }
+    forEachChild(n, walk)
+  }
+  walk(body)
+  if (!byName) {
+    byName = new Map()
+    hoistedVarCache.set(body, byName)
+  }
+  byName.set(name, found)
+  return found
+}
+
+function statementListDeclaresName(container: ts.Node, statements: ts.NodeArray<ts.Statement>, name: string, includeImports = true): boolean {
+  const key = `${includeImports ? '1' : '0'}:${name}`
+  let byKey = stmtDeclCache.get(container)
+  if (byKey?.has(key)) return byKey.get(key)!
+  let found = false
   for (const stmt of statements) {
     if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) && stmt.name?.text === name) {
-      return true
+      found = true
+      break
     }
-    if (ts.isVariableStatement(stmt)) {
-      for (const d of stmt.declarationList.declarations) {
-        const names: string[] = []
-        collectBoundNames(d.name, names)
-        if (names.includes(name)) return true
+    if (ts.isVariableStatement(stmt) && varDeclListBindsName(stmt.declarationList, name)) {
+      found = true
+      break
+    }
+    if (includeImports && ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+      if (stmt.importClause.name?.text === name) {
+        found = true
+        break
       }
-    }
-    if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
-      if (stmt.importClause.name?.text === name) return true
       const bindings = stmt.importClause.namedBindings
-      if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) return true
+      if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) {
+        found = true
+        break
+      }
       if (bindings && ts.isNamedImports(bindings)) {
-        if (bindings.elements.some(el => !el.isTypeOnly && el.name.text === name)) return true
+        if (bindings.elements.some(el => !el.isTypeOnly && el.name.text === name)) {
+          found = true
+          break
+        }
       }
     }
+  }
+  if (!byKey) {
+    byKey = new Map()
+    stmtDeclCache.set(container, byKey)
+  }
+  byKey.set(key, found)
+  return found
+}
+
+function isNameShadowedAt(node: ts.Node, name: string, mode: 'global' | 'import' | 'top-level-local'): boolean {
+  let current: ts.Node | undefined = node.parent
+  const enclosingBodies: ts.Node[] = []
+  while (current) {
+    if (ts.isBlock(current)) {
+      if (statementListDeclaresName(current, current.statements, name, false)) return true
+    } else if (ts.isSourceFile(current)) {
+      if (mode !== 'top-level-local') {
+        if (statementListDeclaresName(current, current.statements, name, mode === 'global')) return true
+        if (bodyHasHoistedVar(current, name)) return true
+      }
+      enclosingBodies.push(current)
+    } else if (ts.isCaseBlock(current)) {
+      if (current.clauses.some(c => statementListDeclaresName(c, c.statements, name, false))) return true
+    } else if (ts.isCatchClause(current) && current.variableDeclaration) {
+      const names: string[] = []
+      collectBoundNames(current.variableDeclaration.name, names)
+      if (names.includes(name)) return true
+    } else if ((ts.isForStatement(current) || ts.isForInStatement(current) || ts.isForOfStatement(current))
+      && current.initializer && ts.isVariableDeclarationList(current.initializer)
+      && varDeclListBindsName(current.initializer, name)) {
+      return true
+    } else if (ts.isClassExpression(current) && current.name?.text === name) {
+      return true
+    } else if (ts.isFunctionLike(current)) {
+      if ((ts.isFunctionExpression(current) || ts.isFunctionDeclaration(current)) && current.name?.text === name) {
+        return true
+      }
+      const paramShadows = current.parameters.some((p) => {
+        const names: string[] = []
+        collectBoundNames(p.name, names)
+        return names.includes(name)
+      })
+      if (paramShadows) return true
+      if (current.body) {
+        if (bodyHasHoistedVar(current.body, name)) return true
+        enclosingBodies.push(current.body)
+      }
+    }
+    current = current.parent
+  }
+  for (const body of enclosingBodies) {
+    if (isNameMutatedInSubtree(body, name)) return true
   }
   return false
 }
@@ -553,41 +1336,7 @@ function isPureSymbolDeclaration(node: ts.VariableDeclaration, scope: Scope) {
   const init = unwrapExpression(node.initializer)
   if (!ts.isCallExpression(init) || !ts.isIdentifier(init.expression) || init.expression.text !== 'Symbol') return false
   if (lookupBinding(scope, 'Symbol')) return false
-  // Guard against hoisted FunctionDeclaration / var / named expressions / sibling declarations of `Symbol` in ALL enclosing scopes.
-  let current: ts.Node | undefined = node.parent
-  const enclosingBodies: ts.Node[] = []
-  while (current) {
-    if (ts.isBlock(current) || ts.isSourceFile(current)) {
-      if (statementListDeclaresName(current.statements, 'Symbol')) return false
-    }
-    if (ts.isCaseBlock(current) && current.clauses.some(c => statementListDeclaresName(c.statements, 'Symbol'))) {
-      return false
-    }
-    if (ts.isCatchClause(current) && current.variableDeclaration) {
-      const names: string[] = []
-      collectBoundNames(current.variableDeclaration.name, names)
-      if (names.includes('Symbol')) return false
-    }
-    if (ts.isClassExpression(current) && current.name?.text === 'Symbol') return false
-    if (ts.isFunctionLike(current)) {
-      if ((ts.isFunctionExpression(current) || ts.isFunctionDeclaration(current)) && current.name?.text === 'Symbol') {
-        return false
-      }
-      const paramShadows = current.parameters.some((p) => {
-        const names: string[] = []
-        collectBoundNames(p.name, names)
-        return names.includes('Symbol')
-      })
-      if (paramShadows) return false
-      if (current.body) enclosingBodies.push(current.body)
-    }
-    if (ts.isSourceFile(current)) enclosingBodies.push(current)
-    current = current.parent
-  }
-  for (const body of enclosingBodies) {
-    if (isNameMutatedInSubtree(body, 'Symbol')) return false
-  }
-  return true
+  return !isNameShadowedAt(node, 'Symbol', 'global')
 }
 
 function isIdentifierReference(node: ts.Identifier): boolean {
@@ -691,6 +1440,8 @@ function collectAssignedIdentifiers(target: ts.Expression, out: Set<string>) {
 }
 
 function isNameMutatedInSubtree(root: ts.Node, name: string): boolean {
+  let byName = nameMutatedCache.get(root)
+  if (byName?.has(name)) return byName.get(name)!
   let mutated = false
   function varListBindsName(list: ts.VariableDeclarationList): boolean {
     return list.declarations.some((d) => {
@@ -769,6 +1520,11 @@ function isNameMutatedInSubtree(root: ts.Node, name: string): boolean {
     forEachChild(node, child => scan(child, fnDepth))
   }
   scan(root, 0)
+  if (!byName) {
+    byName = new Map()
+    nameMutatedCache.set(root, byName)
+  }
+  byName.set(name, mutated)
   return mutated
 }
 
@@ -1131,8 +1887,43 @@ function extractExportedFunctionNode(parsed: ParsedModule, exportName: string): 
   return undefined
 }
 
-function extractTeachingDeliveryResult(
+function evalCapabilityFlagExpr(
+  expr: ts.Expression,
+  capNames: ReadonlySet<string>,
+  flags: Readonly<Record<string, boolean>>,
+): boolean | undefined {
+  const inner = unwrapExpression(expr)
+  if (ts.isPrefixUnaryExpression(inner) && inner.operator === SK.ExclamationToken) {
+    const val = evalCapabilityFlagExpr(inner.operand, capNames, flags)
+    return val === undefined ? undefined : !val
+  }
+  if (ts.isBinaryExpression(inner)) {
+    if (inner.operatorToken.kind === SK.AmpersandAmpersandToken) {
+      const left = evalCapabilityFlagExpr(inner.left, capNames, flags)
+      if (left === false) return false
+      if (left === true) return evalCapabilityFlagExpr(inner.right, capNames, flags)
+      return undefined
+    }
+    if (inner.operatorToken.kind === SK.BarBarToken) {
+      const left = evalCapabilityFlagExpr(inner.left, capNames, flags)
+      if (left === true) return true
+      if (left === false) return evalCapabilityFlagExpr(inner.right, capNames, flags)
+      return undefined
+    }
+  }
+  if (ts.isPropertyAccessExpression(inner) && !inner.questionDotToken) {
+    const recv = unwrapExpression(inner.expression)
+    if (ts.isIdentifier(recv) && capNames.has(recv.text)) {
+      const flag = inner.name.text
+      if (Object.hasOwn(flags, flag) && flags[flag] === false) return false
+    }
+  }
+  return undefined
+}
+
+function extractCapabilityPredicateResult(
   parsed: ParsedModule,
+  exportName: string,
   resolve: (specifier: string) => string | undefined,
   flags: Readonly<Record<string, boolean>> | undefined,
 ): boolean | undefined {
@@ -1146,7 +1937,7 @@ function extractTeachingDeliveryResult(
     }
   }
   if (!capNames.size) return undefined
-  const fn = extractExportedFunctionNode(parsed, 'needsTeachingDelivery')
+  const fn = extractExportedFunctionNode(parsed, exportName)
   if (!fn || fn.parameters.length !== 0 || fn.asteriskToken) return undefined
   if (ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword)) return undefined
   let retExpr: ts.Expression | undefined
@@ -1157,13 +1948,15 @@ function extractTeachingDeliveryResult(
     if (ts.isReturnStatement(only) && only.expression) retExpr = only.expression
   }
   if (!retExpr) return undefined
-  const inner = unwrapExpression(retExpr)
-  if (!ts.isPropertyAccessExpression(inner) || inner.questionDotToken) return undefined
-  const recv = unwrapExpression(inner.expression)
-  if (!ts.isIdentifier(recv) || !capNames.has(recv.text)) return undefined
-  const flag = inner.name.text
-  if (Object.hasOwn(flags, flag) && flags[flag] === false) return false
-  return undefined
+  return evalCapabilityFlagExpr(retExpr, capNames, flags)
+}
+
+function extractTeachingDeliveryResult(
+  parsed: ParsedModule,
+  resolve: (specifier: string) => string | undefined,
+  flags: Readonly<Record<string, boolean>> | undefined,
+): boolean | undefined {
+  return extractCapabilityPredicateResult(parsed, 'needsTeachingDelivery', resolve, flags)
 }
 
 function parseModule(path: string, source: string): ParsedModule {
@@ -1208,6 +2001,7 @@ function parseModule(path: string, source: string): ParsedModule {
     localDecls.set(name, list)
   }
 
+  const pendingVarDecls: ts.VariableDeclaration[] = []
   for (const statement of file.statements) {
     if (ts.isTypeAliasDeclaration(statement) || ts.isInterfaceDeclaration(statement)) continue
     if (ts.isImportDeclaration(statement)) {
@@ -1328,13 +2122,18 @@ function parseModule(path: string, source: string): ParsedModule {
           addLocal(name, declaration)
           if (exported) exports.set(name, { kind: 'local', names: [name], node: declaration })
         }
-        if (declaration.initializer && !isPureExpression(declaration.initializer)) {
-          sideEffects.push(declaration)
-        }
+        if (declaration.initializer || !ts.isIdentifier(declaration.name)) pendingVarDecls.push(declaration)
       }
       continue
     }
     sideEffects.push(statement)
+  }
+  const checkTopLevelPure = (expr: ts.Expression) => isPureExpression(expr, imports, { allowBareSymbol: true })
+  for (const declaration of pendingVarDecls) {
+    if (!isPureBindingName(declaration.name, checkTopLevelPure)
+      || (declaration.initializer && !checkTopLevelPure(declaration.initializer))) {
+      sideEffects.push(declaration)
+    }
   }
 
   return {
@@ -1471,13 +2270,17 @@ function analyseParsedModule(
     const callee = unwrapExpression(expr.expression)
     if (ts.isIdentifier(callee)) {
       const imp = imports.get(callee.text)
-      return imp && imp.imported !== '*' ? { specifier: imp.specifier, imported: imp.imported } : undefined
+      return imp && imp.imported !== '*' && !isNameShadowedAt(callee, callee.text, 'import')
+        ? { specifier: imp.specifier, imported: imp.imported }
+        : undefined
     }
     if (ts.isPropertyAccessExpression(callee)) {
       const obj = unwrapExpression(callee.expression)
       if (ts.isIdentifier(obj)) {
         const imp = imports.get(obj.text)
-        if (imp?.imported === '*') return { specifier: imp.specifier, imported: callee.name.text }
+        if (imp?.imported === '*' && !isNameShadowedAt(obj, obj.text, 'import')) {
+          return { specifier: imp.specifier, imported: callee.name.text }
+        }
       }
     }
     return undefined
@@ -1489,7 +2292,8 @@ function analyseParsedModule(
     const resolved = resolveCached(target.specifier)
     if (!resolved) return false
     if (resolved === generatedServer) return builderKinds.has(target.imported) || target.imported === 'httpAction'
-    return Boolean(context?.provedModules?.get(resolved)?.builders[target.imported])
+    const status = context?.provedModules?.get(resolved)
+    return Boolean(status?.builders[target.imported] && status.proved.has(target.imported))
   }
 
   function isConvexRegistrationCall(expr: ts.CallExpression): boolean {
@@ -1507,13 +2311,45 @@ function analyseParsedModule(
       && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0)
   }
 
+  const verifiedRegistrationFactoryNames = new Set(['defineTeachingRead', 'defineTeachingMutation', 'disclosureLiterals'])
+
+  function isVerifiedPureFactoryCall(call: ts.CallExpression): boolean {
+    const target = importedCallTarget(call)
+    if (target) {
+      if (!verifiedRegistrationFactoryNames.has(target.imported)) return false
+      const resolved = resolveCached(target.specifier)
+      if (!resolved || !runtimeSource.test(resolved)) return false
+      return Boolean(context?.isPureCallee?.(resolved, target.imported))
+    }
+    const callee = unwrapExpression(call.expression)
+    if (ts.isIdentifier(callee) && callee.text === 'disclosureLiterals'
+      && !imports.has('disclosureLiterals') && !isNameShadowedAt(callee, 'disclosureLiterals', 'top-level-local')) {
+      return Boolean(context?.isPureCallee?.(file.fileName, 'disclosureLiterals'))
+    }
+    return false
+  }
+
+  function isVerifiedRegistrationOrBuilderCall(call: ts.CallExpression): boolean {
+    if (isDirectBuilderCall(call)) return true
+    if (!isConvexRegistrationCall(call)) return false
+    const target = importedCallTarget(call)
+    if (!target) return false
+    const resolved = resolveCached(target.specifier)
+    if (!resolved || !runtimeSource.test(resolved)) return false
+    return Boolean(context?.isPureCallee?.(resolved, target.imported))
+  }
+
   function isExcludedRegistrationSideEffect(node: ts.Node): boolean {
     if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer) return false
     const isConst = Boolean(node.parent && ts.isVariableDeclarationList(node.parent)
       && (node.parent.flags & NF.Const) !== 0)
     if (!isConst) return false
+    const pureArgOpts = { allowBareSymbol: true, allowPureCall: isVerifiedPureFactoryCall }
     const init = unwrapExpression(node.initializer)
-    return ts.isCallExpression(init) && isConvexRegistrationCall(init) && init.arguments.every(isPureExpression)
+    if (ts.isCallExpression(init) && (isVerifiedRegistrationOrBuilderCall(init) || isVerifiedPureFactoryCall(init))) {
+      return init.arguments.every(arg => checkCallArg(arg, child => isPureExpression(child, imports, pureArgOpts)))
+    }
+    return isPureExpression(init, imports, pureArgOpts)
   }
 
   const effectiveSideEffects = sideEffects.filter(node => !isExcludedRegistrationSideEffect(node))
@@ -1646,23 +2482,38 @@ function analyseParsedModule(
   }
   const rootScope = buildRootScope()
 
-  function evalCapabilityBool(expr: ts.Expression, scope: Scope): boolean | undefined {
+  function evalCapabilityBool(expr: ts.Expression, scope: Scope, seen = new Set<ts.Node>()): boolean | undefined {
     const inner = unwrapExpression(expr)
+    if (ts.isIdentifier(inner)) {
+      const bound = lookupBinding(scope, inner.text)
+      if (bound?.info.isConst && !bound.info.mutated && bound.info.constInit && !seen.has(bound.info.constInit)) {
+        const owner = bound.scope.owner ?? file
+        if (!isNameMutatedInSubtree(owner, inner.text)) {
+          seen.add(bound.info.constInit)
+          try {
+            return evalCapabilityBool(bound.info.constInit, bound.scope, seen)
+          } finally {
+            seen.delete(bound.info.constInit)
+          }
+        }
+      }
+      return undefined
+    }
     if (ts.isPrefixUnaryExpression(inner) && inner.operator === ts.SyntaxKind.ExclamationToken) {
-      const val = evalCapabilityBool(inner.operand, scope)
+      const val = evalCapabilityBool(inner.operand, scope, seen)
       return val === undefined ? undefined : !val
     }
     if (ts.isBinaryExpression(inner)) {
       if (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-        const left = evalCapabilityBool(inner.left, scope)
-        const right = evalCapabilityBool(inner.right, scope)
+        const left = evalCapabilityBool(inner.left, scope, seen)
+        const right = evalCapabilityBool(inner.right, scope, seen)
         if (left === false || right === false) return false
         if (left === true && right === true) return true
         return undefined
       }
       if (inner.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
-        const left = evalCapabilityBool(inner.left, scope)
-        const right = evalCapabilityBool(inner.right, scope)
+        const left = evalCapabilityBool(inner.left, scope, seen)
+        const right = evalCapabilityBool(inner.right, scope, seen)
         if (left === true || right === true) return true
         if (left === false && right === false) return false
         return undefined
@@ -1683,11 +2534,47 @@ function analyseParsedModule(
     }
     if (ts.isCallExpression(inner) && inner.arguments.length === 0) {
       const callee = unwrapExpression(inner.expression)
-      if (ts.isIdentifier(callee) && teachingDeliveryBindings.has(callee.text)) {
+      if (ts.isIdentifier(callee)) {
         const binding = lookupBinding(scope, callee.text)
         if (!binding || binding.scope === rootScope) {
-          // Only fold when the resolved `server/utils/teaching-delivery.ts` AST was verified to return an off capability flag.
-          return context?.teachingDeliveryResult ? context.teachingDeliveryResult() : undefined
+          if (teachingDeliveryBindings.has(callee.text)) {
+            // Only fold when the resolved `server/utils/teaching-delivery.ts` AST was verified to return an off capability flag.
+            return context?.teachingDeliveryResult ? context.teachingDeliveryResult() : undefined
+          }
+          const imp = imports.get(callee.text)
+          if (imp && context?.capabilityPredicateResult) {
+            const targetFile = resolveCached(imp.specifier)
+            if (targetFile && targetFile !== 'npm:locked') {
+              return context.capabilityPredicateResult(targetFile, imp.imported)
+            }
+          }
+          const localDeclsForFn = localDecls.get(callee.text)
+          if (localDeclsForFn?.length === 1) {
+            const decl = localDeclsForFn[0]!
+            const fn = ts.isFunctionDeclaration(decl) && decl.body && !isNameMutatedInSubtree(file, callee.text)
+              ? decl
+              : ts.isVariableDeclaration(decl) && decl.initializer && decl.parent
+                && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
+                && !isNameMutatedInSubtree(file, callee.text)
+                ? (() => {
+                    const init = unwrapExpression(decl.initializer)
+                    return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : undefined
+                  })()
+                : undefined
+            if (fn && fn.parameters.length === 0 && !fn.asteriskToken
+              && !(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some(m => m.kind === SK.AsyncKeyword))) {
+              let retExpr: ts.Expression | undefined
+              if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) retExpr = fn.body
+              else if (fn.body && ts.isBlock(fn.body) && fn.body.statements.length === 1) {
+                const only = fn.body.statements[0]!
+                if (ts.isReturnStatement(only) && only.expression) retExpr = only.expression
+              }
+              if (retExpr) {
+                const flags = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
+                if (flags) return evalCapabilityFlagExpr(retExpr, capabilityBindings, flags)
+              }
+            }
+          }
         }
       }
     }
@@ -1909,6 +2796,7 @@ function analyseParsedModule(
     constInit?: ts.Expression,
     fnNode?: ts.FunctionLikeDeclarationBase,
     initSources: readonly InitSource[] = [],
+    forOfIterable?: ts.Expression,
   ) {
     if (ts.isIdentifier(pattern)) {
       const mergedRoles = new Set(sourceRoles)
@@ -1919,6 +2807,7 @@ function analyseParsedModule(
         isConstSymbol,
         isConst,
         constInit,
+        forOfIterable,
         initSources: isConst && initSources.length ? [...initSources] : undefined,
         fnNode,
         mutated: false,
@@ -2407,6 +3296,12 @@ function analyseParsedModule(
           unionInto(roles, inferRoles(decl.initializer, scope))
         }
         collectBindingPatternRoles(decl.name, scope, currentReturnRoles)
+        const forOfIterable = isConst && !decl.initializer && ts.isIdentifier(decl.name)
+          && decl.parent && ts.isVariableDeclarationList(decl.parent)
+          && decl.parent.parent && ts.isForOfStatement(decl.parent.parent)
+          && decl.parent.parent.initializer === decl.parent
+          ? decl.parent.parent.expression
+          : undefined
         bindPattern(
           decl.name,
           roles,
@@ -2416,6 +3311,7 @@ function analyseParsedModule(
           isConst ? decl.initializer : undefined,
           extractFnInit(decl.initializer),
           exprSources(decl.initializer),
+          forOfIterable,
         )
         return
       }
@@ -2781,6 +3677,12 @@ function analyseParsedModule(
           checkBindingPattern(decl.name, initRoles, scope, declSources)
         }
         if (scope !== rootScope || decl.name.kind !== SK.Identifier) {
+          const forOfIterable = isConst && !decl.initializer && ts.isIdentifier(decl.name)
+            && decl.parent && ts.isVariableDeclarationList(decl.parent)
+            && decl.parent.parent && ts.isForOfStatement(decl.parent.parent)
+            && decl.parent.parent.initializer === decl.parent
+            ? decl.parent.parent.expression
+            : undefined
           bindPattern(
             decl.name,
             initRoles,
@@ -2790,6 +3692,7 @@ function analyseParsedModule(
             isConst ? decl.initializer : undefined,
             extractFnInit(decl.initializer),
             declSources,
+            forOfIterable,
           )
         } else {
           const existing = rootScope.bindings.get((decl.name as ts.Identifier).text)
@@ -2878,7 +3781,7 @@ function analyseParsedModule(
             const isDirectCallee = pa.parent?.kind === SK.CallExpression && (pa.parent as ts.CallExpression).expression === pa
             const isTypeOfOnly = pa.parent?.kind === SK.TypeOfExpression
             const isSafeCompare = isStringEqualityCheck(pa)
-            const isQueryDef = isConvexQueryDefinitionArg(pa, isConvexRegistrationCall)
+            const isQueryDef = isConvexQueryDefinitionArg(pa, isVerifiedRegistrationOrBuilderCall)
             if (!isDirectCallee && !isTypeOfOnly && !isSafeCompare && !isQueryDef) {
               unknown(`Unresolved aliased dispatch/write property ${name}`, pa, true)
             }
@@ -2927,8 +3830,12 @@ function analyseParsedModule(
             if (method === 'cancel' && recvRoles.has('scheduler')) edges.schedulerCancel = true
             if (dbTableMethods.has(method) && recvRoles.has('db')) {
               const tableArg = call.arguments[0]
-              if (tableArg && TS.isStringLiteralLike(tableArg)) edges.tables.add(tableArg.text)
-              else if (method === 'query' || method === 'insert' || method === 'normalizeId') edges.dynamicTables = true
+              const resolvedTables = tableArg ? resolveConstantTableStrings(tableArg, scope) : undefined
+              if (resolvedTables?.length) {
+                for (const t of resolvedTables) edges.tables.add(t)
+              } else if (method === 'query' || method === 'insert' || method === 'normalizeId') {
+                edges.dynamicTables = true
+              }
             }
             if (method === 'id') {
               const u = unwrapExpression(receiver)
@@ -2966,6 +3873,118 @@ function analyseParsedModule(
         break
     }
     forEachChild(node, child => visit(child, scope, writeActive))
+  }
+
+  function isExportedLocalName(name: string, decl: ts.VariableDeclaration): boolean {
+    if (decl.parent?.parent && TS.isVariableStatement(decl.parent.parent) && hasExportModifier(decl.parent.parent)) {
+      return true
+    }
+    for (const exp of parsed.exports.values()) {
+      if (exp.kind !== 'local') continue
+      if (exp.names.includes(name)) return true
+      if (TS.isExportAssignment(exp.node)) {
+        const expr = unwrapExpression(exp.node.expression)
+        if (TS.isIdentifier(expr) && expr.text === name) return true
+      }
+    }
+    return false
+  }
+
+  function unwrapObjectFreezeArg(expr: ts.Expression): ts.Expression | undefined {
+    const init = unwrapExpression(expr)
+    if (!TS.isCallExpression(init) || init.arguments.length !== 1) return undefined
+    const callee = unwrapExpression(init.expression)
+    if (!TS.isPropertyAccessExpression(callee) || callee.name.text !== 'freeze') return undefined
+    const root = unwrapExpression(callee.expression)
+    if (!TS.isIdentifier(root) || root.text !== 'Object' || isNameShadowedAt(root, 'Object', 'global')) return undefined
+    return init.arguments[0]
+  }
+
+  function resolveConstBindingInit(name: string, scope: Scope): { init: ts.Expression, scope: Scope } | undefined {
+    const validateInit = (
+      ownerNode: ts.Node,
+      init: ts.Expression,
+      decl: ts.VariableDeclaration | undefined,
+      exported: boolean,
+      bindingScope: Scope,
+    ): { init: ts.Expression, scope: Scope } | undefined => {
+      if (isNameMutatedInSubtree(ownerNode, name)) return undefined
+      const unwrapped = unwrapExpression(init)
+      if (TS.isStringLiteralLike(unwrapped)) return { init, scope: bindingScope }
+      const frozenArg = unwrapObjectFreezeArg(init)
+      if (frozenArg) return { init: frozenArg, scope: bindingScope }
+      if (exported) return undefined
+      if (TS.isElementAccessExpression(unwrapped)) return { init, scope: bindingScope }
+      if (isBindingPotentiallyMutated(ownerNode, name, decl, true, imports)) {
+        return undefined
+      }
+      return { init, scope: bindingScope }
+    }
+    const bound = lookupBinding(scope, name)
+    if (bound && bound.scope !== rootScope) {
+      if (!bound.info.isConst || bound.info.mutated || !bound.info.constInit) return undefined
+      const ownerNode = bound.scope.owner ?? file
+      const decl = TS.isVariableDeclaration(bound.info.constInit.parent) ? bound.info.constInit.parent : undefined
+      return validateInit(ownerNode, bound.info.constInit, decl, false, bound.scope)
+    }
+    const decls = localDecls.get(name)
+    if (decls?.length !== 1) return undefined
+    const decl = decls[0]!
+    if (!TS.isVariableDeclaration(decl) || !decl.initializer
+      || !decl.parent || !TS.isVariableDeclarationList(decl.parent)
+      || (decl.parent.flags & NF.Const) === 0) {
+      return undefined
+    }
+    return validateInit(file, decl.initializer, decl, isExportedLocalName(name, decl), rootScope)
+  }
+
+  function resolveConstantTableStrings(expr: ts.Expression, scope: Scope, depth = 0, arrayOnly = false): string[] | undefined {
+    if (depth > 4) return undefined
+    const inner = unwrapExpression(expr)
+    if (TS.isStringLiteralLike(inner)) return arrayOnly ? undefined : [inner.text]
+    if (TS.isArrayLiteralExpression(inner)) {
+      if (!inner.elements.length) return undefined
+      const out: string[] = []
+      for (const el of inner.elements) {
+        if (TS.isSpreadElement(el)) {
+          const nested = resolveConstantTableStrings(el.expression, scope, depth + 1, true)
+          if (!nested?.length) return undefined
+          out.push(...nested)
+        } else {
+          const item = unwrapExpression(el)
+          if (!TS.isStringLiteralLike(item)) return undefined
+          out.push(item.text)
+        }
+      }
+      return out
+    }
+    const frozenArg = unwrapObjectFreezeArg(inner)
+    if (frozenArg) return resolveConstantTableStrings(frozenArg, scope, depth + 1, arrayOnly)
+    if (TS.isElementAccessExpression(inner)) {
+      if (arrayOnly) return undefined
+      const target = unwrapExpression(inner.expression)
+      if (TS.isIdentifier(target)) {
+        const resolved = resolveConstBindingInit(target.text, scope)
+        if (resolved) return resolveConstantTableStrings(resolved.init, resolved.scope, depth + 1, true)
+      } else if (TS.isArrayLiteralExpression(target)) {
+        return resolveConstantTableStrings(target, scope, depth + 1, true)
+      }
+      return undefined
+    }
+    if (TS.isIdentifier(inner)) {
+      if (!arrayOnly) {
+        const bound = lookupBinding(scope, inner.text)
+        if (bound && bound.scope !== rootScope && bound.info.forOfIterable) {
+          if (!bound.info.isConst || bound.info.mutated || isNameMutatedInSubtree(bound.scope.owner ?? file, inner.text)) {
+            return undefined
+          }
+          return resolveConstantTableStrings(bound.info.forOfIterable, bound.scope.parent ?? bound.scope, depth + 1, true)
+        }
+      }
+      const resolved = resolveConstBindingInit(inner.text, scope)
+      if (resolved) return resolveConstantTableStrings(resolved.init, resolved.scope, depth + 1, arrayOnly)
+    }
+    return undefined
   }
 
   for (const rootNode of rootsToAnalyse) visit(rootNode, rootScope, true)
@@ -3029,7 +4048,16 @@ export async function dispositionResolver(
   const unimport = resolverOptions?.unimport
   const baseRegistrations = resolverOptions?.baseRegistrations
   const provedModules: ReadonlyMap<string, ProvedStatus> = resolverOptions?.proved ?? new Map()
-  const baseSource = resolverOptions?.baseSource
+  const rawBaseSource = resolverOptions?.baseSource
+  const baseSourceCache = new Map<string, string | undefined>()
+  const baseSource = rawBaseSource
+    ? (file: string): string | undefined => {
+        if (baseSourceCache.has(file)) return baseSourceCache.get(file)
+        const content = rawBaseSource(file)
+        baseSourceCache.set(file, content)
+        return content
+      }
+    : undefined
   const options: ts.CompilerOptions = {
     allowJs: true,
     resolveJsonModule: true,
@@ -3088,6 +4116,10 @@ export async function dispositionResolver(
     return provedEdge(next) && !!provedModules.get(next.file)?.builders[next.symbol]
   }
 
+  function provedRouteWrapperEdge(next: EdgeTarget) {
+    return provedEdge(next) && Boolean(provedModules.get(next.file)?.routeWrappers?.includes(next.symbol))
+  }
+
   const registeredByTarget = new Map<string, RegisteredFunction[]>()
   const registeredBySource = new Map<string, RegisteredFunction[]>()
   for (const reg of registrations.values()) {
@@ -3104,6 +4136,454 @@ export async function dispositionResolver(
   function provedNote(next: EdgeTarget) {
     const status = provedModules.get(next.file)
     return status ? `[proved module ${next.file}: ${gapFor(status, next.symbol)}] ` : ''
+  }
+
+  function resolveExportOrigin(
+    targetFile: string,
+    exportName: string,
+    seen = new Set<string>(),
+    requireFound = false,
+  ): { file: string, exportName: string } | undefined {
+    if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile) || !runtimeSource.test(targetFile)) {
+      return requireFound ? undefined : { file: targetFile, exportName }
+    }
+    if (exportName === '*') {
+      return { file: targetFile, exportName }
+    }
+    const key = `${targetFile}::${exportName}`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    const mod = readModuleForAnalysis(targetFile)
+    if (!mod) return requireFound ? undefined : { file: targetFile, exportName }
+    const exp = mod.parsed.exports.get(exportName)
+    if (!exp) {
+      if (exportName !== 'default') {
+        for (const wild of mod.parsed.wildcardReexports) {
+          const nextFile = mod.resolve(wild.specifier)
+          if (!nextFile) continue
+          const found = resolveExportOrigin(nextFile, exportName, seen, true)
+          if (found) return found
+        }
+      }
+      return requireFound ? undefined : { file: targetFile, exportName }
+    }
+    if (exp.kind === 'reexport') {
+      const nextFile = mod.resolve(exp.specifier)
+      return nextFile ? resolveExportOrigin(nextFile, exp.imported, seen) : undefined
+    }
+    if (exp.names.length === 1) {
+      const localName = exp.names[0]!
+      if (mod.parsed.localDecls.has(localName)) {
+        return { file: targetFile, exportName: `local:${localName}` }
+      }
+      const imp = mod.parsed.imports.get(localName)
+      if (imp) {
+        const nextFile = mod.resolve(imp.specifier)
+        return nextFile ? resolveExportOrigin(nextFile, imp.imported, seen) : undefined
+      }
+    }
+    if (ts.isExportAssignment(exp.node)) {
+      const expr = unwrapExpression(exp.node.expression)
+      if (ts.isIdentifier(expr)) {
+        if (mod.parsed.localDecls.has(expr.text)) {
+          return { file: targetFile, exportName: `local:${expr.text}` }
+        }
+        const imp = mod.parsed.imports.get(expr.text)
+        if (imp) {
+          const nextFile = mod.resolve(imp.specifier)
+          return nextFile ? resolveExportOrigin(nextFile, imp.imported, seen) : undefined
+        }
+      }
+    }
+    return { file: targetFile, exportName }
+  }
+
+  function namespaceFiles(startFile: string): Set<string> {
+    const files = new Set<string>()
+    const pending = [startFile]
+    while (pending.length) {
+      const current = pending.pop()!
+      if (files.has(current)) continue
+      if (current === 'npm:locked' || /^convex\/_generated\//u.test(current) || !runtimeSource.test(current)) continue
+      files.add(current)
+      const mod = readModuleForAnalysis(current)
+      if (!mod) continue
+      for (const exp of mod.parsed.exports.values()) {
+        if (exp.kind === 'reexport') {
+          const next = mod.resolve(exp.specifier)
+          if (next && !files.has(next)) pending.push(next)
+        } else if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+          const imp = mod.parsed.imports.get(exp.names[0]!)
+          const next = imp ? mod.resolve(imp.specifier) : undefined
+          if (next && !files.has(next)) pending.push(next)
+        } else if (ts.isExportAssignment(exp.node)) {
+          const expr = unwrapExpression(exp.node.expression)
+          if (ts.isIdentifier(expr) && !mod.parsed.localDecls.has(expr.text)) {
+            const imp = mod.parsed.imports.get(expr.text)
+            const next = imp ? mod.resolve(imp.specifier) : undefined
+            if (next && !files.has(next)) pending.push(next)
+          }
+        }
+      }
+      for (const wild of mod.parsed.wildcardReexports) {
+        const next = mod.resolve(wild.specifier)
+        if (next && !files.has(next)) pending.push(next)
+      }
+    }
+    return files
+  }
+
+  function isKnownImmutableOrFunctionExport(targetFile: string, exportName: string, seen = new Set<string>()): boolean {
+    if (targetFile === 'npm:locked' || /^convex\/_generated\//u.test(targetFile)) return true
+    if (exportName === '*') return false
+    if (provedBuilderEdge({ file: targetFile, symbol: exportName })) return true
+    if (!runtimeSource.test(targetFile)) return false
+    const key = `${targetFile}::${exportName}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    const mod = readModuleForAnalysis(targetFile)
+    if (!mod) return false
+    const exp = mod.parsed.exports.get(exportName)
+    if (!exp) return false
+    if (exp.kind === 'reexport') {
+      const nextFile = mod.resolve(exp.specifier)
+      return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, exp.imported, seen))
+    }
+    const isImmutableDecl = (decl: ts.Node): boolean => {
+      if (ts.isFunctionDeclaration(decl)) {
+        return !decl.name || !isNameMutatedInSubtree(mod.parsed.file, decl.name.text)
+      }
+      if (ts.isExportAssignment(decl)) {
+        const expr = unwrapExpression(decl.expression)
+        if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr) || primitive(expr)) return true
+        if (ts.isIdentifier(expr)) {
+          const local = mod.parsed.localDecls.get(expr.text)
+          if (local?.length) return local.every(isImmutableDecl)
+          const imp = mod.parsed.imports.get(expr.text)
+          if (imp) {
+            const nextFile = mod.resolve(imp.specifier)
+            return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, imp.imported, seen))
+          }
+        }
+        return false
+      }
+      if (ts.isVariableDeclaration(decl)) {
+        const isConst = Boolean(decl.parent && ts.isVariableDeclarationList(decl.parent)
+          && (decl.parent.flags & NF.Const) !== 0)
+        if (!isConst || !decl.initializer) return false
+        const init = unwrapExpression(decl.initializer)
+        return ts.isArrowFunction(init) || ts.isFunctionExpression(init) || primitive(init)
+      }
+      return false
+    }
+    if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+      const imp = mod.parsed.imports.get(exp.names[0]!)
+      if (imp) {
+        const nextFile = mod.resolve(imp.specifier)
+        return Boolean(nextFile && isKnownImmutableOrFunctionExport(nextFile, imp.imported, seen))
+      }
+    }
+    const decls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
+    if (!decls.length) return false
+    return decls.every(isImmutableDecl)
+  }
+
+  const moduleLoadPureCache = new Map<string, boolean>()
+  function readModuleForSide(file: string, side: 'head' | 'base') {
+    return side === 'head' ? readModuleForAnalysis(file) : baseLookup.readModule(file)
+  }
+
+  const pureHelperBodyCache = new WeakMap<ts.FunctionLikeDeclarationBase, Map<string, boolean>>()
+
+  function isPureHelperBody(
+    fn: ts.FunctionLikeDeclarationBase,
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    side: 'head' | 'base',
+    allowContainers: boolean,
+    depth: number,
+  ): boolean {
+    if (!fn.body) return false
+    const key = `${side}:${allowContainers ? '1' : '0'}:${depth}`
+    let byKey = pureHelperBodyCache.get(fn)
+    if (byKey?.has(key)) return byKey.get(key)!
+    const compute = (): boolean => {
+      if (!fn.body) return false
+      const check = (expr: ts.Expression): boolean => isPureModuleInitExpr(expr, mod, side, allowContainers, depth + 1)
+      if (!fn.parameters.every(param => isPureBindingName(param.name, check) && (!param.initializer || check(param.initializer)))) {
+        return false
+      }
+      if (!ts.isBlock(fn.body)) return check(fn.body)
+      let hasReturn = false
+      for (const stmt of fn.body.statements) {
+        if (ts.isReturnStatement(stmt)) {
+          hasReturn = true
+          if (stmt.expression && !check(stmt.expression)) return false
+        } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & NF.Const) !== 0) {
+          if (!stmt.declarationList.declarations.every(decl =>
+            isPureBindingName(decl.name, check) && (!decl.initializer || check(decl.initializer)))) {
+            return false
+          }
+        } else {
+          return false
+        }
+      }
+      return hasReturn
+    }
+    const ok = compute()
+    if (!byKey) {
+      byKey = new Map()
+      pureHelperBodyCache.set(fn, byKey)
+    }
+    byKey.set(key, ok)
+    return ok
+  }
+
+  function resolveFunctionDeclForSide(
+    file: string,
+    exportName: string,
+    side: 'head' | 'base',
+    seen = new Set<string>(),
+  ): { fn: ts.FunctionLikeDeclarationBase, mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined } } | undefined {
+    const key = `${side}:${file}::${exportName}`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    const mod = readModuleForSide(file, side)
+    if (!mod || mod.parsed.headerUnresolved.length > 0) return undefined
+    const exp = mod.parsed.exports.get(exportName)
+    if (!exp) return undefined
+    if (exp.kind === 'reexport') {
+      const nextFile = mod.resolve(exp.specifier)
+      return nextFile && runtimeSource.test(nextFile) ? resolveFunctionDeclForSide(nextFile, exp.imported, side, seen) : undefined
+    }
+    if (exp.names.length === 1 && !mod.parsed.localDecls.has(exp.names[0]!)) {
+      const imp = mod.parsed.imports.get(exp.names[0]!)
+      if (imp) {
+        const nextFile = mod.resolve(imp.specifier)
+        return nextFile && runtimeSource.test(nextFile) ? resolveFunctionDeclForSide(nextFile, imp.imported, side, seen) : undefined
+      }
+    }
+    const rawDecls = exp.names.length ? exp.names.flatMap(name => mod.parsed.localDecls.get(name) ?? []) : [exp.node]
+    const decls = rawDecls.filter(d => !ts.isFunctionDeclaration(d) || Boolean(d.body))
+    if (decls.length !== 1) return undefined
+    const decl = decls[0]!
+    if (ts.isFunctionDeclaration(decl) && decl.body) return { fn: decl, mod }
+    if (ts.isVariableDeclaration(decl) && decl.initializer
+      && decl.parent && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0) {
+      const init = unwrapExpression(decl.initializer)
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return { fn: init, mod }
+    }
+    return undefined
+  }
+
+  function isPureModuleInitExpr(
+    node: ts.Expression,
+    mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+    side: 'head' | 'base',
+    allowContainers: boolean,
+    depth = 0,
+  ): boolean {
+    const expr = unwrapExpression(node)
+    if (ts.isStringLiteralLike(expr) || ts.isNumericLiteral(expr) || ts.isBigIntLiteral(expr)
+      || ts.isRegularExpressionLiteral(expr) || ts.isIdentifier(expr)
+      || expr.kind === SK.TrueKeyword || expr.kind === SK.FalseKeyword
+      || expr.kind === SK.NullKeyword || expr.kind === SK.UndefinedKeyword
+      || ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+      return true
+    }
+    const check = (child: ts.Expression) => isPureModuleInitExpr(child, mod, side, allowContainers, depth)
+    const isVerifiedImportedTarget = (specifier: string, imported: string): boolean => {
+      const targetFile = mod.resolve(specifier)
+      if (targetFile === generatedServer && (builderKinds.has(imported) || imported === 'httpAction')) return true
+      if (targetFile === 'npm:locked') {
+        if (specifier === 'convex/server' && imported === 'makeFunctionReference') return true
+        if (specifier === '@convex-dev/better-auth' && imported === 'createClient') return true
+        if (specifier === 'h3' && imported === 'defineEventHandler') return true
+        return false
+      }
+      if (targetFile && provedBuilderEdge({ file: targetFile, symbol: imported })) return true
+      if (depth < 3 && targetFile && runtimeSource.test(targetFile)) {
+        const resolvedFn = resolveFunctionDeclForSide(targetFile, imported, side)
+        if (resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, allowContainers, depth)) return true
+      }
+      return false
+    }
+    if (ts.isClassExpression(expr)) return isPureClassLike(expr, check)
+    if (ts.isPrefixUnaryExpression(expr)) {
+      return expr.operator !== SK.PlusPlusToken && expr.operator !== SK.MinusMinusToken && check(expr.operand)
+    }
+    if (ts.isBinaryExpression(expr)) {
+      return !isAssignmentOperator(expr.operatorToken.kind) && check(expr.left) && check(expr.right)
+    }
+    if (ts.isConditionalExpression(expr)) return check(expr.condition) && check(expr.whenTrue) && check(expr.whenFalse)
+    if (ts.isTemplateExpression(expr)) return expr.templateSpans.every(span => check(span.expression))
+    if (ts.isArrayLiteralExpression(expr)) {
+      return expr.elements.every(el => ts.isSpreadElement(el) ? check(el.expression) : check(el))
+    }
+    if (ts.isObjectLiteralExpression(expr)) {
+      return expr.properties.every((prop) => {
+        if (prop.name && ts.isComputedPropertyName(prop.name) && !check(prop.name.expression)) return false
+        if (ts.isPropertyAssignment(prop)) return check(prop.initializer)
+        if (ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop) || ts.isAccessor(prop)) return true
+        if (ts.isSpreadAssignment(prop)) return check(prop.expression)
+        return false
+      })
+    }
+    if (ts.isPropertyAccessExpression(expr)) return check(expr.expression)
+    if (ts.isElementAccessExpression(expr)) return check(expr.expression) && check(expr.argumentExpression)
+    if (ts.isNewExpression(expr)) {
+      return allowContainers && ts.isIdentifier(expr.expression) && pureConstructors.has(expr.expression.text)
+        && !isNameShadowedAt(expr.expression, expr.expression.text, 'global')
+        && (expr.arguments ?? []).every(arg => checkCallArg(arg, check))
+    }
+    if (ts.isCallExpression(expr)) {
+      if (isPureValidatorChain(expr, check, mod.parsed.imports)) return true
+      const callee = unwrapExpression(expr.expression)
+      if (ts.isIdentifier(callee)) {
+        if (!expr.arguments.every(arg => checkCallArg(arg, check))) return false
+        const imp = mod.parsed.imports.get(callee.text)
+        if (imp) {
+          if (imp.imported === '*' || isNameShadowedAt(callee, callee.text, 'import')) return false
+          return isVerifiedImportedTarget(imp.specifier, imp.imported)
+        }
+        const locals = mod.parsed.localDecls.get(callee.text)
+        if (locals?.length) {
+          if (depth < 3 && !isNameShadowedAt(callee, callee.text, 'top-level-local')) {
+            const impls = locals.filter(d => !ts.isFunctionDeclaration(d) || Boolean(d.body))
+            if (impls.length === 1) {
+              const decl = impls[0]!
+              const fn = ts.isFunctionDeclaration(decl) && decl.body
+                ? decl
+                : ts.isVariableDeclaration(decl) && decl.initializer && decl.parent
+                  && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & NF.Const) !== 0
+                  ? (() => {
+                      const init = unwrapExpression(decl.initializer)
+                      return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : undefined
+                    })()
+                  : undefined
+              if (fn && isPureHelperBody(fn, mod, side, allowContainers, depth)) return true
+            }
+          }
+          return false
+        }
+        if (callee.text === 'Symbol' && !isNameShadowedAt(callee, 'Symbol', 'global')) return true
+        if (callee.text === 'defineEventHandler' && mod.parsed.file.fileName.startsWith('server/')
+          && !isNameShadowedAt(callee, 'defineEventHandler', 'global')) {
+          return true
+        }
+        return false
+      }
+      if (ts.isPropertyAccessExpression(callee)) {
+        if (isPurePropertyMethodCall(expr, callee, check)) return true
+        const obj = unwrapExpression(callee.expression)
+        if (ts.isIdentifier(obj)) {
+          const imp = mod.parsed.imports.get(obj.text)
+          if (imp?.imported === '*' && !isNameShadowedAt(obj, obj.text, 'import')
+            && expr.arguments.every(arg => checkCallArg(arg, check))) {
+            return isVerifiedImportedTarget(imp.specifier, callee.name.text)
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  function hasAllProvedBuilders(file: string): boolean {
+    const status = provedModules.get(file)
+    if (!status) return false
+    const builderNames = Object.keys(status.builders)
+    return builderNames.length > 0 && builderNames.every(name => status.proved.has(name))
+  }
+
+  function isModuleLoadPure(
+    specifier: string,
+    resolved: string | undefined,
+    side: 'head' | 'base',
+    stack = new Set<string>(),
+  ): boolean {
+    if (!resolved) return false
+    if (resolved === 'npm:locked') return builtin.has(specifier) || pureLockedSpecifiers.has(specifier)
+    if (/^convex\/_generated\//u.test(resolved) || resolved.endsWith('.json')) return true
+    if (hasAllProvedBuilders(resolved)) return true
+    if (!runtimeSource.test(resolved)) return false
+    const cacheKey = `${side}:${resolved}`
+    if (moduleLoadPureCache.has(cacheKey)) return moduleLoadPureCache.get(cacheKey)!
+    if (stack.has(cacheKey)) return false
+    stack.add(cacheKey)
+    const mod = readModuleForSide(resolved, side)
+    let pure = Boolean(mod && mod.parsed.headerUnresolved.length === 0)
+    if (pure && mod) {
+      for (const stmt of mod.parsed.file.statements) {
+        if (ts.isImportDeclaration(stmt)) {
+          if (stmt.importClause?.isTypeOnly) continue
+          if (!stmt.importClause || !ts.isStringLiteral(stmt.moduleSpecifier)) {
+            pure = false
+            break
+          }
+          const nextSpec = stmt.moduleSpecifier.text
+          const nextResolved = mod.resolve(nextSpec)
+          if (!isModuleLoadPure(nextSpec, nextResolved, side, stack)) {
+            pure = false
+            break
+          }
+          continue
+        }
+        if (ts.isExportDeclaration(stmt)) {
+          if (stmt.isTypeOnly) continue
+          if (stmt.moduleSpecifier) {
+            if (!ts.isStringLiteral(stmt.moduleSpecifier)) {
+              pure = false
+              break
+            }
+            const nextSpec = stmt.moduleSpecifier.text
+            const nextResolved = mod.resolve(nextSpec)
+            if (!isModuleLoadPure(nextSpec, nextResolved, side, stack)) {
+              pure = false
+              break
+            }
+          }
+          continue
+        }
+        if (ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)
+          || ts.isEmptyStatement(stmt) || ts.isFunctionDeclaration(stmt)) {
+          continue
+        }
+        if (ts.isClassDeclaration(stmt)) {
+          if (!isPureClassLike(stmt, expr => isPureModuleInitExpr(expr, mod, side, true))) {
+            pure = false
+            break
+          }
+          continue
+        }
+        if (ts.isEnumDeclaration(stmt)) {
+          if (!stmt.members.every(m => !m.initializer || isPureModuleInitExpr(m.initializer, mod, side, true))) {
+            pure = false
+            break
+          }
+          continue
+        }
+        if (ts.isExportAssignment(stmt)) {
+          if (!isPureModuleInitExpr(stmt.expression, mod, side, true)) {
+            pure = false
+            break
+          }
+          continue
+        }
+        if (ts.isVariableStatement(stmt)) {
+          const checkInit = (expr: ts.Expression) => isPureModuleInitExpr(expr, mod, side, true)
+          if (!stmt.declarationList.declarations.every(decl =>
+            isPureBindingName(decl.name, checkInit) && (!decl.initializer || checkInit(decl.initializer)))) {
+            pure = false
+            break
+          }
+          continue
+        }
+        pure = false
+        break
+      }
+    }
+    stack.delete(cacheKey)
+    if (stack.size === 0) moduleLoadPureCache.set(cacheKey, pure)
+    return pure
   }
 
   type FileChange = { whole?: string, changed: Map<string, string>, imports: Map<string, string>, exports: Map<string, string | null> }
@@ -3129,27 +4609,81 @@ export async function dispositionResolver(
     )
     const headConvexExports = convexExports(registrations)
     const baseConvexExports = baseRegistrations ? convexExports(baseRegistrations) : undefined
-    const builder = (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => {
+    const usedBuilders = new Set<string>()
+    const makeBuilder = (side: 'head' | 'base') => (local: string, binding: { specifier: string, imported: string }, exportedName?: string) => {
       const resolved = resolveDependency(file, path, binding.specifier)
       if (!resolved) return false
-      if (resolved === generatedServer) return builderKinds.has(binding.imported)
-      if (provedModules.get(resolved)?.builders[binding.imported]) return true
-      if (!exportedName || !baseConvexExports?.has(exportedName) || !headConvexExports.has(exportedName)) return false
-      if (resolved !== 'npm:locked' && allChanges.has(resolved)) return false
-      const was = baseParsed.bindings.get(local)
-      const now = headParsed.bindings.get(local)
-      return !!was && !!now
-        && resolveDependency(file, path, was.specifier) === resolved
-        && resolveDependency(file, path, now.specifier) === resolved
-        && was.imported === binding.imported
-        && now.imported === binding.imported
+      let ok = false
+      if (resolved === generatedServer) ok = builderKinds.has(binding.imported)
+      else if (provedBuilderEdge({ file: resolved, symbol: binding.imported })) ok = true
+      else if (provedModules.get(resolved)?.builders[binding.imported]) {
+        const resolvedFn = resolveFunctionDeclForSide(resolved, binding.imported, side)
+        ok = Boolean(resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, false, 0))
+      } else if (exportedName && baseConvexExports?.has(exportedName) && headConvexExports.has(exportedName)
+        && (resolved === 'npm:locked' || !allChanges.has(resolved))) {
+        const was = baseParsed.bindings.get(local)
+        const now = headParsed.bindings.get(local)
+        ok = Boolean(was && now
+          && resolveDependency(file, path, was.specifier) === resolved
+          && resolveDependency(file, path, now.specifier) === resolved
+          && was.imported === binding.imported
+          && now.imported === binding.imported)
+      }
+      if (ok) usedBuilders.add(`${local}\u0000${resolved}\u0000${binding.imported}`)
+      return ok
     }
-    const base = emittedModule(baseParsed, builder), head = emittedModule(headParsed, builder)
+    const makePureFactory = (side: 'head' | 'base') => (_local: string, binding: { specifier: string, imported: string }) => {
+      const resolved = resolveDependency(file, path, binding.specifier)
+      if (!resolved) return false
+      if (resolved === 'npm:locked') return binding.specifier === 'convex/server' && binding.imported === 'makeFunctionReference'
+      if (resolved === generatedServer && builderKinds.has(binding.imported)) return true
+      if (provedBuilderEdge({ file: resolved, symbol: binding.imported })) return true
+      if (!runtimeSource.test(resolved)) return false
+      const resolvedFn = resolveFunctionDeclForSide(resolved, binding.imported, side)
+      return Boolean(resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, false, 0))
+    }
+    const verifiedTeachingFactories = new Set(['defineTeachingRead', 'defineTeachingMutation'])
+    const makeReadOnlyCallee = (
+      pureFactoryCheck: (local: string, binding: { specifier: string, imported: string }) => boolean,
+    ) => (callee: ts.Identifier, binding: { specifier: string, imported: string } | undefined): boolean => {
+      const name = callee.text
+      if (binding) {
+        if (isNameShadowedAt(callee, name, 'import')) return false
+        const resolved = resolveDependency(file, path, binding.specifier)
+        if (!resolved) return false
+        if (resolved === generatedServer && (builderKinds.has(binding.imported) || binding.imported === 'httpAction')) return true
+        if (provedBuilderEdge({ file: resolved, symbol: binding.imported })) return true
+        if (provedRouteWrapperEdge({ file: resolved, symbol: binding.imported })) return true
+        if (resolved === 'npm:locked' && binding.specifier === 'h3' && binding.imported === 'defineEventHandler') return true
+        if (verifiedTeachingFactories.has(binding.imported) && pureFactoryCheck(name, binding)) return true
+        return false
+      }
+      return file.startsWith('server/')
+        && name === 'defineEventHandler'
+        && !isNameShadowedAt(callee, 'defineEventHandler', 'global')
+    }
+    const isConvexExport = (name: string) => headConvexExports.has(name) || Boolean(baseConvexExports?.has(name))
+    const basePureFactory = makePureFactory('base')
+    const headPureFactory = makePureFactory('head')
+    const base = emittedModule(baseParsed, makeBuilder('base'), basePureFactory, isConvexExport, makeReadOnlyCallee(basePureFactory))
+    const head = emittedModule(headParsed, makeBuilder('head'), headPureFactory, isConvexExport, makeReadOnlyCallee(headPureFactory))
     if (!base || !head) return whole(file)
     if (base.wildcard || head.wildcard) return whole(`${file} (export * re-export)`)
-    const evaluation = (module: EmittedModule) => [...new Set(module.order.map(target))]
-      .filter(item => item !== generatedServer && !Object.keys(provedModules.get(item)?.builders ?? {}).length)
-    if (!isDeepStrictEqual(base.sideEffects, head.sideEffects) || !isDeepStrictEqual(evaluation(base), evaluation(head))) {
+    const evaluation = (module: EmittedModule, side: 'head' | 'base') => {
+      const seenOrder = new Set<string>()
+      const ordered: string[] = []
+      for (const spec of module.order) {
+        const resolved = resolveDependency(file, path, spec)
+        const key = !resolved || resolved === 'npm:locked' ? `module:${spec}` : resolved
+        if (seenOrder.has(key)) continue
+        seenOrder.add(key)
+        if (key === generatedServer || hasAllProvedBuilders(key)) continue
+        if (isModuleLoadPure(spec, resolved, side)) continue
+        ordered.push(key)
+      }
+      return ordered
+    }
+    if (!isDeepStrictEqual(base.sideEffects, head.sideEffects) || !isDeepStrictEqual(evaluation(base, 'base'), evaluation(head, 'head'))) {
       return whole(`${file} (module evaluation order changed)`)
     }
     if (!isDeepStrictEqual(base.state.map(unit => unit.text), head.state.map(unit => unit.text))) {
@@ -3170,19 +4704,101 @@ export async function dispositionResolver(
     for (const name of new Set([...base.functions.keys(), ...head.functions.keys()])) {
       if (base.functions.get(name)?.text !== head.functions.get(name)?.text) changed.set(name, `${file}#${name}`)
     }
-    const mutable = new Set(head.state.filter(unit => unit.mutable).flatMap(unit => unit.names))
+    const localMutableState = new Set([
+      ...head.state.filter(unit => unit.mutable).flatMap(unit => unit.names),
+      ...[...head.functions.values()].filter(unit => unit.mutable).flatMap(unit => unit.names),
+    ])
+    type MutableSide = 'head' | 'base'
+    type MutableImportInfo = {
+      key: string
+      side: MutableSide
+      local: string
+      directFile?: string
+      originFile?: string
+      originKey: string
+      isNamespace: boolean
+      nsFiles?: Set<string>
+    }
+    const mutableImports: MutableImportInfo[] = []
+    const mutableByKey = new Map<string, MutableImportInfo>()
+    for (const [side, bindings] of [['head', head.bindings], ['base', base.bindings]] as const) {
+      for (const [local, binding] of bindings) {
+        const resolved = resolveDependency(file, path, binding.specifier)
+        if (resolved && usedBuilders.has(`${local}\u0000${resolved}\u0000${binding.imported}`)) continue
+        if (!resolved || !isKnownImmutableOrFunctionExport(resolved, binding.imported)) {
+          const origin = resolved ? resolveExportOrigin(resolved, binding.imported) : undefined
+          const isNamespace = binding.imported === '*' || origin?.exportName === '*'
+          const nsRoot = isNamespace ? (origin?.file ?? resolved) : undefined
+          const info: MutableImportInfo = {
+            key: `${side}:${local}`,
+            side,
+            local,
+            directFile: resolved,
+            originFile: origin?.file,
+            originKey: origin
+              ? `${origin.file}::${origin.exportName}`
+              : (resolved ? `${resolved}::${binding.imported}` : `unresolved:${binding.specifier}::${binding.imported}`),
+            isNamespace,
+            nsFiles: nsRoot ? namespaceFiles(nsRoot) : undefined,
+          }
+          mutableImports.push(info)
+          mutableByKey.set(info.key, info)
+        }
+      }
+    }
+    const mutableAliases = new Map<string, Set<string>>()
+    const linkMutable = (aKey: string, bKey: string) => {
+      if (!mutableAliases.has(aKey)) mutableAliases.set(aKey, new Set())
+      if (!mutableAliases.has(bKey)) mutableAliases.set(bKey, new Set())
+      mutableAliases.get(aKey)!.add(bKey)
+      mutableAliases.get(bKey)!.add(aKey)
+    }
+    const namespaceCovers = (ns: MutableImportInfo, other: MutableImportInfo) => {
+      if (!ns.isNamespace || !ns.nsFiles?.size) return false
+      if (other.isNamespace && other.nsFiles?.size) {
+        for (const f of other.nsFiles) {
+          if (ns.nsFiles.has(f)) return true
+        }
+        return false
+      }
+      return Boolean((other.directFile && ns.nsFiles.has(other.directFile))
+        || (other.originFile && ns.nsFiles.has(other.originFile)))
+    }
+    for (let i = 0; i < mutableImports.length; i += 1) {
+      const a = mutableImports[i]!
+      for (let j = i + 1; j < mutableImports.length; j += 1) {
+        const b = mutableImports[j]!
+        if (a.originKey === b.originKey || namespaceCovers(a, b) || namespaceCovers(b, a)) {
+          linkMutable(a.key, b.key)
+        }
+      }
+    }
     const changedMutable = () => {
       const touched = new Map<string, string>()
+      const visitedMutable = new Set<string>()
       const seen = new Set<string>()
       const pending = [...changed.entries()].map(([name, reason]) => ({ name, reason }))
+      const markImportKey = (key: string, reason: string) => {
+        if (visitedMutable.has(key)) return
+        visitedMutable.add(key)
+        const info = mutableByKey.get(key)
+        if (info?.side === 'head' && !touched.has(info.local)) {
+          touched.set(info.local, reason)
+        }
+        for (const aliasKey of mutableAliases.get(key) ?? []) {
+          markImportKey(aliasKey, reason)
+        }
+      }
       while (pending.length) {
         const { name, reason } = pending.pop()!
         if (seen.has(name)) continue
         seen.add(name)
-        for (const unit of [head.functions.get(name), base.functions.get(name)]) {
+        for (const [side, unit] of [['head', head.functions.get(name)], ['base', base.functions.get(name)]] as const) {
           if (!unit) continue
           for (const ref of unit.refs) {
-            if (mutable.has(ref) && !touched.has(ref)) touched.set(ref, reason)
+            if (localMutableState.has(ref) && !touched.has(ref)) touched.set(ref, reason)
+            const importKey = `${side}:${ref}`
+            if (mutableByKey.has(importKey)) markImportKey(importKey, reason)
             if (!seen.has(ref) && (head.functions.has(ref) || base.functions.has(ref))) pending.push({ name: ref, reason })
           }
         }
@@ -3258,6 +4874,16 @@ export async function dispositionResolver(
     const mod = readModuleForAnalysis(TEACHING_DELIVERY_PATH)
     cachedTeachingDelivery = mod ? extractTeachingDeliveryResult(mod.parsed, mod.resolve, capabilityFlags()) : undefined
     return cachedTeachingDelivery
+  }
+
+  const capabilityPredicateCache = new Map<string, boolean | undefined>()
+  function capabilityPredicateResult(file: string, exportName: string): boolean | undefined {
+    const key = `${file}::${exportName}`
+    if (capabilityPredicateCache.has(key)) return capabilityPredicateCache.get(key)
+    const mod = readModuleForAnalysis(file)
+    const result = mod ? extractCapabilityPredicateResult(mod.parsed, exportName, mod.resolve, capabilityFlags()) : undefined
+    capabilityPredicateCache.set(key, result)
+    return result
   }
 
   const exportedTypeCache = new Map<string, Set<ReceiverRole>>()
@@ -3596,12 +5222,24 @@ export async function dispositionResolver(
     return roles
   }
 
+  const pureCalleeCache = new Map<string, boolean>()
+  function isPureCalleeForSide(file: string, exportName: string, side: 'head' | 'base'): boolean {
+    const key = `${side}:${file}::${exportName}`
+    if (pureCalleeCache.has(key)) return pureCalleeCache.get(key)!
+    const resolvedFn = resolveFunctionDeclForSide(file, exportName, side)
+    const ok = Boolean(resolvedFn && isPureHelperBody(resolvedFn.fn, resolvedFn.mod, side, false, 0))
+    pureCalleeCache.set(key, ok)
+    return ok
+  }
+
   const moduleLookup: ModuleLookup = {
     readModule: readModuleForAnalysis,
     capabilityFlags,
     teachingDeliveryResult,
+    capabilityPredicateResult,
     resolveExportedType,
     resolveExportedReturnRoles,
+    isPureCallee: (file, exportName) => isPureCalleeForSide(file, exportName, 'head'),
     provedModules,
   }
 
@@ -3878,7 +5516,7 @@ export async function dispositionResolver(
     }
     let hitCycle = false
     for (const next of result.writeTargets) {
-      if (provedBuilderEdge(next)) continue
+      if (provedBuilderEdge(next) || provedRouteWrapperEdge(next)) continue
       const sub = walkMayWrite(next.file, next.symbol, visited, stack, cycleNodes)
       if (sub.writes) {
         stack.delete(key)
@@ -3999,16 +5637,17 @@ export async function dispositionResolver(
   const baseEdges = new Map<string, Edges>()
   const baseLookup: ModuleLookup = {
     readModule: (file) => {
-      const source = baseSource?.(file)
-      if (source === undefined) return undefined
       let parsed = baseParsedModules.get(file)
       if (!parsed) {
+        const source = baseSource?.(file)
+        if (source === undefined) return undefined
         parsed = parseModule(file, source)
         baseParsedModules.set(file, parsed)
       }
       const p = resolve(root, file)
       return { parsed, resolve: specifier => resolveDependency(file, p, specifier) }
     },
+    isPureCallee: (file, exportName) => isPureCalleeForSide(file, exportName, 'base'),
     provedModules,
   }
 
@@ -4022,15 +5661,21 @@ export async function dispositionResolver(
     return result
   }
 
+  const reachedBuilderOnBaseCache = new Map<string, boolean>()
   function reachedBuilderOnBase(entry: Registration, module: string): boolean {
     if (!baseSource || baseSource(module) === undefined) return false
     const status = provedModules.get(module)
     if (!status || !Object.keys(status.builders).length) return false
     if (baseRegistrations && !baseRegistrations.has(entry.id)) return false
+    const cacheKey = `${entry.id}\u0000${module}`
+    if (reachedBuilderOnBaseCache.has(cacheKey)) return reachedBuilderOnBaseCache.get(cacheKey)!
     const baseRegs = baseRegistrations ?? registrations
     const baseEntry = baseRegs.get(entry.id) ?? entry
     const start = 'target' in baseEntry ? baseRegs.get(baseEntry.target) : baseEntry
-    if (!start) return false
+    if (!start) {
+      reachedBuilderOnBaseCache.set(cacheKey, false)
+      return false
+    }
     const visited = new Set<string>()
     const pending: EdgeTarget[] = [{ file: start.source, symbol: entryExportSymbol(start) }]
     while (pending.length) {
@@ -4043,10 +5688,14 @@ export async function dispositionResolver(
       const deps = baseDependencies(file, symbol)
       if (!deps) continue
       for (const next of deps.targets) {
-        if (next.file === module && status.builders[next.symbol]) return true
+        if (next.file === module && status.builders[next.symbol]) {
+          reachedBuilderOnBaseCache.set(cacheKey, true)
+          return true
+        }
         if (next.file !== module) pending.push(next)
       }
     }
+    reachedBuilderOnBaseCache.set(cacheKey, false)
     return false
   }
 
@@ -4094,5 +5743,314 @@ export async function dispositionResolver(
     return touched ? undefined : `${entry.id} touches no measurement-plane table`
   }
 
-  return { affected, mayWrite, charges, measurementOnly, provedCalls: (entry: Registration) => provedClosure(entry).calls }
+  // Proof (d): resolved call graph has zero Convex writes and zero unresolved/opaque edges.
+  function readOnly(entry: Registration): string | undefined {
+    const start = 'target' in entry ? registrations.get(entry.target) : entry
+    if (!start || start.kind !== 'convex') return `${entry.id} is not a root Convex function`
+    const visited = new Set<string>()
+    const pending: EdgeTarget[] = [{ file: start.source, symbol: entryExportSymbol(start) }]
+    while (pending.length) {
+      const { file, symbol } = pending.pop()!
+      const key = `${file}::${symbol}`
+      if (visited.has(key)) continue
+      visited.add(key)
+      const matched = symbol === '*' ? (registeredBySource.get(file) ?? []) : (registeredByTarget.get(key) ?? [])
+      const disallowed = matched.find(reg => reg.kind === 'component')
+      if (disallowed) return `${file}: reaches component ${disallowed.id}`
+      if (file === 'npm:locked' || file.endsWith('.json')) continue
+      if (file.startsWith('npm:') || file.startsWith('virtual:') || !runtimeSource.test(file) || lockedFrameworkAffected(file).known) {
+        return `opaque dependency ${file}`
+      }
+      const edges = dependencies(file, symbol)
+      if (edges.unresolved.size) return `${file}: ${[...edges.unresolved][0]}`
+      if (edges.writes) return `${file}: may write`
+      if (edges.components.size) return `${file}: component access`
+      for (const next of edges.writeTargets) {
+        if (!provedBuilderEdge(next)) pending.push(next)
+      }
+    }
+    return undefined
+  }
+
+  // Proof (e): a scheduled/cron entry whose handler unconditionally checks
+  // ctx.auth.getUserIdentity() and throws when null (which is always null for
+  // scheduled Convex executions) before any branch, loop, write, or side effect.
+  function scheduledRequiresAuth(entry: Registration): string | undefined {
+    if (entry.kind !== 'scheduled' && entry.kind !== 'cron') return `${entry.id} is not a scheduled or cron registration`
+    const target = registrations.get(entry.target)
+    if (!target || target.kind !== 'convex') return `${entry.id} does not target a root Convex function`
+    const targetSymbol = entryExportSymbol(target)
+    const mod = readModuleForAnalysis(target.source)
+    if (!mod) return `unable to read ${target.source}`
+    if (mod.parsed.headerUnresolved.length > 0) return `${target.source}: ${mod.parsed.headerUnresolved[0]!.label}`
+    const exp = mod.parsed.exports.get(targetSymbol)
+    if (!exp || exp.kind !== 'local' || exp.names.length !== 1) return `${entry.id} export ${targetSymbol} is not a local registration`
+    const decls = mod.parsed.localDecls.get(exp.names[0]!) ?? []
+    let handlerFn: ts.FunctionLikeDeclarationBase | undefined
+    for (const decl of decls) {
+      if (!ts.isVariableDeclaration(decl) || !decl.initializer) continue
+      const call = unwrapExpression(decl.initializer)
+      if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) || call.arguments.length < 1) continue
+      const imp = mod.parsed.imports.get(call.expression.text)
+      if (!imp) continue
+      const resolvedBuilder = mod.resolve(imp.specifier)
+      if (!resolvedBuilder) continue
+      const isGeneratedBuilder = resolvedBuilder.startsWith('convex/_generated/server')
+      const isProvedBuilder = provedBuilderEdge({ file: resolvedBuilder, symbol: imp.imported })
+      if (!isGeneratedBuilder && !isProvedBuilder) continue
+      let defObj = unwrapExpression(call.arguments[0]!)
+      if (ts.isIdentifier(defObj)) {
+        const localDef = (mod.parsed.localDecls.get(defObj.text) ?? []).find(
+          (n): n is ts.VariableDeclaration => ts.isVariableDeclaration(n) && Boolean(n.initializer),
+        )
+        if (localDef?.initializer) defObj = unwrapExpression(localDef.initializer)
+      }
+      if (!ts.isObjectLiteralExpression(defObj)) continue
+      for (const prop of defObj.properties) {
+        if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'handler') {
+          const init = unwrapExpression(prop.initializer)
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) handlerFn = init
+        } else if (ts.isMethodDeclaration(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'handler') {
+          handlerFn = prop
+        }
+      }
+    }
+    if (!handlerFn || !handlerFn.body) return `${entry.id} has no statically inspectable registration handler`
+    const firstParam = handlerFn.parameters[0]
+    if (!firstParam || !ts.isIdentifier(firstParam.name)) return `${entry.id} handler does not bind ctx as a plain identifier`
+
+    const isAwaitedGetUserIdentity = (expr: ts.Expression, ctxName: string): boolean => {
+      const cur = unwrapExpression(expr)
+      if (!ts.isAwaitExpression(cur)) return false
+      const inner = unwrapExpression(cur.expression)
+      if (!ts.isCallExpression(inner) || inner.arguments.length !== 0) return false
+      const callee = unwrapExpression(inner.expression)
+      if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'getUserIdentity') return false
+      const auth = unwrapExpression(callee.expression)
+      if (!ts.isPropertyAccessExpression(auth) || auth.name.text !== 'auth') return false
+      const recv = unwrapExpression(auth.expression)
+      return ts.isIdentifier(recv) && recv.text === ctxName
+    }
+
+    type UnauthOutcome = 'throw' | 'null' | 'undefined'
+
+    const isUndefinedExpr = (n: ts.Expression) =>
+      n.kind === SK.UndefinedKeyword || (ts.isIdentifier(n) && n.text === 'undefined')
+
+    const alwaysTruthyWhenUnauth = (
+      expr: ts.Expression,
+      unauthVars: ReadonlyMap<string, 'null' | 'undefined'>,
+      ctxName: string,
+    ): boolean => {
+      const cur = unwrapExpression(expr)
+      if (ts.isPrefixUnaryExpression(cur) && cur.operator === SK.ExclamationToken) {
+        const op = unwrapExpression(cur.operand)
+        if (ts.isIdentifier(op) && unauthVars.has(op.text)) return true
+        if (isAwaitedGetUserIdentity(op, ctxName)) return true
+      }
+      if (ts.isBinaryExpression(cur)) {
+        const op = cur.operatorToken.kind
+        if (op === SK.BarBarToken) {
+          // Only left-hand side is guaranteed to short-circuit before RHS runs.
+          return alwaysTruthyWhenUnauth(cur.left, unauthVars, ctxName)
+        }
+        if (op === SK.EqualsEqualsToken || op === SK.EqualsEqualsEqualsToken) {
+          const left = unwrapExpression(cur.left)
+          const right = unwrapExpression(cur.right)
+          const matchesLiteral = (varKind: 'null' | 'undefined', lit: ts.Expression) => {
+            if (op === SK.EqualsEqualsToken) return lit.kind === SK.NullKeyword || isUndefinedExpr(lit)
+            return (varKind === 'null' && lit.kind === SK.NullKeyword)
+              || (varKind === 'undefined' && isUndefinedExpr(lit))
+          }
+          if (ts.isIdentifier(left)) {
+            const kind = unauthVars.get(left.text)
+            if (kind && matchesLiteral(kind, right)) return true
+          }
+          if (ts.isIdentifier(right)) {
+            const kind = unauthVars.get(right.text)
+            if (kind && matchesLiteral(kind, left)) return true
+          }
+        }
+      }
+      return false
+    }
+
+    const emptyBindings: ReadonlyMap<string, { specifier: string, imported: string }> = new Map()
+    const alwaysThrows = (stmt: ts.Statement): boolean => {
+      if (ts.isThrowStatement(stmt)) return true
+      if (ts.isBlock(stmt)) {
+        for (const inner of stmt.statements) {
+          if (ts.isThrowStatement(inner)) return true
+          if (ts.isVariableStatement(inner) && (inner.declarationList.flags & NF.Const) !== 0
+            && inner.declarationList.declarations.every(d =>
+              isPureBindingName(d.name, e => isPureExpression(e, emptyBindings))
+              && d.initializer && isPureExpression(d.initializer, emptyBindings))) {
+            continue
+          }
+          return false
+        }
+      }
+      return false
+    }
+
+    const unauthReturnKind = (stmt: ts.Statement): 'null' | 'undefined' | undefined => {
+      const kindOf = (s: ts.Statement): 'null' | 'undefined' | undefined => {
+        if (!ts.isReturnStatement(s)) return undefined
+        if (!s.expression) return 'undefined'
+        const val = unwrapExpression(s.expression)
+        if (val.kind === SK.NullKeyword) return 'null'
+        if (isUndefinedExpr(val)) return 'undefined'
+        return undefined
+      }
+      const direct = kindOf(stmt)
+      if (direct) return direct
+      if (ts.isBlock(stmt) && stmt.statements.length === 1) return kindOf(stmt.statements[0]!)
+      return undefined
+    }
+
+    const resolveHelperFn = (
+      currentFile: string,
+      currentMod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+      calleeName: string,
+    ): { file: string, mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined }, fn: ts.FunctionLikeDeclarationBase } | undefined => {
+      const findLocal = (m: ParsedModule, name: string): ts.FunctionLikeDeclarationBase | undefined => {
+        for (const d of m.localDecls.get(name) ?? []) {
+          if (ts.isFunctionDeclaration(d) && d.body) return d
+          if (ts.isVariableDeclaration(d) && d.initializer) {
+            const init = unwrapExpression(d.initializer)
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init
+          }
+        }
+        return undefined
+      }
+      const local = findLocal(currentMod.parsed, calleeName)
+      if (local) return { file: currentFile, mod: currentMod, fn: local }
+      const imp = currentMod.parsed.imports.get(calleeName)
+      if (!imp || imp.imported === '*') return undefined
+      const resolved = currentMod.resolve(imp.specifier)
+      if (!resolved || !runtimeSource.test(resolved)) return undefined
+      const nextMod = readModuleForAnalysis(resolved)
+      if (!nextMod || nextMod.parsed.headerUnresolved.length > 0) return undefined
+      const nextExp = nextMod.parsed.exports.get(imp.imported)
+      if (!nextExp || nextExp.kind !== 'local' || nextExp.names.length !== 1) return undefined
+      const fn = findLocal(nextMod.parsed, nextExp.names[0]!)
+      return fn ? { file: resolved, mod: nextMod, fn } : undefined
+    }
+
+    const checkFunction = (
+      currentFile: string,
+      currentMod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined },
+      fn: ts.FunctionLikeDeclarationBase,
+      ctxParamIndex: number,
+      seen: Set<string>,
+    ): UnauthOutcome | undefined => {
+      const param = fn.parameters[ctxParamIndex]
+      if (!param || !ts.isIdentifier(param.name) || !fn.body) return undefined
+      const ctxName = param.name.text
+      const visitKey = `${currentFile}:${fn.pos}:${ctxParamIndex}`
+      if (seen.has(visitKey)) return undefined
+      seen.add(visitKey)
+
+      const matchHelperCall = (expr: ts.Expression, requireAwait: boolean): {
+        helper: { file: string, mod: { parsed: ParsedModule, resolve: (specifier: string) => string | undefined }, fn: ts.FunctionLikeDeclarationBase }
+        ctxArgIndex: number
+      } | undefined => {
+        let cur = unwrapExpression(expr)
+        const awaited = ts.isAwaitExpression(cur)
+        if (awaited) cur = unwrapExpression(cur.expression)
+        if (requireAwait && !awaited) return undefined
+        if (!ts.isCallExpression(cur) || !ts.isIdentifier(cur.expression)) return undefined
+        const ctxArgIndex = cur.arguments.findIndex((arg) => {
+          const unwrapped = unwrapExpression(arg)
+          return ts.isIdentifier(unwrapped) && unwrapped.text === ctxName
+        })
+        if (ctxArgIndex < 0) return undefined
+        if (!cur.arguments.every((arg, i) => i === ctxArgIndex || isPureExpression(arg, emptyBindings))) return undefined
+        const helper = resolveHelperFn(currentFile, currentMod, cur.expression.text)
+        return helper ? { helper, ctxArgIndex } : undefined
+      }
+
+      const exprUnconditionallyThrowsAuth = (expr: ts.Expression): boolean => {
+        const cur = unwrapExpression(expr)
+        const called = matchHelperCall(cur, true)
+        if (called && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen) === 'throw') {
+          return true
+        }
+        if (ts.isPrefixUnaryExpression(cur) && cur.operator !== SK.PlusPlusToken && cur.operator !== SK.MinusMinusToken) {
+          return exprUnconditionallyThrowsAuth(cur.operand)
+        }
+        if (ts.isTypeOfExpression(cur) || ts.isVoidExpression(cur)) {
+          return exprUnconditionallyThrowsAuth(cur.expression)
+        }
+        if (ts.isConditionalExpression(cur)) {
+          return exprUnconditionallyThrowsAuth(cur.condition)
+        }
+        if (ts.isBinaryExpression(cur) && !isAssignmentOperator(cur.operatorToken.kind)) {
+          if (exprUnconditionallyThrowsAuth(cur.left)) return true
+          const op = cur.operatorToken.kind
+          if ((op === SK.EqualsEqualsEqualsToken || op === SK.ExclamationEqualsEqualsToken
+            || op === SK.EqualsEqualsToken || op === SK.ExclamationEqualsToken)
+            && isPureExpression(cur.left, emptyBindings)) {
+            return exprUnconditionallyThrowsAuth(cur.right)
+          }
+        }
+        return false
+      }
+
+      if (!ts.isBlock(fn.body)) {
+        // Concise arrow body returns the helper's Promise directly to the Convex runtime / awaiting caller.
+        const called = matchHelperCall(fn.body, false)
+        return called ? checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen) : undefined
+      }
+
+      const unauthVars = new Map<string, 'null' | 'undefined'>()
+      for (const stmt of fn.body.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          if ((stmt.declarationList.flags & NF.Const) === 0) return undefined
+          for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) return undefined
+            if (isAwaitedGetUserIdentity(decl.initializer, ctxName)) {
+              unauthVars.set(decl.name.text, 'null')
+              continue
+            }
+            const called = matchHelperCall(decl.initializer, true)
+            if (called) {
+              const outcome = checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen)
+              if (outcome === 'throw') return 'throw'
+              if (outcome === 'null' || outcome === 'undefined') {
+                unauthVars.set(decl.name.text, outcome)
+                continue
+              }
+              return undefined
+            }
+            if (!isPureExpression(decl.initializer, emptyBindings)) return undefined
+          }
+          continue
+        }
+        if (ts.isExpressionStatement(stmt)) {
+          const called = matchHelperCall(stmt.expression, true)
+          if (called && checkFunction(called.helper.file, called.helper.mod, called.helper.fn, called.ctxArgIndex, seen) === 'throw') {
+            return 'throw'
+          }
+          return undefined
+        }
+        if (ts.isIfStatement(stmt)) {
+          if (exprUnconditionallyThrowsAuth(stmt.expression)) return 'throw'
+          if (alwaysTruthyWhenUnauth(stmt.expression, unauthVars, ctxName)) {
+            if (alwaysThrows(stmt.thenStatement)) return 'throw'
+            const retKind = unauthReturnKind(stmt.thenStatement)
+            if (retKind) return retKind
+          }
+          return undefined
+        }
+        return undefined
+      }
+      return undefined
+    }
+
+    const ok = checkFunction(target.source, mod, handlerFn, 0, new Set()) === 'throw'
+    return ok ? undefined : `${entry.id} does not unconditionally guard on ctx.auth.getUserIdentity() before any branch or effect`
+  }
+
+  return { affected, mayWrite, charges, measurementOnly, readOnly, scheduledRequiresAuth, provedCalls: (entry: Registration) => provedClosure(entry).calls }
 }

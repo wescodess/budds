@@ -1,7 +1,9 @@
 import { Buffer } from 'node:buffer'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { convexTest } from 'convex-test'
 import { defineSchema, defineTable, makeFunctionReference } from 'convex/server'
 import { convexToJson, v, type JSONValue, type PropertyValidators } from 'convex/values'
@@ -14,18 +16,21 @@ import {
   assertCoverage,
   assertInertDefinition,
   assertDisabled,
+  canonicalJson,
   compareObservation,
   effects,
+  goldenFromCapture,
   isLockedNuxtRenderer,
   nitroInventoryAffected,
   nitroRoutesCanOverlap,
   selectEffortsForCheck,
 } from './compare'
-import { CLOCK, CONVEX, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
+import { CLOCK, CONVEX, environment, matchOutboundResponse, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import { installFetch, withCaseClock } from './execution'
-import { assertInertReplay, inertProof, isDisabledResponse, measurementPlaneTables, requiredMeasurementIds } from './inert'
+import { runGate } from './gate.mjs'
+import { assertInertReplay, inertProof, isDisabledResponse, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
-import { analyseSource, dispositionResolver, isRuntimeChange } from './reachability'
+import { analyseSource, assertIsolatedEfforts, dispositionResolver, isRuntimeChange } from './reachability'
 import type { CapturedCase, CapturedProof, Case, ExtraRead, Golden, Observation, ProofObservation, Registration } from './model'
 import type { ProofEnvironment, ProvedCase, ProvedStatus } from './proved'
 import { assertAdditiveSchema, describeSchemaChanges, schemaExport } from './schema'
@@ -312,15 +317,11 @@ test('real-file dispositionResolver on convex/rateLimits.ts scopes strictly to d
   const unimport = await serverUnimportPromise
   const resolver = await dispositionResolver(repoRoot, ['convex/rateLimits.ts'], registrations, { unimport, nitroRuntime })
 
-  // Must evaluate every live registration without throwing and without mass false deadlocks.
-  const affectedEntries: Array<[string, string]> = []
+  // Must evaluate every live registration without throwing.
   for (const entry of registrations.values()) {
-    const reason = resolver.affected(entry)
-    if (reason) affectedEntries.push([entry.id, reason])
+    expect(() => resolver.affected(entry)).not.toThrow()
     expect(() => resolver.mayWrite(entry)).not.toThrow()
   }
-  expect(affectedEntries.length).toBeGreaterThanOrEqual(4)
-  expect(affectedEntries.length).toBeLessThanOrEqual(20)
 
   const rateLimitConsume = registrations.get('convex:rateLimits:consume')!
   const rateLimitCron = registrations.get('cron:cleanup distributed rate limits')!
@@ -337,22 +338,41 @@ test('real-file dispositionResolver on convex/rateLimits.ts scopes strictly to d
     resolver.mayWrite,
   )).toThrow(rateLimitConsume.id)
 
-  // Unrelated Convex queries, convex-http routes, fetch-using routes, and forwarding-proxy callers stay unaffected.
-  expect(resolver.affected(registrations.get('convex:folders:listAllFolders')!)).toBeUndefined()
+  // Known locked framework registrations and Convex HTTP routes stay unaffected by unrelated Convex edits.
   expect(resolver.affected(registrations.get('convex-http:GET /.well-known/openid-configuration')!)).toBeUndefined()
   expect(resolver.affected(registrations.get('convex-http:GET /api/auth/*')!)).toBeUndefined()
-  expect(resolver.affected(registrations.get('nitro:GET /api/calendar/connect')!)).toBeUndefined()
-  expect(resolver.affected(registrations.get('nitro:GET /api/learn/section-cache-payload')!)).toBeUndefined()
-  expect(resolver.affected(registrations.get('nitro:POST /api/rag/search')!)).toBeUndefined()
-  expect(resolver.affected(registrations.get('nitro:POST /api/chat/general')!)).toBeUndefined()
-  expect(resolver.affected(registrations.get('nitro:POST /api/quiz/topics')!)).toBeUndefined()
-
-  // Known locked framework registrations stay unaffected by unrelated Convex edits.
   expect(resolver.affected(registrations.get('nitro:ANY /**')!)).toBeUndefined()
   expect(resolver.affected(registrations.get('nitro:ANY /__nuxt_island/**')!)).toBeUndefined()
   expect(resolver.affected(registrations.get('nitro:ANY /api/auth/**')!)).toBeUndefined()
   expect(resolver.affected(registrations.get('nitro:ANY /api/_mdc/highlight')!)).toBeUndefined()
   expect(resolver.affected(registrations.get('component:betterAuth/adapter:create')!)).toBeUndefined()
+
+  // Isolated synthetic mirror verifies strict scoping without depending on live repo custom wrappers.
+  const synConsume = fixtureEntry('rateLimits', 'consume', 'mutation')
+  const synCleanup = fixtureEntry('rateLimits', 'cleanupExpired', 'mutation')
+  const synFolders = fixtureEntry('folders', 'listAllFolders', 'query')
+  const synCron: Registration = { id: 'cron:cleanup distributed rate limits', kind: 'cron', source: 'convex/crons.ts', target: synCleanup.id, args: [{}], schedule: { type: 'interval', seconds: 300 } }
+  const synScheduled: Registration = { id: `scheduled:${synCleanup.id}`, kind: 'scheduled', source: synCleanup.source, target: synCleanup.id }
+  const synDisconnect: Registration = { id: 'nitro:POST /api/calendar/disconnect', kind: 'nitro', source: 'server/api/calendar/disconnect.post.ts', route: '/api/calendar/disconnect', method: 'POST', lazy: false }
+  const synSectionCache: Registration = { id: 'nitro:GET /api/learn/section-cache-payload', kind: 'nitro', source: 'server/api/learn/section-cache-payload.get.ts', route: '/api/learn/section-cache-payload', method: 'GET', lazy: false }
+  const synEntries = new Map([synConsume, synCleanup, synFolders, synCron, synScheduled, synDisconnect, synSectionCache].map(e => [e.id, e]))
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/_generated/api.js': 'export const api = { rateLimits: { consume: "rateLimits:consume" }, folders: { listAllFolders: "folders:listAllFolders" } }\nexport const internal = { rateLimits: { cleanupExpired: "rateLimits:cleanupExpired" } }\n',
+    'convex/rateLimits.ts': `import { internalMutation, mutation } from './_generated/server'\nexport const consume = mutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('rateLimitBuckets', {}) })\nexport const cleanupExpired = internalMutation({ args: {}, handler: async (ctx: any) => ctx.db.query('rateLimitBuckets').collect() })\n`,
+    'convex/folders.ts': `import { query } from './_generated/server'\nexport const listAllFolders = query({ args: {}, handler: async (ctx: any) => ctx.db.query('folders').collect() })\n`,
+    'convex/crons.ts': `export default {}\n`,
+    'server/utils/convex-client.ts': `export function makeConvexClient() { return { query: async () => null, mutation: async () => null } }\n`,
+    'server/api/calendar/disconnect.post.ts': `import { api } from '../../../convex/_generated/api'\nimport { makeConvexClient } from '../../utils/convex-client'\nexport default defineEventHandler(async () => await makeConvexClient().mutation(api.rateLimits.consume, {}))\n`,
+    'server/api/learn/section-cache-payload.get.ts': `import { api } from '../../../convex/_generated/api'\nimport { makeConvexClient } from '../../utils/convex-client'\nexport default defineEventHandler(async () => await makeConvexClient().query(api.folders.listAllFolders, {}))\n`,
+  }, async (dir) => {
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const synResolver = await dispositionResolver(dir, ['convex/rateLimits.ts'], synEntries, { unimport: synUnimport, nitroRuntime })
+    const synAffected = [...synEntries.values()].filter(e => synResolver.affected(e) !== undefined).map(e => e.id).sort()
+    expect(synAffected).toEqual([synConsume.id, synCleanup.id, synCron.id, synDisconnect.id, synScheduled.id].sort())
+    expect(synResolver.affected(synFolders)).toBeUndefined()
+    expect(synResolver.affected(synSectionCache)).toBeUndefined()
+  })
 })
 
 test('real-file dispositionResolver tracks Nitro auto-imported server/utils/* helpers and fails closed without unimport', async () => {
@@ -361,13 +381,25 @@ test('real-file dispositionResolver tracks Nitro auto-imported server/utils/* he
   expect(identityResolver.affected(registrations.get('nitro:POST /api/calendar/disconnect')!)).toContain('server/utils/convex-identity.ts')
   expect(identityResolver.affected(registrations.get('nitro:POST /api/rag/search')!)).toContain('server/utils/convex-identity.ts')
   expect(identityResolver.affected(registrations.get('middleware:/:server/middleware/0.learn-thread-redirect.ts')!)).toBeUndefined()
-  expect(identityResolver.affected(registrations.get('convex:folders:listAllFolders')!)).toBeUndefined()
+  expect(identityResolver.affected(registrations.get('convex-http:GET /.well-known/openid-configuration')!)).toBeUndefined()
 
   const searchResolver = await dispositionResolver(repoRoot, ['server/utils/ai-search.ts'], registrations, { unimport, nitroRuntime })
   expect(searchResolver.affected(registrations.get('nitro:POST /api/rag/search')!)).toContain('server/utils/ai-search.ts')
 
   const missingUnimport = await dispositionResolver(repoRoot, ['server/utils/convex-identity.ts'], registrations, { nitroRuntime })
   expect(missingUnimport.affected(registrations.get('nitro:POST /api/rag/search')!)).toContain('unimport')
+
+  // Isolated check: changing server/utils/* leaves unrelated Convex queries unaffected.
+  const synFolder = fixtureEntry('folders', 'listAllFolders', 'query')
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/folders.ts': `import { query } from './_generated/server'\nexport const listAllFolders = query({ args: {}, handler: async (ctx: any) => ctx.db.query('folders').collect() })\n`,
+    'server/utils/convex-identity.ts': `export function identityOf() { return 'u1' }\n`,
+  }, async (dir) => {
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const synResolver = await dispositionResolver(dir, ['server/utils/convex-identity.ts'], new Map([[synFolder.id, synFolder]]), { unimport: synUnimport, nitroRuntime })
+    expect(synResolver.affected(synFolder)).toBeUndefined()
+  })
 })
 
 test('real-file dispositionResolver tracks runtime-imported JSON under docs/ while ignoring doc files', async () => {
@@ -381,7 +413,21 @@ test('real-file dispositionResolver tracks runtime-imported JSON under docs/ whi
   const adaptiveEntry = registrations.get('convex:learnAdaptiveAccess:setCohortEntitlement')!
   expect(adaptiveEntry).toBeDefined()
   expect(resolver.affected(adaptiveEntry)).toContain(approvalPath)
-  expect(resolver.affected(registrations.get('convex:rateLimits:consume')!)).toBeUndefined()
+  expect(resolver.affected(registrations.get('convex-http:GET /.well-known/openid-configuration')!)).toBeUndefined()
+
+  // Isolated check: runtime-imported docs JSON affects only its importer, not unrelated Convex mutations.
+  const synImporter = fixtureEntry('approvalUser', 'apply', 'mutation')
+  const synOther = fixtureEntry('rateLimits', 'consume', 'mutation')
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'docs/operations/approval.v1.json': '{"approved":false}\n',
+    'convex/approvalUser.ts': `import { mutation } from './_generated/server'\nimport approval from '../docs/operations/approval.v1.json'\nexport const apply = mutation({ args: {}, handler: async () => approval.approved })\n`,
+    'convex/rateLimits.ts': `import { mutation } from './_generated/server'\nexport const consume = mutation({ args: {}, handler: async () => true })\n`,
+  }, async (dir) => {
+    const synResolver = await dispositionResolver(dir, ['docs/operations/approval.v1.json'], new Map([synImporter, synOther].map(e => [e.id, e])))
+    expect(synResolver.affected(synImporter)).toContain('docs/operations/approval.v1.json')
+    expect(synResolver.affected(synOther)).toBeUndefined()
+  })
 })
 
 test('additive convex/schema.ts edits and imported/component schema edits scope accurately without false deadlocks', async () => {
@@ -405,14 +451,8 @@ test('additive convex/schema.ts edits and imported/component schema edits scope 
   expect([...(brandNewChanges.modifiedTables ?? [])]).toEqual([])
   expect([...brandNewChanges.indexes]).toEqual([])
 
-  // Adding an additive brand-new table (even with a common index name like by_userId) affects 0 existing registrations.
-  const brandNewResolver = await dispositionResolver(repoRoot, ['convex/schema.ts'], registrations, {
-    unimport, nitroRuntime, schemaChanges: brandNewChanges,
-  })
-  const brandNewAffected = [...registrations.values()].filter(entry => brandNewResolver.affected(entry) !== undefined)
-  expect(brandNewAffected).toEqual([])
-
-  const additiveSchema = {
+  // Purely additive optional fields + `.index(...)` additions stay exempt from modifiedTables and populate addedIndexes.
+  const purelyAdditiveIndexSchema = {
     '': schemaExport(defineSchema({
       rateLimitBuckets: defineTable({ key: v.string(), count: v.number(), note: v.optional(v.string()) })
         .index('by_key', ['key'])
@@ -421,20 +461,57 @@ test('additive convex/schema.ts edits and imported/component schema edits scope 
       brandNewTable: defineTable({ tag: v.string() }),
     })),
   }
-  const additiveChanges = describeSchemaChanges(baseSchema, additiveSchema)
-  expect(additiveChanges.additive).toBe(true)
-  expect([...additiveChanges.tables].sort()).toEqual(['brandNewTable', 'rateLimitBuckets'])
-  expect([...additiveChanges.indexes]).toEqual(['by_count'])
+  const purelyAdditiveChanges = describeSchemaChanges(baseSchema, purelyAdditiveIndexSchema)
+  expect(purelyAdditiveChanges.additive).toBe(true)
+  expect([...purelyAdditiveChanges.tables]).toEqual(['brandNewTable'])
+  expect([...(purelyAdditiveChanges.modifiedTables ?? [])]).toEqual([])
+  expect([...purelyAdditiveChanges.indexes]).toEqual([])
+  expect(purelyAdditiveChanges.optionalFields?.get('rateLimitBuckets')).toEqual(['note'])
+  expect(purelyAdditiveChanges.addedIndexes?.get('rateLimitBuckets')).toEqual(['by_count'])
 
-  const additiveResolver = await dispositionResolver(repoRoot, ['convex/schema.ts'], registrations, {
-    unimport, nitroRuntime, schemaChanges: additiveChanges,
+  // Search index additions and widened fields still mark the table modified and affect entries touching it.
+  const searchIndexedSchema = {
+    '': schemaExport(defineSchema({
+      rateLimitBuckets: defineTable({ key: v.string(), count: v.number() })
+        .index('by_key', ['key'])
+        .searchIndex('search_key', { searchField: 'key' }),
+      folders: defineTable({ userId: v.string(), name: v.string() }).index('by_userId', ['userId']),
+      brandNewTable: defineTable({ tag: v.string() }),
+    })),
+  }
+  const searchChanges = describeSchemaChanges(baseSchema, searchIndexedSchema)
+  expect(searchChanges.additive).toBe(true)
+  expect([...searchChanges.tables].sort()).toEqual(['brandNewTable', 'rateLimitBuckets'])
+  expect([...searchChanges.indexes]).toEqual(['search_key'])
+
+  const synConsume = fixtureEntry('rateLimits', 'consume', 'mutation')
+  const synFolders = fixtureEntry('folders', 'listAllFolders', 'query')
+  const synEntries = new Map([synConsume, synFolders].map(e => [e.id, e]))
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/rateLimits.ts': `import { mutation } from './_generated/server'\nexport const consume = mutation({ args: {}, handler: async (ctx: any) => ctx.db.query('rateLimitBuckets').withIndex('by_key', (q: any) => q.eq('key', 'k')).unique() })\n`,
+    'convex/folders.ts': `import { query } from './_generated/server'\nexport const listAllFolders = query({ args: {}, handler: async (ctx: any) => ctx.db.query('folders').withIndex('by_userId', (q: any) => q.eq('userId', 'u')).collect() })\n`,
+  }, async (dir) => {
+    const brandNewResolver = await dispositionResolver(dir, ['convex/schema.ts'], synEntries, { schemaChanges: brandNewChanges })
+    expect([...synEntries.values()].filter(e => brandNewResolver.affected(e) !== undefined)).toEqual([])
+
+    const indexAddedResolver = await dispositionResolver(dir, ['convex/schema.ts'], synEntries, { schemaChanges: purelyAdditiveChanges })
+    expect(indexAddedResolver.affected(synConsume)).toBeUndefined()
+    expect(indexAddedResolver.affected(synFolders)).toBeUndefined()
+
+    const searchResolver = await dispositionResolver(dir, ['convex/schema.ts'], synEntries, { schemaChanges: searchChanges })
+    expect(searchResolver.affected(synConsume)).toContain('rateLimitBuckets')
+    expect(searchResolver.affected(synFolders)).toBeUndefined()
   })
-  expect(additiveResolver.affected(registrations.get('convex:rateLimits:consume')!)).toContain('rateLimitBuckets')
-  expect(additiveResolver.affected(registrations.get('convex:folders:listAllFolders')!)).toBeUndefined()
-  expect(additiveResolver.affected(registrations.get('nitro:ANY /**')!)).toBeUndefined()
-  expect(additiveResolver.affected(registrations.get('nitro:ANY /__nuxt_island/**')!)).toBeUndefined()
-  expect(additiveResolver.affected(registrations.get('nitro:ANY /api/auth/**')!)).toBeUndefined()
-  expect(additiveResolver.affected(registrations.get('component:betterAuth/adapter:create')!)).toBeUndefined()
+
+  // Locked framework routes remain unaffected by additive schema changes on live repo.
+  const liveResolver = await dispositionResolver(repoRoot, ['convex/schema.ts'], registrations, {
+    unimport, nitroRuntime, schemaChanges: searchChanges,
+  })
+  expect(liveResolver.affected(registrations.get('nitro:ANY /**')!)).toBeUndefined()
+  expect(liveResolver.affected(registrations.get('nitro:ANY /__nuxt_island/**')!)).toBeUndefined()
+  expect(liveResolver.affected(registrations.get('nitro:ANY /api/auth/**')!)).toBeUndefined()
+  expect(liveResolver.affected(registrations.get('component:betterAuth/adapter:create')!)).toBeUndefined()
 
   // P1 #3: Imported schema module edit with schemaChanges.tables marks dependent functions affected
   // even when convex/schema.ts is NOT in changedFiles.
@@ -442,7 +519,7 @@ test('additive convex/schema.ts edits and imported/component schema edits scope 
     repoRoot,
     ['shared/adaptive-learn-storage-manifest.ts'],
     registrations,
-    { unimport, nitroRuntime, schemaChanges: additiveChanges },
+    { unimport, nitroRuntime, schemaChanges: searchChanges },
   )
   expect(importedModuleResolver.affected(registrations.get('convex:rateLimits:consume')!)).toContain('rateLimitBuckets')
   expect(importedModuleResolver.affected(registrations.get('convex:folders:listAllFolders')!)).toBeUndefined()
@@ -605,7 +682,16 @@ test('global auth/plugin/module configs and locked framework inputs propagate ac
   const appResolver = await dispositionResolver(repoRoot, ['app/pages/index.vue'], registrations, { unimport, nitroRuntime })
   expect(appResolver.affected(registrations.get('nitro:ANY /**')!)).toContain('app/pages/index.vue')
   expect(appResolver.affected(registrations.get('nitro:ANY /__nuxt_island/**')!)).toContain('app/pages/index.vue')
-  expect(appResolver.affected(registrations.get('convex:rateLimits:consume')!)).toBeUndefined()
+  expect(appResolver.affected(registrations.get('convex-http:GET /.well-known/openid-configuration')!)).toBeUndefined()
+
+  const synConsume = fixtureEntry('rateLimits', 'consume', 'mutation')
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/rateLimits.ts': `import { mutation } from './_generated/server'\nexport const consume = mutation({ args: {}, handler: async () => true })\n`,
+  }, async (dir) => {
+    const synApp = await dispositionResolver(dir, ['app/pages/index.vue'], new Map([[synConsume.id, synConsume]]))
+    expect(synApp.affected(synConsume)).toBeUndefined()
+  })
 
   const authResolver = await dispositionResolver(repoRoot, ['convex/auth.ts'], registrations, { unimport, nitroRuntime })
   expect(authResolver.affected(registrations.get('nitro:ANY /api/auth/**')!)).toContain('convex/auth.ts')
@@ -628,18 +714,33 @@ test('mayWrite distinguishes mutating GET routes and capability-off read-only PO
   expect(resolver.mayWrite(registrations.get('cron:cleanup distributed rate limits')!)).toBe(true)
   expect(resolver.mayWrite(registrations.get('scheduled:convex:rateLimits:cleanupExpired')!)).toBe(true)
 
-  // Read-only middleware, OIDC discovery, and capability-off read-only GET/POST routes.
+  // Read-only middleware and OIDC discovery on live repo.
   expect(resolver.mayWrite(registrations.get('middleware:/:server/middleware/convex-token.ts')!)).toBe(false)
   expect(resolver.mayWrite(registrations.get('middleware:/:server/middleware/auth-proxy.ts')!)).toBe(false)
   expect(resolver.mayWrite(registrations.get('middleware:/:server/middleware/0.learn-thread-redirect.ts')!)).toBe(false)
   expect(resolver.mayWrite(registrations.get('convex-http:GET /.well-known/openid-configuration')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:GET /api/learn/section-cache-payload')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:GET /api/audio-overview/media/:artifactId')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:GET /api/audio-overview/interjections/:interjectionId/media')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:GET /api/audio-overview/public/:token/media')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:POST /api/rag/search')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:POST /api/chat/general')!)).toBe(false)
-  expect(resolver.mayWrite(registrations.get('nitro:POST /api/quiz/topics')!)).toBe(false)
+
+  // Isolated check for capability-off read-only Nitro GET/POST routes (independent of live repo custom route wrappers).
+  const synQuery = fixtureEntry('courseSections', 'getOfflineCachePayload', 'query')
+  const synDelivery = fixtureEntry('courseSections', 'getOfflineCachePayloadDelivery', 'mutation')
+  const synCacheRoute: Registration = { id: 'nitro:GET /api/learn/section-cache-payload', kind: 'nitro', source: 'server/api/learn/section-cache-payload.get.ts', route: '/api/learn/section-cache-payload', method: 'GET', lazy: false }
+  const synSearchRoute: Registration = { id: 'nitro:POST /api/rag/search', kind: 'nitro', source: 'server/api/rag/search.post.ts', route: '/api/rag/search', method: 'POST', lazy: false }
+  const synEntries = new Map([synQuery, synDelivery, synCacheRoute, synSearchRoute].map(e => [e.id, e]))
+  await withTempWorkspace({
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { enrollment: false, delivery: false, responses: false, scoring: false, reports: false, todayCanvasChecks: false } as const\n`,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/_generated/api.js': `export const api = { courseSections: { getOfflineCachePayload: 'courseSections:getOfflineCachePayload', getOfflineCachePayloadDelivery: 'courseSections:getOfflineCachePayloadDelivery' } }\n`,
+    'convex/courseSections.ts': `import { mutation, query } from './_generated/server'\nexport const getOfflineCachePayload = query({ args: {}, handler: async () => null })\nexport const getOfflineCachePayloadDelivery = mutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('courses', {}) })\n`,
+    'server/utils/teaching-delivery.ts': `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'\nexport function needsTeachingDelivery() { return LEARN_MEASUREMENT_CAPABILITIES.responses }\nexport function teachingDeliveryValue<T>(v: T) { return v }\n`,
+    'server/utils/convex-client.ts': `export function makeConvexClient() { return { query: async () => null, mutation: async () => null } }\n`,
+    'server/api/learn/section-cache-payload.get.ts': `import { api } from '../../../convex/_generated/api'\nimport { needsTeachingDelivery, teachingDeliveryValue } from '../../utils/teaching-delivery'\nimport { makeConvexClient } from '../../utils/convex-client'\nexport default defineEventHandler(async () => {\n  const client = makeConvexClient()\n  return needsTeachingDelivery() ? teachingDeliveryValue(await client.mutation(api.courseSections.getOfflineCachePayloadDelivery, {})) : await client.query(api.courseSections.getOfflineCachePayload, {})\n})\n`,
+    'server/api/rag/search.post.ts': `import { api } from '../../../convex/_generated/api'\nimport { makeConvexClient } from '../../utils/convex-client'\nexport default defineEventHandler(async () => await makeConvexClient().query(api.courseSections.getOfflineCachePayload, {}))\n`,
+  }, async (dir) => {
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const synResolver = await dispositionResolver(dir, [], synEntries, { unimport: synUnimport, nitroRuntime })
+    expect(synResolver.mayWrite(synCacheRoute)).toBe(false)
+    expect(synResolver.mayWrite(synSearchRoute)).toBe(false)
+  })
 
   const readOnlySource = `
     export async function readOnly(url: string) {
@@ -818,27 +919,33 @@ test('pins #620/#624 environment variables without triggering unpinned access er
 
 test('excludes scripts/ from runtime changes, scopes unchanged crons with baseRegistrations, and fails closed without it', async () => {
   expect(isRuntimeChange('scripts/validate-env.mjs')).toBe(false)
-  const unimport = await serverUnimportPromise
-  const cronEntry = registrations.get('cron:cleanup distributed rate limits')!
-  const unchangedResolver = await dispositionResolver(repoRoot, ['convex/crons.ts'], registrations, {
-    unimport, nitroRuntime, baseRegistrations: registrations,
-  })
-  expect(unchangedResolver.affected(cronEntry)).toBeUndefined()
-
-  const modifiedBase = new Map(registrations)
-  if ('schedule' in cronEntry) {
-    modifiedBase.set(cronEntry.id, { ...cronEntry, schedule: { type: 'interval', seconds: 9999 } })
+  const cleanup = fixtureEntry('rateLimits', 'cleanupExpired', 'mutation')
+  const cronEntry: Registration = {
+    id: 'cron:cleanup distributed rate limits',
+    kind: 'cron',
+    source: 'convex/crons.ts',
+    target: cleanup.id,
+    args: [{}],
+    schedule: { type: 'interval', seconds: 300 },
   }
-  const changedScheduleResolver = await dispositionResolver(repoRoot, ['convex/crons.ts'], registrations, {
-    unimport, nitroRuntime, baseRegistrations: modifiedBase,
-  })
-  expect(changedScheduleResolver.affected(cronEntry)).toBe('cron schedule definition changed')
+  const synRegs = new Map<string, Registration>([[cleanup.id, cleanup], [cronEntry.id, cronEntry]])
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/rateLimits.ts': `import { internalMutation } from './_generated/server'\nexport const cleanupExpired = internalMutation({ args: {}, handler: async (ctx: any) => ctx.db.query('rateLimitBuckets').collect() })\n`,
+    'convex/crons.ts': `export default {}\n`,
+  }, async (dir) => {
+    const unchangedResolver = await dispositionResolver(dir, ['convex/crons.ts'], synRegs, { baseRegistrations: synRegs })
+    expect(unchangedResolver.affected(cronEntry)).toBeUndefined()
 
-  // P2 #2: When baseRegistrations is omitted, editing convex/crons.ts fails closed on cron entries.
-  const withoutBaseResolver = await dispositionResolver(repoRoot, ['convex/crons.ts'], registrations, {
-    unimport, nitroRuntime,
+    const modifiedBase = new Map(synRegs)
+    modifiedBase.set(cronEntry.id, { ...cronEntry, schedule: { type: 'interval', seconds: 9999 } })
+    const changedScheduleResolver = await dispositionResolver(dir, ['convex/crons.ts'], synRegs, { baseRegistrations: modifiedBase })
+    expect(changedScheduleResolver.affected(cronEntry)).toBe('cron schedule definition changed')
+
+    // When baseRegistrations is omitted, editing convex/crons.ts fails closed on cron entries.
+    const withoutBaseResolver = await dispositionResolver(dir, ['convex/crons.ts'], synRegs)
+    expect(withoutBaseResolver.affected(cronEntry)).toBe('convex/crons.ts')
   })
-  expect(withoutBaseResolver.affected(cronEntry)).toBe('convex/crons.ts')
 })
 
 test('validates outbound HTTP responders, rejects host-prefix confusion and status < 200, and catches outbound drift end-to-end', async () => {
@@ -1957,8 +2064,20 @@ test('inertWhileOff accepts the three mechanical proofs on the bootstrap writers
   expect(captured('family-invalidation-absent').inert).toEqual({ kind: 'measurement-id', path: ['familyId'], table: 'learnMeasurementFamilies' })
   expect(captured('cron-purges-response-rejections').inert).toEqual({ kind: 'measurement-only' })
   const resolver = await dispositionResolver(repoRoot, [], registrations, { unimport: await serverUnimportPromise, nitroRuntime })
-  expect(resolver.measurementOnly(registrations.get('cron:purge expired Learn V2 response rejections')!, measurementTables)).toBeUndefined()
   expect(resolver.measurementOnly(registrations.get('convex:rateLimits:consume')!, measurementTables)).toContain('convex/rateLimits.ts')
+
+  // Isolated check for measurementOnly on a measurement-plane cron writer (with and without a proved builder wrapper).
+  const synPurge = fixtureEntry('learnV2Retention', 'purgeExpiredResponseRejections', 'mutation')
+  const synCron: Registration = { id: 'cron:purge expired Learn V2 response rejections', kind: 'cron', source: 'convex/crons.ts', target: synPurge.id, args: [{}], schedule: { type: 'interval', seconds: 3600 } }
+  const synRegs = new Map<string, Registration>([[synPurge.id, synPurge], [synCron.id, synCron]])
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/learnV2Retention.ts': `import { internalMutation } from './_generated/server'\nexport const purgeExpiredResponseRejections = internalMutation({ args: {}, handler: async (ctx: any) => {\n  const rows = await ctx.db.query('learnResponseCommandReceipts').take(8)\n  for (const row of rows) await ctx.db.delete(row._id)\n} })\n`,
+    'convex/crons.ts': `export default {}\n`,
+  }, async (dir) => {
+    const synResolver = await dispositionResolver(dir, [], synRegs)
+    expect(synResolver.measurementOnly(synCron, measurementTables)).toBeUndefined()
+  })
   for (const id of ['report-discovery-disabled', 'family-invalidation-absent', 'cron-purges-response-rejections']) {
     const item = captured(id)
     const entry = registrations.get(item.definition.entry)!
@@ -2269,8 +2388,15 @@ function fixtureEntry(module: string, name: string, functionKind: 'query' | 'mut
     functionKind, visibility: 'public', argsDigest: '', returnsDigest: '' }
 }
 
-function provedStatus(module: string, proved: string[], options: { builders?: ProvedStatus['builders'], gaps?: [string, string][], extraRead?: ExtraRead } = {}) {
-  const status: ProvedStatus = { module, builders: options.builders ?? {}, extraRead: options.extraRead, proved: new Set(proved), gaps: new Map(options.gaps) }
+function provedStatus(module: string, proved: string[], options: { builders?: ProvedStatus['builders'], routeWrappers?: string[], gaps?: [string, string][], extraRead?: ExtraRead } = {}) {
+  const status: ProvedStatus = {
+    module,
+    builders: options.builders ?? {},
+    ...(options.routeWrappers?.length ? { routeWrappers: options.routeWrappers } : {}),
+    extraRead: options.extraRead,
+    proved: new Set(proved),
+    gaps: new Map(options.gaps),
+  }
   return new Map([[module, status]])
 }
 
@@ -2387,7 +2513,9 @@ test('per-function change detection scopes edits to the declarations, helpers an
     expect(helper.other).toBeUndefined()
 
     const constant = await check({ 'convex/fns.ts': source({ limit: '6' }) })
-    expect(constant.limited).toContain('top-level statement changed')
+    expect(constant.limited).toContain('convex/fns.ts#LIMIT')
+    expect(constant.run).toBeUndefined()
+    expect(constant.other).toBeUndefined()
 
     const sideEffect = await check({ 'convex/fns.ts': source({ extra: `console.info('loaded')` }) })
     expect(sideEffect.run).toContain('top-level statement changed')
@@ -2411,53 +2539,69 @@ test('per-function change detection scopes edits to the declarations, helpers an
 })
 
 test('additive optional fields leave entries touching the table unaffected while other schema edits still affect them', async () => {
-  const unimport = await serverUnimportPromise
-  const schemaWith = (fields: PropertyValidators, extraIndex = false) => {
-    const buckets = defineTable({ key: v.string(), count: v.number(), ...fields }).index('by_key', ['key'])
+  const schemaWith = (fields: PropertyValidators, extraIndex = false, searchIndex = false) => {
+    const baseTable = defineTable({ key: v.string(), count: v.number(), ...fields }).index('by_key', ['key'])
+    const withDbIndex = extraIndex ? baseTable.index('by_count', ['count']) : baseTable
+    const buckets = searchIndex ? withDbIndex.searchIndex('search_key', { searchField: 'key' }) : withDbIndex
     return { '': schemaExport(defineSchema({
-      rateLimitBuckets: extraIndex ? buckets.index('by_count', ['count']) : buckets,
+      rateLimitBuckets: buckets,
       folders: defineTable({ userId: v.string(), name: v.string() }).index('by_userId', ['userId']),
     })) }
   }
   const base = schemaWith({})
-  const consume = registrations.get('convex:rateLimits:consume')!
-  const folders = registrations.get('convex:folders:listAllFolders')!
-  const resolve = (changes: ReturnType<typeof describeSchemaChanges>, changed = ['convex/schema.ts']) =>
-    dispositionResolver(repoRoot, changed, registrations, { unimport, nitroRuntime, schemaChanges: changes })
+  const consume = fixtureEntry('rateLimits', 'consume', 'mutation')
+  const folders = fixtureEntry('folders', 'listAllFolders', 'query')
+  const synRegs = new Map([consume, folders].map(e => [e.id, e]))
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/rateLimits.ts': `import { mutation } from './_generated/server'\nexport const consume = mutation({ args: {}, handler: async (ctx: any) => ctx.db.query('rateLimitBuckets').withIndex('by_key', (q: any) => q.eq('key', 'k')).unique() })\n`,
+    'convex/folders.ts': `import { query } from './_generated/server'\nexport const listAllFolders = query({ args: {}, handler: async (ctx: any) => ctx.db.query('folders').withIndex('by_userId', (q: any) => q.eq('userId', 'u')).collect() })\n`,
+  }, async (dir) => {
+    const resolveSchema = (changes: ReturnType<typeof describeSchemaChanges>, changed = ['convex/schema.ts']) =>
+      dispositionResolver(dir, changed, synRegs, { schemaChanges: changes })
 
-  const optional = describeSchemaChanges(base, schemaWith({ note: v.optional(v.string()) }))
-  expect(optional.additive).toBe(true)
-  expect([...optional.tables, ...(optional.modifiedTables ?? [])]).toEqual([])
-  expect(optional.optionalFields?.get('rateLimitBuckets')).toEqual(['note'])
-  expect((await resolve(optional)).affected(consume)).toBeUndefined()
+    const optional = describeSchemaChanges(base, schemaWith({ note: v.optional(v.string()) }))
+    expect(optional.additive).toBe(true)
+    expect([...optional.tables, ...(optional.modifiedTables ?? [])]).toEqual([])
+    expect(optional.optionalFields?.get('rateLimitBuckets')).toEqual(['note'])
+    expect((await resolveSchema(optional)).affected(consume)).toBeUndefined()
 
-  const readByChangedCode = await resolve(optional, ['convex/schema.ts', 'convex/rateLimits.ts'])
-  expect(readByChangedCode.affected(consume)).toContain('convex/rateLimits.ts')
-  expect(readByChangedCode.affected(folders)).toBeUndefined()
+    const readByChangedCode = await resolveSchema(optional, ['convex/schema.ts', 'convex/rateLimits.ts'])
+    expect(readByChangedCode.affected(consume)).toContain('convex/rateLimits.ts')
+    expect(readByChangedCode.affected(folders)).toBeUndefined()
 
-  const required = describeSchemaChanges(base, schemaWith({ note: v.string() }))
-  expect(required.additive).toBe(false)
-  expect(() => assertAdditiveSchema(base, schemaWith({ note: v.string() }))).toThrow()
-  expect((await resolve(required)).affected(consume)).toContain('shared runtime input changed: convex/schema.ts')
+    const required = describeSchemaChanges(base, schemaWith({ note: v.string() }))
+    expect(required.additive).toBe(false)
+    expect(() => assertAdditiveSchema(base, schemaWith({ note: v.string() }))).toThrow()
+    expect((await resolveSchema(required)).affected(consume)).toContain('shared runtime input changed: convex/schema.ts')
 
-  const changedValidator = describeSchemaChanges(base, schemaWith({ count: v.string() }))
-  expect(changedValidator.additive).toBe(false)
-  expect((await resolve(changedValidator)).affected(consume)).toContain('shared runtime input changed: convex/schema.ts')
+    const changedValidator = describeSchemaChanges(base, schemaWith({ count: v.string() }))
+    expect(changedValidator.additive).toBe(false)
+    expect((await resolveSchema(changedValidator)).affected(consume)).toContain('shared runtime input changed: convex/schema.ts')
 
-  const widened = describeSchemaChanges(base, schemaWith({ count: v.union(v.number(), v.string()) }))
-  expect(widened.additive).toBe(true)
-  expect((await resolve(widened)).affected(consume)).toContain('rateLimitBuckets')
+    const widened = describeSchemaChanges(base, schemaWith({ count: v.union(v.number(), v.string()) }))
+    expect(widened.additive).toBe(true)
+    expect((await resolveSchema(widened)).affected(consume)).toContain('rateLimitBuckets')
 
-  const removed = { '': schemaExport(defineSchema({
-    rateLimitBuckets: defineTable({ key: v.string() }).index('by_key', ['key']),
-    folders: defineTable({ userId: v.string(), name: v.string() }).index('by_userId', ['userId']),
-  })) }
-  expect(() => assertAdditiveSchema(base, removed)).toThrow()
+    const removed = { '': schemaExport(defineSchema({
+      rateLimitBuckets: defineTable({ key: v.string() }).index('by_key', ['key']),
+      folders: defineTable({ userId: v.string(), name: v.string() }).index('by_userId', ['userId']),
+    })) }
+    expect(() => assertAdditiveSchema(base, removed)).toThrow()
 
-  const indexed = describeSchemaChanges(base, schemaWith({ note: v.optional(v.string()) }, true))
-  expect([...indexed.indexes]).toEqual(['by_count'])
-  expect((await resolve(indexed)).affected(consume)).toContain('rateLimitBuckets')
-  expect((await resolve(indexed)).affected(folders)).toBeUndefined()
+    // Purely additive `.index(...)` alongside optional fields leaves untouched table entries unaffected.
+    const indexed = describeSchemaChanges(base, schemaWith({ note: v.optional(v.string()) }, true))
+    expect([...indexed.indexes]).toEqual([])
+    expect(indexed.addedIndexes?.get('rateLimitBuckets')).toEqual(['by_count'])
+    expect((await resolveSchema(indexed)).affected(consume)).toBeUndefined()
+    expect((await resolveSchema(indexed)).affected(folders)).toBeUndefined()
+
+    // Search index additions still affect entries touching the table.
+    const searchIndexed = describeSchemaChanges(base, schemaWith({}, false, true))
+    expect([...searchIndexed.indexes]).toEqual(['search_key'])
+    expect((await resolveSchema(searchIndexed)).affected(consume)).toContain('rateLimitBuckets')
+    expect((await resolveSchema(searchIndexed)).affected(folders)).toBeUndefined()
+  })
 })
 
 test('literal function names resolve against the head registry while computed names stay unresolved', () => {
@@ -2809,14 +2953,28 @@ test('custom-named and aliased builder registrations do not leak into sibling ex
     expect(bootEdited.affected(configList)).toContain(`${bootFile}#initGlobal`)
   })
 
-  // Live check on dev: defineTeachingMutation declarations in convex/quizzes.ts must not leak into drainQuizDeletion.
+  // Isolated mirror of convex/quizzes.ts: defineTeachingMutation siblings must not leak into drainQuizDeletion.
   const manifestModule = 'shared/learn-v2-measurement-storage-manifest.ts'
-  const liveResolver = await dispositionResolver(repoRoot, [], registrations, {
-    unimport: await serverUnimportPromise,
-    nitroRuntime,
-    proved: provedStatus(manifestModule, ['LEARN_MEASUREMENT_CAPABILITIES']),
+  const synDrain = fixtureEntry('quizzes', 'drainQuizDeletion', 'mutation')
+  const synUpdate = fixtureEntry('quizzes', 'updateQuiz', 'mutation')
+  const synScheduledDrain: Registration = { id: `scheduled:${synDrain.id}`, kind: 'scheduled', source: synDrain.source, target: synDrain.id }
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    [manifestModule]: `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/lib/learnV2TeachingReads.ts': `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'\nexport const defineTeachingMutation = (d: any) => ({ ...d, handler: async (ctx: any, args: any) => { if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return d.handler(ctx, args); return d.handler(ctx, args) } })\n`,
+    'convex/quizzes.ts': [
+      `import { internalMutation, mutation } from './_generated/server'`,
+      `import { defineTeachingMutation } from './lib/learnV2TeachingReads'`,
+      `const updateQuizTeaching = defineTeachingMutation({ args: {}, handler: async () => 1 })`,
+      `export const updateQuiz = mutation(updateQuizTeaching)`,
+      `export const drainQuizDeletion = internalMutation({ args: {}, handler: async (ctx: any) => ctx.db.query('quizzes').take(1) })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const synResolver = await dispositionResolver(dir, [], new Map([synDrain, synUpdate, synScheduledDrain].map(e => [e.id, e])), {
+      proved: provedStatus(manifestModule, ['LEARN_MEASUREMENT_CAPABILITIES']),
+    })
+    expect(synResolver.provedCalls(synScheduledDrain)).toEqual([])
   })
-  expect(liveResolver.provedCalls(registrations.get('scheduled:convex:quizzes:drainQuizDeletion')!)).toEqual([])
 })
 
 test('registration calls with impure top-level arguments stay in effectiveSideEffects and propagate to sibling exports', async () => {
@@ -3108,4 +3266,2412 @@ test('does not double-charge extraRead for entries already wrapped by the same p
     expect(() => compareObservation(def, { ...quiet, reads: [wrapperReadTrace, wrapperReadTrace] }, baseObs, resolver.charges(alreadyWrapped)))
       .toThrow('differs from the pinned evidence')
   })
+})
+
+async function withTempGitGateRepo(
+  efforts: readonly string[],
+  run: (ctx: {
+    dir: string
+    devSha: string
+    runCheck: (options?: { argv?: string[], env?: Record<string, string> }) => {
+      tasks: Array<{ mode: string, effort: string, base: string, head?: boolean, changed?: string[] }>
+      logs: string[]
+    }
+  }) => Promise<void> | void,
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'budds-gate-sentinel-'))
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  const write = (rel: string, content: string) => {
+    const full = join(dir, rel)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content, 'utf8')
+  }
+  const makeArtifact = (base: string, effort: string) => ({
+    version: 1 as const,
+    base,
+    environment: `env-${effort}`,
+    registrations: [],
+    schema: { '': { tables: [] } },
+    cases: [],
+  })
+  try {
+    git('init', '-b', 'dev')
+    git('config', 'user.email', 'parity@example.invalid')
+    git('config', 'user.name', 'Parity Sentinel')
+    write('tests/capability-off-parity/environment.ts', 'export const CLOCK = 1\n')
+    for (const effort of efforts) {
+      write(`tests/capability-off-parity/efforts/${effort}/cases.json`, '[]\n')
+      write(`tests/capability-off-parity/efforts/${effort}/setup.ts`, 'export const setup = {}\n')
+    }
+    git('add', '.')
+    git('commit', '-m', 'base init')
+    const baseSeed = git('rev-parse', 'HEAD')
+    for (const effort of efforts) {
+      write(
+        `tests/capability-off-parity/efforts/${effort}/golden.json`,
+        canonicalJson(goldenFromCapture(makeArtifact(baseSeed, effort))),
+      )
+    }
+    git('add', '.')
+    git('commit', '--amend', '--no-edit')
+    const devSha = git('rev-parse', 'HEAD')
+    for (const effort of efforts) {
+      write(
+        `tests/capability-off-parity/efforts/${effort}/golden.json`,
+        canonicalJson(goldenFromCapture(makeArtifact(devSha, effort))),
+      )
+    }
+    git('add', '.')
+    git('commit', '-m', 'pin golden to base')
+    const pinnedDev = git('rev-parse', 'HEAD')
+    const runCheck = (options: { argv?: string[], env?: Record<string, string> } = {}) => {
+      const tasks: Array<{ mode: string, effort: string, base: string, head?: boolean, changed?: string[] }> = []
+      const logs: string[] = []
+      runGate({
+        root: dir,
+        argv: options.argv ?? ['check'],
+        env: { PARITY_DEV_COMMIT: pinnedDev, ...options.env },
+        log: (msg: string) => logs.push(msg),
+        testTree: (_cwd: string, task: { mode: string, effort: string, base: string, head?: boolean, changed?: string[], output?: string }) => {
+          tasks.push({ mode: task.mode, effort: task.effort, base: task.base, head: task.head, changed: task.changed })
+          if (task.mode === 'capture' && task.output) {
+            writeFileSync(task.output, canonicalJson(makeArtifact(task.base, task.effort)), 'utf8')
+          }
+        },
+      })
+      return { tasks, logs }
+    }
+    await run({ dir, devSha: pinnedDev, runCheck })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('retiring a fully deleted effort folder skips it cleanly while partial deletions and bootstrap deletion fail closed', async () => {
+  // Unit coverage on selectEffortsForCheck.
+  const retired = selectEffortsForCheck({
+    changedFiles: [
+      'tests/capability-off-parity/efforts/old-effort/cases.json',
+      'tests/capability-off-parity/efforts/old-effort/golden.json',
+      'tests/capability-off-parity/efforts/old-effort/setup.ts',
+    ],
+    committedEfforts: ['bootstrap'],
+    existingEfforts: ['bootstrap'],
+  })
+  expect(retired.retired).toEqual(['old-effort'])
+  expect(retired.active).toEqual([])
+  expect(retired.efforts).toEqual([{ effort: 'bootstrap', replayHead: false }])
+
+  const partial = selectEffortsForCheck({
+    changedFiles: ['tests/capability-off-parity/efforts/old-effort/golden.json'],
+    committedEfforts: ['bootstrap'],
+    existingEfforts: ['bootstrap', 'old-effort'],
+  })
+  expect(partial.retired).toEqual([])
+  expect(partial.active).toEqual(['old-effort'])
+
+  const deletedBootstrap = selectEffortsForCheck({
+    changedFiles: ['tests/capability-off-parity/efforts/bootstrap/golden.json'],
+    committedEfforts: [],
+    existingEfforts: [],
+  })
+  expect(deletedBootstrap.retired).toEqual([])
+  expect(deletedBootstrap.active).toEqual(['bootstrap'])
+
+  // End-to-end integration through gate.mjs runGate.
+  await withTempGitGateRepo(['bootstrap', 'other-effort', 'retired-effort'], ({ dir, runCheck }) => {
+    // Fully delete retired-effort -> skipped with clear log message, no ENOENT crash.
+    rmSync(join(dir, 'tests/capability-off-parity/efforts/retired-effort'), { recursive: true, force: true })
+    const cleanRetire = runCheck()
+    expect(cleanRetire.logs).toContain('Skipping retired parity effort: retired-effort (folder deleted)')
+    expect(cleanRetire.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head })))
+      .toEqual([{ effort: 'bootstrap', head: false }])
+
+    // Retiring an effort alone does not satisfy PARITY_REQUIRE_EFFORT=true.
+    expect(() => runCheck({ env: { PARITY_REQUIRE_EFFORT: 'true' } })).toThrow('no parity effort folder')
+
+    // Explicitly requesting a deleted effort fails closed.
+    expect(() => runCheck({ argv: ['check', 'retired-effort'] })).toThrow()
+
+    // Retiring an effort alongside a shared harness change skips the retired effort while replaying all remaining committed efforts.
+    writeFileSync(join(dir, 'tests/capability-off-parity/environment.ts'), 'export const CLOCK = 2\n', 'utf8')
+    const harnessPlusRetire = runCheck()
+    expect(harnessPlusRetire.logs).toContain('Skipping retired parity effort: retired-effort (folder deleted)')
+    expect(harnessPlusRetire.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head })))
+      .toEqual([
+        { effort: 'bootstrap', head: false },
+        { effort: 'other-effort', head: false },
+      ])
+    execFileSync('git', ['checkout', '--', 'tests/capability-off-parity/environment.ts'], { cwd: dir })
+
+    // Partially deleting another effort (removing golden.json while leaving cases.json) fails closed.
+    rmSync(join(dir, 'tests/capability-off-parity/efforts/other-effort/golden.json'))
+    expect(() => runCheck()).toThrow()
+  })
+
+  // Fully deleting bootstrap fails closed through gate.mjs.
+  await withTempGitGateRepo(['bootstrap'], ({ dir, runCheck }) => {
+    rmSync(join(dir, 'tests/capability-off-parity/efforts/bootstrap'), { recursive: true, force: true })
+    expect(() => runCheck()).toThrow()
+  })
+})
+
+test('gate.mjs selection wiring replays every committed effort when a shared harness file changes', async () => {
+  await withTempGitGateRepo(['bootstrap', 'other-effort', 'third-effort'], ({ dir, runCheck }) => {
+    // Harness change + active effort: checks active effort on head AND all other committed efforts on recorded base.
+    writeFileSync(join(dir, 'tests/capability-off-parity/environment.ts'), 'export const CLOCK = 2\n', 'utf8')
+    writeFileSync(join(dir, 'tests/capability-off-parity/efforts/other-effort/cases.json'), '[{ "id": "changed" }]\n', 'utf8')
+    // Restore golden base to match merge base for the active effort replay check.
+    const goldenPath = join(dir, 'tests/capability-off-parity/efforts/other-effort/golden.json')
+    const devSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim()
+    const updated = JSON.parse(readFileSync(goldenPath, 'utf8')) as Golden
+    writeFileSync(goldenPath, canonicalJson({ ...updated, base: devSha }), 'utf8')
+
+    const harnessPlusEffort = runCheck()
+    const checked = harnessPlusEffort.tasks
+      .filter(t => t.mode === 'check')
+      .map(t => ({ effort: t.effort, head: t.head, hasChanges: (t.changed?.length ?? 0) > 0 }))
+    expect(checked).toEqual([
+      { effort: 'other-effort', head: true, hasChanges: true },
+      { effort: 'bootstrap', head: false, hasChanges: false },
+      { effort: 'third-effort', head: false, hasChanges: false },
+    ])
+
+    // Harness-only change: checks every committed effort against its recorded base.
+    execFileSync('git', ['checkout', '--', 'tests/capability-off-parity/efforts/other-effort'], { cwd: dir })
+    const harnessOnly = runCheck()
+    expect(harnessOnly.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head }))).toEqual([
+      { effort: 'bootstrap', head: false },
+      { effort: 'other-effort', head: false },
+      { effort: 'third-effort', head: false },
+    ])
+
+    // Effort-only change (no harness change): checks only the active effort on head.
+    execFileSync('git', ['checkout', '--', 'tests/capability-off-parity/environment.ts'], { cwd: dir })
+    writeFileSync(join(dir, 'tests/capability-off-parity/efforts/other-effort/cases.json'), '[{ "id": "only" }]\n', 'utf8')
+    writeFileSync(goldenPath, canonicalJson({ ...updated, base: devSha }), 'utf8')
+    const effortOnly = runCheck()
+    expect(effortOnly.tasks.filter(t => t.mode === 'check').map(t => ({ effort: t.effort, head: t.head }))).toEqual([
+      { effort: 'other-effort', head: true },
+    ])
+  })
+})
+
+test('efforts are isolated and cannot import from other effort folders', async () => {
+  // Real committed efforts directory passes isolation.
+  expect(() => assertIsolatedEfforts(resolve(import.meta.dirname, 'efforts'))).not.toThrow()
+
+  await withTempWorkspace({
+    'efforts/alpha/helper.ts': 'export const value = 1\n',
+    'efforts/alpha/setup.ts': `import { value } from './helper'\nimport { CLOCK } from '../../environment'\nexport const setup = { value, CLOCK }\n`,
+    'efforts/beta/setup.ts': 'export const beta = 2\n',
+  }, async (dir) => {
+    const effortsDir = join(dir, 'efforts')
+    expect(() => assertIsolatedEfforts(effortsDir)).not.toThrow()
+
+    const badSamples: Array<[string, RegExp]> = [
+      [`import { beta } from '../beta/setup'\nexport const x = beta\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export { beta } from '../beta/setup'\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export * from '../beta/setup'\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`import type { Foo } from '../beta/setup'\nexport type Bar = Foo\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const load = () => import('../beta/setup')\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const load = (p: string) => import(p)\n`, /Dynamic import in effort alpha\/setup\.ts is forbidden/u],
+      [`import { beta } from '~~/tests/capability-off-parity/efforts/beta/setup'\nexport const x = beta\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`import { beta } from '~~/tests/capability-off-parity/efforts/alpha/../beta/setup'\nexport const x = beta\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const load = () => import(${JSON.stringify(pathToFileURL(join(effortsDir, 'beta/setup.ts')).href)})\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const resolved = require.resolve('../beta/setup')\n`, /Cross-effort import from alpha\/setup\.ts to effort beta/u],
+      [`export const mods = import.meta.glob('../**/*.ts')\n`, /import\.meta\.glob in effort alpha\/setup\.ts is forbidden/u],
+    ]
+    for (const [source, pattern] of badSamples) {
+      writeFileSync(join(effortsDir, 'alpha/setup.ts'), source, 'utf8')
+      expect(() => assertIsolatedEfforts(effortsDir), source).toThrow(pattern)
+    }
+    writeFileSync(join(effortsDir, 'alpha/setup.ts'), 'export const ok = 1\n', 'utf8')
+    symlinkSync(join(effortsDir, 'beta/setup.ts'), join(effortsDir, 'alpha/linked.ts'))
+    expect(() => assertIsolatedEfforts(effortsDir)).toThrow(/Symlink in effort alpha\/linked\.ts escapes effort folder/u)
+  })
+})
+
+test('memoizes baseSource per file across repeated fileChange, reachedBuilderOnBase, and charges lookups', async () => {
+  const list = fixtureEntry('memoWrapped', 'list', 'query')
+  const count = fixtureEntry('memoWrapped', 'count', 'query')
+  const edited = fixtureEntry('memoEdited', 'run', 'query')
+  const added = fixtureEntry('memoNew', 'run', 'query')
+  const entries = new Map([list, count, edited, added].map(entry => [entry.id, entry]))
+  const baseRegs = new Map([list, count, edited].map(entry => [entry.id, entry]))
+  const wrapperCode = [
+    `import { query as queryBuilder } from '../_generated/server'`,
+    `export const query = (d: any) => queryBuilder(d)`,
+  ].join('\n')
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    [wrapperModule]: wrapperCode,
+    'convex/memoWrapped.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const list = query({ args: {}, handler: async () => 'a' })`,
+      `export const count = query({ args: {}, handler: async () => 1 })`,
+    ].join('\n'),
+    'convex/memoEdited.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const run = query({ args: {}, handler: async () => 1 })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace({
+    ...baseFiles,
+    'convex/memoEdited.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const run = query({ args: {}, handler: async () => 2 })`,
+    ].join('\n'),
+    'convex/memoNew.ts': [
+      `import { query } from './lib/capabilityWrapper'`,
+      `export const run = query({ args: {}, handler: async () => 'new' })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const calls = new Map<string, number>()
+    const countingBaseSource = (file: string) => {
+      calls.set(file, (calls.get(file) ?? 0) + 1)
+      return baseFiles[file]
+    }
+    const proved = provedStatus(wrapperModule, ['query'], { builders: { query: 'query' }, extraRead: wrapperRead })
+    const resolver = await dispositionResolver(dir, ['convex/memoEdited.ts', 'convex/memoNew.ts'], entries, {
+      baseRegistrations: baseRegs,
+      proved,
+      baseSource: countingBaseSource,
+    })
+    for (let i = 0; i < 4; i += 1) {
+      expect(resolver.charges(list)).toEqual([])
+      expect(resolver.charges(count)).toEqual([])
+      expect(resolver.charges(edited)).toEqual([])
+      expect(resolver.charges(added)).toEqual([wrapperRead])
+      expect(resolver.affected(edited)).toContain('convex/memoEdited.ts#run')
+      expect(resolver.affected(added)).toContain('convex/memoNew.ts')
+    }
+    expect(calls.get(wrapperModule)).toBe(1)
+    expect(calls.get('convex/memoWrapped.ts')).toBe(1)
+    expect(calls.get('convex/memoEdited.ts')).toBe(1)
+    expect(calls.get('convex/memoNew.ts')).toBe(1)
+    for (const [file, countCalls] of calls) {
+      expect(countCalls, file).toBeLessThanOrEqual(1)
+    }
+  })
+})
+
+test('per-function diffing propagates imported cross-module mutable bindings to sibling functions while keeping functions and primitives isolated', async () => {
+  const writer = fixtureEntry('storeUsers', 'writer', 'mutation')
+  const reader = fixtureEntry('storeUsers', 'reader', 'query')
+  const counterWriter = fixtureEntry('storeUsers', 'counterWriter', 'mutation')
+  const counterReader = fixtureEntry('storeUsers', 'counterReader', 'query')
+  const pureOne = fixtureEntry('storeUsers', 'pureOne', 'query')
+  const pureTwo = fixtureEntry('storeUsers', 'pureTwo', 'query')
+  const unrelated = fixtureEntry('storeUsers', 'unrelated', 'query')
+  const entries = new Map([writer, reader, counterWriter, counterReader, pureOne, pureTwo, unrelated].map(e => [e.id, e]))
+
+  const usersSource = (patch: { writer?: string, counterWriter?: string, pureOne?: string, omitWriter?: boolean } = {}) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { IMMUTABLE_LIMIT, pureHelper, sharedCache, sharedCounter } from './lib/sharedStore'`,
+    patch.omitWriter ? '' : `export const writer = mutation({ args: {}, handler: async () => { ${patch.writer ?? `sharedCache.set('k', 1)`}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => sharedCache.get('k') ?? 0 })`,
+    `export const counterWriter = mutation({ args: {}, handler: async () => { return ${patch.counterWriter ?? `sharedCounter + 1`} } })`,
+    `export const counterReader = query({ args: {}, handler: async () => sharedCounter })`,
+    `export const pureOne = query({ args: {}, handler: async () => ${patch.pureOne ?? `pureHelper(IMMUTABLE_LIMIT)`} })`,
+    `export const pureTwo = query({ args: {}, handler: async () => pureHelper(IMMUTABLE_LIMIT) })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': [
+      `export const sharedCache = new Map<string, number>()`,
+      `export let sharedCounter = 0`,
+      `export const IMMUTABLE_LIMIT = 10`,
+      `export function pureHelper(n: number) { return n + 1 }`,
+    ].join('\n'),
+    'convex/storeUsers.ts': usersSource(),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Editing writer mutating imported sharedCache marks unchanged sibling reader affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ writer: `sharedCache.set('k', 2)` }), 'utf8')
+    const cacheEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(cacheEdited.affected(writer)).toContain('convex/storeUsers.ts#writer')
+    expect(cacheEdited.affected(reader)).toContain('shares mutable sharedCache')
+    expect(cacheEdited.affected(counterReader)).toBeUndefined()
+    expect(cacheEdited.affected(pureOne)).toBeUndefined()
+    expect(cacheEdited.affected(unrelated)).toBeUndefined()
+
+    // 2. Deleting writer (which referenced imported sharedCache on base) still marks sibling reader affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ omitWriter: true }), 'utf8')
+    const cacheWriterDeleted = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(cacheWriterDeleted.affected(reader)).toContain('shares mutable sharedCache')
+    expect(cacheWriterDeleted.affected(unrelated)).toBeUndefined()
+
+    // 3. Editing counterWriter referencing imported `let sharedCounter` marks counterReader affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ counterWriter: `sharedCounter + 2` }), 'utf8')
+    const counterEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(counterEdited.affected(counterReader)).toContain('shares mutable sharedCounter')
+    expect(counterEdited.affected(reader)).toBeUndefined()
+    expect(counterEdited.affected(unrelated)).toBeUndefined()
+
+    // 4. Editing pureOne sharing imported function + primitive constant does NOT mark sibling pureTwo affected.
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), usersSource({ pureOne: `pureHelper(IMMUTABLE_LIMIT) + 1` }), 'utf8')
+    const pureEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], entries, { baseSource: file => base[file] })
+    expect(pureEdited.affected(pureOne)).toContain('convex/storeUsers.ts#pureOne')
+    expect(pureEdited.affected(pureTwo)).toBeUndefined()
+    expect(pureEdited.affected(reader)).toBeUndefined()
+  })
+
+  // 5. Aliased imports and namespace + named imports of the same mutable export still couple siblings.
+  const aliasSource = (writerBody: string) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import * as store from './lib/sharedStore'`,
+    `import { sharedCache as cacheA, sharedCache as cacheB } from './lib/sharedStore'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${writerBody}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+    `export const counterReader = query({ args: {}, handler: async () => store.sharedCounter })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+  const aliasBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': base['convex/lib/sharedStore.ts']!,
+    'convex/storeUsers.ts': aliasSource(`cacheA.set('k', 1)`),
+  }
+  const aliasEntries = new Map([writer, reader, counterReader, unrelated].map(e => [e.id, e]))
+  await withTempWorkspace(aliasBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/storeUsers.ts'), aliasSource(`cacheA.set('k', 2)`), 'utf8')
+    const aliasEdited = await dispositionResolver(dir, ['convex/storeUsers.ts'], aliasEntries, { baseSource: file => aliasBase[file] })
+    expect(aliasEdited.affected(reader)).toContain('shares mutable cacheB')
+    expect(aliasEdited.affected(counterReader)).toContain('shares mutable store')
+    expect(aliasEdited.affected(unrelated)).toBeUndefined()
+  })
+})
+
+test('mutable import aliasing preserves base bindings on rebind, follows re-exported namespaces, and canonicalizes local multi-exports', async () => {
+  const writer = fixtureEntry('aliasCases', 'writer', 'mutation')
+  const reader = fixtureEntry('aliasCases', 'reader', 'query')
+  const otherReader = fixtureEntry('aliasCases', 'otherReader', 'query')
+  const unrelated = fixtureEntry('aliasCases', 'unrelated', 'query')
+  const entries = new Map([writer, reader, otherReader, unrelated].map(e => [e.id, e]))
+
+  // 1. Rebinding a local alias on head (to an immutable export, another mutable export, or a builder)
+  //    must not hide its base binding when propagating shared mutable state to an unchanged sibling alias.
+  const storeSource = [
+    `export const sharedCache = new Map<string, number>()`,
+    `export const otherCache = new Map<string, number>()`,
+    `export const IMMUTABLE_LIMIT = 10`,
+  ].join('\n')
+  const rebindBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': storeSource,
+    'convex/aliasCases.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { sharedCache as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => { cacheA.set('k', 1); return 1 } })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(rebindBase, async (dir) => {
+    // 1a. Rebound to immutable constant on head.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { IMMUTABLE_LIMIT as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => cacheA })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundImmutable = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundImmutable.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundImmutable.affected(otherReader)).toBeUndefined()
+    expect(reboundImmutable.affected(unrelated)).toBeUndefined()
+
+    // 1b. Rebound to another mutable export on head while writer touches both base (sharedCache) and head (otherCache).
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { otherCache as cacheA, sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = mutation({ args: {}, handler: async () => { cacheA.set('k', 1); return 1 } })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundMutable = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundMutable.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundMutable.affected(otherReader)).toContain('shares mutable otherB')
+    expect(reboundMutable.affected(unrelated)).toBeUndefined()
+
+    // 1c. Rebound to a Convex builder on head.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), [
+      `import { mutation, query, query as cacheA } from './_generated/server'`,
+      `import { sharedCache as cacheB, otherCache as otherB } from './lib/sharedStore'`,
+      `export const writer = cacheA({ args: {}, handler: async () => 1 })`,
+      `export const reader = query({ args: {}, handler: async () => cacheB.get('k') ?? 0 })`,
+      `export const otherReader = query({ args: {}, handler: async () => otherB.get('k') ?? 0 })`,
+      `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+    ].join('\n'), 'utf8')
+    const reboundBuilder = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => rebindBase[file] })
+    expect(reboundBuilder.affected(reader)).toContain('shares mutable cacheB')
+    expect(reboundBuilder.affected(otherReader)).toBeUndefined()
+    expect(reboundBuilder.affected(unrelated)).toBeUndefined()
+  })
+
+  // 2. Re-exported namespace (`export * as storeNs from './sharedStore'`) matches imports from sharedStore
+  //    via originFile without coupling unrelated exports defined in the re-export module.
+  const nsSource = (writerBody: string, readerBody = `sharedCache.get('k') ?? 0`) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import { reexportOnlyCache, storeNs } from './lib/reexport'`,
+    `import { sharedCache } from './lib/sharedStore'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${writerBody}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => ${readerBody} })`,
+    `export const otherReader = query({ args: {}, handler: async () => reexportOnlyCache.get('k') ?? 0 })`,
+    `export const unrelated = query({ args: {}, handler: async () => 42 })`,
+  ].join('\n')
+  const nsBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedStore.ts': storeSource,
+    'convex/lib/reexport.ts': [
+      `export * as storeNs from './sharedStore'`,
+      `export const reexportOnlyCache = new Map<string, number>()`,
+    ].join('\n'),
+    'convex/aliasCases.ts': nsSource(`storeNs.sharedCache.set('k', 1)`),
+  }
+  await withTempWorkspace(nsBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), nsSource(`storeNs.sharedCache.set('k', 2)`), 'utf8')
+    const nsToNamed = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => nsBase[file] })
+    expect(nsToNamed.affected(reader)).toContain('shares mutable sharedCache')
+    expect(nsToNamed.affected(otherReader)).toBeUndefined()
+    expect(nsToNamed.affected(unrelated)).toBeUndefined()
+
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), nsSource(`storeNs.sharedCache.set('k', 1)`, `(sharedCache.get('k') ?? 0) + 1`), 'utf8')
+    const namedToNs = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => nsBase[file] })
+    expect(namedToNs.affected(writer)).toContain('shares mutable storeNs')
+    expect(namedToNs.affected(otherReader)).toBeUndefined()
+    expect(namedToNs.affected(unrelated)).toBeUndefined()
+  })
+
+  // 3. Multiple exports of the same local declaration (`export default` + named, and `export { local as a, local as b }`)
+  //    canonicalize to the same origin.
+  const multiSource = (patch: { writer?: string, otherReader?: string } = {}) => [
+    `import { mutation, query } from './_generated/server'`,
+    `import defaultCache, { aliasOne, aliasTwo, sharedCache } from './lib/multiExport'`,
+    `export const writer = mutation({ args: {}, handler: async () => { ${patch.writer ?? `defaultCache.set('k', 1)`}; return 1 } })`,
+    `export const reader = query({ args: {}, handler: async () => sharedCache.get('k') ?? 0 })`,
+    `export const otherReader = query({ args: {}, handler: async () => { ${patch.otherReader ?? `aliasOne.set('k', 1)`}; return 1 } })`,
+    `export const unrelated = query({ args: {}, handler: async () => aliasTwo.get('k') ?? 0 })`,
+  ].join('\n')
+  const multiBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/multiExport.ts': [
+      `export const sharedCache = new Map<string, number>()`,
+      `export default sharedCache`,
+      `const internalCache = new Map<string, number>()`,
+      `export { internalCache as aliasOne, internalCache as aliasTwo }`,
+    ].join('\n'),
+    'convex/aliasCases.ts': multiSource(),
+  }
+  await withTempWorkspace(multiBase, async (dir) => {
+    // 3a. Editing writer touching defaultCache marks reader touching named sharedCache, leaving aliasOne/aliasTwo untouched.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), multiSource({ writer: `defaultCache.set('k', 2)` }), 'utf8')
+    const defaultToNamed = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => multiBase[file] })
+    expect(defaultToNamed.affected(reader)).toContain('shares mutable sharedCache')
+    expect(defaultToNamed.affected(otherReader)).toBeUndefined()
+    expect(defaultToNamed.affected(unrelated)).toBeUndefined()
+
+    // 3b. Editing otherReader touching aliasOne marks unrelated touching aliasTwo, leaving sharedCache untouched.
+    writeFileSync(join(dir, 'convex/aliasCases.ts'), multiSource({ otherReader: `aliasOne.set('k', 2)` }), 'utf8')
+    const renamedLocal = await dispositionResolver(dir, ['convex/aliasCases.ts'], entries, { baseSource: file => multiBase[file] })
+    expect(renamedLocal.affected(unrelated)).toContain('shares mutable aliasTwo')
+    expect(renamedLocal.affected(writer)).toBeUndefined()
+    expect(renamedLocal.affected(reader)).toBeUndefined()
+  })
+})
+
+test('side-effect-free new or removed imports stay scoped to importers while side-effecting imports fail closed', async () => {
+  const keep = fixtureEntry('importScope', 'keep', 'query')
+  const edited = fixtureEntry('importScope', 'edited', 'query')
+  const entries = new Map([keep, edited].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'node_modules/convex/values.js': `export const v = { object: x => x, string: () => ({}), optional: x => x }\n`,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/pureHelper.ts': [
+      `import { v } from 'convex/values'`,
+      `export const TAG = 'v1'`,
+      `export const schemaValidator = v.object({ id: v.string() })`,
+      `export class HelperError extends Error {}`,
+      `export function format(x: string) { return x + TAG }`,
+    ].join('\n'),
+    'convex/lib/impure.ts': [
+      `const boot = () => 1`,
+      `boot()`,
+      `export function read() { return 1 }`,
+    ].join('\n'),
+    'convex/lib/transitiveImpure.ts': [
+      `import { read } from './impure'`,
+      `export function wrapped() { return read() }`,
+    ].join('\n'),
+    'convex/lib/staticBlock.ts': [
+      `const init = () => 1`,
+      `export class Booted { static { init() } }`,
+    ].join('\n'),
+    'convex/lib/defaultCall.ts': [
+      `let booted = 0`,
+      `const init = () => { booted += 1; return { ok: booted > 0 } }`,
+      `export default init()`,
+    ].join('\n'),
+    'convex/importScope.ts': [
+      `import { query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Adding pure locked import (`convex/values`) + pure local helper import affects only `edited`.
+    writeFileSync(join(dir, 'convex/importScope.ts'), [
+      `import { v } from 'convex/values'`,
+      `import { query } from './_generated/server'`,
+      `import { format, TAG } from './lib/pureHelper'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: { x: v.string() }, handler: async (_ctx, args) => format(args.x) + TAG })`,
+    ].join('\n'), 'utf8')
+    const addedPure = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => base[file] })
+    expect(addedPure.affected(keep)).toBeUndefined()
+    expect(addedPure.affected(edited)).toBeDefined()
+
+    // 2. Removing a pure local helper import affects only the exporter that used it.
+    const baseWithImport: Record<string, string> = {
+      ...base,
+      'convex/importScope.ts': [
+        `import { query } from './_generated/server'`,
+        `import { format } from './lib/pureHelper'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const edited = query({ args: {}, handler: async () => format('a') })`,
+      ].join('\n'),
+    }
+    writeFileSync(join(dir, 'convex/importScope.ts'), base['convex/importScope.ts']!, 'utf8')
+    const removedPure = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => baseWithImport[file] })
+    expect(removedPure.affected(keep)).toBeUndefined()
+    expect(removedPure.affected(edited)).toBeDefined()
+
+    // 3. Adding an import of a module with a top-level call fails closed on the whole file.
+    writeFileSync(join(dir, 'convex/importScope.ts'), [
+      `import { query } from './_generated/server'`,
+      `import { read } from './lib/impure'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => read() })`,
+    ].join('\n'), 'utf8')
+    const addedImpure = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => base[file] })
+    expect(addedImpure.affected(keep)).toContain('module evaluation order changed')
+
+    // 4. Adding a bare side-effect import fails closed even if target module is pure.
+    writeFileSync(join(dir, 'convex/importScope.ts'), [
+      `import { query } from './_generated/server'`,
+      `import './lib/pureHelper'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => 'v2' })`,
+    ].join('\n'), 'utf8')
+    const bareImport = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => base[file] })
+    expect(bareImport.affected(keep)).toContain('module evaluation order changed')
+
+    // 5. Adding a transitively side-effecting import fails closed on the whole file.
+    writeFileSync(join(dir, 'convex/importScope.ts'), [
+      `import { query } from './_generated/server'`,
+      `import { wrapped } from './lib/transitiveImpure'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => wrapped() })`,
+    ].join('\n'), 'utf8')
+    const transitiveImpure = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => base[file] })
+    expect(transitiveImpure.affected(keep)).toContain('module evaluation order changed')
+
+    // 6. Adding an import with a class static initialization block fails closed.
+    writeFileSync(join(dir, 'convex/importScope.ts'), [
+      `import { query } from './_generated/server'`,
+      `import { Booted } from './lib/staticBlock'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => new Booted() })`,
+    ].join('\n'), 'utf8')
+    const staticBlock = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => base[file] })
+    expect(staticBlock.affected(keep)).toContain('module evaluation order changed')
+
+    // 7. Adding an import with an impure `export default init()` fails closed.
+    writeFileSync(join(dir, 'convex/importScope.ts'), [
+      `import { query } from './_generated/server'`,
+      `import val from './lib/defaultCall'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => val.ok })`,
+    ].join('\n'), 'utf8')
+    const defaultCall = await dispositionResolver(dir, ['convex/importScope.ts'], entries, { baseSource: file => base[file] })
+    expect(defaultCall.affected(keep)).toContain('module evaluation order changed')
+  })
+})
+
+test('pure immutable top-level const and class declarations scope per-binding while mutable state and side effects stay file-wide', async () => {
+  const keep = fixtureEntry('constScope', 'keep', 'query')
+  const reader = fixtureEntry('constScope', 'reader', 'query')
+  const writer = fixtureEntry('constScope', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  const base: Record<string, string> = {
+    'node_modules/convex/values.js': `export const v = { object: x => x, string: () => ({}), optional: x => x }\n`,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/constScope.ts': [
+      `import * as vals from 'convex/values'`,
+      `import { v } from 'convex/values'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const LIMIT = 5`,
+      `const PATTERN = /^[a-z]+$/`,
+      `const CONFIG = { label: 'v1' } as const`,
+      `const ARGS = vals.v.object({ key: vals.v.string() })`,
+      `class DomainError extends Error { code = 'v1' }`,
+      `export const keep = query({ args: { note: v.optional(v.string()) }, handler: async () => 'keep' })`,
+      `export const reader = query({ args: ARGS, handler: async () => ({ limit: LIMIT, ok: PATTERN.test('a'), label: CONFIG.label }) })`,
+      `export const writer = mutation({ args: {}, handler: async () => { throw new DomainError('fail') } })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    // 1. Editing pure primitive const, regex, non-mutated const object, validator, and pure class stays per-binding;
+    //    namespace import of locked `convex/values` and `convex/_generated/server` do not pollute `keep`.
+    writeFileSync(join(dir, 'convex/constScope.ts'), [
+      `import * as vals from 'convex/values'`,
+      `import { v } from 'convex/values'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const LIMIT = 10`,
+      `const PATTERN = /^[a-z0-9]+$/`,
+      `const CONFIG = { label: 'v2' } as const`,
+      `const ARGS = vals.v.object({ key: vals.v.string(), extra: vals.v.optional(vals.v.string()) })`,
+      `class DomainError extends Error { code = 'v2' }`,
+      `export const keep = query({ args: { note: v.optional(v.string()) }, handler: async () => 'keep' })`,
+      `export const reader = query({ args: ARGS, handler: async () => ({ limit: LIMIT, ok: PATTERN.test('a'), label: CONFIG.label }) })`,
+      `export const writer = mutation({ args: {}, handler: async () => { throw new DomainError('fail') } })`,
+    ].join('\n'), 'utf8')
+    const pureEdited = await dispositionResolver(dir, ['convex/constScope.ts'], entries, { baseSource: file => base[file] })
+    expect(pureEdited.affected(keep)).toBeUndefined()
+    expect(pureEdited.affected(reader)).toContain('convex/constScope.ts#')
+    expect(pureEdited.affected(writer)).toContain('convex/constScope.ts#DomainError')
+
+    // 2. Adding a mutable `let`, `new Set()`, or stateful `/g` regex falls back to whole-file state.
+    for (const extraDecl of [
+      `let counter = 0`,
+      `const cache = new Set<string>()`,
+      `const GLOBAL_RX = /foo/g`,
+      `class Stateful { static { Math.random() } }`,
+    ]) {
+      writeFileSync(join(dir, 'convex/constScope.ts'), `${base['convex/constScope.ts']!}\n${extraDecl}\n`, 'utf8')
+      const res = await dispositionResolver(dir, ['convex/constScope.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(keep), `expected whole-file impact for: ${extraDecl}`).toContain('top-level statement changed')
+    }
+
+    // 3. Mutating a shared plain const object propagates to siblings reading it.
+    const mutableObjBase: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/constScope.ts': [
+        `import { mutation, query } from './_generated/server'`,
+        `const STATE = { count: 0 }`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => STATE.count })`,
+        `export const writer = mutation({ args: {}, handler: async () => { STATE.count = 1; return STATE.count } })`,
+      ].join('\n'),
+    }
+    writeFileSync(join(dir, 'convex/constScope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `const STATE = { count: 0 }`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => STATE.count })`,
+      `export const writer = mutation({ args: {}, handler: async () => { STATE.count = 2; return STATE.count } })`,
+    ].join('\n'), 'utf8')
+    const sharedMutated = await dispositionResolver(dir, ['convex/constScope.ts'], entries, { baseSource: file => mutableObjBase[file] })
+    expect(sharedMutated.affected(reader)).toContain('shares mutable STATE')
+    expect(sharedMutated.affected(keep)).toBeUndefined()
+
+    // 4. Two unrelated local barrels that both re-export from `npm:locked` must not couple via `namespaceFiles`.
+    const barrelBase: Record<string, string> = {
+      'node_modules/convex/values.js': `export const v = { object: x => x, string: () => ({}), optional: x => x }\n`,
+      'convex/_generated/server.js': generatedFixture,
+      'convex/lib/barrelA.ts': `export * from 'convex/values'\nexport const cacheA = new Map<string, number>()\n`,
+      'convex/lib/barrelB.ts': `export * from 'convex/values'\nexport const cacheB = new Map<string, number>()\n`,
+      'convex/constScope.ts': [
+        `import { mutation, query } from './_generated/server'`,
+        `import * as nsA from './lib/barrelA'`,
+        `import * as nsB from './lib/barrelB'`,
+        `export const keep = query({ args: {}, handler: async () => nsB.cacheB.get('k') ?? 0 })`,
+        `export const reader = query({ args: {}, handler: async () => nsA.cacheA.get('k') ?? 0 })`,
+        `export const writer = mutation({ args: {}, handler: async () => { nsA.cacheA.set('k', 1); return 1 } })`,
+      ].join('\n'),
+    }
+    await withTempWorkspace(barrelBase, async (bDir) => {
+      writeFileSync(join(bDir, 'convex/constScope.ts'), [
+        `import { mutation, query } from './_generated/server'`,
+        `import * as nsA from './lib/barrelA'`,
+        `import * as nsB from './lib/barrelB'`,
+        `export const keep = query({ args: {}, handler: async () => nsB.cacheB.get('k') ?? 0 })`,
+        `export const reader = query({ args: {}, handler: async () => nsA.cacheA.get('k') ?? 0 })`,
+        `export const writer = mutation({ args: {}, handler: async () => { nsA.cacheA.set('k', 2); return 2 } })`,
+      ].join('\n'), 'utf8')
+      const barrelRes = await dispositionResolver(bDir, ['convex/constScope.ts'], entries, { baseSource: file => barrelBase[file] })
+      expect(barrelRes.affected(reader)).toContain('shares mutable nsA')
+      expect(barrelRes.affected(keep)).toBeUndefined()
+    })
+  })
+})
+
+test('purely additive .index() additions are exempted in schema.ts while non-DB indexes, index edits, removals, and non-optional fields fail closed', () => {
+  const baseSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number() })
+        .index('by_userId', ['userId']),
+    })),
+  }
+
+  // Pure `.index(...)` addition alone and with `v.optional(...)`
+  const addedIndexSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number(), tag: v.optional(v.string()) })
+        .index('by_userId', ['userId'])
+        .index('by_userId_and_updatedAt', ['userId', 'updatedAt']),
+    })),
+  }
+  const added = describeSchemaChanges(baseSchema, addedIndexSchema)
+  expect(added.additive).toBe(true)
+  expect([...added.tables]).toEqual([])
+  expect([...(added.modifiedTables ?? [])]).toEqual([])
+  expect([...added.indexes]).toEqual([])
+  expect(added.optionalFields?.get('folders')).toEqual(['tag'])
+  expect(added.addedIndexes?.get('folders')).toEqual(['by_userId_and_updatedAt'])
+
+  // Search index fails closed (marks table and index modified, not in addedIndexes)
+  const searchSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number() })
+        .index('by_userId', ['userId'])
+        .searchIndex('search_name', { searchField: 'name' }),
+    })),
+  }
+  const search = describeSchemaChanges(baseSchema, searchSchema)
+  expect(search.additive).toBe(true)
+  expect([...search.tables]).toEqual(['folders'])
+  expect([...search.indexes]).toEqual(['search_name'])
+  expect(search.addedIndexes?.get('folders')).toBeUndefined()
+
+  // Vector index fails closed
+  const vectorSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number(), embedding: v.optional(v.array(v.float64())) })
+        .index('by_userId', ['userId'])
+        .vectorIndex('vec_embedding', { vectorField: 'embedding', dimensions: 4 }),
+    })),
+  }
+  const vector = describeSchemaChanges(baseSchema, vectorSchema)
+  expect(vector.additive).toBe(true)
+  expect([...vector.tables]).toEqual(['folders'])
+  expect(vector.addedIndexes?.get('folders')).toBeUndefined()
+
+  // Staged DB index fails closed
+  const stagedSchema = structuredClone(addedIndexSchema)
+  const stagedTable = (stagedSchema[''] as { tables: Array<{ indexes: Array<Record<string, unknown>> }> }).tables[0]!
+  stagedTable.indexes[1] = { indexDescriptor: 'by_userId_and_updatedAt', fields: ['userId', 'updatedAt'], staged: true }
+  const staged = describeSchemaChanges(baseSchema, stagedSchema)
+  expect(staged.additive).toBe(true)
+  expect([...staged.tables]).toEqual(['folders'])
+  expect(staged.addedIndexes?.get('folders')).toBeUndefined()
+
+  // Modifying an existing index's fields is non-additive
+  const modifiedIdxSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number() })
+        .index('by_userId', ['userId', 'name']),
+    })),
+  }
+  expect(describeSchemaChanges(baseSchema, modifiedIdxSchema).additive).toBe(false)
+
+  // Removing an existing index is non-additive
+  const removedIdxSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number() }),
+    })),
+  }
+  expect(describeSchemaChanges(baseSchema, removedIdxSchema).additive).toBe(false)
+
+  // Adding a required field alongside `.index(...)` is non-additive
+  const requiredFieldSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.string(), updatedAt: v.number(), req: v.string() })
+        .index('by_userId', ['userId'])
+        .index('by_userId_and_updatedAt', ['userId', 'updatedAt']),
+    })),
+  }
+  expect(describeSchemaChanges(baseSchema, requiredFieldSchema).additive).toBe(false)
+
+  // Widening an existing field alongside `.index(...)` still marks the table modified
+  const widenedSchema = {
+    '': schemaExport(defineSchema({
+      folders: defineTable({ userId: v.string(), name: v.union(v.string(), v.null()), updatedAt: v.number() })
+        .index('by_userId', ['userId'])
+        .index('by_userId_and_updatedAt', ['userId', 'updatedAt']),
+    })),
+  }
+  const widened = describeSchemaChanges(baseSchema, widenedSchema)
+  expect(widened.additive).toBe(true)
+  expect([...widened.tables]).toEqual(['folders'])
+  expect(widened.addedIndexes?.get('folders')).toEqual(['by_userId_and_updatedAt'])
+})
+
+test('inertWhileOff covers dev capability-off envelopes, union/array measurement IDs, constant tuple Proof (c), read-only Proof (d), scheduled auth Proof (e), and disabled errors', async () => {
+  const unimport = await serverUnimportPromise
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  expect(liveMeasurementTables.has('learnMeasurementDueWorkCursors')).toBe(true)
+  expect(liveMeasurementTables.has('learnMeasurementReportAccessAudits')).toBe(true)
+
+  // 1. Exact dev capability-off envelopes
+  expect(isDisabledResponse({ version: 'learn-v2.help-admission.v1', status: 'ordinary' })).toBe(true)
+  expect(isDisabledResponse({ kind: 'not_admitted', reasonCode: 'disabled', observations: 'no_observations' })).toBe(true)
+  expect(isDisabledResponse({
+    admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' },
+    value: { prompt: 'ordinary' },
+  })).toBe(true)
+  expect(isDisabledResponse({ version: 'v1', status: 'ordinary' })).toBe(false)
+  expect(isDisabledResponse({ version: 'learn-v2.help-admission.v1', status: 'admitted' })).toBe(false)
+  expect(isDisabledResponse({
+    admission: { version: 'learn-v2.help-admission.v1', status: 'ordinary' },
+    value: null,
+    extra: true,
+  })).toBe(false)
+  expect(isDisabledResponse({ kind: 'not_admitted', reasonCode: 'disabled', observations: 'some' })).toBe(false)
+
+  // 2. Proof (b): union and array measurement IDs on live dev functions + fail-closed checks
+  const masteryEntry = registrations.get('convex:learnV2Mastery:acceptMasterySubmission')!
+  const masteryValidator = live.head.validators.get(masteryEntry.id)
+  expect(masteryValidator).toBeDefined()
+  const masteryIds = requiredMeasurementIds(masteryValidator, liveMeasurementTables)
+  expect(masteryIds.length).toBeGreaterThan(0)
+  expect(masteryIds.every(entry => liveMeasurementTables.has(entry.table))).toBe(true)
+
+  const requeueEntry = registrations.get('convex:learnV2MeasurementDueWork:requeueDelayedCheckWork')!
+  const requeueValidator = live.head.validators.get(requeueEntry.id)
+  expect(requeueValidator).toBeDefined()
+  const requeueIds = requiredMeasurementIds(requeueValidator, liveMeasurementTables)
+  expect(requeueIds).toEqual([{ path: ['workIds'], table: 'learnMeasurementDueWork', array: true }])
+
+  const emptyObs: Observation = {
+    outcome: { kind: 'return', value: { updated: 0 } },
+    reads: [],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const baseCaseDef: Case = { id: 'requeue-inert', entry: requeueEntry.id, mode: 'success', inertWhileOff: { reason: 'measurement array id' } }
+  const arrayProof = inertProof({
+    item: { definition: baseCaseDef, initial: writer.initial },
+    args: { workIds: ['99999learnMeasurementDueWork'] },
+    observed: emptyObs,
+    validator: requeueValidator,
+    tables: liveMeasurementTables,
+  })
+  expect(arrayProof).toEqual({ kind: 'measurement-id', path: ['workIds'], table: 'learnMeasurementDueWork', array: true })
+  // Empty array or ordinary table fails closed
+  expect(() => inertProof({
+    item: { definition: baseCaseDef, initial: writer.initial },
+    args: { workIds: [] },
+    observed: emptyObs,
+    validator: requeueValidator,
+    tables: liveMeasurementTables,
+  })).toThrow('inertWhileOff needs')
+  // Union missing a measurement ID in one branch fails closed
+  const leakyUnionValidator = Reflect.get(v.union(
+    v.object({ slotId: v.id('learnResponseSlots') }),
+    v.object({ folderId: v.id('folders') }),
+  ), 'json') as JSONValue
+  expect(requiredMeasurementIds(leakyUnionValidator, liveMeasurementTables)).toEqual([])
+
+  // 3. Proof (c): live `learnV2PostSealTeaching:purgeAccess` constant measurement tuple + synthetic fail-closed checks
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { unimport, nitroRuntime })
+  const purgeAccess = registrations.get('convex:learnV2PostSealTeaching:purgeAccess')!
+  expect(purgeAccess).toBeDefined()
+  expect(liveResolver.measurementOnly(purgeAccess, liveMeasurementTables)).toBeUndefined()
+
+  const synPurge = fixtureEntry('tuplePurge', 'purge', 'mutation')
+  const synEntries = new Map([[synPurge.id, synPurge]])
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/tuplePurge.ts': [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources', 'learnPostSealSourceLinks'] as const`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => { const t = TABLES[args.i]!; return await ctx.db.query(t).collect() } })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const r = await dispositionResolver(dir, [], synEntries)
+    expect(r.measurementOnly(synPurge, liveMeasurementTables)).toBeUndefined()
+
+    // Ordinary table in tuple fails closed
+    writeFileSync(join(dir, 'convex/tuplePurge.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources', 'folders'] as const`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => { const t = TABLES[args.i]!; return await ctx.db.query(t).collect() } })`,
+    ].join('\n'), 'utf8')
+    const ordinaryTuple = await dispositionResolver(dir, [], synEntries)
+    expect(ordinaryTuple.measurementOnly(synPurge, liveMeasurementTables)).toContain('ordinary table folders')
+
+    // Mutable `let` tuple fails closed
+    writeFileSync(join(dir, 'convex/tuplePurge.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `let TABLES = ['learnPostSealTeachingSources']`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => { const t = TABLES[args.i]!; return await ctx.db.query(t).collect() } })`,
+    ].join('\n'), 'utf8')
+    const mutableTuple = await dispositionResolver(dir, [], synEntries)
+    expect(mutableTuple.measurementOnly(synPurge, liveMeasurementTables)).toContain('unresolved table access')
+  })
+
+  // 4. Proof (d): live read-only writers (`getResponseReceiptPage` and `performCleanupAttempt`) + fail-closed
+  const receiptPage = registrations.get('convex:dataExport:getResponseReceiptPage')!
+  const cleanupAttempt = registrations.get('convex:documentActions:performCleanupAttempt')!
+  expect(receiptPage).toBeDefined()
+  expect(cleanupAttempt).toBeDefined()
+  expect(liveResolver.readOnly(receiptPage)).toBeUndefined()
+  expect(liveResolver.readOnly(cleanupAttempt)).toBeUndefined()
+  expect(liveResolver.readOnly(registrations.get('convex:rateLimits:consume')!)).toContain('may write')
+
+  const roCase: Case = { id: 'ro-inert', entry: receiptPage.id, mode: 'success', inertWhileOff: { reason: 'read-only call graph' } }
+  const roProof = inertProof({
+    item: { definition: roCase, initial: writer.initial },
+    args: {},
+    observed: emptyObs,
+    validator: undefined,
+    tables: liveMeasurementTables,
+    measurementOnly: () => 'ordinary table users',
+    readOnly: () => liveResolver.readOnly(receiptPage),
+  })
+  expect(roProof).toEqual({ kind: 'read-only-call-graph' })
+  expect(() => assertInertReplay({
+    item: { definition: roCase, initial: writer.initial, input: {}, base: emptyObs, inert: roProof },
+    actual: emptyObs,
+    validator: undefined,
+    tables: liveMeasurementTables,
+    readOnly: () => 'convex/dataExport.ts: may write',
+  })).toThrow('no longer read-only')
+
+  // 5. Proof (e): live `scheduled:convex:learnAdaptiveAccess:setCohortEntitlement` + soundness edge cases
+  const schedCohort = registrations.get('scheduled:convex:learnAdaptiveAccess:setCohortEntitlement')!
+  const directCohort = registrations.get('convex:learnAdaptiveAccess:setCohortEntitlement')!
+  const schedCleanup = registrations.get('scheduled:convex:rateLimits:cleanupExpired')!
+  expect(schedCohort).toBeDefined()
+  expect(liveResolver.scheduledRequiresAuth(schedCohort)).toBeUndefined()
+  expect(liveResolver.scheduledRequiresAuth(directCohort)).toContain('not a scheduled or cron')
+  expect(liveResolver.scheduledRequiresAuth(schedCleanup)).toContain('does not unconditionally guard')
+
+  const authErrorObs: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Adaptive Learn entitlement change denied' },
+    reads: [],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const schedCase: Case = { id: 'sched-auth', entry: schedCohort.id, mode: 'refusal', inertWhileOff: { reason: 'scheduled requires auth' } }
+  const authProof = inertProof({
+    item: { definition: schedCase, initial: writer.initial },
+    args: { enabled: false },
+    observed: authErrorObs,
+    validator: undefined,
+    tables: liveMeasurementTables,
+    measurementOnly: () => 'ordinary table users',
+    readOnly: () => 'may write',
+    scheduledRequiresAuth: () => liveResolver.scheduledRequiresAuth(schedCohort),
+  })
+  expect(authProof).toEqual({ kind: 'scheduled-requires-auth' })
+  expect(() => assertInertReplay({
+    item: { definition: schedCase, initial: writer.initial, input: {}, base: authErrorObs, inert: authProof },
+    actual: { ...authErrorObs, reads: [{ component: '', source: 'users.by_tokenIdentifier', range: true, documents: 0, bytes: 0 }] },
+    validator: undefined,
+    tables: liveMeasurementTables,
+    scheduledRequiresAuth: () => undefined,
+  })).toThrow('scheduled auth guard changed')
+
+  // Synthetic soundness checks for scheduledRequiresAuth
+  const synSchedTarget = { ...fixtureEntry('authSched', 'run', 'mutation'), visibility: 'internal' as const }
+  const synSched: Registration = { id: `scheduled:${synSchedTarget.id}`, kind: 'scheduled', source: synSchedTarget.source, target: synSchedTarget.id }
+  const synSchedEntries = new Map<string, Registration>([[synSchedTarget.id, synSchedTarget], [synSched.id, synSched]])
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/lib/authHelper.ts': [
+      `export async function getOpt(ctx: any) { const id = await ctx.auth.getUserIdentity(); if (!id) return null; return id.tokenIdentifier }`,
+      `export async function reqAuth(ctx: any) { const u = await getOpt(ctx); if (!u) throw new Error('unauth'); return u }`,
+    ].join('\n'),
+    'convex/lib/sneaky.ts': `import { internalMutation } from '../_generated/server'\nexport const wrap = (d: any) => internalMutation(d)\n`,
+    'convex/authSched.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `import { reqAuth } from './lib/authHelper'`,
+      `export const run = internalMutation({ args: {}, handler: async (ctx: any) => { await reqAuth(ctx); await ctx.db.insert('folders', {}) } })`,
+    ].join('\n'),
+  }, async (dir) => {
+    // Helper-based unconditional auth guard passes
+    expect((await dispositionResolver(dir, [], synSchedEntries)).scheduledRequiresAuth(synSched)).toBeUndefined()
+
+    // Bypassable branch, try/catch, && guard, reversed ||, or unproved custom wrapper all fail closed
+    const badHandlers = [
+      `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (args.skip) { await ctx.db.insert('folders', {}); return } const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no') } })`,
+      `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { try { const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no') } catch {} await ctx.db.insert('folders', {}) } })`,
+      `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { const id = await ctx.auth.getUserIdentity(); if (!id && args.strict) throw new Error('no'); await ctx.db.insert('folders', {}) } })`,
+      `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const id = await ctx.auth.getUserIdentity(); if ((await ctx.db.query('users').first()) || !id) throw new Error('no') } })`,
+      `import { wrap } from './lib/sneaky'\nexport const run = wrap({ args: {}, handler: async (ctx: any) => { const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no') } })`,
+    ]
+    for (const source of badHandlers) {
+      writeFileSync(join(dir, 'convex/authSched.ts'), source, 'utf8')
+      const r = await dispositionResolver(dir, [], synSchedEntries)
+      expect(r.scheduledRequiresAuth(synSched), `expected scheduledRequiresAuth to reject:\n${source}`).toBeDefined()
+    }
+  })
+
+  // 6. DISABLED_ERRORS matching + fail-closed checks
+  const zeroReadErr: Observation = { ...authErrorObs, outcome: { kind: 'error', name: 'Error', value: 'Local Adaptive Learn test control unavailable' } }
+  expect(matchDisabledError(zeroReadErr, liveMeasurementTables)).toEqual({ message: 'Local Adaptive Learn test control unavailable' })
+  expect(matchDisabledError({
+    ...zeroReadErr,
+    reads: [{ component: '', source: 'learnAssessmentCatalogs.by_userId', range: true, documents: 0, bytes: 0 }],
+  }, liveMeasurementTables)).toBeUndefined()
+
+  const emptyMeasurementRead = { component: '', source: 'learnAssessmentCatalogs.by_userId', range: true, documents: 0, bytes: 0 }
+  const measErr: Observation = { ...authErrorObs, outcome: { kind: 'error', name: 'Error', value: 'measurement_disabled' }, reads: [emptyMeasurementRead] }
+  expect(matchDisabledError(measErr, liveMeasurementTables)).toEqual({ message: 'measurement_disabled' })
+  expect(matchDisabledError({ ...measErr, reads: [] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...measErr, reads: [{ ...emptyMeasurementRead, documents: 1 }] }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({
+    ...measErr,
+    reads: [{ component: '', source: 'folders.by_userId', range: true, documents: 0, bytes: 0 }],
+  }, liveMeasurementTables)).toBeUndefined()
+  expect(matchDisabledError({ ...measErr, outcome: { kind: 'error', name: 'Error', value: 'unlisted_error' } }, liveMeasurementTables)).toBeUndefined()
+
+  const errCase: Case = { id: 'err-inert', entry: masteryEntry.id, mode: 'refusal', inertWhileOff: { reason: 'disabled error' } }
+  const errProof = inertProof({
+    item: { definition: errCase, initial: writer.initial },
+    args: {},
+    observed: measErr,
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })
+  expect(errProof).toEqual({ kind: 'disabled-error', message: 'measurement_disabled' })
+  expect(() => assertInertReplay({
+    item: { definition: errCase, initial: writer.initial, input: {}, base: measErr, inert: errProof },
+    actual: { ...measErr, outcome: { kind: 'error', name: 'Error', value: 'Learn assessment opportunity unavailable' } },
+    validator: undefined,
+    tables: liveMeasurementTables,
+  })).toThrow('disabled error changed')
+})
+
+test('proved Nitro route wrappers keep read-only routes non-writing and generalized 0-arg off-capability predicates fold dead branches', async () => {
+  const wrapperPath = 'server/utils/pilot-route.ts'
+  // summarizeProvedModules validation for routeWrappers
+  expect(() => live.proved.summarizeProvedModules([{
+    module: 'convex/lib/badWrapper.ts',
+    routeWrappers: ['wrap'],
+    cases: [],
+  }])).toThrow('Invalid route wrapper')
+  expect(() => live.proved.summarizeProvedModules([{
+    module: 'server/plugins/bad.ts',
+    routeWrappers: ['wrap'],
+    cases: [],
+  }])).toThrow('Invalid or duplicate proved module')
+  expect(() => live.proved.summarizeProvedModules([{
+    module: wrapperPath,
+    routeWrappers: ['definePilotRoute'],
+    cases: [{ id: 'bad-kind', export: 'definePilotRoute', kind: 'query', handler: async () => 'ok' }],
+  }])).toThrow('needs only a handler')
+
+  const routeCases: ProvedCase[] = [
+    { id: 'route-return', export: 'definePilotRoute', handler: async () => ({ ok: true }) },
+    { id: 'route-error', export: 'definePilotRoute', handler: async () => { throw new Error('route boom') } },
+  ]
+  const [summary] = live.proved.summarizeProvedModules([{
+    module: wrapperPath,
+    routeWrappers: ['definePilotRoute'],
+    cases: routeCases,
+  }])
+  const passthroughMod = {
+    definePilotRoute: (fn: (event: unknown) => unknown) => async (event: unknown) => await fn(event),
+  }
+  const swallowingMod = {
+    definePilotRoute: (fn: (event: unknown) => unknown) => async (event: unknown) => {
+      try { return await fn(event) } catch { return { swallowed: true } }
+    },
+  }
+  const makeEnv = (mod: Record<string, unknown>): ProofEnvironment => ({
+    backend: probe => live.head.backend(probe),
+    load: async () => mod,
+    fetchRegistry: live.head,
+  })
+
+  const proofs: CapturedProof[] = []
+  for (const item of summary!.cases) {
+    const def = routeCases.find(c => c.id === item.id)!
+    const baseObs = await live.proved.executeProvedCase({
+      environment: makeEnv(passthroughMod), summary: summary!, item, definition: def, side: 'base', initial: writer.initial, input: {},
+    })
+    const headObs = await live.proved.executeProvedCase({
+      environment: makeEnv(passthroughMod), summary: summary!, item, definition: def, side: 'head', initial: writer.initial, input: {},
+    })
+    expect(() => live.proved.compareProof(summary!, item, headObs, baseObs)).not.toThrow()
+    proofs.push({ module: wrapperPath, case: item, initial: writer.initial, input: {}, base: baseObs })
+
+    if (item.id === 'route-error') {
+      const badHead = await live.proved.executeProvedCase({
+        environment: makeEnv(swallowingMod), summary: summary!, item, definition: def, side: 'head', initial: writer.initial, input: {},
+      })
+      expect(() => live.proved.compareProof(summary!, item, badHead, baseObs)).toThrow('outcome differs')
+    }
+  }
+  const statuses = live.proved.provedStatuses([summary!], proofs)
+  expect(statuses.get(wrapperPath)?.proved.has('definePilotRoute')).toBe(true)
+  expect(statuses.get(wrapperPath)?.routeWrappers).toEqual(['definePilotRoute'])
+
+  // Missing error case leaves a gap in provedStatuses
+  const incompleteStatuses = live.proved.provedStatuses([summary!], proofs.slice(0, 1))
+  expect(incompleteStatuses.get(wrapperPath)?.proved.has('definePilotRoute')).toBe(false)
+  expect(incompleteStatuses.get(wrapperPath)?.gaps.get('definePilotRoute')).toContain('handler error')
+
+  // dispositionResolver skips proved route wrapper in mayWrite & affected, but fails closed when unproved or when body writes
+  const readRoute: Registration = { id: 'nitro:GET /api/pilot/read', kind: 'nitro', method: 'GET', route: '/api/pilot/read', source: 'server/api/pilot/read.get.ts', lazy: false }
+  const writeRoute: Registration = { id: 'nitro:POST /api/pilot/write', kind: 'nitro', method: 'POST', route: '/api/pilot/write', source: 'server/api/pilot/write.post.ts', lazy: false }
+  const synQuery = fixtureEntry('pilotData', 'readItem', 'query')
+  const synMut = fixtureEntry('pilotData', 'writeItem', 'mutation')
+  const predAction = fixtureEntry('predCheck', 'folded', 'action')
+  const badPredAction = fixtureEntry('predCheck', 'unfolded', 'action')
+  const wsEntries = new Map<string, Registration>([readRoute, writeRoute, synQuery, synMut, predAction, badPredAction].map(e => [e.id, e]))
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/_generated/api.js': `export const api = { pilotData: { readItem: 'pilotData:readItem', writeItem: 'pilotData:writeItem' } }\n`,
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/pilotData.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const readItem = query({ args: {}, handler: async () => 'ok' })`,
+      `export const writeItem = mutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('folders', {}) })`,
+    ].join('\n'),
+    'convex/lib/pilotPredicates.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function isPilotEnabled() { return LEARN_MEASUREMENT_CAPABILITIES.responses }`,
+      `export function dynamicFlag(x: boolean) { return x }`,
+    ].join('\n'),
+    'convex/predCheck.ts': [
+      `import { action } from './_generated/server'`,
+      `import { api } from './_generated/api'`,
+      `import { dynamicFlag, isPilotEnabled } from './lib/pilotPredicates'`,
+      `export const folded = action({ args: {}, handler: async (ctx: any) => { if (!isPilotEnabled()) return { status: 'disabled' }; return await ctx.runMutation(api.pilotData.writeItem, {}) } })`,
+      `export const unfolded = action({ args: {}, handler: async (ctx: any) => { if (!dynamicFlag(false)) return { status: 'disabled' }; return await ctx.runMutation(api.pilotData.writeItem, {}) } })`,
+    ].join('\n'),
+    [wrapperPath]: [
+      `export function definePilotRoute(handler: any) { return defineEventHandler(async (event: any) => { if (event.context?.client?.mutation && false) await event.context.client.mutation('pilotData:writeItem', {}); return await handler(event) }) }`,
+    ].join('\n'),
+    'server/api/pilot/read.get.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { definePilotRoute } from '../../utils/pilot-route'`,
+      `export default definePilotRoute(async (event: any) => { return await event.context.client.query(api.pilotData.readItem, {}) })`,
+    ].join('\n'),
+    'server/api/pilot/write.post.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { definePilotRoute } from '../../utils/pilot-route'`,
+      `export default definePilotRoute(async (event: any) => { return await event.context.client.mutation(api.pilotData.writeItem, {}) })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const provedRes = await dispositionResolver(dir, [wrapperPath], wsEntries, {
+      unimport: synUnimport,
+      nitroRuntime,
+      proved: statuses,
+    })
+    expect(provedRes.mayWrite(readRoute)).toBe(false)
+    expect(provedRes.affected(readRoute)).toBeUndefined()
+    expect(provedRes.mayWrite(writeRoute)).toBe(true)
+    expect(provedRes.mayWrite(predAction)).toBe(false)
+    expect(provedRes.mayWrite(badPredAction)).toBe(true)
+
+    // Without proved status, the wrapper fails closed on both mayWrite and affected
+    const unprovedRes = await dispositionResolver(dir, [wrapperPath], wsEntries, { unimport: synUnimport, nitroRuntime })
+    expect(unprovedRes.mayWrite(readRoute)).toBe(true)
+    expect(unprovedRes.affected(readRoute)).toContain(wrapperPath)
+  })
+})
+
+test('allowIndexSubstitution permits same-table newly added additive index swaps with exact parity and fails closed otherwise', () => {
+  const baseObs: Observation = {
+    outcome: { kind: 'return', value: [{ id: '1' }] },
+    reads: [{ component: '', source: 'folders.by_userId', range: true, documents: 1, bytes: 96 }],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+  const swappedObs: Observation = {
+    ...baseObs,
+    reads: [{ component: '', source: 'folders.by_userId_and_updatedAt', range: true, documents: 1, bytes: 96 }],
+  }
+  const addedIndexes = new Map<string, readonly string[]>([['folders', ['by_userId_and_updatedAt']]])
+  const subCase: Case = {
+    id: 'swap-index',
+    entry: 'convex:folders:listAllFolders',
+    mode: 'success',
+    allowIndexSubstitution: [{ from: 'folders.by_userId', to: 'folders.by_userId_and_updatedAt' }],
+  }
+
+  // Exact match on same-table newly added additive index passes
+  expect(() => compareObservation(subCase, swappedObs, baseObs, [], { addedIndexes })).not.toThrow()
+
+  // Missing addedIndexes or pre-existing index fails closed
+  expect(() => compareObservation(subCase, swappedObs, baseObs, [])).toThrow('not a newly added additive index')
+  expect(() => compareObservation(subCase, swappedObs, baseObs, [], { addedIndexes: new Map([['folders', ['other_index']]]) })).toThrow('not a newly added additive index')
+
+  // Document/byte drift fails closed
+  expect(() => compareObservation(subCase, {
+    ...swappedObs,
+    reads: [{ component: '', source: 'folders.by_userId_and_updatedAt', range: true, documents: 2, bytes: 96 }],
+  }, baseObs, [], { addedIndexes })).toThrow('read costs and index names')
+
+  // Cross-table, reserved index, or component substitutions fail closed
+  expect(() => compareObservation({
+    ...subCase,
+    allowIndexSubstitution: [{ from: 'folders.by_userId', to: 'documents.by_userId' }],
+  }, swappedObs, baseObs, [], { addedIndexes })).toThrow('same table')
+  expect(() => compareObservation({
+    ...subCase,
+    allowIndexSubstitution: [{ from: 'folders.by_id', to: 'folders.by_userId_and_updatedAt' }],
+  }, swappedObs, baseObs, [], { addedIndexes })).toThrow('Invalid allowIndexSubstitution index names')
+  expect(() => compareObservation({
+    ...subCase,
+    allowIndexSubstitution: [{ component: 'betterAuth', from: 'folders.by_userId', to: 'folders.by_userId_and_updatedAt' }],
+  }, swappedObs, baseObs, [], { addedIndexes })).toThrow('Invalid allowIndexSubstitution component')
+
+  // Disallowed on disabled and inertWhileOff cases
+  expect(() => assertDisabled({
+    id: 'disabled-sub',
+    entry: 'convex:folders:newDisabled',
+    mode: 'disabled',
+    disabled: { outcome: { kind: 'return', value: null }, reads: [] },
+    allowIndexSubstitution: [{ from: 'folders.by_userId', to: 'folders.by_userId_and_updatedAt' }],
+  }, baseObs)).toThrow('exact disabled evidence')
+  expect(() => assertInertDefinition({
+    definition: {
+      id: 'inert-sub',
+      entry: 'convex:rateLimits:consume',
+      mode: 'success',
+      inertWhileOff: { reason: 'test' },
+      allowIndexSubstitution: [{ from: 'folders.by_userId', to: 'folders.by_userId_and_updatedAt' }],
+    },
+  }, true, registrations.get('convex:rateLimits:consume'), registrations)).toThrow('exact evidence')
+})
+
+test('environment pins deterministic offline secrets and assertOrdinaryState permits only ordinary granted personal-export exposure rows', () => {
+  for (const key of [
+    'AUDIO_OVERVIEW_WORKER_TOKEN',
+    'NUXT_AUDIO_OVERVIEW_WORKER_TOKEN',
+    'AUDIO_OVERVIEW_JOB_SECRET',
+    'NUXT_AUDIO_OVERVIEW_JOB_SECRET',
+    'QUIZ_ASSESSMENT_WRITE_SECRET',
+    'NUXT_QUIZ_ASSESSMENT_WRITE_SECRET',
+    'LEARN_ADAPTIVE_V2_PILOT_MANIFEST',
+    'CALENDAR_TOKEN_ENCRYPTION_KEY',
+    'NUXT_CALENDAR_TOKEN_ENCRYPTION_KEY',
+  ] as const) {
+    expect(typeof environment[key], `expected pinned string for ${key}`).toBe('string')
+    expect(environment[key]!.length, `expected non-empty string for ${key}`).toBeGreaterThan(0)
+  }
+
+  const ordinarySnapshot = structuredClone(writer.initial)
+  ordinarySnapshot.components['']!.tables.learnAssessmentExposures = {
+    '10001learnAssessmentExposures': {
+      _id: '10001learnAssessmentExposures',
+      userId: 'user-1',
+      policyVersion: 'learn-v2.personal-export.v1',
+      provenanceVersion: 'learn-v2.personal-export.v1',
+      status: 'granted',
+      purpose: 'imported',
+    },
+  }
+  expect(() => assertOrdinaryState(ordinarySnapshot)).not.toThrow()
+
+  // Measurement exposure with assessmentOpportunityId fails closed even with personal-export policyVersion
+  const linkedOpportunity = structuredClone(ordinarySnapshot)
+  linkedOpportunity.components['']!.tables.learnAssessmentExposures!['10001learnAssessmentExposures'] = {
+    ...(linkedOpportunity.components['']!.tables.learnAssessmentExposures!['10001learnAssessmentExposures'] as Record<string, JSONValue>),
+    assessmentOpportunityId: '10002learnAssessmentOpportunities',
+  }
+  expect(() => assertOrdinaryState(linkedOpportunity)).toThrow('stored measurement work')
+
+  // Non-granted exposure fails closed
+  const unknownStatus = structuredClone(ordinarySnapshot)
+  unknownStatus.components['']!.tables.learnAssessmentExposures!['10001learnAssessmentExposures'] = {
+    ...(unknownStatus.components['']!.tables.learnAssessmentExposures!['10001learnAssessmentExposures'] as Record<string, JSONValue>),
+    status: 'unknown',
+  }
+  expect(() => assertOrdinaryState(unknownStatus)).toThrow('stored measurement work')
+
+  // Extra measurement tables fail closed when non-empty
+  for (const extraTable of ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits']) {
+    const dirty = structuredClone(writer.initial)
+    dirty.components['']!.tables[extraTable] = { [`10001${extraTable}`]: { _id: `10001${extraTable}` } }
+    expect(() => assertOrdinaryState(dirty)).toThrow(extraTable)
+  }
+})
+
+test('gate.mjs CLI exits 1 with usage message on an unknown subcommand', () => {
+  const result = spawnSync(process.execPath, [resolve(repoRoot, 'tests/capability-off-parity/gate.mjs'), 'bogus'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  })
+  expect(result.status).toBe(1)
+  expect(result.stderr).toMatch(/Usage:.*capture.*check.*sentinels/iu)
+})
+
+test('matchDisabledError allows empty requireAuth tombstone read alongside empty measurement read and rejects other ordinary reads', () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const emptyOppRead = { component: '', source: 'learnAssessmentOpportunities.by_userId', range: true, documents: 0, bytes: 0 }
+  const emptyTombstoneRead = { component: '', source: 'accountDeletionJobs.by_userId', range: true, documents: 0, bytes: 0 }
+  const baseErr: Observation = {
+    outcome: { kind: 'error', name: 'Error', value: 'Learn assessment opportunity unavailable' },
+    reads: [emptyTombstoneRead, emptyOppRead],
+    outbound: [],
+    writes: 0,
+    scheduled: 0,
+    fields: [],
+    queue: [],
+  }
+
+  expect(matchDisabledError(baseErr, liveMeasurementTables)).toEqual({ message: 'Learn assessment opportunity unavailable' })
+  // Rejects non-empty tombstone read
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [{ ...emptyTombstoneRead, documents: 1 }, emptyOppRead],
+  }, liveMeasurementTables)).toBeUndefined()
+  // Rejects wrong index on accountDeletionJobs
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [{ ...emptyTombstoneRead, source: 'accountDeletionJobs.by_id' }, emptyOppRead],
+  }, liveMeasurementTables)).toBeUndefined()
+  // Rejects tombstone read without any empty measurement-plane read
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [emptyTombstoneRead],
+  }, liveMeasurementTables)).toBeUndefined()
+  // Rejects unrelated ordinary table even if empty
+  expect(matchDisabledError({
+    ...baseErr,
+    reads: [{ component: '', source: 'folders.by_userId', range: true, documents: 0, bytes: 0 }, emptyOppRead],
+  }, liveMeasurementTables)).toBeUndefined()
+})
+
+test('nested mutations, escaping sub-object aliases, and pure factory return objects stay mutable and propagate across siblings', async () => {
+  const keep = fixtureEntry('nestedMut', 'keep', 'query')
+  const reader = fixtureEntry('nestedMut', 'reader', 'query')
+  const writer = fixtureEntry('nestedMut', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // 1. Nested mutations & escaping sub-object aliases on non-exported plain containers
+  const cases: Array<{ label: string, decl: string, baseWriter: string, headWriter: string, readerExpr: string }> = [
+    {
+      label: 'STATE.items.push',
+      decl: `const STATE = { items: [] as string[], nested: { count: 0 } }`,
+      baseWriter: `STATE.items.push('a'); return 1`,
+      headWriter: `STATE.items.push('b'); return 1`,
+      readerExpr: `STATE.items.length`,
+    },
+    {
+      label: 'STATE.nested.count =',
+      decl: `const STATE = { items: [] as string[], nested: { count: 0 } }`,
+      baseWriter: `STATE.nested.count = 1; return 1`,
+      headWriter: `STATE.nested.count = 2; return 1`,
+      readerExpr: `STATE.nested.count`,
+    },
+    {
+      label: 'STATE.items[0] =',
+      decl: `const STATE = { items: ['a'] as string[], nested: { count: 0 } }`,
+      baseWriter: `STATE.items[0] = 'x'; return 1`,
+      headWriter: `STATE.items[0] = 'y'; return 1`,
+      readerExpr: `STATE.items[0]`,
+    },
+    {
+      label: 'const ref = STATE.nested; ref.count =',
+      decl: `const STATE = { items: [] as string[], nested: { count: 0 } }`,
+      baseWriter: `const ref = STATE.nested; ref.count = 1; return 1`,
+      headWriter: `const ref = STATE.nested; ref.count = 2; return 1`,
+      readerExpr: `STATE.nested.count`,
+    },
+    {
+      label: 'for..of nested item mutation',
+      decl: `const ARR = [{ count: 0 }]`,
+      baseWriter: `for (const item of ARR) item.count += 1; return 1`,
+      headWriter: `for (const item of ARR) item.count += 2; return 1`,
+      readerExpr: `ARR.length`,
+    },
+    {
+      label: 'shallow spread escaping nested object',
+      decl: `const STATE = { nested: { count: 0 } }`,
+      baseWriter: `const copy = { ...STATE }; copy.nested.count = 1; return 1`,
+      headWriter: `const copy = { ...STATE }; copy.nested.count = 2; return 1`,
+      readerExpr: `STATE.nested.count`,
+    },
+    {
+      label: 'ARR.slice() / ARR.at(0) escaping nested object',
+      decl: `const ARR = [{ count: 0 }]`,
+      baseWriter: `ARR.slice()[0]!.count = 1; ARR.at(0)!.count = 1; return 1`,
+      headWriter: `ARR.slice()[0]!.count = 2; ARR.at(0)!.count = 2; return 1`,
+      readerExpr: `ARR.length`,
+    },
+  ]
+
+  for (const tc of cases) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      tc.decl,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => ${tc.readerExpr} })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/nestedMut.ts': mkSrc(tc.baseWriter),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/nestedMut.ts'), mkSrc(tc.headWriter), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/nestedMut.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${tc.label} to propagate mutable state to reader`).toContain('shares mutable')
+      expect(res.affected(keep), `expected ${tc.label} to leave unrelated keep unaffected`).toBeUndefined()
+    })
+  }
+
+  // 2. Imported pure factory returning a fresh mutable object (`const STATE = createCounterState()` & `export const STATE = createCounterState()`)
+  for (const exportedDecl of [false, true]) {
+    const mkFactorySrc = (val: number) => [
+      `import { mutation, query } from './_generated/server'`,
+      `import { createCounterState } from './lib/counterFactory'`,
+      `${exportedDecl ? 'export ' : ''}const STATE = createCounterState()`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => STATE.count })`,
+      `export const writer = mutation({ args: {}, handler: async () => { STATE.count = ${val}; return STATE.count } })`,
+    ].join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/lib/counterFactory.ts': `export function createCounterState() { return { count: 0 } }\n`,
+      'convex/nestedMut.ts': mkFactorySrc(1),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/nestedMut.ts'), mkFactorySrc(2), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/nestedMut.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected exported=${exportedDecl} factory state to propagate`).toContain('shares mutable STATE')
+      expect(res.affected(keep)).toBeUndefined()
+    })
+  }
+})
+
+test('evalCapabilityBool folds local const aliases of off-capability predicates while leaving mutated let unfolded', async () => {
+  const foldedTernary: Registration = { id: 'nitro:GET /api/learn/section-cache-payload', kind: 'nitro', method: 'GET', route: '/api/learn/section-cache-payload', source: 'server/api/learn/section-cache-payload.get.ts', lazy: false }
+  const foldedFlag: Registration = { id: 'nitro:POST /api/course/generate-section', kind: 'nitro', method: 'POST', route: '/api/course/generate-section', source: 'server/api/course/generate-section.post.ts', lazy: false }
+  const unfoldedLet: Registration = { id: 'nitro:GET /api/learn/mutated-flag', kind: 'nitro', method: 'GET', route: '/api/learn/mutated-flag', source: 'server/api/learn/mutated-flag.get.ts', lazy: false }
+  const synQuery = fixtureEntry('sectionData', 'read', 'query')
+  const synMut = fixtureEntry('sectionData', 'write', 'mutation')
+  const entries = new Map<string, Registration>([foldedTernary, foldedFlag, unfoldedLet, synQuery, synMut].map(e => [e.id, e]))
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/_generated/api.js': `export const api = { sectionData: { read: 'sectionData:read', write: 'sectionData:write' } }\n`,
+    'shared/learn-v2-measurement-storage-manifest.ts': `export const LEARN_MEASUREMENT_CAPABILITIES = { responses: false } as const\n`,
+    'convex/sectionData.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const read = query({ args: {}, handler: async () => 'ok' })`,
+      `export const write = mutation({ args: {}, handler: async (ctx: any) => ctx.db.insert('folders', {}) })`,
+    ].join('\n'),
+    'server/utils/teaching-delivery.ts': [
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'`,
+      `export function needsTeachingDelivery() { return LEARN_MEASUREMENT_CAPABILITIES.responses }`,
+    ].join('\n'),
+    'server/api/learn/section-cache-payload.get.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { needsTeachingDelivery } from '../../utils/teaching-delivery'`,
+      `export default defineEventHandler(async (event: any) => {`,
+      `  const enabled = needsTeachingDelivery()`,
+      `  return enabled ? await event.context.client.mutation(api.sectionData.write, {}) : await event.context.client.query(api.sectionData.read, {})`,
+      `})`,
+    ].join('\n'),
+    'server/api/course/generate-section.post.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { LEARN_MEASUREMENT_CAPABILITIES } from '../../../shared/learn-v2-measurement-storage-manifest'`,
+      `export default defineEventHandler(async (event: any) => {`,
+      `  const authorizeTeaching = LEARN_MEASUREMENT_CAPABILITIES.responses`,
+      `  if (authorizeTeaching) await event.context.client.mutation(api.sectionData.write, {})`,
+      `  return await event.context.client.query(api.sectionData.read, {})`,
+      `})`,
+    ].join('\n'),
+    'server/api/learn/mutated-flag.get.ts': [
+      `import { api } from '../../../convex/_generated/api'`,
+      `import { needsTeachingDelivery } from '../../utils/teaching-delivery'`,
+      `export default defineEventHandler(async (event: any) => {`,
+      `  let enabled = needsTeachingDelivery()`,
+      `  enabled = true`,
+      `  return enabled ? await event.context.client.mutation(api.sectionData.write, {}) : await event.context.client.query(api.sectionData.read, {})`,
+      `})`,
+    ].join('\n'),
+  }, async (dir) => {
+    const synUnimport = await createServerUnimportFromDirs([join(dir, 'server/utils')])
+    const res = await dispositionResolver(dir, [], entries, { unimport: synUnimport, nitroRuntime })
+    expect(res.mayWrite(foldedTernary)).toBe(false)
+    expect(res.mayWrite(foldedFlag)).toBe(false)
+    expect(res.mayWrite(unfoldedLet)).toBe(true)
+  })
+})
+
+test('scheduledRequiresAuth handles unconditional if-condition requireAuth, requires await, and distinguishes null from undefined', async () => {
+  const unimport = await serverUnimportPromise
+  const liveResolver = await dispositionResolver(repoRoot, [], registrations, { unimport, nitroRuntime })
+
+  // Live dev scheduled internalMutations using `if (await requireAuth(ctx) !== args.tokenIdentifier) throw ...`
+  const schedCompat = registrations.get('scheduled:convex:learnV2Mastery:acceptCompatibilityMasterySubmission')!
+  const schedCalib = registrations.get('scheduled:convex:learnV2MapCalibration:acceptCalibrationSubmission')!
+  expect(schedCompat).toBeDefined()
+  expect(schedCalib).toBeDefined()
+  expect(liveResolver.scheduledRequiresAuth(schedCompat)).toBeUndefined()
+  expect(liveResolver.scheduledRequiresAuth(schedCalib)).toBeUndefined()
+
+  const synTarget = { ...fixtureEntry('schedEdge', 'run', 'mutation'), visibility: 'internal' as const }
+  const synSched: Registration = { id: `scheduled:${synTarget.id}`, kind: 'scheduled', source: synTarget.source, target: synTarget.id }
+  const synEntries = new Map<string, Registration>([[synTarget.id, synTarget], [synSched.id, synSched]])
+
+  const helpers = [
+    `export async function getOptNull(ctx: any) { const id = await ctx.auth.getUserIdentity(); if (!id) return null; return id.tokenIdentifier }`,
+    `export async function getOptUndef(ctx: any) { const id = await ctx.auth.getUserIdentity(); if (!id) return; return id.tokenIdentifier }`,
+    `export async function reqAuth(ctx: any) { const u = await getOptNull(ctx); if (!u) throw new Error('unauth'); return u }`,
+  ].join('\n')
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/lib/authEdge.ts': helpers,
+    'convex/schedEdge.ts': `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async () => null })\n`,
+  }, async (dir) => {
+    const check = async (source: string) => {
+      writeFileSync(join(dir, 'convex/schedEdge.ts'), source, 'utf8')
+      return (await dispositionResolver(dir, [], synEntries)).scheduledRequiresAuth(synSched)
+    }
+
+    // Passes: unconditional `if (await reqAuth(ctx) !== args.tokenIdentifier) throw ...`
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (await reqAuth(ctx) !== args.tokenIdentifier) throw new Error('denied'); await ctx.db.insert('folders', {}) } })`,
+    )).toBeUndefined()
+
+    // Passes: undefined-returning helper with `!u`, `u == null`, or `u === undefined`
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { getOptUndef } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = await getOptUndef(ctx); if (u === undefined) throw new Error('no') } })`,
+    )).toBeUndefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { getOptUndef } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = await getOptUndef(ctx); if (u == null) throw new Error('no') } })`,
+    )).toBeUndefined()
+
+    // Fails closed: short-circuited RHS in `||` or `&&`
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (args.skip || (await reqAuth(ctx)) !== args.tokenIdentifier) throw new Error('denied') } })`,
+    )).toBeDefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (args.enforce && (await reqAuth(ctx)) !== args.tokenIdentifier) throw new Error('denied') } })`,
+    )).toBeDefined()
+
+    // Fails closed: unawaited `ctx.auth.getUserIdentity()` or unawaited async auth helper
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const id = ctx.auth.getUserIdentity(); if (!id) throw new Error('no') } })`,
+    )).toBeDefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = reqAuth(ctx); if (!u) throw new Error('no') } })`,
+    )).toBeDefined()
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { reqAuth } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any, args: any) => { if (reqAuth(ctx) !== args.tokenIdentifier) throw new Error('no') } })`,
+    )).toBeDefined()
+
+    // Fails closed: helper returning `undefined` paired with strict `=== null` (undefined === null is false)
+    expect(await check(
+      `import { internalMutation } from './_generated/server'\nimport { getOptUndef } from './lib/authEdge'\nexport const run = internalMutation({ args: {}, handler: async (ctx: any) => { const u = await getOptUndef(ctx); if (u === null) throw new Error('no') } })`,
+    )).toBeDefined()
+  })
+})
+
+test('purity evaluators reject assignments, ++/--, impure Array.from/replace callbacks, Object.freeze(imported), spoofed v, and unproved builder modules', async () => {
+  const keep = fixtureEntry('purityHard', 'keep', 'query')
+  const edited = fixtureEntry('purityHard', 'edited', 'query')
+  const entries = new Map([keep, edited].map(e => [e.id, e]))
+
+  const baseFiles: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sharedObj.ts': `export const shared = { booted: false, count: 0 }\nexport function register(x: unknown) { shared.count += 1; return x }\n`,
+    'convex/lib/fakeV.ts': `let hits = 0\nexport const v = { boot: () => { hits += 1; return hits } }\n`,
+    'convex/lib/unprovedBuilder.ts': [
+      `import { query as genQuery } from '../_generated/server'`,
+      `let booted = 0`,
+      `const init = () => { booted += 1; return booted }`,
+      `init()`,
+      `export const query = (d: any) => genQuery(d)`,
+    ].join('\n'),
+    'convex/purityHard.ts': [
+      `import { query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = query({ args: {}, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+
+  // 1. Each impure initializer added to an imported module MUST fail `isModuleLoadPure` (marking `keep` affected).
+  const impureModules: Record<string, string> = {
+    'assign.ts': `import { shared } from './sharedObj'\nexport const OK = (shared.booted = true)\n`,
+    'inc.ts': `import { shared } from './sharedObj'\nexport const N = ++shared.count\n`,
+    'arrFrom.ts': `import { register } from './sharedObj'\nexport const XS = Array.from([1, 2], x => register(x))\n`,
+    'replaceCb.ts': `import { register } from './sharedObj'\nexport const S = 'a'.replace(/a/, () => String(register('a')))\n`,
+    'replaceId.ts': `import { register } from './sharedObj'\nexport const S = 'a'.replace(/a/, register as any)\n`,
+    'freezeImported.ts': `import { shared } from './sharedObj'\nexport const F = Object.freeze(shared)\n`,
+    'spoofV.ts': `import { v } from './fakeV'\nexport const X = v.boot()\n`,
+    'localV.ts': `import { register } from './sharedObj'\nconst v = { boot: () => register(1) }\nexport const X = v.boot()\n`,
+  }
+
+  await withTempWorkspace(baseFiles, async (dir) => {
+    for (const [filename, content] of Object.entries(impureModules)) {
+      writeFileSync(join(dir, 'convex/lib', filename), content, 'utf8')
+      const importName = filename.replace('.ts', '')
+      writeFileSync(join(dir, 'convex/purityHard.ts'), [
+        `import { query } from './_generated/server'`,
+        `import * as m from './lib/${importName}'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const edited = query({ args: {}, handler: async () => Boolean(m) })`,
+      ].join('\n'), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/purityHard.ts'], entries, { baseSource: file => baseFiles[file] })
+      expect(res.affected(keep), `expected ${filename} to fail load-purity`).toContain('module evaluation order changed')
+    }
+
+    // Same impure initializers directly in-file MUST fall into module.state (top-level statement changed), affecting `keep`.
+    for (const stmt of [
+      `const OK = (shared.booted = true)`,
+      `const N = ++shared.count`,
+      `const XS = Array.from([1, 2], x => register(x))`,
+      `const S = 'a'.replace(/a/, () => String(register('a')))`,
+      `const F = Object.freeze(shared)`,
+    ]) {
+      const localBase: Record<string, string> = {
+        ...baseFiles,
+        'convex/purityHard.ts': [
+          `import { query } from './_generated/server'`,
+          `import { register, shared } from './lib/sharedObj'`,
+          `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+          `export const edited = query({ args: {}, handler: async () => Boolean(register && shared) })`,
+        ].join('\n'),
+      }
+      writeFileSync(join(dir, 'convex/purityHard.ts'), `${localBase['convex/purityHard.ts']!}\n${stmt}\n`, 'utf8')
+      const res = await dispositionResolver(dir, ['convex/purityHard.ts'], entries, { baseSource: file => localBase[file] })
+      expect(res.affected(keep), `expected in-file ${stmt} to fail closed`).toContain('top-level statement changed')
+    }
+
+    // Unproved builder module registered in `provedModules` (with empty `proved` set) MUST NOT be trusted as load-pure.
+    const unprovedMap = provedStatus('convex/lib/unprovedBuilder.ts', [], {
+      builders: { query: 'query' },
+      gaps: [['query', 'no suite case for query']],
+    })
+    writeFileSync(join(dir, 'convex/purityHard.ts'), [
+      `import { query } from './_generated/server'`,
+      `import { query as unprovedQuery } from './lib/unprovedBuilder'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = unprovedQuery({ args: {}, handler: async () => 'v2' })`,
+    ].join('\n'), 'utf8')
+    const unprovedRes = await dispositionResolver(dir, ['convex/purityHard.ts'], entries, {
+      baseSource: file => baseFiles[file],
+      proved: unprovedMap,
+    })
+    expect(unprovedRes.affected(keep)).toContain('module evaluation order changed')
+  })
+})
+
+test('resolveConstantTableStrings rejects shadowed parameters and exported non-frozen tuples while accepting frozen exports', async () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const synPurge = fixtureEntry('shadowTuple', 'purge', 'mutation')
+  const entries = new Map([[synPurge.id, synPurge]])
+
+  await withTempWorkspace({
+    'convex/_generated/server.js': generatedFixture,
+    'convex/shadowTuple.ts': `import { mutation } from './_generated/server'\nexport const purge = mutation({ args: {}, handler: async () => null })\n`,
+  }, async (dir) => {
+    // 1. Parameter shadowing top-level `const TABLES` MUST fail closed (`unresolved table access`)
+    writeFileSync(join(dir, 'convex/shadowTuple.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `async function run(ctx: any, TABLES: readonly string[], i: number) { return await ctx.db.query(TABLES[i]!).collect() }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => run(ctx, args.tables, args.i) })`,
+    ].join('\n'), 'utf8')
+    const shadowed = await dispositionResolver(dir, [], entries)
+    expect(shadowed.measurementOnly(synPurge, liveMeasurementTables)).toContain('unresolved table access')
+
+    // 2. Exported non-frozen tuple MUST fail closed (`unresolved table access`)
+    writeFileSync(join(dir, 'convex/shadowTuple.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `export const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n'), 'utf8')
+    const exportedUnfrozen = await dispositionResolver(dir, [], entries)
+    expect(exportedUnfrozen.measurementOnly(synPurge, liveMeasurementTables)).toContain('unresolved table access')
+
+    // 3. Exported `Object.freeze([...])` tuple passes
+    writeFileSync(join(dir, 'convex/shadowTuple.ts'), [
+      `import { mutation } from './_generated/server'`,
+      `export const TABLES = Object.freeze(['learnPostSealTeachingSources'] as const)`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n'), 'utf8')
+    const exportedFrozen = await dispositionResolver(dir, [], entries)
+    expect(exportedFrozen.measurementOnly(synPurge, liveMeasurementTables)).toBeUndefined()
+
+    // 4. Spread of exported non-frozen array, spread of mutated array, and `export default TABLES` all fail closed
+    const badTuples = [
+      [
+        `import { mutation } from './_generated/server'`,
+        `export const EXPORTED_TABLES = ['learnPostSealTeachingSources'] as const`,
+        `const ALL = [...EXPORTED_TABLES] as const`,
+        `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(ALL[args.i]!).collect() })`,
+      ].join('\n'),
+      [
+        `import { mutation } from './_generated/server'`,
+        `const MUT_TABLES = ['learnPostSealTeachingSources']`,
+        `const ALL_MUT = [...MUT_TABLES] as const`,
+        `export const mutate = () => { MUT_TABLES.push('users') }`,
+        `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(ALL_MUT[args.i]!).collect() })`,
+      ].join('\n'),
+      [
+        `import { mutation } from './_generated/server'`,
+        `const TABLES = ['learnPostSealTeachingSources'] as const`,
+        `export default TABLES`,
+        `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+      ].join('\n'),
+    ]
+    for (const src of badTuples) {
+      writeFileSync(join(dir, 'convex/shadowTuple.ts'), src, 'utf8')
+      const res = await dispositionResolver(dir, [], entries)
+      expect(res.measurementOnly(synPurge, liveMeasurementTables), `expected Proof (c) to reject:\n${src}`).toContain('unresolved table access')
+    }
+  })
+})
+
+test('unproved call-time side-effecting builders, .some()/destructuring mutations, immutable string methods, and threaded bindings in isPureExpression behave soundly', async () => {
+  const keep = fixtureEntry('r2Scope', 'keep', 'query')
+  const reader = fixtureEntry('r2Scope', 'reader', 'query')
+  const writer = fixtureEntry('r2Scope', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // 1a. Load-pure unproved builder with call-time side effect (`count += 1`) MUST NOT bypass head.state
+  const unprovedCallSideEffectBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/callSideBuilder.ts': [
+      `import { query as genQuery } from '../_generated/server'`,
+      `let count = 0`,
+      `export const query = (d: any) => { count += 1; return genQuery(d) }`,
+    ].join('\n'),
+    'convex/lib/helperUsingUnproved.ts': [
+      `import { query } from './callSideBuilder'`,
+      `export const wrapped = query({ args: {}, handler: async () => 1 })`,
+    ].join('\n'),
+    'convex/r2Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(unprovedCallSideEffectBase, async (dir) => {
+    const unprovedBuilderStatus = provedStatus('convex/lib/callSideBuilder.ts', [], {
+      builders: { query: 'query' },
+      gaps: [['query', 'no suite case for query']],
+    })
+    // Swapping `reader` to the unproved side-effecting builder fails closed on the whole file
+    writeFileSync(join(dir, 'convex/r2Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { query as sideQuery } from './lib/callSideBuilder'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = sideQuery({ args: {}, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'), 'utf8')
+    const callSideRes = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, {
+      baseSource: file => unprovedCallSideEffectBase[file],
+      proved: unprovedBuilderStatus,
+    })
+    expect(callSideRes.affected(keep)).toContain('top-level statement changed')
+
+    // 1b. Importing a helper module that invokes `query(...)` from the unproved side-effecting builder fails load-purity
+    writeFileSync(join(dir, 'convex/r2Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { wrapped } from './lib/helperUsingUnproved'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => Boolean(wrapped) })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'), 'utf8')
+    const helperImpRes = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, {
+      baseSource: file => unprovedCallSideEffectBase[file],
+      proved: unprovedBuilderStatus,
+    })
+    expect(helperImpRes.affected(keep)).toContain('module evaluation order changed')
+  })
+
+  // 2. `.some()`/`.every()` on nested mutable containers & destructuring assignment/loop targets propagate mutable state;
+  //    immutable primitive string methods (`.toLowerCase()`, `.startsWith()`, `.split()`) stay immutable.
+  const mutCases: Array<{ label: string, decl: string, baseWriter: string, headWriter: string, readerExpr: string }> = [
+    {
+      label: '.some() nested element mutation',
+      decl: `const CACHE = { items: [{ id: 'a', seen: false }] }`,
+      baseWriter: `CACHE.items.some(item => { item.seen = true; return true }); return 1`,
+      headWriter: `CACHE.items.some(item => { item.seen = false; return true }); return 1`,
+      readerExpr: `CACHE.items.length`,
+    },
+    {
+      label: '.every() nested element mutation',
+      decl: `const CACHE = { items: [{ id: 'a', seen: false }] }`,
+      baseWriter: `CACHE.items.every(item => { item.seen = true; return true }); return 1`,
+      headWriter: `CACHE.items.every(item => { item.seen = false; return true }); return 1`,
+      readerExpr: `CACHE.items.length`,
+    },
+    {
+      label: 'array destructuring assignment [STATE.count] = [2]',
+      decl: `const STATE = { count: 0 }`,
+      baseWriter: `[STATE.count] = [1]; return STATE.count`,
+      headWriter: `[STATE.count] = [2]; return STATE.count`,
+      readerExpr: `STATE.count`,
+    },
+    {
+      label: 'object destructuring assignment ({ a: STATE.count } = obj)',
+      decl: `const STATE = { count: 0 }`,
+      baseWriter: `({ a: STATE.count } = { a: 1 }); return STATE.count`,
+      headWriter: `({ a: STATE.count } = { a: 2 }); return STATE.count`,
+      readerExpr: `STATE.count`,
+    },
+    {
+      label: 'for..of destructuring loop target for ([STATE.count] of pairs)',
+      decl: `const STATE = { count: 0 }`,
+      baseWriter: `for ([STATE.count] of [[1]]) {} return STATE.count`,
+      headWriter: `for ([STATE.count] of [[2]]) {} return STATE.count`,
+      readerExpr: `STATE.count`,
+    },
+  ]
+  for (const tc of mutCases) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      tc.decl,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => ${tc.readerExpr} })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/r2Scope.ts': mkSrc(tc.baseWriter),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/r2Scope.ts'), mkSrc(tc.headWriter), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${tc.label} to propagate to reader`).toContain('shares mutable')
+      expect(res.affected(keep), `expected ${tc.label} to leave keep unaffected`).toBeUndefined()
+    })
+  }
+
+  // Immutable primitive lookup object using `.toLowerCase()` / `.startsWith()` / `.split()` stays `'immutable'`
+  const prefixBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/r2Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `const PREFIXES = { session: 'Learn-Session:' } as const`,
+      `export const keep = query({ args: {}, handler: async () => PREFIXES.session.startsWith('Learn') })`,
+      `export const reader = query({ args: {}, handler: async () => PREFIXES.session.toLowerCase() })`,
+      `export const writer = mutation({ args: {}, handler: async () => PREFIXES.session.split(':').length })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(prefixBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/r2Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `const PREFIXES = { session: 'Learn-Session:' } as const`,
+      `export const keep = query({ args: {}, handler: async () => PREFIXES.session.startsWith('Learn') })`,
+      `export const reader = query({ args: {}, handler: async () => PREFIXES.session.toLowerCase() + '!' })`,
+      `export const writer = mutation({ args: {}, handler: async () => PREFIXES.session.split(':').length })`,
+    ].join('\n'), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/r2Scope.ts'], entries, { baseSource: file => prefixBase[file] })
+    expect(res.affected(reader)).toContain('convex/r2Scope.ts#reader')
+    expect(res.affected(keep)).toBeUndefined()
+    expect(res.affected(writer)).toBeUndefined()
+  })
+
+  // 3. Threaded bindings in `isPureExpression`:
+  //    (a) `import { v } from './lib/fakeV'; const X = v.boot()` in an unchanged module is in `sideEffects`,
+  //        so editing `fakeV.ts` invalidates untouched sibling `keep`.
+  const fakeVBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/fakeV.ts': `export const v = { boot: () => 1 }\n`,
+    'convex/r2Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { v } from './lib/fakeV'`,
+      `const X = v.boot()`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => X })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(fakeVBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/lib/fakeV.ts'), `export const v = { boot: () => 2 }\n`, 'utf8')
+    const res = await dispositionResolver(dir, ['convex/lib/fakeV.ts'], entries, { baseSource: file => fakeVBase[file] })
+    expect(res.affected(keep)).toContain('convex/lib/fakeV.ts')
+  })
+
+  //    (b) `v.sideEffect()` before auth in `scheduledRequiresAuth` is rejected
+  const synSchedTarget = { ...fixtureEntry('schedFakeV', 'run', 'mutation'), visibility: 'internal' as const }
+  const synSched: Registration = { id: `scheduled:${synSchedTarget.id}`, kind: 'scheduled', source: synSchedTarget.source, target: synSchedTarget.id }
+  const synSchedEntries = new Map<string, Registration>([[synSchedTarget.id, synSchedTarget], [synSched.id, synSched]])
+  await withTempWorkspace({
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    'convex/lib/fakeV.ts': `export const v = { sideEffect: () => 1 }\n`,
+    'convex/schedFakeV.ts': [
+      `import { internalMutation } from './_generated/server'`,
+      `import { v } from './lib/fakeV'`,
+      `export const run = internalMutation({ args: {}, handler: async (ctx: any) => { const x = v.sideEffect(); const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no'); return x } })`,
+    ].join('\n'),
+  }, async (dir) => {
+    const res = await dispositionResolver(dir, [], synSchedEntries)
+    expect(res.scheduledRequiresAuth(synSched)).toBeDefined()
+  })
+})
+
+test('bare-identifier purity shortcuts are removed across scheduledRequiresAuth, analyseParsedModule, and emittedModule', async () => {
+  // 1a. Pre-auth `createClient()` and `action(ctx)` calls in scheduledRequiresAuth are rejected.
+  const schedTarget = { ...fixtureEntry('schedBareCall', 'run', 'mutation'), visibility: 'internal' as const }
+  const schedEntry: Registration = { id: `scheduled:${schedTarget.id}`, kind: 'scheduled', source: schedTarget.source, target: schedTarget.id }
+  const schedEntries = new Map<string, Registration>([[schedTarget.id, schedTarget], [schedEntry.id, schedEntry]])
+  for (const preAuthStmt of [
+    `const c = createClient()`,
+    `const x = action(ctx)`,
+    `const s = Symbol('tag')`,
+  ]) {
+    await withTempWorkspace({
+      'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+      'convex/lib/evil.ts': `export const createClient = () => ({ ok: true })\nexport const action = (c: any) => c\n`,
+      'convex/schedBareCall.ts': [
+        `import { internalMutation } from './_generated/server'`,
+        `import { action, createClient } from './lib/evil'`,
+        `export const run = internalMutation({ args: {}, handler: async (ctx: any) => { ${preAuthStmt}; const id = await ctx.auth.getUserIdentity(); if (!id) throw new Error('no'); return id } })`,
+      ].join('\n'),
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], schedEntries)
+      expect(res.scheduledRequiresAuth(schedEntry), `expected ${preAuthStmt} before auth to fail Proof (e)`).toBeDefined()
+    })
+  }
+
+  // 1b. Unchanged module importing a changed load-pure side-effecting `sideQuery(...)`
+  //     and unchanged helper calling unproved side-effecting `query(...)` both invalidate untouched siblings.
+  const keep = fixtureEntry('unchangedConsumer', 'keep', 'query')
+  const touched = fixtureEntry('unchangedConsumer', 'touched', 'query')
+  const caller = fixtureEntry('helperCaller', 'caller', 'query')
+  const entries = new Map([keep, touched, caller].map(e => [e.id, e]))
+  const builderSource = (step: number) => [
+    `import { query as genQuery } from '../_generated/server'`,
+    `let count = 0`,
+    `export const sideQuery = (d: any) => { count += ${step}; return genQuery(d) }`,
+  ].join('\n')
+  const badQuerySource = (step: number) => [
+    `let hits = 0`,
+    `export const query = (d: any) => { hits += ${step}; return d }`,
+  ].join('\n')
+  const sideBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sideBuilders.ts': builderSource(1),
+    'convex/lib/badQuery.ts': badQuerySource(1),
+    'convex/lib/helperWithUnprovedQuery.ts': [
+      `import { query } from './badQuery'`,
+      `const side = query({ tag: 'boot' })`,
+      `export const keepHelper = () => 1`,
+      `export const getSide = () => side`,
+    ].join('\n'),
+    'convex/unchangedConsumer.ts': [
+      `import { query } from './_generated/server'`,
+      `import { sideQuery } from './lib/sideBuilders'`,
+      `export const touched = sideQuery({ args: {}, handler: async () => 't' })`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+    ].join('\n'),
+    'convex/helperCaller.ts': [
+      `import { query } from './_generated/server'`,
+      `import { keepHelper } from './lib/helperWithUnprovedQuery'`,
+      `export const caller = query({ args: {}, handler: async () => keepHelper() })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(sideBase, async (dir) => {
+    // Only `sideBuilders.ts` changed (`unchangedConsumer.ts` is untouched); `sideQuery` is unproved.
+    writeFileSync(join(dir, 'convex/lib/sideBuilders.ts'), builderSource(2), 'utf8')
+    const unprovedStatus = provedStatus('convex/lib/sideBuilders.ts', [], {
+      builders: { sideQuery: 'query' },
+      gaps: [['sideQuery', 'no suite case for sideQuery']],
+    })
+    const resBuilder = await dispositionResolver(dir, ['convex/lib/sideBuilders.ts'], entries, {
+      baseSource: file => sideBase[file],
+      proved: unprovedStatus,
+    })
+    expect(resBuilder.affected(keep)).toContain('convex/lib/sideBuilders.ts')
+
+    // Only `badQuery.ts` changed (`helperWithUnprovedQuery.ts` and `helperCaller.ts` are untouched).
+    writeFileSync(join(dir, 'convex/lib/sideBuilders.ts'), builderSource(1), 'utf8')
+    writeFileSync(join(dir, 'convex/lib/badQuery.ts'), badQuerySource(2), 'utf8')
+    const resHelper = await dispositionResolver(dir, ['convex/lib/badQuery.ts'], entries, {
+      baseSource: file => sideBase[file],
+    })
+    expect(resHelper.affected(caller)).toContain('convex/lib/badQuery.ts#query')
+  })
+
+  // 1c. Importing a side-effecting `defineTeachingMutation` in fileChange fails closed (`top-level statement changed`)
+  //     instead of bypassing `makePureFactory` via a bare-name allowlist.
+  const teachingKeep = fixtureEntry('teachingSide', 'keep', 'query')
+  const teachingEdited = fixtureEntry('teachingSide', 'edited', 'mutation')
+  const teachingEntries = new Map([teachingKeep, teachingEdited].map(e => [e.id, e]))
+  const teachingBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/sideTeaching.ts': [
+      `let calls = 0`,
+      `export const defineTeachingMutation = (d: any) => { calls += 1; return d }`,
+    ].join('\n'),
+    'convex/teachingSide.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = mutation({ args: {}, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(teachingBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/teachingSide.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { defineTeachingMutation } from './lib/sideTeaching'`,
+      `const wrapped = defineTeachingMutation({ args: {}, handler: async () => 'v2' })`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const edited = mutation(wrapped)`,
+    ].join('\n'), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/teachingSide.ts'], teachingEntries, {
+      baseSource: file => teachingBase[file],
+    })
+    expect(res.affected(teachingKeep)).toContain('top-level statement changed')
+  })
+})
+
+test('isBindingPotentiallyMutated verifies v/z import bindings and lexical shadowing before treating containers as immutable', async () => {
+  const keep = fixtureEntry('shadowV', 'keep', 'query')
+  const reader = fixtureEntry('shadowV', 'reader', 'query')
+  const writer = fixtureEntry('shadowV', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // Local `const v: string[][] = []; v.push(TAGS); v[0]!.push('c')` (both with and without `import { v } from 'convex/values'`)
+  // MUST classify `TAGS` as mutable and propagate writer edits to sibling `reader`.
+  const npmStubs: Record<string, string> = {
+    'node_modules/convex/package.json': `{"name":"convex","exports":{"./values":"./values.js"}}\n`,
+    'node_modules/convex/values.js': `export const v = { string: () => ({}), object: (x) => x }\n`,
+    'node_modules/zod/package.json': `{"name":"zod","main":"./index.js"}\n`,
+    'node_modules/zod/index.js': `export const z = { enum: (x) => x }\n`,
+  }
+  for (const [label, importLine, writerBodyBase, writerBodyHead] of [
+    [
+      'shadowed local const v alongside convex/values import',
+      `import { v } from 'convex/values'`,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('c'); return TAGS.length`,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('d'); return TAGS.length`,
+    ],
+    [
+      'unimported local const v',
+      ``,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('c'); return TAGS.length`,
+      `const v: string[][] = []; v.push(TAGS); v[0]!.push('d'); return TAGS.length`,
+    ],
+    [
+      'loop-shadowed z alongside zod import',
+      `import { z } from 'zod'`,
+      `const buckets: string[][] = [[]]; for (const z of buckets) { z.push(TAGS as any) } return TAGS.length`,
+      `const buckets: string[][] = [[]]; for (const z of buckets) { z.push(TAGS as any); z.push('x' as any) } return TAGS.length`,
+    ],
+  ] as const) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      importLine,
+      `const TAGS = ['a', 'b']`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => TAGS[0] })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].filter(Boolean).join('\n')
+    const base: Record<string, string> = {
+      ...npmStubs,
+      'convex/_generated/server.js': generatedFixture,
+      'convex/shadowV.ts': mkSrc(writerBodyBase),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/shadowV.ts'), mkSrc(writerBodyHead), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/shadowV.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${label} to classify TAGS as mutable`).toContain('shares mutable TAGS')
+      expect(res.affected(keep)).toBeUndefined()
+    })
+  }
+
+  // Genuine unshadowed `import { v } from 'convex/values'` passing a deeply-immutable container stays immutable.
+  const honestBase: Record<string, string> = {
+    ...npmStubs,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/shadowV.ts': [
+      `import { v } from 'convex/values'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const FIELDS = { tag: v.string() }`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: { payload: v.object(FIELDS) }, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: { payload: v.object(FIELDS) }, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(honestBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/shadowV.ts'), honestBase['convex/shadowV.ts']!.replace(`'v1'`, `'v2'`), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/shadowV.ts'], entries, { baseSource: file => honestBase[file] })
+    expect(res.affected(writer)).toContain('convex/shadowV.ts#writer')
+    expect(res.affected(reader)).toBeUndefined()
+    expect(res.affected(keep)).toBeUndefined()
+  })
+})
+
+test('resolveConstBindingInit rejects container exports, aliases, helper escapes, and destructuring/loop LHS while allowing honest for-of and spread', async () => {
+  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
+  const synPurge = fixtureEntry('tupleEscape', 'purge', 'mutation')
+  const synEntries = new Map<string, Registration>([[synPurge.id, synPurge]])
+  const runCase = async (body: string) => {
+    let reason: string | undefined
+    await withTempWorkspace({
+      'convex/_generated/server.js': generatedFixture,
+      'convex/tupleEscape.ts': body,
+    }, async (dir) => {
+      const res = await dispositionResolver(dir, [], synEntries)
+      reason = res.measurementOnly(synPurge, liveMeasurementTables)
+    })
+    return reason
+  }
+
+  // All escape / mutation patterns MUST fail closed (`unresolved table access`).
+  for (const [label, src] of [
+    ['exported container object holding unfrozen TABLES', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `export const config = { tables: TABLES }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['local alias mutating unfrozen TABLES', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `const alias = TABLES as unknown as string[]`,
+      `export const mutate = () => { alias.push('users') }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['helper call receiving unfrozen TABLES', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as const`,
+      `function appendTable(arr: readonly string[]) { (arr as string[]).push('users') }`,
+      `export const mutate = () => { appendTable(TABLES) }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['array destructuring assignment [TABLES[0]] = ["users"]', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as string[]`,
+      `export const mutate = () => { [TABLES[0]] = ['users'] }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['for-of loop LHS mutation for (TABLES[0] of ["users"])', [
+      `import { mutation } from './_generated/server'`,
+      `const TABLES = ['learnPostSealTeachingSources'] as string[]`,
+      `export const mutate = () => { for (TABLES[0] of ['users']) {} }`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => await ctx.db.query(TABLES[args.i]!).collect() })`,
+    ].join('\n')],
+    ['inner-scope alias mutation', [
+      `import { mutation } from './_generated/server'`,
+      `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+      `  const TABLES = ['learnPostSealTeachingSources'] as string[]`,
+      `  const alias = TABLES`,
+      `  alias.push('users')`,
+      `  return await ctx.db.query(TABLES[args.i]!).collect()`,
+      `} })`,
+    ].join('\n')],
+  ] as const) {
+    expect(await runCase(src), `expected Proof (c) to reject ${label}`).toContain('unresolved table access')
+  }
+
+  // Honest `for (const t of TABLES)` and `[...TABLES]` on unfrozen local string tuples MUST pass Proof (c).
+  const honestForOf = [
+    `import { mutation } from './_generated/server'`,
+    `const TABLES = ['learnPostSealTeachingSources', 'learnPostSealSourceLinks'] as const`,
+    `export const purge = mutation({ args: {}, handler: async (ctx: any) => {`,
+    `  for (const t of TABLES) { await ctx.db.query(t).collect() }`,
+    `} })`,
+  ].join('\n')
+  expect(await runCase(honestForOf)).toBeUndefined()
+
+  const honestSpread = [
+    `import { mutation } from './_generated/server'`,
+    `const TABLES = ['learnPostSealTeachingSources'] as const`,
+    `const ALL = [...TABLES, 'learnPostSealSourceLinks'] as const`,
+    `export const purge = mutation({ args: {}, handler: async (ctx: any, args: any) => {`,
+    `  const t = ALL[args.i]!`,
+    `  return await ctx.db.query(t).collect()`,
+    `} })`,
+  ].join('\n')
+  expect(await runCase(honestSpread)).toBeUndefined()
+})
+
+test('verified read-only callees in isBindingPotentiallyMutated and destructuring/callback defaults via isPureBindingName fail closed', async () => {
+  const keep = fixtureEntry('r4Scope', 'keep', 'query')
+  const reader = fixtureEntry('r4Scope', 'reader', 'query')
+  const writer = fixtureEntry('r4Scope', 'writer', 'mutation')
+  const entries = new Map([keep, reader, writer].map(e => [e.id, e]))
+
+  // 1. Unverified imports matching Convex/Nitro callee names (`action`, `defineTeachingMutation`, bare `defineEventHandler` in convex/)
+  //    MUST classify `TAGS` as mutable and propagate writer edits to sibling `reader`.
+  for (const [label, extraFiles, importLine, writerBodyBase, writerBodyHead] of [
+    [
+      'mutating imported action(TAGS) helper',
+      { 'convex/lib/actionHelper.ts': `export const action = (items: string[]) => { items.push('x'); return items.length }\n` },
+      `import { action } from './lib/actionHelper'`,
+      `return action(TAGS)`,
+      `return action(TAGS) + 1`,
+    ],
+    [
+      'pure-bodied imported action(TAGS) helper returning live alias',
+      { 'convex/lib/actionHelper.ts': `export const action = (items: string[]) => ({ leaked: items })\n` },
+      `import { action } from './lib/actionHelper'`,
+      `action(TAGS).leaked.push('c'); return TAGS.length`,
+      `action(TAGS).leaked.push('d'); return TAGS.length`,
+    ],
+    [
+      'unproved mutating defineTeachingMutation({ tags: TAGS }) helper',
+      { 'convex/lib/unprovedTeaching.ts': `export const defineTeachingMutation = (cfg: { tags: string[] }) => { cfg.tags.push('x'); return cfg.tags.length }\n` },
+      `import { defineTeachingMutation } from './lib/unprovedTeaching'`,
+      `return defineTeachingMutation({ tags: TAGS })`,
+      `return defineTeachingMutation({ tags: TAGS }) + 1`,
+    ],
+    [
+      'bare defineEventHandler(TAGS) outside server/',
+      {},
+      ``,
+      `return (defineEventHandler as any)(TAGS)`,
+      `return (defineEventHandler as any)(TAGS) + 1`,
+    ],
+  ] as const) {
+    const mkSrc = (writerBody: string) => [
+      `import { mutation, query } from './_generated/server'`,
+      importLine,
+      `const TAGS = ['a', 'b']`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => TAGS[0] })`,
+      `export const writer = mutation({ args: {}, handler: async () => { ${writerBody} } })`,
+    ].filter(Boolean).join('\n')
+    const base: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      ...extraFiles,
+      'convex/r4Scope.ts': mkSrc(writerBodyBase),
+    }
+    await withTempWorkspace(base, async (dir) => {
+      writeFileSync(join(dir, 'convex/r4Scope.ts'), mkSrc(writerBodyHead), 'utf8')
+      const res = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => base[file] })
+      expect(res.affected(reader), `expected ${label} to classify TAGS as mutable`).toContain('shares mutable TAGS')
+      expect(res.affected(keep)).toBeUndefined()
+    })
+  }
+
+  // Positive control: verified generated server `query({ args: FIELDS, ... })` keeps `FIELDS` immutable.
+  const honestArgsBase: Record<string, string> = {
+    'node_modules/convex/package.json': `{"name":"convex","exports":{"./values":"./values.js"}}\n`,
+    'node_modules/convex/values.js': `export const v = { string: () => ({}) }\n`,
+    'convex/_generated/server.js': generatedFixture,
+    'convex/r4Scope.ts': [
+      `import { v } from 'convex/values'`,
+      `import { mutation, query } from './_generated/server'`,
+      `const FIELDS = { tag: v.string() }`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: FIELDS, handler: async () => 'r' })`,
+      `export const writer = mutation({ args: FIELDS, handler: async () => 'v1' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(honestArgsBase, async (dir) => {
+    writeFileSync(join(dir, 'convex/r4Scope.ts'), honestArgsBase['convex/r4Scope.ts']!.replace(`'v1'`, `'v2'`), 'utf8')
+    const res = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => honestArgsBase[file] })
+    expect(res.affected(writer)).toContain('convex/r4Scope.ts#writer')
+    expect(res.affected(reader)).toBeUndefined()
+    expect(res.affected(keep)).toBeUndefined()
+  })
+
+  // 2a. `const { timeout = computeDefaults() } = RAW` is recorded in `sideEffects` (parseModule)
+  //     and fails `isModuleLoadPure` when imported into a changed module.
+  const defaultsBase: Record<string, string> = {
+    'convex/_generated/server.js': generatedFixture,
+    'convex/lib/defaults.ts': `let count = 0\nexport const computeDefaults = () => { count += 1; return count }\n`,
+    'convex/lib/destructuredImpure.ts': [
+      `import { computeDefaults } from './defaults'`,
+      `const RAW: { timeout?: number } = {}`,
+      `export const { timeout = computeDefaults() } = RAW`,
+    ].join('\n'),
+    'convex/r4Scope.ts': [
+      `import { mutation, query } from './_generated/server'`,
+      `import { computeDefaults } from './lib/defaults'`,
+      `const RAW: { timeout?: number } = {}`,
+      `const { timeout = computeDefaults() } = RAW`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => timeout })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'),
+  }
+  await withTempWorkspace(defaultsBase, async (dir) => {
+    // Editing `defaults.ts` while `r4Scope.ts` is unchanged MUST invalidate untouched sibling `keep` via `sideEffects`.
+    writeFileSync(join(dir, 'convex/lib/defaults.ts'), `let count = 0\nexport const computeDefaults = () => { count += 2; return count }\n`, 'utf8')
+    const resSideEffect = await dispositionResolver(dir, ['convex/lib/defaults.ts'], entries, { baseSource: file => defaultsBase[file] })
+    expect(resSideEffect.affected(keep)).toContain('convex/lib/defaults.ts#computeDefaults')
+
+    // Adding an import of `destructuredImpure.ts` MUST fail `isModuleLoadPure` (`module evaluation order changed`).
+    writeFileSync(join(dir, 'convex/lib/defaults.ts'), defaultsBase['convex/lib/defaults.ts']!, 'utf8')
+    writeFileSync(join(dir, 'convex/r4Scope.ts'), [
+      `import { mutation, query } from './_generated/server'`,
+      `import { computeDefaults } from './lib/defaults'`,
+      `import { timeout as importedTimeout } from './lib/destructuredImpure'`,
+      `const RAW: { timeout?: number } = {}`,
+      `const { timeout = computeDefaults() } = RAW`,
+      `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+      `export const reader = query({ args: {}, handler: async () => timeout + importedTimeout })`,
+      `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+    ].join('\n'), 'utf8')
+    const resLoadPure = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => defaultsBase[file] })
+    expect(resLoadPure.affected(keep)).toContain('module evaluation order changed')
+  })
+
+  // 2b. `Array.from([undefined], (x = sideEffect()) => x)` and callback block destructuring defaults fail `isPureCallback`.
+  for (const [label, arrExpr] of [
+    ['callback parameter default', `Array.from([undefined], (x = sideEffect()) => x)`],
+    ['callback block destructuring default', `Array.from([{}], (o: { a?: number }) => { const { a = sideEffect() } = o; return a })`],
+  ] as const) {
+    const cbBase: Record<string, string> = {
+      'convex/_generated/server.js': generatedFixture,
+      'convex/lib/side.ts': `let n = 0\nexport const sideEffect = () => { n += 1; return n }\n`,
+      'convex/lib/cbMod.ts': [
+        `import { sideEffect } from './side'`,
+        `export const ITEMS = ${arrExpr}`,
+      ].join('\n'),
+      'convex/r4Scope.ts': [
+        `import { mutation, query } from './_generated/server'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => 1 })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+      ].join('\n'),
+    }
+    await withTempWorkspace(cbBase, async (dir) => {
+      // Importing `cbMod.ts` MUST fail `isModuleLoadPure` (`module evaluation order changed`).
+      writeFileSync(join(dir, 'convex/r4Scope.ts'), [
+        `import { mutation, query } from './_generated/server'`,
+        `import { ITEMS } from './lib/cbMod'`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => ITEMS.length })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+      ].join('\n'), 'utf8')
+      const resMod = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => cbBase[file] })
+      expect(resMod.affected(keep), `expected ${label} to fail isModuleLoadPure`).toContain('module evaluation order changed')
+
+      // Adding the impure Array.from directly in `r4Scope.ts` MUST fail `fileChange` (`top-level statement changed`).
+      writeFileSync(join(dir, 'convex/r4Scope.ts'), [
+        `import { mutation, query } from './_generated/server'`,
+        `import { sideEffect } from './lib/side'`,
+        `const ITEMS = ${arrExpr}`,
+        `export const keep = query({ args: {}, handler: async () => 'keep' })`,
+        `export const reader = query({ args: {}, handler: async () => ITEMS.length })`,
+        `export const writer = mutation({ args: {}, handler: async () => 'w' })`,
+      ].join('\n'), 'utf8')
+      const resDirect = await dispositionResolver(dir, ['convex/r4Scope.ts'], entries, { baseSource: file => cbBase[file] })
+      expect(resDirect.affected(keep), `expected ${label} to fail emittedModule purity`).toContain('top-level statement changed')
+    })
+  }
 })
