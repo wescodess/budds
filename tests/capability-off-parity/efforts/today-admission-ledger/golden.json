@@ -1,5 +1,5 @@
 {
-  "base": "dc6804b018bd0abf1393675e3b02c680a337059b",
+  "base": "af38ec7e5e29a3b912aec9dcc7c9c2dc16d4ffaf",
   "cases": [
     {
       "base": null,
@@ -149557,9 +149557,11 @@
         "fields": [],
         "outbound": [],
         "outcome": {
-          "kind": "error",
-          "name": "ZodError",
-          "value": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"reference\",\n      \"revision\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"reference\",\n      \"payloadDigest\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"version\"\n    ],\n    \"path\": [],\n    \"message\": \"Unrecognized key: \\\"version\\\"\"\n  }\n]"
+          "kind": "return",
+          "value": {
+            "status": "unavailable",
+            "version": "learn-v2.artifact-lineage.v1"
+          }
         },
         "queue": [],
         "reads": [
@@ -149569,6 +149571,13 @@
             "documents": 0,
             "range": true,
             "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnAssessmentCatalogs.by_userId"
           }
         ],
         "scheduled": 0,
@@ -149679,9 +149688,11 @@
         "fields": [],
         "outbound": [],
         "outcome": {
-          "kind": "error",
-          "name": "ZodError",
-          "value": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"reference\",\n      \"revision\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"reference\",\n      \"payloadDigest\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"version\"\n    ],\n    \"path\": [],\n    \"message\": \"Unrecognized key: \\\"version\\\"\"\n  }\n]"
+          "kind": "return",
+          "value": {
+            "status": "unavailable",
+            "version": "learn-v2.artifact-lineage.v1"
+          }
         },
         "queue": [],
         "reads": [
@@ -149691,6 +149702,13 @@
             "documents": 0,
             "range": true,
             "source": "accountDeletionJobs.by_userId"
+          },
+          {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnAssessmentCatalogs.by_userId"
           },
           {
             "bytes": 218,
@@ -152808,12 +152826,62 @@
       "base": {
         "called": true,
         "entered": true,
-        "fields": [],
+        "fields": [
+          {
+            "after": {
+              "_creationTime": 1790856000000.004,
+              "_id": "10004learnActivityCommandReceipts",
+              "commandName": "pauseThread",
+              "createdAt": 1790856000000,
+              "errorReference": null,
+              "idempotencyKeyHash": "sha256:01854e9eeb93cf99bfb589231b5b3dc0f827081d71525a5be45ccd83a656a523",
+              "redactionStatus": "pending",
+              "requestFingerprint": "sha256:53a74affe193fd58a3f56412658b3f876fb5ee18b3f2b2b32c185e75ab503957",
+              "resultExpiresAt": 1793448000000,
+              "resultKind": "ok",
+              "resultReference": "{\"kind\":\"ok\",\"value\":{\"ok\":true},\"revision\":2,\"receiptId\":\"10004learnActivityCommandReceipts\"}",
+              "targetRevision": 1,
+              "threadId": "00000000000010001learningThreads",
+              "userId": "https://fixture.invalid|proved-learner"
+            },
+            "at": [
+              "",
+              "learnActivityCommandReceipts",
+              "10004learnActivityCommandReceipts"
+            ]
+          },
+          {
+            "after": "paused",
+            "at": [
+              "",
+              "learningThreads",
+              "00000000000010001learningThreads",
+              "lifecycle"
+            ],
+            "before": "draft"
+          },
+          {
+            "after": 2,
+            "at": [
+              "",
+              "learningThreads",
+              "00000000000010001learningThreads",
+              "revision"
+            ],
+            "before": 1
+          }
+        ],
         "outbound": [],
         "outcome": {
-          "kind": "error",
-          "name": "Error",
-          "value": "Idempotency key must be 16-128 URL-safe characters"
+          "kind": "return",
+          "value": {
+            "kind": "ok",
+            "receiptId": "10004learnActivityCommandReceipts",
+            "revision": 2,
+            "value": {
+              "ok": true
+            }
+          }
         },
         "queue": [],
         "reads": [
@@ -152825,6 +152893,13 @@
             "source": "accountDeletionJobs.by_userId"
           },
           {
+            "bytes": 0,
+            "component": "",
+            "documents": 0,
+            "range": true,
+            "source": "learnActivityCommandReceipts.by_userId_and_idempotencyKeyHash"
+          },
+          {
             "bytes": 256,
             "component": "",
             "documents": 1,
@@ -152837,6 +152912,34 @@
             "documents": 1,
             "range": true,
             "source": "users.by_tokenIdentifier"
+          },
+          {
+            "bytes": 405,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "learningThreads.read_for_write"
+          },
+          {
+            "bytes": 405,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learningThreads.by_id"
+          },
+          {
+            "bytes": 406,
+            "component": "",
+            "documents": 1,
+            "range": true,
+            "source": "learningThreads.by_id"
+          },
+          {
+            "bytes": 504,
+            "component": "",
+            "documents": 1,
+            "range": false,
+            "source": "learnActivityCommandReceipts.read_for_write"
           }
         ],
         "scheduled": 0,
@@ -152855,7 +152958,7 @@
           },
           "returns": null
         },
-        "writes": 0
+        "writes": 3
       },
       "case": {
         "export": "executeAdaptiveThreadCommand",

@@ -11631,6 +11631,18 @@
       "documents": [],
       "jobs": []
     },
+    "learnV2MeasurementReports:readReportView": {
+      "outcome": {
+        "status": "ok",
+        "value": {
+          "status": "disabled",
+          "version": "learn-v2.measurement-report.v3"
+        }
+      },
+      "cost": {"bytes": 0, "documents": 0, "ranges": 1, "indexes": {"accountDeletionJobs.by_userId": 1}, "writes": 0, "scheduled": 0},
+      "documents": [],
+      "jobs": []
+    },
     "learnV2Today:recordCheckPresentation": {
       "outcome": {
         "status": "ok",

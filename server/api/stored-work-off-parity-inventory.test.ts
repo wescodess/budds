@@ -5,6 +5,7 @@ import { v } from 'convex/values'
 import { expect, test, vi } from 'vitest'
 import { mutation, query } from '../../convex/_generated/server'
 import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContract'
+import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
 import schema from '../../convex/schema'
 import {
   assertExactParity, invokeRegistration, measuredModules, observeParityCase, requireRegistrationEvidence,
@@ -43,6 +44,10 @@ function assertDisabled(name: string, result: Sample) {
   if (name === 'learnV2Assessments:getAssessmentDelivery' || name === 'learnV2Assessments:getAssessmentStateDelivery') {
     expect(result.outcome, name).toStrictEqual({
       status: 'ok', value: { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: 'unavailable' }, value: null },
+    })
+  } else if (name === 'learnV2MeasurementReports:readReportView') {
+    expect(result.outcome, name).toStrictEqual({
+      status: 'ok', value: { version: LEARN_V2_MEASUREMENT_REPORT_VERSION, status: 'disabled' },
     })
   } else expect(result.outcome, name).toStrictEqual({ status: 'ok', value: { status: expect.stringMatching(/^(?:disabled|unavailable)$/u) } })
   expect(result.documents, name).toEqual([])

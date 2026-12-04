@@ -806,8 +806,12 @@ export const provedModules: ProvedModule[] = [
           args: { documentId: Id<'documents'>, folderId: Id<'folders'> },
           target: (ctx: QueryCtx, userId: string, input: unknown) => Promise<unknown>,
         ) => await target(ctx, identity.tokenIdentifier, {
-          version: 'learn-v2.artifact-lineage.v1',
-          reference: { artifact: { kind: 'document', id: args.documentId }, key: 'whole' },
+          reference: {
+            artifact: { kind: 'document', id: args.documentId },
+            key: 'whole',
+            revision: 'rev-1',
+            payloadDigest: `sha256:${'a'.repeat(64)}`,
+          },
         }),
         setup: ordinaryDocument,
       },
@@ -821,8 +825,12 @@ export const provedModules: ProvedModule[] = [
           args: { documentId: Id<'documents'>, folderId: Id<'folders'> },
           target: (ctx: QueryCtx, record: { kind: 'document', id: Id<'documents'> }, input: unknown) => Promise<unknown>,
         ) => await target(ctx, { kind: 'document', id: args.documentId }, {
-          version: 'learn-v2.artifact-lineage.v1',
-          reference: { artifact: { kind: 'document', id: args.documentId }, key: 'whole' },
+          reference: {
+            artifact: { kind: 'document', id: args.documentId },
+            key: 'whole',
+            revision: 'rev-1',
+            payloadDigest: `sha256:${'a'.repeat(64)}`,
+          },
         }),
         setup: ordinaryDocument,
       },
@@ -1381,7 +1389,7 @@ export const provedModules: ProvedModule[] = [
         ) => await target(ctx, {
           threadId: args.threadId,
           expectedRevision: 1,
-          idempotencyKey: 'cmd-0001',
+          idempotencyKey: 'proved-thread-command-0001',
           commandName: 'pauseThread',
           payload: {},
           apply: async (mutCtx, thread) => {
