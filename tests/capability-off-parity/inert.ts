@@ -286,11 +286,11 @@ export function inertProof(options: {
   if (id) return { kind: 'measurement-id', path: id.path, table: id.table, ...(id.array ? { array: true } : {}) }
   const reason = measurementOnlyReason(validator, tables, options.measurementOnly)
   if (!reason) return { kind: 'measurement-only' }
-  if (options.readOnly && options.readOnly() === undefined) return { kind: 'read-only-call-graph' }
   if (observed.outcome.kind === 'error' && observed.reads.length === 0
     && options.scheduledRequiresAuth && options.scheduledRequiresAuth() === undefined) {
     return { kind: 'scheduled-requires-auth' }
   }
+  if (options.readOnly && options.readOnly() === undefined) return { kind: 'read-only-call-graph' }
   throw new Error(`${definition.id} inertWhileOff needs an allowlisted disabled response, a required measurement-plane id argument, `
     + `or a measurement-only call graph (${reason})`)
 }

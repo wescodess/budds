@@ -4766,22 +4766,131 @@ function analyseParsedModule(
     return undefined
   }
 
-  // A function whose first statement unconditionally returns under capability-off without
-  // touching `paramName` (e.g. `if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source`).
-  function isCapabilityOffEarlyReturnSkippingParam(target: ResolvedCallable, paramName: string): boolean {
+  function isSafeSimpleEarlyReturnExpr(
+    retExpr: ts.Expression,
+    fn: ts.FunctionLikeDeclarationBase,
+    disallowedParam?: string,
+  ): boolean {
+    if (retExpr.kind === SK.NullKeyword || retExpr.kind === SK.TrueKeyword || retExpr.kind === SK.FalseKeyword
+      || ts.isNumericLiteral(retExpr) || ts.isStringLiteralLike(retExpr)) {
+      return true
+    }
+    if (!ts.isIdentifier(retExpr)) return false
+    if (disallowedParam !== undefined && retExpr.text === disallowedParam) return false
+    if (retExpr.text === 'undefined') {
+      return !isNameShadowedAt(retExpr, 'undefined', 'global') && bindingDeclarationsOf(fn, 'undefined').length === 0
+    }
+    const matchingParam = fn.parameters.find(p => ts.isIdentifier(p.name) && p.name.text === retExpr.text)
+    if (!matchingParam) return false
+    return bindingDeclarationsOf(fn, retExpr.text).every(decl => decl === matchingParam)
+  }
+
+  type KnownFalsyValue = 'undefined' | 'false'
+
+  function isSafePurePrimitiveInit(expr: ts.Expression, fn: ts.FunctionLikeDeclarationBase): boolean {
+    if (expr.kind === SK.NullKeyword || expr.kind === SK.TrueKeyword || expr.kind === SK.FalseKeyword
+      || ts.isNumericLiteral(expr) || ts.isStringLiteralLike(expr)) {
+      return true
+    }
+    return ts.isIdentifier(expr) && expr.text === 'undefined'
+      && !isNameShadowedAt(expr, 'undefined', 'global') && bindingDeclarationsOf(fn, 'undefined').length === 0
+  }
+
+  function evalKnownFalsyExpr(expr: ts.Expression, knownFalsy: ReadonlyMap<string, KnownFalsyValue>): KnownFalsyValue | undefined {
+    const inner = unwrapExpression(expr)
+    if (ts.isIdentifier(inner)) return knownFalsy.get(inner.text)
+    if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === SK.AmpersandAmpersandToken) {
+      return evalKnownFalsyExpr(inner.left, knownFalsy)
+    }
+    if (ts.isPropertyAccessExpression(inner) && inner.questionDotToken) {
+      return evalKnownFalsyExpr(inner.expression, knownFalsy) === 'undefined' ? 'undefined' : undefined
+    }
+    return undefined
+  }
+
+  function evalCapOffCondWithFalsy(
+    expr: ts.Expression,
+    capBindings: ReadonlySet<string>,
+    flags: Readonly<Record<string, boolean>>,
+    knownFalsy: ReadonlyMap<string, KnownFalsyValue>,
+  ): boolean {
+    const inner = unwrapExpression(expr)
+    if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === SK.AmpersandAmpersandToken) {
+      return evalCapOffCondWithFalsy(inner.left, capBindings, flags, knownFalsy)
+        && evalCapOffCondWithFalsy(inner.right, capBindings, flags, knownFalsy)
+    }
+    if (ts.isPrefixUnaryExpression(inner) && inner.operator === SK.ExclamationToken) {
+      if (evalKnownFalsyExpr(inner.operand, knownFalsy) !== undefined) return true
+    }
+    return evalCapabilityFlagExpr(inner, capBindings, flags) === true
+  }
+
+  // A function that unconditionally returns early under capability-off (and statically falsy
+  // caller arguments) without touching `paramName` (e.g. `readLearnActiveWorkPlan`).
+  function isCapabilityOffEarlyReturnSkippingParam(
+    target: ResolvedCallable,
+    paramName: string,
+    knownFalsyParams: ReadonlyMap<string, KnownFalsyValue> = new Map(),
+  ): boolean {
     const { mod, fn } = target
     if (!fn.body || !ts.isBlock(fn.body) || fn.asteriskToken) return false
     if (!ts.isArrowFunction(fn) && hasIdentifierReference(fn, 'arguments')) return false
-    if (fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) return false
-    const first = isUnshadowedCapOffIf(fn.body.statements[0], fn, mod)
-    if (!first) return false
-    const ret = singleReturnFromStatement(first.thenStatement)
+    if (fn.parameters.some(p => !ts.isIdentifier(p.name) || p.dotDotDotToken
+      || (p.initializer && !isSafePurePrimitiveInit(unwrapExpression(p.initializer), fn)))) {
+      return false
+    }
+    const flags = context?.capabilityFlags ? context.capabilityFlags() : LEARN_MEASUREMENT_CAPABILITIES
+    if (!flags) return false
+    const capBindings = capabilityBindingsFor(mod)
+    if (!capBindings.size) return false
+    for (const cap of capBindings) {
+      if (bindingDeclarationsOf(fn, cap).length) return false
+    }
+    const knownFalsy = new Map<string, KnownFalsyValue>()
+    for (const [k, v] of knownFalsyParams) {
+      const p = fn.parameters.find(param => ts.isIdentifier(param.name) && param.name.text === k)
+      if (p && bindingDeclarationsOf(fn, k).every(d => d === p) && !isNameMutatedInSubtree(fn, k)) {
+        knownFalsy.set(k, v)
+      }
+    }
+    let idx = 0
+    while (idx < fn.body.statements.length) {
+      const stmt = fn.body.statements[idx]!
+      if (!ts.isVariableStatement(stmt) || (stmt.declarationList.flags & NF.Const) === 0
+        || stmt.declarationList.declarations.length !== 1) {
+        break
+      }
+      const decl = stmt.declarationList.declarations[0]!
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) break
+      if (hasIdentifierReference(decl.initializer, paramName)) return false
+      const localName = decl.name.text
+      if (bindingDeclarationsOf(fn, localName).length !== 1 || isNameMutatedInSubtree(fn, localName)) break
+      const val = evalKnownFalsyExpr(decl.initializer, knownFalsy)
+      if (!val) break
+      knownFalsy.set(localName, val)
+      idx++
+    }
+    const guardStmt = fn.body.statements[idx]
+    if (!guardStmt || !ts.isIfStatement(guardStmt)) return false
+    if (hasIdentifierReference(guardStmt.expression, paramName)) return false
+    let capsUnshadowed = true
+    const checkCaps = (n: ts.Node) => {
+      if (!capsUnshadowed) return
+      if (ts.isIdentifier(n) && capBindings.has(n.text) && isIdentifierReference(n) && isNameShadowedAt(n, n.text, 'import')) {
+        capsUnshadowed = false
+        return
+      }
+      forEachChild(n, checkCaps)
+    }
+    checkCaps(guardStmt.expression)
+    if (!capsUnshadowed) return false
+    if (!evalCapOffCondWithFalsy(guardStmt.expression, capBindings, flags, knownFalsy)) return false
+    const ret = singleReturnFromStatement(guardStmt.thenStatement)
     if (!ret) return false
     if (!ret.expression) return true
     const retExpr = unwrapExpression(ret.expression)
     if (hasIdentifierReference(retExpr, paramName)) return false
-    return retExpr.kind === SK.NullKeyword || retExpr.kind === SK.TrueKeyword || retExpr.kind === SK.FalseKeyword
-      || ts.isNumericLiteral(retExpr) || ts.isStringLiteralLike(retExpr) || ts.isIdentifier(retExpr)
+    return isSafeSimpleEarlyReturnExpr(retExpr, fn, paramName)
   }
 
   function isTopLevelConstSymbol(mod: CallableModule, name: string): ts.VariableDeclaration | undefined {
@@ -4870,9 +4979,7 @@ function analyseParsedModule(
         if (earlyRet.expression) {
           const retExpr = unwrapExpression(earlyRet.expression)
           if (hasIdentifierReference(retExpr, symName)) return false
-          const isSimpleReturn = retExpr.kind === SK.NullKeyword || retExpr.kind === SK.TrueKeyword || retExpr.kind === SK.FalseKeyword
-            || ts.isNumericLiteral(retExpr) || ts.isStringLiteralLike(retExpr) || ts.isIdentifier(retExpr)
-          if (!isSimpleReturn) return false
+          if (!isSafeSimpleEarlyReturnExpr(retExpr, otherFn)) return false
         }
       }
       // Return expression must require `scopeVar` to be defined (non-optional access on `scopeVar`,
@@ -4898,8 +5005,11 @@ function analyseParsedModule(
     return result
   }
 
-  function isDeadPrivateSymbolIf(node: ts.IfStatement, mod: CallableModule, trackedNames: ReadonlySet<string>): boolean {
-    const cond = unwrapExpression(node.expression)
+  function isDeadPrivateSymbolExpr(expr: ts.Expression, mod: CallableModule, trackedNames: ReadonlySet<string>): boolean {
+    const cond = unwrapExpression(expr)
+    if (ts.isBinaryExpression(cond) && cond.operatorToken.kind === SK.AmpersandAmpersandToken) {
+      return isDeadPrivateSymbolExpr(cond.left, mod, trackedNames) || isDeadPrivateSymbolExpr(cond.right, mod, trackedNames)
+    }
     if (!ts.isCallExpression(cond) || !ts.isIdentifier(cond.expression) || cond.arguments.length < 1) return false
     const arg0 = cond.arguments[0]!
     if (ts.isSpreadElement(arg0)) return false
@@ -4907,6 +5017,98 @@ function analyseParsedModule(
     if (!ts.isIdentifier(arg0Expr) || !trackedNames.has(arg0Expr.text)) return false
     const resolved = resolveCallableAtNode(mod, cond.expression)
     return Boolean(resolved && isPrivateCapabilityOffSymbolPredicate(resolved))
+  }
+
+  function isDeadPrivateSymbolIf(node: ts.IfStatement, mod: CallableModule, trackedNames: ReadonlySet<string>): boolean {
+    return isDeadPrivateSymbolExpr(node.expression, mod, trackedNames)
+  }
+
+  const privateWeakMapCache = new WeakMap<ts.SourceFile, Map<string, boolean>>()
+  const safeWeakMapKeyMethods = new Set(['get', 'set', 'has', 'delete'])
+
+  // A module-private top-level `const x = new WeakMap()` whose every unshadowed reference in the
+  // module is a direct `.get/.set/.has/.delete(...)` call; passing a value as key (arg 0) only
+  // hashes object identity and cannot mutate or leak the value.
+  function isTopLevelConstPrivateWeakMap(mod: CallableModule, name: string): boolean {
+    let perFile = privateWeakMapCache.get(mod.parsed.file)
+    if (!perFile) {
+      perFile = new Map()
+      privateWeakMapCache.set(mod.parsed.file, perFile)
+    }
+    const cached = perFile.get(name)
+    if (cached !== undefined) return cached
+    const result = (() => {
+      for (const exp of mod.parsed.exports.values()) {
+        if (exp.kind === 'local' && exp.names.includes(name)) return false
+      }
+      const decls = mod.parsed.localDecls.get(name)
+      if (!decls || decls.length !== 1) return false
+      const decl = decls[0]!
+      if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer) return false
+      if (!decl.parent || !ts.isVariableDeclarationList(decl.parent) || (decl.parent.flags & NF.Const) === 0) return false
+      const init = unwrapExpression(decl.initializer)
+      if (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression) || init.expression.text !== 'WeakMap') return false
+      if (init.arguments && init.arguments.length > 0) return false
+      if (isNameShadowedAt(init.expression, 'WeakMap', 'global')) return false
+      let safe = true
+      const walk = (n: ts.Node) => {
+        if (!safe || isTypeSyntaxNode(n)) return
+        if (ts.isIdentifier(n) && n.text === name && n !== decl.name && isIdentifierReference(n)) {
+          if (isNameShadowedAt(n, name, 'top-level-local')) return
+          let outer: ts.Node = n
+          while (outer.parent && isTransparentExpressionWrapper(outer.parent)) outer = outer.parent
+          const pa = outer.parent
+          if (!pa || !ts.isPropertyAccessExpression(pa) || pa.expression !== outer
+            || pa.questionDotToken || !safeWeakMapKeyMethods.has(pa.name.text)) {
+            safe = false
+            return
+          }
+          let callOuter: ts.Node = pa
+          while (callOuter.parent && isTransparentExpressionWrapper(callOuter.parent)) callOuter = callOuter.parent
+          const call = callOuter.parent
+          if (!call || !ts.isCallExpression(call) || call.expression !== callOuter || call.questionDotToken) {
+            safe = false
+            return
+          }
+        }
+        forEachChild(n, walk)
+      }
+      walk(mod.parsed.file)
+      return safe
+    })()
+    perFile.set(name, result)
+    return result
+  }
+
+  function isSafePrivateWeakMapKeyCall(call: ts.CallExpression, mod: CallableModule): boolean {
+    if (call.questionDotToken) return false
+    const callee = unwrapExpression(call.expression)
+    if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || !safeWeakMapKeyMethods.has(callee.name.text)) return false
+    const recv = unwrapExpression(callee.expression)
+    if (!ts.isIdentifier(recv) || isNameShadowedAt(recv, recv.text, 'top-level-local')) return false
+    return isTopLevelConstPrivateWeakMap(mod, recv.text)
+  }
+
+  function branchTerminatesDirectly(stmt: ts.Statement): boolean {
+    if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+    if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+      const last = stmt.statements[stmt.statements.length - 1]!
+      return ts.isReturnStatement(last) || ts.isThrowStatement(last)
+    }
+    return false
+  }
+
+  function capOffLiveNodesForCallee(fn: ts.FunctionLikeDeclarationBase, mod: CallableModule): ts.Node[] {
+    if (!fn.body || !ts.isBlock(fn.body) || fn.asteriskToken) return [fn]
+    if (fn.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken)) return [fn]
+    const capIf = isUnshadowedCapOffIf(fn.body.statements[0], fn, mod)
+    if (!capIf || !branchTerminatesDirectly(capIf.thenStatement)) return [fn]
+    const nodes: ts.Node[] = [...fn.parameters, capIf.expression, capIf.thenStatement]
+    for (let i = 1; i < fn.body.statements.length; i++) {
+      const later = fn.body.statements[i]!
+      if (ts.isFunctionDeclaration(later)) nodes.push(later)
+    }
+    return nodes
   }
 
   function isSafeIdentityWrapperCallSite(call: ts.CallExpression, trackedName: string, allowIdentityReassign: boolean): boolean {
@@ -4984,13 +5186,63 @@ function analyseParsedModule(
     return ctxUsesAreGuardSafeInNode(fn, name, allowIdentityReassign, mod)
   }
 
+  function inferCalleeKnownFalsyParams(
+    call: ts.CallExpression,
+    calleeFn: ts.FunctionLikeDeclarationBase,
+    callerKnownFalsy: ReadonlyMap<string, KnownFalsyValue>,
+  ): Map<string, KnownFalsyValue> {
+    const out = new Map<string, KnownFalsyValue>()
+    if (call.arguments.some(ts.isSpreadElement) || calleeFn.parameters.some(p => p.dotDotDotToken)) return out
+    const defaultFalsyOf = (p: ts.ParameterDeclaration): KnownFalsyValue | undefined => {
+      if (!p.initializer) return 'undefined'
+      const init = unwrapExpression(p.initializer)
+      if (init.kind === SK.FalseKeyword) return 'false'
+      if (ts.isIdentifier(init) && init.text === 'undefined'
+        && !isNameShadowedAt(init, 'undefined', 'global') && bindingDeclarationsOf(calleeFn, 'undefined').length === 0) {
+        return 'undefined'
+      }
+      return undefined
+    }
+    for (let j = 0; j < calleeFn.parameters.length; j++) {
+      const p = calleeFn.parameters[j]!
+      if (!ts.isIdentifier(p.name)) continue
+      if (j >= call.arguments.length) {
+        const val = defaultFalsyOf(p)
+        if (val) out.set(p.name.text, val)
+        continue
+      }
+      const arg = unwrapExpression(call.arguments[j]!)
+      if (arg.kind === SK.FalseKeyword) {
+        out.set(p.name.text, 'false')
+      } else if (ts.isIdentifier(arg)) {
+        const inherited = callerKnownFalsy.get(arg.text)
+        if (inherited === 'false') {
+          out.set(p.name.text, 'false')
+        } else if (inherited === 'undefined') {
+          const val = defaultFalsyOf(p)
+          if (val) out.set(p.name.text, val)
+        }
+      }
+    }
+    return out
+  }
+
   const forwardedMutationCache = new Map<string, boolean>()
   // Parameter `index` of a resolved callee (transitively through every call it forwards
   // the value to) is never mutated, aliased into a container/return, or passed to an
   // unresolved or non-identifier callee.
-  function forwardedParamMayBeMutated(target: ResolvedCallable, index: number, depth: number, visiting: Set<string>): { risky: boolean, cut: boolean } {
+  function forwardedParamMayBeMutated(
+    target: ResolvedCallable,
+    index: number,
+    depth: number,
+    visiting: Set<string>,
+    knownFalsyParams: ReadonlyMap<string, KnownFalsyValue> = new Map(),
+  ): { risky: boolean, cut: boolean } {
     const { mod, fn } = target
-    const key = `${mod.parsed.file.fileName}:${fn.pos}:${index}`
+    const falsySig = knownFalsyParams.size
+      ? [...knownFalsyParams.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}=${v}`).join(',')
+      : ''
+    const key = `${mod.parsed.file.fileName}:${fn.pos}:${index}:${falsySig}`
     const cached = forwardedMutationCache.get(key)
     if (cached !== undefined) return { risky: cached, cut: false }
     if (visiting.has(key)) return { risky: false, cut: true }
@@ -5001,15 +5253,33 @@ function analyseParsedModule(
     if (!param) return { risky: false, cut: false }
     if (param.initializer || !ts.isIdentifier(param.name)) return { risky: true, cut: false }
     const pName = param.name.text
-    if (isCapabilityOffEarlyReturnSkippingParam(target, pName)) return { risky: false, cut: false }
+    if (isCapabilityOffEarlyReturnSkippingParam(target, pName, knownFalsyParams)) return { risky: false, cut: false }
     if (bindingDeclarationsOf(fn, pName).some(decl => decl !== param)) return { risky: true, cut: false }
-    if (isNameMutatedInSubtree(fn, pName)) return { risky: true, cut: false }
-    if (!ctxUsesAreGuardSafe(fn, pName, false, mod)) return { risky: true, cut: false }
+    const verifiedFalsy = new Map<string, KnownFalsyValue>()
+    for (const [k, v] of knownFalsyParams) {
+      const kp = fn.parameters.find(p => ts.isIdentifier(p.name) && p.name.text === k)
+      if (kp && bindingDeclarationsOf(fn, k).every(d => d === kp) && !isNameMutatedInSubtree(fn, k)) {
+        verifiedFalsy.set(k, v)
+      }
+    }
+    const liveNodes = capOffLiveNodesForCallee(fn, mod)
+    for (const node of liveNodes) {
+      if (isNameMutatedInSubtree(node, pName)) return { risky: true, cut: false }
+      if (!ctxUsesAreGuardSafeInNode(node, pName, false, mod)) return { risky: true, cut: false }
+    }
     visiting.add(key)
     try {
-      const outcome = forwardedNamesMayBeMutated(fn, mod, new Set([pName]), depth, visiting, false)
-      if (!outcome.cut) forwardedMutationCache.set(key, outcome.risky)
-      return outcome
+      let cut = false
+      for (const node of liveNodes) {
+        const outcome = forwardedNamesMayBeMutated(node, mod, new Set([pName]), depth, visiting, false, verifiedFalsy)
+        if (outcome.cut) cut = true
+        if (outcome.risky) {
+          if (!cut) forwardedMutationCache.set(key, true)
+          return { risky: true, cut }
+        }
+      }
+      if (!cut) forwardedMutationCache.set(key, false)
+      return { risky: false, cut }
     } finally {
       visiting.delete(key)
     }
@@ -5022,6 +5292,7 @@ function analyseParsedModule(
     depth: number,
     visiting: Set<string>,
     allowIdentityReassign = false,
+    callerKnownFalsy: ReadonlyMap<string, KnownFalsyValue> = new Map(),
   ): { risky: boolean, cut: boolean } {
     for (const n of names) {
       if (hasPropertyMutationInSubtree(root, n)) return { risky: true, cut: false }
@@ -5053,7 +5324,7 @@ function analyseParsedModule(
           }
           const rootId = chainRootIdentifier(arg)
           if (!rootId || !names.has(rootId.text)) continue
-          if (argIndex === 0 && isSafeReflectSymbolGet(n, mod)) continue
+          if (argIndex === 0 && (isSafeReflectSymbolGet(n, mod) || isSafePrivateWeakMapKeyCall(n, mod))) continue
           if (!ts.isIdentifier(callee)) {
             risky = true
             return
@@ -5069,7 +5340,8 @@ function analyseParsedModule(
             && isSafeIdentityWrapperCallSite(n, rootId.text, allowIdentityReassign)) {
             continue
           }
-          const sub = forwardedParamMayBeMutated(resolved, argIndex, depth + 1, visiting)
+          const calleeFalsy = inferCalleeKnownFalsyParams(n, resolved.fn, callerKnownFalsy)
+          const sub = forwardedParamMayBeMutated(resolved, argIndex, depth + 1, visiting, calleeFalsy)
           if (sub.cut) cut = true
           if (sub.risky) {
             risky = true
@@ -5125,6 +5397,7 @@ function analyseParsedModule(
           const p0 = fn.parameters[0]!
           if (bindingIndex !== 0 || p0.dotDotDotToken || p0.initializer || !ts.isIdentifier(p0.name)) return undefined
           if (!isVerifiedConvexHandler(fn)) return undefined
+          if (!ts.isArrowFunction(fn) && hasIdentifierReference(fn, 'arguments')) return undefined
           if (bindingDeclarationsOf(fn, name).some(decl => decl !== p0)) return undefined
           return fn
         }
