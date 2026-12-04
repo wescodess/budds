@@ -1,5 +1,5 @@
 {
-  "base": "037f41d2e5f3c870bbc6f8019f66b98ddcc21126",
+  "base": "27c0238fc48788029a47cc799f440819bdd2b3d0",
   "cases": [
     {
       "base": {
@@ -7349,6 +7349,17 @@
       "kind": "convex",
       "path": "learnV2MeasurementReports:readReportManifest",
       "returnsDigest": "f6429dacbe44a0e4d62b384acae28eafc2290455044837c04f7bcc2f2d5a5bbd",
+      "source": "convex/learnV2MeasurementReports.ts",
+      "visibility": "public"
+    },
+    {
+      "argsDigest": "cc62230425ca5a691012bd56e9a816f88b504b1adbced566affa8045345c00a6",
+      "component": "",
+      "functionKind": "mutation",
+      "id": "convex:learnV2MeasurementReports:readReportView",
+      "kind": "convex",
+      "path": "learnV2MeasurementReports:readReportView",
+      "returnsDigest": "601b96e1c6c8cb707ca9b7c3791780732dba4f198ae4c7c52a82495934f9aac4",
       "source": "convex/learnV2MeasurementReports.ts",
       "visibility": "public"
     },
