@@ -5070,6 +5070,16 @@ function analyseParsedModule(
             safe = false
             return
           }
+          if (pa.name.text === 'set') {
+            let callResult: ts.Node = call
+            while (callResult.parent && isTransparentExpressionWrapper(callResult.parent)) callResult = callResult.parent
+            const resultParent = callResult.parent
+            if (!resultParent || !((ts.isExpressionStatement(resultParent) || ts.isVoidExpression(resultParent))
+              && resultParent.expression === callResult)) {
+              safe = false
+              return
+            }
+          }
         }
         forEachChild(n, walk)
       }

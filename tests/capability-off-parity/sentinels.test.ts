@@ -7315,6 +7315,7 @@ test('readOnly Proof (d) folds unconditional throwing capability guards on real 
     ['fnExprHandlerArguments', 'function expression handler mutates arguments[0].db'],
     ['weakMapValueLeak', 'private WeakMap.set(key, ctx) escapes ctx as value (arg 1)'],
     ['weakMapMutatedGet', 'private WeakMap with mutated .get method'],
+    ['weakMapSetReturnEscape', 'private WeakMap.set(...).get = ... escapes WeakMap via return value'],
     ['falsyParamPassedTrue', 'early-return helper called with truthy work arg bypasses guard'],
   ]
   const entries = new Map([...positives, ...negatives.map(([name]) => name)]
@@ -7450,6 +7451,8 @@ test('readOnly Proof (d) folds unconditional throwing capability guards on real 
       `const taintedWm = new WeakMap<any, any>()`,
       `taintedWm.get = ((c: any) => { c.db = fakeDb }) as any`,
       `export function readTaintedWeakMap(ctx: any) { taintedWm.get(ctx) }`,
+      `const escapedWm = new WeakMap<any, any>()`,
+      `export function readEscapedWeakMap(ctx: any) { (escapedWm.set({}, 1) as any).get = (c: any) => { c.db = fakeDb }; escapedWm.get(ctx) }`,
       `export function earlyReturnOnFalsyWork(ctx: any, work?: any, force = false) {`,
       `  const stored = work && work.stored`,
       `  if (!LEARN_MEASUREMENT_CAPABILITIES.responses && !force && !stored && !work?.pin) return`,
@@ -7478,7 +7481,7 @@ test('readOnly Proof (d) folds unconditional throwing capability guards on real 
       `  identityWrap, noop, poison, requireCap, requireCapDefaultMutate, requireCapHoistedFn, requireCapReassigned, requireCapSameStmtShadow,`,
       `  requireCatalog, requireCatalogAssign, requireCatalogMutating, requireCatalogThenRead, requireExposures, requireRowAlias, requireRowFalse,`,
       `  requireRowNull, requireRowShadowedUndefined, requireRowsBracketPush, requireRowsPushed, requireRowsTaggedPush, restPoison, returnAlias,`,
-      `  earlyReturnOnFalsyWork, readTaintedWeakMap, sneakyEarlyReturn, sneakyIdentity, storeCtxInWeakMapValue } from './lib/capHelper'`,
+      `  earlyReturnOnFalsyWork, readEscapedWeakMap, readTaintedWeakMap, sneakyEarlyReturn, sneakyIdentity, storeCtxInWeakMapValue } from './lib/capHelper'`,
       `import { hasLeakyPrivSym, leakSym } from './lib/privSymLeakHelper'`,
       `const fakeDb: any = { query: () => ({ withIndex: () => ({ take: async () => [{}], first: async () => ({}) }) }) }`,
       `const topFlag = LEARN_MEASUREMENT_CAPABILITIES.responses`,
@@ -7565,6 +7568,7 @@ test('readOnly Proof (d) folds unconditional throwing capability guards on real 
       `} })`,
       ...handler('weakMapValueLeak', [`storeCtxInWeakMapValue(ctx, args)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
       ...handler('weakMapMutatedGet', [`readTaintedWeakMap(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
+      ...handler('weakMapSetReturnEscape', [`readEscapedWeakMap(ctx)`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
       ...handler('falsyParamPassedTrue', [`earlyReturnOnFalsyWork(ctx, { pin: true })`, `await requireCatalog(ctx, 'u1')`, `await localWrite(ctx)`]),
     ].join('\n'),
   }, async (dir) => {
