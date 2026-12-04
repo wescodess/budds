@@ -9,13 +9,14 @@ The workflow runs these stages:
 1. `security`: a full-history Gitleaks scan that blocks committed credentials.
 2. `quality`: a zero-warning ESLint gate, application and Convex-native
    typechecks, and the root dependency audit.
-3. `test`: parallel suites for Convex/Nitro unit tests, Nuxt mounted components, the dedicated Audio Overview component harness, the Audio Workflow Worker, and the Laya evaluator Worker. The Laya shard runs its TypeScript contract tests and Python fake-backend service tests without Docker or model weights.
-4. `build`: strict configuration validation and a Cloudflare Pages production build.
-5. `learn-v2-beta`: the production-like synthetic Phase 0-4 admission contract.
-6. `learn-v2-calendar`: the independent synthetic Calendar admission contract
+3. `test-unit`: four parallel Vitest shards (`--shard=1/4` through `4/4`) covering the Convex, Nitro, shared, and script unit test suites.
+4. `test`: parallel suites for Nuxt mounted components, the dedicated Audio Overview component harness, the Audio Workflow Worker, and the Laya evaluator Worker. The Laya shard runs its TypeScript contract tests and Python fake-backend service tests without Docker or model weights.
+5. `build`: strict configuration validation and a Cloudflare Pages production build, running in parallel with the test suites after `quality`.
+6. `learn-v2-beta`: the production-like synthetic Phase 0-4 admission contract.
+7. `learn-v2-calendar`: the independent synthetic Calendar admission contract
    documented in [the Calendar gate](./qa/learn-v2-calendar-gate.md).
-7. `burn-in`: ten repetitions of every test suite on the weekly schedule or manual dispatch.
-8. `report`: a single summary check that fails unless the required jobs pass.
+8. `burn-in`: ten repetitions of every test suite on the weekly schedule or manual dispatch.
+9. `report`: a single summary check that fails unless the required jobs pass.
 
 The workflow uploads per-suite logs and retains the compiled Pages output for seven days. GitHub provides failed-check notifications; no Slack or email destination is configured.
 
