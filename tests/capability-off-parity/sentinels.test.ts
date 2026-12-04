@@ -2818,3 +2818,80 @@ test('custom-named and aliased builder registrations do not leak into sibling ex
   })
   expect(liveResolver.provedCalls(registrations.get('scheduled:convex:quizzes:drainQuizDeletion')!)).toEqual([])
 })
+
+test('registration calls with impure top-level arguments stay in effectiveSideEffects and propagate to sibling exports', async () => {
+  const builderSibling = fixtureEntry('impureBuilderArg', 'list', 'query')
+  const builderPurge = fixtureEntry('impureBuilderArg', 'purge', 'mutation')
+  const builderAction = fixtureEntry('impureBuilderArg', 'readAction', 'action')
+  const builderImpure = fixtureEntry('impureBuilderArg', 'deleteFolder', 'mutation')
+  const teachingSibling = fixtureEntry('impureTeachingArg', 'list', 'query')
+  const teachingPurge = fixtureEntry('impureTeachingArg', 'purge', 'mutation')
+  const teachingAction = fixtureEntry('impureTeachingArg', 'readAction', 'action')
+  const teachingImpure = fixtureEntry('impureTeachingArg', 'updateItem', 'mutation')
+  const entries = new Map([
+    builderSibling, builderPurge, builderAction, builderImpure,
+    teachingSibling, teachingPurge, teachingAction, teachingImpure,
+  ].map(entry => [entry.id, entry]))
+
+  const pilotWrapper = 'convex/lib/pilotSpaceFunctions.ts'
+  const teachingLib = 'convex/lib/learnV2TeachingReads.ts'
+  const eagerLib = 'convex/lib/eagerSideEffect.ts'
+  const eagerSource = (tag = 'v1') => [
+    `export function initGlobal(name: string) { return name + '${tag}' }`,
+    `export function buildArgs() { return { tag: '${tag}' } }`,
+  ].join('\n')
+  const base: Record<string, string> = {
+    'convex/_generated/server.js': `${generatedFixture}export const internalMutation = d => d\n`,
+    [pilotWrapper]: [
+      `import { mutation as mutationBuilder } from '../_generated/server'`,
+      `export const pilotMutation = (d: any, _extra?: any) => mutationBuilder(d)`,
+    ].join('\n'),
+    [teachingLib]: `export const defineTeachingMutation = (d: any) => d\n`,
+    [eagerLib]: eagerSource('v1'),
+    'convex/impureBuilderArg.ts': [
+      `import { action, internalMutation, query } from './_generated/server'`,
+      `import { pilotMutation } from './lib/pilotSpaceFunctions'`,
+      `import { initGlobal } from './lib/eagerSideEffect'`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+      `export const purge = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  for (const row of await ctx.db.query('learnResponseCommandReceipts').take(8)) await ctx.db.delete(row._id)`,
+      `} })`,
+      `export const readAction = action({ args: {}, handler: async () => 'ok' })`,
+      `export const deleteFolder = pilotMutation({`,
+      `  args: {},`,
+      `  handler: async (ctx: any) => ctx.db.insert('rateLimitBuckets', {}),`,
+      `}, initGlobal('loaded'))`,
+    ].join('\n'),
+    'convex/impureTeachingArg.ts': [
+      `import { action, internalMutation, mutation, query } from './_generated/server'`,
+      `import { defineTeachingMutation } from './lib/learnV2TeachingReads'`,
+      `import { buildArgs } from './lib/eagerSideEffect'`,
+      `const updateTeaching = defineTeachingMutation({`,
+      `  args: buildArgs(),`,
+      `  handler: async (ctx: any) => ctx.db.insert('rateLimitBuckets', {}),`,
+      `})`,
+      `export const updateItem = mutation(updateTeaching)`,
+      `export const list = query({ args: {}, handler: async () => 'ok' })`,
+      `export const purge = internalMutation({ args: {}, handler: async (ctx: any) => {`,
+      `  for (const row of await ctx.db.query('learnResponseCommandReceipts').take(8)) await ctx.db.delete(row._id)`,
+      `} })`,
+      `export const readAction = action({ args: {}, handler: async () => 'ok' })`,
+    ].join('\n'),
+  }
+
+  await withTempWorkspace(base, async (dir) => {
+    writeFileSync(join(dir, eagerLib), eagerSource('v2'), 'utf8')
+    const proved = provedStatus(pilotWrapper, ['pilotMutation'], { builders: { pilotMutation: 'mutation' } })
+    const resolver = await dispositionResolver(dir, [eagerLib], entries, { proved, baseSource: file => base[file] })
+
+    // Impure argument on a custom/proved builder registration propagates to sibling affected, mayWrite, and measurementOnly.
+    expect(resolver.affected(builderSibling)).toContain(`${eagerLib}#initGlobal`)
+    expect(resolver.mayWrite(builderAction)).toBe(true)
+    expect(resolver.measurementOnly(builderPurge, measurementTables)).toMatch(/row insert|ordinary table rateLimitBuckets/u)
+
+    // Impure argument on a pureCallees registration (defineTeachingMutation) propagates to sibling affected, mayWrite, and measurementOnly.
+    expect(resolver.affected(teachingSibling)).toContain(`${eagerLib}#buildArgs`)
+    expect(resolver.mayWrite(teachingAction)).toBe(true)
+    expect(resolver.measurementOnly(teachingPurge, measurementTables)).toMatch(/row insert|ordinary table rateLimitBuckets/u)
+  })
+})

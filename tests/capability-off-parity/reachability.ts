@@ -508,7 +508,7 @@ function isPureExpression(node: ts.Expression): boolean {
   }
   if (ts.isCallExpression(expr)) {
     const callee = unwrapExpression(expr.expression)
-    if (ts.isIdentifier(callee) && pureCallees.has(callee.text)) return true
+    if (ts.isIdentifier(callee) && pureCallees.has(callee.text)) return expr.arguments.every(isPureExpression)
     if (ts.isPropertyAccessExpression(callee)) {
       const root = unwrapExpression(callee.expression)
       if (ts.isIdentifier(root) && (root.text === 'v' || root.text === 'z')) return true
@@ -1513,7 +1513,7 @@ function analyseParsedModule(
       && (node.parent.flags & NF.Const) !== 0)
     if (!isConst) return false
     const init = unwrapExpression(node.initializer)
-    return ts.isCallExpression(init) && isConvexRegistrationCall(init)
+    return ts.isCallExpression(init) && isConvexRegistrationCall(init) && init.arguments.every(isPureExpression)
   }
 
   const effectiveSideEffects = sideEffects.filter(node => !isExcludedRegistrationSideEffect(node))
