@@ -1,3 +1,4 @@
+import { invalidateTodayAuthority, todayAdmissionEnabled } from './lib/learnV2TodayAdmission'
 import { v } from 'convex/values'
 import { internalMutation, mutation, query } from './_generated/server'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
@@ -25,6 +26,8 @@ export const setLocalE2eEntitlement = mutation({
     if (args.enabled) requireAdaptiveActivationApproval(localEnvironment)
     const entitlement = { enabled: args.enabled, updatedAt: Date.now() }
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: entitlement })
+    if (!args.enabled && (user.hasTodayAdmissions || todayAdmissionEnabled()))
+      await invalidateTodayAuthority(ctx, user.tokenIdentifier, ['canvas-entitlement'], entitlement.updatedAt)
     return entitlement
   },
 })
@@ -39,6 +42,8 @@ export const setCohortEntitlement = internalMutation({
     if (args.enabled) requireAdaptiveActivationApproval()
     const entitlement = { enabled: args.enabled, updatedAt: Date.now() }
     await ctx.db.patch(user._id, { learnAdaptiveExperienceEntitlement: entitlement })
+    if (!args.enabled && (user.hasTodayAdmissions || todayAdmissionEnabled()))
+      await invalidateTodayAuthority(ctx, user.tokenIdentifier, ['canvas-entitlement'], entitlement.updatedAt)
     return entitlement
   },
 })

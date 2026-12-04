@@ -1,9 +1,11 @@
+import { getLearnSession, insertLearnSession, patchLearnSession } from './lib/learnV2SessionStates'
 /// <reference types="vite/client" />
 import { anyApi, makeFunctionReference, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
-import type { Doc } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
+import type { MutationCtx } from './_generated/server'
 import { deterministicLearnScoringReceipt } from './lib/learnV2MeasurementScoring'
 import { replaceLearnMeasurementOpportunityForOwner } from './lib/learnV2MeasurementDueWork'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
@@ -12,7 +14,7 @@ import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, type LearnResponsePayload } from '../shared/learn-v2-responses'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol, type DeliveryTeachingShape } from '../tests/fixtures/learn-v2-assessment-delivery'
 import { replaceMeasurementOpportunity } from '../tests/fixtures/learn-v2-measurement-replacement'
-import { seedFixedCheckPlan } from '../tests/fixtures/learn-v2-fixed-check-plan'
+import { seedFixedCheckPlan, seedPreDeferralReflow } from '../tests/fixtures/learn-v2-fixed-check-plan'
 import * as assessmentDelivery from './lib/learnV2AssessmentDelivery'
 import * as scoringContract from '../server/utils/learn-v2-measurement-item-contract'
 import { createResponsePrivacyReadContext, privacyRead } from './lib/learnV2PrivacyReadContext'
@@ -21,6 +23,7 @@ import { requireLearnActiveWorkPlan } from './lib/learnV2FixedChecks'
 import { learnDueCron, runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { LEARN_DUE_WORK_LEASE_MS } from './learnV2MeasurementDueWork'
 import { enqueueLearnDueWork } from './lib/learnV2DueWorkQueue'
+import { releaseLearnPlanPin } from './lib/learnV2PlanPins'
 
 const measurementItems = (anyApi as unknown as ApiFromModules<{ learnV2MeasurementItems: typeof import('./learnV2MeasurementItems') }>).learnV2MeasurementItems
 const mastery = (anyApi as unknown as ApiFromModules<{ learnV2Mastery: typeof import('./learnV2Mastery') }>).learnV2Mastery
@@ -40,6 +43,20 @@ vi.mock('./lib/learnV2MeasurementAssignment', async original => {
 vi.mock('./lib/learnV2MeasurementScorerInventory', () => ({ getLearnMeasurementScorer: async () => policy.scorer }))
 
 const userId = deliveryIdentity.tokenIdentifier
+
+async function releaseFinishedFixturePins(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.t.run(async ctx => {
+    const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', f.graph.learningVoidId)).take(12)
+    for (const row of rows) if (row.authoritativeAttemptId && row.submissionId)
+      await releaseLearnPlanPin(ctx, row.workPlanPinId, userId, { assessmentOpportunityId: row._id })
+  })
+}
+
+async function ownerSessions(ctx: MutationCtx) {
+  const rows = await ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)
+  return await Promise.all(rows.map(async row => (await getLearnSession(ctx, row._id))!))
+}
 const PRIVATE = ['PRIVATE-SOLUTION', 'PRIVATE-ORDINARY-RUBRIC', 'PRIVATE-RUBRIC-CANARY', 'scoringSpecDigest', 'supportManifestDigest', 'assessmentRubricSnapshot', 'randomizationSeed']
 const TEACHING = ['TEACHING-CANARY', 'TEACHING-CLAIM-CANARY']
 type Entry = 'today' | 'session_deep_link'
@@ -150,10 +167,10 @@ test.each(['sealed', 'scored'] as const)('many historical %s check shells do not
   if (state === 'scored') await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: check.accepted.submissionId, idempotencyKey: 'terminal_day7_score_1234567890' })
   const historical = await f.t.run(async ctx => {
-    const session = (await ctx.db.get(check.today.sessionId))!
+    const session = (await getLearnSession(ctx, check.today.sessionId))!
     expect(await ctx.db.get(check.accepted.submissionId)).toMatchObject({ contextPins: sealedPins })
-    const { _id, _creationTime, ...fields } = session
-    for (let index = 0; index < 140; index++) await ctx.db.insert('studySessions', { ...fields,
+    const { _id, _creationTime, hasCompactState, ...fields } = session
+    for (let index = 0; index < 140; index++) await insertLearnSession(ctx, { ...fields,
       scheduledStartAt: session.scheduledStartAt - (index + 1) * 86_400_000 })
     return session
   })
@@ -172,7 +189,7 @@ test.each(['sealed', 'scored'] as const)('a completed %s check keeps a read-only
   if (phase === 'scored') await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: check.accepted.submissionId, idempotencyKey: 'recovery_check_score_1234567890' })
   vi.setSystemTime(check.before.closeAt + 1)
-  const session = (await f.t.run(ctx => ctx.db.get(check.today.sessionId)))!
+  const session = (await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId)))!
   const before = await f.opportunities()
   const exposures = await f.exposures()
   const content = await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: session._id })
@@ -197,10 +214,10 @@ test.each(['sealed', 'scored'] as const)('a completed %s check keeps a read-only
   expect(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
     idempotencyKey: 'completed_check_resubmit_1234567890', response: { target: { assessmentOpportunityId: check.before._id },
       expectedRevision: check.before.revision, payload: { kind: 'numeric', value: 1, unit: 'members' } } } })).toMatchObject({ kind: 'rejected', reasonCode: 'already_accepted' })
-  expect(await f.t.run(ctx => ctx.db.get(session._id))).toEqual(session)
+  expect(await f.t.run(ctx => getLearnSession(ctx, session._id))).toEqual(session)
   expect(await f.opportunities()).toEqual(before)
   expect(await f.exposures()).toEqual(exposures)
-  await f.t.run(ctx => ctx.db.patch(session._id, { startedSessionContentRevision: session.startedSessionContentRevision! + 1 }))
+  await f.t.run(ctx => patchLearnSession(ctx, session._id, { startedSessionContentRevision: session.startedSessionContentRevision! + 1 }))
   expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: session._id })).toBeNull()
 })
 
@@ -209,7 +226,7 @@ test('scoring replays preserve the closure established by sealing', async () => 
   const check = await sealedDay7(f)
   const command = { version: LEARN_V2_PUBLIC_API_VERSION, submissionId: check.accepted.submissionId, idempotencyKey: 'closed_replay_score_1234567890' }
   await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, command)
-  const session = await f.t.run(ctx => ctx.db.get(check.today.sessionId))
+  const session = await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))
   const opportunity = (await f.opportunities()).find(row => row._id === check.before._id)!
   const attempt = (await f.t.run(ctx => ctx.db.get(opportunity.authoritativeAttemptId!)))!
   expect(session).toMatchObject({ status: 'completed' })
@@ -217,9 +234,14 @@ test('scoring replays preserve the closure established by sealing', async () => 
     submissionId: check.accepted.submissionId })).toEqual({ kind: 'completed' })
   expect(await f.owner.mutation(mastery.commitSealedMasteryAttempt, { tokenIdentifier: userId,
     submissionId: check.accepted.submissionId, executionId: attempt.scoringExecutionId! })).toEqual(attempt._id)
-  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
-    submissionId: check.accepted.submissionId, idempotencyKey: 'closed_public_replay_1234567890' })).toMatchObject({ status: 'scored' })
-  expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toEqual(session)
+  const baseline = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, command)
+  expect(baseline).toMatchObject({ status: 'scored' })
+  for (const { responses, scoring } of [{ responses: true, scoring: false }, { responses: false, scoring: false }, { responses: true, scoring: true }]) {
+    Object.assign(policy, { responses, scoring })
+    expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { ...command,
+      idempotencyKey: `closed_public_replay_${responses}_${scoring}` })).toEqual(baseline)
+  }
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toEqual(session)
   expect((await f.opportunities()).find(row => row._id === opportunity._id)).toEqual(opportunity)
 })
 
@@ -257,13 +279,13 @@ test.each((['sealed', 'scored_pass', 'scored_fail', 'expired', 'missed', 'cancel
         { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'sweep_expire_1234567890' })
       await f.t.mutation(due, { userId, through: Date.now() })
     }
-    const terminal = (await f.t.run(ctx => ctx.db.get(check.today.sessionId)))!
-    expect(terminal.status).toBe(transition === 'cancelled' ? 'cancelled' : ['abandoned', 'expired', 'missed'].includes(transition) ? 'missed' : 'completed')
+    const terminal = (await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId)))!
+    expect(terminal.status).toBe(['cancelled', 'abandoned', 'expired', 'missed'].includes(transition) ? 'cancelled' : 'completed')
     expect(terminal.revision).toBe(check.before.contextPins.kind === 'session' ? check.before.contextPins.sessionRevision : 0)
     expect((await f.opportunities()).find(row => row._id === check.before._id)!.contextPins).toEqual(check.before.contextPins)
     await f.t.run(async ctx => {
       const { _id, _creationTime, ...fields } = terminal
-      for (let index = 0; index < history; index++) await ctx.db.insert('studySessions', { ...fields,
+      for (let index = 0; index < history; index++) await insertLearnSession(ctx, { ...fields,
         scheduledStartAt: terminal.scheduledStartAt - (index + 1) * 86_400_000 })
     })
     const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
@@ -287,7 +309,7 @@ test.each(['void', 'account'] as const)('%s deletion closes a bound check before
     if (scope === 'void') await f.t.mutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId: learningVoid.folderId })
     else await f.t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
     if (!await f.t.run(ctx => ctx.db.get(check.before._id))) {
-      expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toMatchObject({ status: 'cancelled' })
+      expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toMatchObject({ status: 'cancelled' })
       return
     }
   }
@@ -300,7 +322,7 @@ test('replacement invalidation closes the original delivery binding without movi
   const request = { assessmentOpportunityId: check.before._id, reason: 'contaminated' as const }
   await f.t.run(ctx => ctx.db.patch(check.before._id, { reasonCode: request.reason }))
   expect(await f.t.run(ctx => replaceLearnMeasurementOpportunityForOwner(ctx, userId, request))).toMatchObject({ status: 'replaced' })
-  expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toMatchObject({ status: 'cancelled' })
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toMatchObject({ status: 'cancelled' })
   expect((await f.opportunities()).find(row => row._id === check.before._id)).toMatchObject({ phase: 'invalid', originalSlot: true,
     contextPins: check.before.contextPins })
   expect((await f.opportunities()).find(row => row.replacesOpportunityId === check.before._id)).toMatchObject({ originalSlot: false, checkSequence: 0 })
@@ -324,6 +346,8 @@ test.each([7, 30] as const)('Today delivers and scores the recorded day-%s reser
     expectedSessionRevision: today.sessionRevision, expectedContentRevision: today.content.revision, idempotencyKey: 'reserve_today_start_1234567890' })
   expect(started).toMatchObject({ status: 'assessment', deliveryGrant: { status: 'granted' } })
   const opportunity = (await f.opportunities()).find(row => row._id === result.assessmentOpportunityId)!
+  expect(opportunity.workPlanPinId).toBeDefined()
+  expect(await f.t.run(ctx => ctx.db.get(opportunity.workPlanPinId!))).toMatchObject({ assessmentOpportunityId: opportunity._id, studySessionId: today.sessionId })
   const pins = opportunity.assessmentPins
   if (pins.kind !== 'measurement') throw new Error('Expected reserve pins')
   const item = (await f.t.run(ctx => ctx.db.get(pins.itemPins.itemId)))!
@@ -380,8 +404,7 @@ test.each(['unrecorded', 'wrong_record', 'wrong_parent', 'foreign_parent', 'chan
           supportManifestDigest: item.supportManifestDigest, publicationValidationId: item.publicationValidationId } } })
       }
     })
-    expect(await f.owner.query(api.learnV2Assessments.getAssessmentState, { version: LEARN_V2_PUBLIC_API_VERSION,
-      assessmentOpportunityId: row._id })).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
+    expect(await readAssessmentState(f, row._id, forgery !== 'clock')).toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
     expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
       assessmentOpportunityId: row._id, expectedRevision: row.revision, idempotencyKey: 'forged_reserve_grant_1234567890' }))
       .toMatchObject({ status: 'unavailable', reasonCodes: ['pins_mismatch'] })
@@ -390,10 +413,19 @@ test.each(['unrecorded', 'wrong_record', 'wrong_parent', 'foreign_parent', 'chan
         payload: { kind: 'numeric', value: 0, unit: 'members' } } } })).toMatchObject({ kind: 'rejected', reasonCode: 'pins_mismatch' })
   })
 
-test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('plan reflow preserves %s fixed checks and their recovery', async state => {
+async function readAssessmentState(f: Awaited<ReturnType<typeof fixture>>, assessmentOpportunityId: Id<'learnAssessmentOpportunities'>, handoff: boolean) {
+  const args = { version: LEARN_V2_PUBLIC_API_VERSION, assessmentOpportunityId } as const
+  const state = f.owner.query(api.learnV2Assessments.getAssessmentState, args)
+  if (!handoff) return await state
+  await expect(state).rejects.toMatchObject({ data: { code: 'help_delivery_required' } })
+  return (await f.owner.mutation(api.learnV2Assessments.getAssessmentStateDelivery, { ...args,
+    idempotencyKey: 'authority_assessment_state_handoff_12345' })).value
+}
+
+test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('reflow defers for %s fixed checks with live work and keeps their recovery', async state => {
   const f = await fixture()
   const first = await openDelayedCheck(f, 7, state !== 'ready')
-  if (state === 'placed') await f.t.run(ctx => ctx.db.patch(first.today.sessionId, { placementId: 'retained-placement', placementKind: 'retained_review' }))
+  if (state === 'placed') await f.t.run(ctx => patchLearnSession(ctx, first.today.sessionId, { placementId: 'retained-placement', placementKind: 'retained_review' }))
   if (state === 'completed' || state === 'mixed') {
     const sealed = await sealDay7(f, first)
     await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
@@ -404,24 +436,22 @@ test.each(['ready', 'in_progress', 'completed', 'mixed', 'placed'] as const)('pl
     vi.setSystemTime(day30.openAt + 1000)
     await f.t.mutation(due, { userId, through: Date.now() })
   }
-  const fixed = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))
+  const fixed = await f.t.run(ownerSessions)
   const checks = fixed.filter(row => row.assessmentPurpose === 'measurement_delayed')
   const pins = (await f.opportunities()).map(row => ({ id: row._id, contextPins: row.contextPins }))
-  const { futureId } = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const command = { studyPlanRevisionId: f.graph.studyPlanRevisionId, expectedPlanRecordRevision: 1, idempotencyKey: 'fixed_check_reflow_1234567890' }
   const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)
-  if (!reflow.successorPlanRevisionId) throw new Error('Expected successor')
-  expect(reflow.changedSessionIds).toContain(futureId)
-  expect(reflow.preservedSessionIds).toEqual(expect.arrayContaining(checks.map(row => row._id)))
+  expect(reflow).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   expect(await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, command)).toEqual(reflow)
   for (const check of checks) {
-    expect(await f.t.run(ctx => ctx.db.get(check._id))).toEqual(check)
+    expect(await f.t.run(ctx => getLearnSession(ctx, check._id))).toEqual(check)
     expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: check._id }))
       .toMatchObject({ studySessionId: check._id, status: check.status })
     expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: check._id })).not.toBeNull()
   }
   expect((await f.opportunities()).map(row => ({ id: row._id, contextPins: row.contextPins }))).toEqual(pins)
-  const preview = await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: reflow.successorPlanRevisionId })
+  const preview = await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId })
   expect(preview).toMatchObject({ status: 'accepted' })
   const planDelivery = await f.owner.mutation(api.learnV2Journey.getMissionDelivery, { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'fixed_plan_view_1234567890' })
   if (state === 'completed') expect(planDelivery.value?.plan.fixedChecks?.map(row => row._id)).toContain(first.today.sessionId)
@@ -456,22 +486,21 @@ async function reflowWithMixedChecks() {
   const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
   vi.setSystemTime(day30.openAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })
-  await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
-  const before = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))
+  const { futureId } = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
+  const before = await f.t.run(ownerSessions)
   const checks = before.filter(row => row.assessmentPurpose === 'measurement_delayed')
   expect(checks.map(row => row.status).sort()).toEqual(['completed', 'ready'])
-  const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
-    expectedPlanRecordRevision: 1, idempotencyKey: 'consumer_reflow_1234567890' })
-  if (!reflow.successorPlanRevisionId) throw new Error('Expected successor')
-  for (const check of checks) expect(await f.t.run(ctx => ctx.db.get(check._id))).toEqual(check)
-  return { ...f, first, day30, checks, successorId: reflow.successorPlanRevisionId }
+  const successorId = await f.t.run(ctx => seedPreDeferralReflow(ctx, f.graph.studyPlanRevisionId, Date.now(), [futureId]))
+  for (const check of checks) expect(await f.t.run(ctx => getLearnSession(ctx, check._id))).toEqual(check)
+  return { ...f, first, day30, checks, successorId }
 }
 
 test('plan and session consumer sweep handles live and terminal fixed checks after reflow', async () => {
   const f = await reflowWithMixedChecks()
   const acceptedPins = await f.t.run(async ctx => responseContextPins(await ctx.db.get(f.first.accepted.submissionId)))
   expect(await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.successorId })).toMatchObject({ status: 'accepted' })
-  expect(await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId })).toMatchObject({ status: 'superseded' })
+  expect(await f.owner.query(api.learnV2Plans.getPlanPreview, { studyPlanRevisionId: f.graph.studyPlanRevisionId }))
+    .toMatchObject({ status: 'accepted', recordRevision: 1 })
   expect((await f.owner.query(api.learnV2Journey.listHub, {})).items).toEqual([expect.objectContaining({ nextScheduledAt: f.day30.openAt })])
   expect(await f.owner.mutation(api.learnV2Journey.getCurrentMissionDelivery, { idempotencyKey: 'consumer_current_view_1234567890' }))
     .toMatchObject({ admission: { status: 'denied' }, value: null })
@@ -523,7 +552,7 @@ test('plan and session consumer sweep handles live and terminal fixed checks aft
       scheduledStartAt: check.scheduledStartAt, scheduledEndAt: check.scheduledEndAt })]))
   }
   expect(await f.t.run(async ctx => responseContextPins(await ctx.db.get(f.first.accepted.submissionId)))).toEqual(acceptedPins)
-  for (const check of f.checks) expect(await f.t.run(ctx => ctx.db.get(check._id))).toMatchObject({
+  for (const check of f.checks) expect(await f.t.run(ctx => getLearnSession(ctx, check._id))).toMatchObject({
     _id: check._id, studyPlanRevisionId: check.studyPlanRevisionId, assessmentOpportunityId: check.assessmentOpportunityId,
     scheduledStartAt: check.scheduledStartAt, scheduledEndAt: check.scheduledEndAt })
 })
@@ -532,7 +561,7 @@ test.each(['void', 'account'] as const)('%s deletion drains fixed checks retaine
   const f = await reflowWithMixedChecks()
   const next = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.successorId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'deletion_second_reflow_1234567890' })
-  expect(next.preservedSessionIds).toEqual(expect.arrayContaining(f.checks.map(row => row._id)))
+  expect(next).toEqual({ status: 'unavailable', reasonCode: 'live_measurement_work' })
   const learningVoid = (await f.t.run(ctx => ctx.db.get(f.graph.learningVoidId)))!
   if (scope === 'account') await f.t.mutation(internal.accountDeletion.deleteAccountCascade, { userId })
   for (let batch = 0; batch < 250; batch++) {
@@ -553,7 +582,13 @@ test('fixed checks do not change ordinary reflow placements, status transitions 
     vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
     policy.protocol = syntheticDeliveryProtocol()
     const f = await fixture()
-    if (withCheck) await openDelayedCheck(f)
+    const open = withCheck ? await openDelayedCheck(f) : null
+    if (open) {
+      const check = (await f.t.run(ctx => ctx.db.get(open.before._id)))!
+      expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
+        target: { assessmentOpportunityId: check._id }, expectedRevision: check.revision, reason: 'cancelled',
+        idempotencyKey: 'ordinary_control_cancel_fixed_1234567890' })).toMatchObject({ status: 'terminal' })
+    }
     else {
       const cold = await f.seal()
       await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
@@ -561,6 +596,7 @@ test('fixed checks do not change ordinary reflow placements, status transitions 
       const day7 = (await f.opportunities()).find(row => row.horizonDays === 7)!
       vi.setSystemTime(day7.openAt + 1000)
     }
+    await releaseFinishedFixturePins(f)
     const setup = await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
     const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
       expectedPlanRecordRevision: 1, idempotencyKey: 'ordinary_control_reflow_1234567890' })
@@ -583,14 +619,12 @@ test.each(['valid', 'wrong_reason', 'wrong_blueprint', 'record_revision', 'cycle
   const f = await fixture()
   const check = await openDelayedCheck(f)
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
-  const first = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
-    expectedPlanRecordRevision: 1, idempotencyKey: 'chain_first_reflow_1234567890' })
-  if (!first.successorPlanRevisionId) throw new Error('Expected first successor')
-  const second = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: first.successorPlanRevisionId,
-    expectedPlanRecordRevision: 1, idempotencyKey: 'chain_second_reflow_1234567890' })
-  if (!second.successorPlanRevisionId) throw new Error('Expected second successor')
+  const second = await f.t.run(async ctx => {
+    const first = await seedPreDeferralReflow(ctx, f.graph.studyPlanRevisionId, Date.now())
+    return await seedPreDeferralReflow(ctx, first, Date.now())
+  })
   await f.t.run(async ctx => {
-    const current = (await ctx.db.get(second.successorPlanRevisionId!))!
+    const current = (await ctx.db.get(second))!
     if (change === 'wrong_reason') await ctx.db.patch(current._id, { changeReason: 'availability_changed' })
     if (change === 'wrong_blueprint') await ctx.db.patch(current._id, { blueprintRecordRevision: current.blueprintRecordRevision! + 1 })
     if (change === 'record_revision') {
@@ -599,9 +633,8 @@ test.each(['valid', 'wrong_reason', 'wrong_blueprint', 'record_revision', 'cycle
     }
     if (change === 'cycle') await ctx.db.patch(current._id, { parentRevisionId: current._id })
   })
-  const state = await f.owner.query(api.learnV2Assessments.getAssessmentState, { version: LEARN_V2_PUBLIC_API_VERSION,
-    assessmentOpportunityId: check.before._id })
-  if (change === 'valid') {
+  const state = await readAssessmentState(f, check.before._id, change === 'record_revision')
+  if (change !== 'record_revision') {
     expect(state).toMatchObject({ status: 'available', phase: 'test_open' })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: check.today.sessionId })
   } else {
@@ -617,13 +650,13 @@ test.each(['valid', 'wrong_reason', 'wrong_blueprint', 'record_revision', 'cycle
 
 test('fixed-check plan additions stay absent when responses are off', async () => {
   const f = await reflowWithMixedChecks()
-  const before = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))
+  const before = await f.t.run(ownerSessions)
   policy.responses = false
   const view = await f.owner.mutation(api.learnV2Journey.getMissionDelivery, { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'fixed_off_view_1234567890' })
   expect(view.value?.plan).not.toHaveProperty('fixedChecks')
   for (const check of f.checks) expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, {
     learningVoidId: f.graph.learningVoidId, studySessionId: check._id })).toBeNull()
-  expect(await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))).toEqual(before)
+  expect(await f.t.run(ownerSessions)).toEqual(before)
 })
 
 async function independentWithReflow(count = 1) {
@@ -637,10 +670,11 @@ async function independentWithReflow(count = 1) {
     expectedSessionRevision: 3, expectedContentRevision: 1, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
     response: 'My separate-case application.', confidence: 3, idempotencyKey: 'outcome_route_independent_1234567890' }))
     .toMatchObject({ status: 'completed', state: 'independent' })
+  await releaseFinishedFixturePins(f)
   let activePlanId = f.graph.studyPlanRevisionId
   if (count) await f.t.run(async ctx => {
     await seedFixedCheckPlan(ctx, userId, f.graph, Date.now())
-    await ctx.db.patch(f.graph.studySessionId, { status: 'completed', missedAt: undefined })
+    await patchLearnSession(ctx, f.graph.studySessionId, { status: 'completed', missedAt: undefined })
   })
   for (let index = 0; index < count; index++) {
     const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: activePlanId,
@@ -664,7 +698,7 @@ async function sealOutcomeCheck(f: Awaited<ReturnType<typeof fixture>>, horizon:
     idempotencyKey: 'outcome_route_check_seal_1234567890', response: { target: { assessmentOpportunityId: original._id }, expectedRevision: opportunity.revision,
       payload: { kind: 'numeric', value: 0, unit: 'members' } } } })
   if (accepted.kind !== 'accepted') throw new Error('Expected sealed check')
-  const frozen = await f.t.run(async ctx => ({ session: await ctx.db.get(today.sessionId), response: await ctx.db.get(accepted.submissionId) }))
+  const frozen = await f.t.run(async ctx => ({ session: await getLearnSession(ctx, today.sessionId), response: await ctx.db.get(accepted.submissionId) }))
   return { original, today, opportunity, accepted, frozen }
 }
 
@@ -698,14 +732,14 @@ test.each([{ horizon: 7, reflows: 0, draft: false }, { horizon: 7, reflows: 1, d
     submissionId: accepted.submissionId, idempotencyKey: 'outcome_route_check_score_1234567890' })
   if (result.status !== 'scored') throw new Error('Expected score')
   expect(await f.t.run(ctx => ctx.db.get(result.result.attemptId))).toMatchObject({ masteryStateAfter: 'needs_review' })
-  const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))
+  const sessions = await f.t.run(ownerSessions)
   const remediation = sessions.find(row => row.auditReasonCode === `mastery_followup:${result.result.attemptId}`)!
   expect(remediation).toMatchObject({ studyPlanRevisionId: f.activePlanId, placementKind: 'review', schedulingPriority: 'prerequisite_remediation' })
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: remediation._id })
   expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: remediation._id }))
     .toMatchObject({ studySessionId: remediation._id, status: 'planned' })
   await acceptFollowUpGeneration(f, remediation)
-  expect(await f.t.run(ctx => ctx.db.get(today.sessionId))).toEqual(frozen.session)
+  expect(await f.t.run(ctx => getLearnSession(ctx, today.sessionId))).toEqual(frozen.session)
   expect(await f.t.run(ctx => ctx.db.get(accepted.submissionId))).toEqual(frozen.response)
   const scored = (await f.opportunities()).find(row => row._id === original._id)!
   expect(scored.contextPins).toEqual(opportunity.contextPins)
@@ -739,7 +773,7 @@ test.each(['archived', 'deleted_void', 'no_active', 'deleted_successor', 'foreig
   await expect(f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: check.accepted.submissionId, idempotencyKey: 'no_active_check_score_1234567890' })).rejects.toThrow(/unavailable|denied/)
   expect(await snapshot()).toEqual(before)
-  expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toEqual(check.frozen.session)
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toEqual(check.frozen.session)
   expect(await f.t.run(ctx => ctx.db.get(check.accepted.submissionId))).toEqual(check.frozen.response)
 })
 
@@ -748,6 +782,7 @@ async function successorLesson() {
   const cold = await f.seal()
   await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: cold.accepted.submissionId, idempotencyKey: 'creator_cold_score_1234567890' })
+  await releaseFinishedFixturePins(f)
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'creator_reflow_1234567890' })
@@ -772,7 +807,7 @@ test.each(['guided_review', 'retained_unavailable'] as const)('the %s creator an
     expectedBlueprintRecordRevision: 1, response: 'My separate-case application.', confidence: 3, idempotencyKey: 'creator_application_1234567890' })
   if (result.status !== 'completed') throw new Error('Expected completed application')
   expect(result.state).toBe(creator === 'guided_review' ? 'guided' : 'independent')
-  const followUp = (await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)))
+  const followUp = (await f.t.run(ownerSessions))
     .find(row => row.auditReasonCode === `mastery_followup:${result.attemptId}` || row.assessmentPurpose === 'retained_transfer')!
   expect(followUp.studyPlanRevisionId).toBe(f.planId)
   expect(followUp.placementId).toBeTruthy()
@@ -782,6 +817,7 @@ test.each(['guided_review', 'retained_unavailable'] as const)('the %s creator an
     expect(followUp).toMatchObject({ placementKind: 'review', schedulingPriority: 'due_review' })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'pending', sessionId: followUp._id })
   } else expect(followUp).toMatchObject({ status: 'blocked', assessmentPurpose: 'retained_transfer', auditReasonCode: 'protocol_not_frozen' })
+  await releaseFinishedFixturePins(f)
   const again = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.planId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'creator_second_reflow_1234567890' })
   if (!again.successorPlanRevisionId) throw new Error('Expected second successor')
@@ -807,8 +843,9 @@ test('a remediation follow-up survives its own reflow and scoring replay', async
   const request = { version: LEARN_V2_PUBLIC_API_VERSION, submissionId: check.accepted.submissionId, idempotencyKey: 'remediation_second_score_1234567890' }
   const result = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, request)
   if (result.status !== 'scored') throw new Error('Expected scored check')
-  const followUp = (await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)))
+  const followUp = (await f.t.run(ownerSessions))
     .find(row => row.auditReasonCode === `mastery_followup:${result.result.attemptId}`)!
+  await releaseFinishedFixturePins(f)
   const again = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.activePlanId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'remediation_second_reflow_1234567890' })
   if (!again.successorPlanRevisionId) throw new Error('Expected successor')
@@ -818,10 +855,10 @@ test('a remediation follow-up survives its own reflow and scoring replay', async
   expect(await f.owner.query(api.learnV2Journey.getSessionCandidate, { learningVoidId: f.graph.learningVoidId, studySessionId: carried._id }))
     .toMatchObject({ status: 'planned' })
   await acceptFollowUpGeneration(f, carried)
-  const before = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))
+  const before = await f.t.run(ownerSessions)
   expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, request)).toMatchObject({ status: 'scored', result: result.result })
-  expect(await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))).toEqual(before)
-  expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toEqual(check.frozen.session)
+  expect(await f.t.run(ownerSessions)).toEqual(before)
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toEqual(check.frozen.session)
   expect(await f.t.run(ctx => ctx.db.get(check.accepted.submissionId))).toEqual(check.frozen.response)
 })
 
@@ -831,7 +868,7 @@ test.each(['draft_off', 'archived'] as const)('follow-up generation revalidates 
   const result = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: check.accepted.submissionId, idempotencyKey: 'generation_route_score_1234567890' })
   if (result.status !== 'scored') throw new Error('Expected scored check')
-  const followUp = (await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)))
+  const followUp = (await f.t.run(ownerSessions))
     .find(row => row.auditReasonCode === `mastery_followup:${result.result.attemptId}`)!
   const job = (await f.t.run(ctx => ctx.db.query('learnJobs').withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
     q.eq('userId', userId).eq('studySessionId', followUp._id).eq('type', 'session_content_generation')).take(4)))[0]!
@@ -846,12 +883,12 @@ test.each(['draft_off', 'archived'] as const)('follow-up generation revalidates 
   if (change === 'draft_off') {
     policy.responses = false
     expect(await f.t.run(async ctx => requireLearnActiveWorkPlan(ctx, userId, (await ctx.db.get(f.graph.studyPlanRevisionId))!)))
-      .toMatchObject({ _id: f.graph.studyPlanRevisionId, status: 'superseded' })
+      .toMatchObject({ _id: f.graph.studyPlanRevisionId, status: 'superseded', recordRevision: 2 })
   }
   expect(await f.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration,
     { tokenIdentifier: userId, jobId: job._id, expectedRevision: job.revision })).toMatchObject({ kind: 'blocked' })
   expect(await f.t.run(ctx => ctx.db.get(job._id))).toMatchObject({ status: 'blocked', terminalReason: 'input_revision_conflict' })
-  expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toEqual(check.frozen.session)
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toEqual(check.frozen.session)
   expect(await f.t.run(ctx => ctx.db.get(check.accepted.submissionId))).toEqual(check.frozen.response)
 })
 
@@ -861,7 +898,7 @@ test.each(['valid', 'archived', 'no_active', 'missing_folder'] as const)('follow
   const result = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: check.accepted.submissionId, idempotencyKey: 'retry_route_score_1234567890' })
   if (result.status !== 'scored') throw new Error('Expected scored check')
-  const followUp = (await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)))
+  const followUp = (await f.t.run(ownerSessions))
     .find(row => row.auditReasonCode === `mastery_followup:${result.result.attemptId}`)!
   const job = (await f.t.run(ctx => ctx.db.query('learnJobs').withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
     q.eq('userId', userId).eq('studySessionId', followUp._id).eq('type', 'session_content_generation')).take(4)))[0]!
@@ -900,7 +937,7 @@ test.each(['valid', 'archived', 'no_active'] as const)('family generation from a
   const result = await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: check.accepted.submissionId, idempotencyKey: 'family_route_score_1234567890' })
   if (result.status !== 'scored') throw new Error('Expected scored check')
-  const followUp = (await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32)))
+  const followUp = (await f.t.run(ownerSessions))
     .find(row => row.auditReasonCode === `mastery_followup:${result.result.attemptId}`)!
   const family = (await f.t.run(ctx => ctx.db.get(f.begun.familyId)))!
   await f.t.run(async ctx => {
@@ -926,6 +963,7 @@ test('a retained follow-up after reflow binds the frozen original plan instead o
   const first = await sealedDay7(f)
   await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: first.accepted.submissionId, idempotencyKey: 'retained_reflow_day7_score_1234567890' })
+  await releaseFinishedFixturePins(f)
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   const reflow = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'retained_reflow_plan_1234567890' })
@@ -942,59 +980,75 @@ test('a retained follow-up after reflow binds the frozen original plan instead o
     response: 'My separate-case application.', confidence: 3, idempotencyKey: 'retained_reflow_independent_1234567890' }))
     .toMatchObject({ status: 'completed', state: 'independent', scorePercent: 100 })
   const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
-  const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId)).take(32))
+  const sessions = await f.t.run(ownerSessions)
   const bound = sessions.filter(row => row.assessmentOpportunityId === day30._id)
   expect(bound).toEqual([expect.objectContaining({ studyPlanRevisionId: f.graph.studyPlanRevisionId, status: 'ready',
     assessmentPurpose: 'measurement_delayed', schedulerVersion: 'learn-v2.delayed-delivery.v1', scheduledStartAt: day30.openAt, scheduledEndAt: day30.closeAt })])
   expect(sessions.some(row => row.assessmentPurpose === 'retained_transfer' && row.status === 'blocked')).toBe(false)
+  await releaseFinishedFixturePins(f)
   const again = await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: planId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'retained_reflow_again_1234567890' })
-  expect(again.preservedSessionIds).toContain(bound[0]!._id)
-  expect(await f.t.run(ctx => ctx.db.get(bound[0]!._id))).toEqual(bound[0])
+  expect(again.successorPlanRevisionId).toBeDefined()
+  expect(again.preservedSessionIds).not.toContain(bound[0]!._id)
+  expect(await f.t.run(ctx => getLearnSession(ctx, bound[0]!._id))).toEqual(bound[0])
 })
 
-test.each(['expiry', 'manual'] as const)('%s missed handling finds fixed checks on a reflow ancestor without changing their pins', async mode => {
+test.each(['expiry', 'manual'] as const)('%s expiry closes an unseen check on a reflow ancestor without changing its pins', async mode => {
   const f = await fixture()
   const check = await openDelayedCheck(f, 7, mode === 'expiry')
   await f.t.run(ctx => seedFixedCheckPlan(ctx, userId, f.graph, Date.now()))
   await f.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: f.graph.studyPlanRevisionId,
     expectedPlanRecordRevision: 1, idempotencyKey: 'missed_ancestor_reflow_1234567890' })
-  const session = (await f.t.run(ctx => ctx.db.get(check.today.sessionId)))!
+  const session = (await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId)))!
   vi.setSystemTime(check.before.closeAt + (mode === 'manual' ? 1 : 0))
   if (mode === 'expiry') expect(await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed,
-    { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'missed_ancestor_expire_1234567890' })).toMatchObject({ missedSessionIds: expect.arrayContaining([session._id]) })
+    { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'missed_ancestor_expire_1234567890' })).not.toMatchObject({ missedSessionIds: expect.arrayContaining([session._id]) })
   else expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, { studySessionId: session._id,
-    expectedSessionRevision: session.revision, idempotencyKey: 'missed_ancestor_manual_1234567890' })).toMatchObject({ status: 'missed', revision: session.revision })
-  expect(await f.t.run(ctx => ctx.db.get(session._id))).toMatchObject({ status: 'missed', revision: session.revision,
+    expectedSessionRevision: session.revision, idempotencyKey: 'missed_ancestor_manual_1234567890' })).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+  expect(await f.t.run(ctx => getLearnSession(ctx, session._id))).toMatchObject({ status: 'cancelled', revision: session.revision,
     scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt })
   expect((await f.opportunities()).find(row => row._id === check.before._id)!.contextPins).toEqual(check.before.contextPins)
   await f.t.mutation(due, { userId, through: Date.now() })
-  expect((await f.opportunities()).find(row => row._id === check.before._id)).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect((await f.opportunities()).find(row => row._id === check.before._id)).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
   vi.setSystemTime(day30.openAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', assessment: { state: { assessmentOpportunityId: day30._id } } })
 })
 
-test('disabled lifecycle cleanup preserves an existing active check session', async () => {
+test.each(['cron', 'bulk', 'single'] as const)('%s expiry closes a stored admission during capability rollback', async expiry => {
   const f = await fixture()
-  const check = await openDelayedCheck(f)
-  const before = await f.t.run(ctx => ctx.db.get(check.today.sessionId))
+  const check = await openDelayedCheck(f, 7, expiry !== 'bulk')
   vi.setSystemTime(check.before.closeAt + 1)
   policy.responses = false
-  await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'off_check_cleanup_1234567890' })
-  await f.t.mutation(due, { userId, through: Date.now() })
+  if (expiry === 'cron') await runLearnDueCron(f.t)
+  else if (expiry === 'bulk') expect(await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, {
+    learningVoidId: f.graph.learningVoidId, idempotencyKey: 'off_check_cleanup_1234567890',
+  })).toEqual({ missedSessionIds: [f.graph.studySessionId] })
+  else {
+    const session = (await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId)))!
+    expect(await f.owner.mutation(api.learnV2Plans.markStudySessionMissed, {
+      studySessionId: session._id, expectedSessionRevision: session.revision, idempotencyKey: 'off_check_cleanup_1234567890',
+    })).toMatchObject({ status: 'unavailable' })
+  }
   expect(await f.owner.mutation(api.learnV2Responses.terminalizeResponse, { version: LEARN_V2_PUBLIC_API_VERSION,
     target: { assessmentOpportunityId: check.before._id }, expectedRevision: check.before.revision,
     idempotencyKey: 'off_check_terminal_1234567890', reason: 'cancelled' })).toMatchObject({ status: 'disabled' })
-  expect(await f.t.run(ctx => ctx.db.get(check.today.sessionId))).toEqual(before)
+  expect(await f.t.run(ctx => getLearnSession(ctx, check.today.sessionId))).toMatchObject({
+    status: 'cancelled', auditReasonCode: 'system_today_never_presented_v1',
+  })
+  expect(await f.t.run(ctx => ctx.db.get(check.before._id))).toMatchObject({
+    phase: 'abandoned', todayAdmission: 'closed', reasonCode: 'system_today_never_presented_v1',
+  })
+  const ledger = await f.t.run(ctx => ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())
+  expect(ledger?.entries.some(entry => entry.opportunityId === check.before._id)).toBe(false)
 })
 
 test('ordinary completed session recovery keeps its existing behavior', async () => {
   const f = await fixture()
   await f.seal()
   await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)
-  await f.t.run(ctx => ctx.db.patch(f.graph.studySessionId, { status: 'completed' }))
+  await f.t.run(ctx => patchLearnSession(ctx, f.graph.studySessionId, { status: 'completed' }))
   expect(await f.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: f.graph.studySessionId })).toBeNull()
   await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, { ...f.request,
     idempotencyKey: 'ordinary_completed_restart_1234567890' })).rejects.toThrow('Study session is not ready')
@@ -1004,7 +1058,7 @@ test('expiration terminalizes a started dedicated check while preserving ordinar
   const f = await fixture()
   await f.seal()
   await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)
-  const ordinary = (await f.t.run(ctx => ctx.db.get(f.graph.studySessionId)))!
+  const ordinary = (await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId)))!
   const day7 = (await f.opportunities()).find(row => row.horizonDays === 7)!
   vi.setSystemTime(day7.openAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })
@@ -1015,14 +1069,14 @@ test('expiration terminalizes a started dedicated check while preserving ordinar
   const before = (await f.opportunities()).find(row => row._id === day7._id)!
   vi.setSystemTime(day7.closeAt)
   const missed = await f.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: f.graph.learningVoidId, idempotencyKey: 'missed_check_cleanup_1234567890' })
-  expect(missed.missedSessionIds).toContain(today.sessionId)
+  expect(missed.missedSessionIds).not.toContain(today.sessionId)
   await f.t.run(async ctx => {
-    expect(await ctx.db.get(today.sessionId)).toMatchObject({ status: 'missed', missedAt: day7.closeAt })
-    expect(await ctx.db.get(f.graph.studySessionId)).toEqual(ordinary)
+    expect(await getLearnSession(ctx, today.sessionId)).toMatchObject({ status: 'cancelled', auditReasonCode: 'system_today_never_presented_v1' })
+    expect(await getLearnSession(ctx, f.graph.studySessionId)).toEqual(ordinary)
     expect((await ctx.db.get(day7._id))!.contextPins).toEqual(before.contextPins)
   })
   await f.t.mutation(due, { userId, through: Date.now() })
-  expect((await f.opportunities()).find(row => row._id === day7._id)).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect((await f.opportunities()).find(row => row._id === day7._id)).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   const day30 = (await f.opportunities()).find(row => row.horizonDays === 30)!
   vi.setSystemTime(day30.openAt + 1000)
   await f.t.mutation(due, { userId, through: Date.now() })
@@ -1070,19 +1124,19 @@ test.each([7, 30] as const)('Today discovers, grants, seals and scores its origi
       payload: { kind: 'numeric', value: Number(numbers[1]) * Number(numbers[2]), unit: 'members' } } } })
   if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
   const acceptedPins = await f.t.run(async ctx => responseContextPins(await ctx.db.get(accepted.submissionId)))
-  expect(await f.t.run(ctx => ctx.db.get(today.sessionId))).toMatchObject({ status: 'completed', revision: current.contextPins.kind === 'session' ? current.contextPins.sessionRevision : 0 })
+  expect(await f.t.run(ctx => getLearnSession(ctx, today.sessionId))).toMatchObject({ status: 'completed', revision: current.contextPins.kind === 'session' ? current.contextPins.sessionRevision : 0 })
   expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
     submissionId: accepted.submissionId, idempotencyKey: 'score_due_today_check_1234567890' })).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
   await f.t.run(async ctx => {
     const row = (await ctx.db.get(original._id))!
     const attempt = (await ctx.db.get(row.authoritativeAttemptId!))!
-    expect(await ctx.db.get(today.sessionId)).toMatchObject({ status: 'completed' })
+    expect(await getLearnSession(ctx, today.sessionId)).toMatchObject({ status: 'completed' })
     expect(await ctx.db.get(accepted.submissionId)).toMatchObject({ contextPins: acceptedPins })
     expect(attempt).toMatchObject({ kind: 'measurement_delayed', horizonDays: horizon, masteryStateBefore: 'unseen', masteryStateAfter: 'unseen' })
     expect(await ctx.db.get(row.deliveryGrantId!)).toMatchObject({ assessmentOpportunityId: row._id,
       caseId: item!.caseId, provenanceVersion: 'learn-v2.assessment-delivery.today.v1' })
     expect(await ctx.db.query('learnAssessmentOpportunities').take(8)).toHaveLength(4)
-    if (horizon === 30) expect((await ctx.db.query('learnAssessmentOpportunities').take(8)).find(opportunity => opportunity.horizonDays === 7)).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+    if (horizon === 30) expect((await ctx.db.query('learnAssessmentOpportunities').take(8)).find(opportunity => opportunity.horizonDays === 7)).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   })
 })
 
@@ -1137,7 +1191,7 @@ test.each([false, true])('Today enrolls, seals and scores cold, then scores a se
     await f.t.mutation(due, { userId, through: Date.now() })
     expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', assessment: { state: { assessmentOpportunityId: day30._id } } })
     const day7 = (await f.opportunities()).find(row => row.horizonDays === 7)!
-    expect(day7).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window', firstCheckClaim: { basisAttemptId: expect.any(String) }, checkSequence: 1 })
+    expect(day7).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1', firstCheckClaim: { basisAttemptId: expect.any(String) }, checkSequence: 1 })
     expect((await f.opportunities()).find(row => row.horizonDays === 30)!.firstCheckClaim).toBeUndefined()
     const facts = await f.t.run(ctx => ctx.db.query('learnMeasurementReportFacts').withIndex('by_userId', q => q.eq('userId', userId)).take(96))
     expect(facts.find(row => row.fact.kind === 'independent_claim_v2')?.fact).toMatchObject({ firstSlot: { kind: 'linked', firstCheckOpportunityId: day7._id } })
@@ -1197,7 +1251,7 @@ test('starting an ordinary application cannot upgrade unknown assistance history
   const f = await fixture()
   await f.t.run(ctx => ctx.db.patch(f.graph.catalogId, { historyCompleteness: 'unknown' }))
   expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)).toMatchObject({ status: 'in_progress' })
-  expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).not.toHaveProperty('assistanceRevision')
+  expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).not.toHaveProperty('assistanceRevision')
   const application = (await f.opportunities()).find(row => row.purpose.kind === 'independent_application')!
   const accepted = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
     idempotencyKey: 'unknown_history_application_1234567890', response: { target: { assessmentOpportunityId: application._id }, expectedRevision: application.revision,
@@ -1276,7 +1330,7 @@ test('no teaching payload leaves Today before the cold check is sealed', async (
     if (!attempt) await f.open()
   }
   expect((await f.exposures()).filter(row => row.purpose === 'teaching')).toHaveLength(0)
-  expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toMatchObject({ status: 'ready' })
+  expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toMatchObject({ status: 'ready' })
 })
 
 test('sealing permits separate-case teaching before scoring, recorded once with frozen assistance', async () => {
@@ -1388,7 +1442,7 @@ test('owners outside the measurement catalogue and capability-off sessions keep 
 
 test('a retained_review placement stays test-only and blocks without an opportunity', async () => {
   const f = await fixture()
-  await f.t.run(ctx => ctx.db.patch(f.graph.studySessionId, { placementKind: 'retained_review' }))
+  await f.t.run(ctx => patchLearnSession(ctx, f.graph.studySessionId, { placementKind: 'retained_review' }))
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'blocked', reason: 'assessment_unavailable', canRetryGeneration: false })
   expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)).toMatchObject({ status: 'assessment', assessment: { kind: 'blocked' }, deliveryGrant: null })
   const reads = await f.reads('retained_review')
@@ -1420,13 +1474,14 @@ test('help admission: a future day-7 opportunity allows separate-case teaching a
   expect(intervening.every(row => row.assessmentOpportunityId === undefined && row.caseId === undefined && row.assignmentId === f.delayed[0]!.assignmentId)).toBe(true)
 })
 
-test('help admission: a delayed opportunity at or past openAt is denied even before due work runs', async () => {
+test('help admission: a queued check does not withhold teaching before due work admits it', async () => {
   const f = await sealedWithDelayedSlots()
   const day7 = f.delayed.find(row => row.horizonDays === 7)!
   vi.setSystemTime(day7.openAt)
   const denied = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, { studySessionId: f.graph.studySessionId, idempotencyKey: 'past_open_teaching' })
-  expect(denied).toMatchObject({ admission: { status: 'denied' }, value: null })
-  expect((await f.exposures()).filter(row => row.status === 'requested_denied' && row.assessmentOpportunityId === day7._id)).toHaveLength(1)
+  expect(denied.admission.status).not.toBe('denied')
+  expect(JSON.stringify(denied)).toContain('TEACHING-CANARY-explanation')
+  expect((await f.exposures()).filter(row => row.status === 'requested_denied' && row.assessmentOpportunityId === day7._id)).toEqual([])
 })
 
 test('help admission: unknown delayed timing is denied', async () => {
@@ -1540,22 +1595,24 @@ test('Today rolls back instead of returning a blocked assessment with a successf
   expect(await f.exposures()).toEqual([])
   expect(await f.opportunities()).toEqual([])
   expect(await f.t.run(ctx => ctx.db.get(f.graph.sourceIdentityId))).not.toHaveProperty('tombstonedAt')
-  expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toMatchObject({ status: 'ready', revision: 2 })
+  expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toMatchObject({ status: 'ready', revision: 2 })
 })
 
-test.each(['grant', 'accept'] as const)('native read exhaustion aborts %s instead of becoming unavailable or invalid payload', async phase => {
+test.each(['grant', 'accept'] as const)('native read exhaustion in %s leaves the opportunity and exposure history intact', async phase => {
   const f = await fixture({ inventory: { claims: 32, supports: 2, sources: 64 } })
   await f.owner.mutation(measurement.enrollProspect, { studySessionId: f.graph.studySessionId, familyId: f.begun.familyId, entryPoint: 'today' })
   if (phase === 'accept') await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)
   const opportunity = await f.cold()
   const exposures = await f.exposures()
-  await expect(f.owner.mutation(async ctx => phase === 'grant'
+  const attempt = f.owner.mutation(async ctx => phase === 'grant'
     ? await ctx.runMutation(api.learnV2Assessments.grantAssessmentDelivery, { version: LEARN_V2_PUBLIC_API_VERSION,
       assessmentOpportunityId: opportunity._id, expectedRevision: opportunity.revision, idempotencyKey: 'budget_exhaustion_grant_1234567890' },
     { transactionLimits: { databaseQueries: 180 } })
     : await ctx.runMutation(api.learnV2Mastery.acceptMasterySubmission, { submission: { version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
       idempotencyKey: 'budget_exhaustion_accept_1234567890', response: { target: { assessmentOpportunityId: opportunity._id }, expectedRevision: opportunity.revision,
-        payload: { kind: 'numeric', value: 0, unit: 'members' } } } }, { transactionLimits: { databaseQueries: 180 } }))).rejects.toThrow('Too many index ranges')
+        payload: { kind: 'numeric', value: 0, unit: 'members' } } } }, { transactionLimits: { databaseQueries: 180 } }))
+  if (phase === 'grant') await expect(attempt).resolves.toMatchObject({ status: 'unavailable', reasonCodes: ['assessment_unavailable'] })
+  else await expect(attempt).resolves.toMatchObject({ kind: 'retryable', reasonCode: 'verification_incomplete' })
   expect(await f.exposures()).toEqual(exposures)
   expect(await f.cold()).toEqual(opportunity)
   expect(await f.t.run(ctx => ctx.db.query('learnResponses').withIndex('by_userId', q => q.eq('userId', userId)).take(2))).toEqual([])
@@ -1632,8 +1689,8 @@ test('the registered cron alone closes stale windows and restores consistent Tod
   vi.setSystemTime(day30.closeAt + 86_400_000)
   await runLearnDueCron(f.t)
   expect((await f.opportunities()).filter(row => row.horizonDays)).toEqual(expect.arrayContaining([
-    expect.objectContaining({ horizonDays: 7, phase: 'abandoned', reasonCode: 'system_due_work_late' }),
-    expect.objectContaining({ horizonDays: 30, phase: 'abandoned', reasonCode: 'system_due_work_late' }),
+    expect.objectContaining({ horizonDays: 7, phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' }),
+    expect.objectContaining({ horizonDays: 30, phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' }),
   ]))
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', sessionId: f.graph.studySessionId })
   const delivered = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
@@ -1658,14 +1715,14 @@ test('the registered cron materializes and closes a non-returning learner on sch
   expect(ready.deliveryGrantId).toBeUndefined()
   expect(await f.owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'ready', assessment: { kind: 'check', state: { assessmentOpportunityId: day7._id } } })
   expect(await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, { studySessionId: f.graph.studySessionId,
-    idempotencyKey: 'cron_open_window_denies_teaching_1234567890' })).toMatchObject({ admission: { status: 'denied', reasonCode: 'unavailable' } })
+    idempotencyKey: 'cron_open_window_denies_teaching_1234567890' })).toMatchObject({ value: { assessment: { kind: 'check' }, blocks: [] } })
   vi.setSystemTime(day7.closeAt)
   await runLearnDueCron(f.t)
   const closed = (await f.opportunities()).find(row => row._id === day7._id)!
-  expect(closed).toMatchObject({ phase: 'abandoned', reasonCode: 'missed_window' })
+  expect(closed).toMatchObject({ phase: 'abandoned', reasonCode: 'system_today_never_presented_v1' })
   if (closed.contextPins.kind !== 'session') throw new Error('Expected dedicated binding')
-  expect(await f.t.run(ctx => ctx.db.get(closed.contextPins.kind === 'session' ? closed.contextPins.studySessionId : f.graph.studySessionId)))
-    .toMatchObject({ status: 'missed' })
+  expect(await f.t.run(ctx => getLearnSession(ctx, closed.contextPins.kind === 'session' ? closed.contextPins.studySessionId : f.graph.studySessionId)))
+    .toMatchObject({ status: 'cancelled' })
 })
 
 test('expired preparing opportunities do not indefinitely deny teaching before late cleanup', async () => {
@@ -1692,9 +1749,17 @@ test('the registered cron binds overlapping horizons at maximum published invent
   for (const row of originals) expect(row).toMatchObject({ phase: 'ready', operationalEligibility: 'eligible', contextPins: { generatorVersion: 'learn-v2.delayed-delivery.v1' } })
 }, 20_000)
 
+async function settleColdForDueWorkTest(f: Awaited<ReturnType<typeof fixture>>) {
+  const { accepted } = await f.seal()
+  expect(await f.owner.action(api.learnV2Mastery.scoreMasterySubmission, { version: LEARN_V2_PUBLIC_API_VERSION,
+    submissionId: accepted.submissionId, idempotencyKey: 'cron_fixture_cold_score_12345' })).toMatchObject({ status: 'scored' })
+  await releaseFinishedFixturePins(f)
+  await runLearnDueCron(f.t)
+}
+
 test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as const)('the due-work cron is inert with %s off', async gate => {
   const f = await fixture()
-  await f.seal()
+  await settleColdForDueWorkTest(f)
   const before = await f.opportunities()
   const work = (await f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId', q => q.eq('userId', userId)).first()))!
   const slot = before.find(row => row.horizonDays === 7)!
@@ -1708,7 +1773,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     return { value, metrics: await ctx.meta.getTransactionMetrics() }
   })
   expect(checked.value).toMatchObject({ status: 'disabled', scheduledLearners: 0 })
-  expect(checked.metrics.databaseQueries.used).toBe(0)
+  expect(checked.metrics.databaseQueries.used).toBe(2)
   expect(checked.metrics.documentsWritten.used).toBe(0)
   expect(checked.metrics.functionsScheduled.used).toBe(0)
   expect(await f.opportunities()).toEqual(before)
@@ -1729,7 +1794,7 @@ test.each(['responses', 'enrollment', 'delivery', 'protocol', 'feature'] as cons
     await enqueueLearnDueWork(ctx, { userId, key: 'disabled', kind: 'owner', dueAt: Date.now() })
     return ctx.meta.getTransactionMetrics()
   })
-  expect(durable.databaseQueries.used).toBe(0)
+  expect(durable.databaseQueries.used).toBe(1)
   expect(durable.documentsWritten.used).toBe(0)
   expect(durable.functionsScheduled.used).toBe(0)
 })
@@ -1784,8 +1849,8 @@ test('due-work fan-out is bounded, single-flight and idempotent under duplicate 
   for (let index = 0; index < 33; index++) expect(visited.has(`https://cron.example|bounded-${index}`)).toBe(true)
   expect(closed.filter(row => row.name.includes('continueDelayedCheckSweep'))).toHaveLength(3)
   expect(await f.t.run(ctx => ctx.db.query('learnMeasurementDueWorkCursors').take(2))).toEqual([expect.objectContaining({ through: slot.openAt, leaseId: null })])
-  const sessions = await f.t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_assessmentPurpose', q =>
-    q.eq('userId', userId).eq('studyPlanRevisionId', f.graph.studyPlanRevisionId).eq('assessmentPurpose', 'measurement_delayed')).take(4))
+  const sessions = (await f.t.run(ownerSessions)).filter(row =>
+    row.studyPlanRevisionId === f.graph.studyPlanRevisionId && row.assessmentPurpose === 'measurement_delayed')
   expect(sessions).toHaveLength(1)
   const events = await f.t.run(ctx => ctx.db.query('learnActivityEvents').withIndex('by_userId_and_dedupeKeyHash', q => q.eq('userId', userId)).take(16))
   expect(events.filter(row => 'assessmentOpportunityId' in row && row.assessmentOpportunityId === slot._id)).toHaveLength(1)
@@ -1793,8 +1858,7 @@ test('due-work fan-out is bounded, single-flight and idempotent under duplicate 
 
 test('a due-work tick with nothing due schedules no learner work', async () => {
   const f = await fixture()
-  await f.seal()
-  await runLearnDueCron(f.t)
+  await settleColdForDueWorkTest(f)
   const before = await f.t.run(ctx => ctx.db.query('learnMeasurementSourceWatermarks').withIndex('by_userId', q => q.eq('userId', userId)).unique())
   expect(before?.dueWorkThrough).toBe(Date.now())
   for (let minute = 1; minute <= 3; minute++) {
@@ -1811,15 +1875,14 @@ test('a due-work tick with nothing due schedules no learner work', async () => {
 
 test('a disabled measurement catalogue retains work with backoff until it is enabled again', async () => {
   const f = await fixture()
-  await f.seal()
-  await runLearnDueCron(f.t)
+  await settleColdForDueWorkTest(f)
   const catalog = (await f.t.run(ctx => ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique()))!
   await f.t.run(ctx => ctx.db.patch(catalog._id, { measurementCapability: { enabled: false } }))
   const slot = (await f.opportunities()).find(row => row.horizonDays === 7)!
   vi.setSystemTime(slot.openAt)
   const due = await measuredTick(f)
-  expect(due.value).toMatchObject({ status: 'scheduled', scheduledLearners: 2 })
-  expect(ownerJobs(await pendingJobs(f))).toHaveLength(2)
+  expect(due.value).toMatchObject({ status: 'scheduled', scheduledLearners: 1 })
+  expect(ownerJobs(await pendingJobs(f))).toHaveLength(1)
   await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
   expect((await f.opportunities()).find(row => row._id === slot._id)).toMatchObject({ phase: 'preparing', operationalEligibility: 'blocked', reasonCode: 'not_admitted' })
   const pending = () => f.t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_state_and_dueAt', q =>
@@ -1887,7 +1950,7 @@ test.each(['start', 'acceptance'] as const)('older 65-row ordinary content is ex
     oldPublication.mockRestore()
     await expect(f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)).rejects.toThrow('Learn application delivery unavailable: item_evidence_limit')
     expect((await f.opportunities()).filter(row => row.purpose.kind === 'independent_application')).toEqual([])
-    expect(await f.t.run(ctx => ctx.db.get(f.graph.studySessionId))).toMatchObject({ status: 'ready', revision: 2 })
+    expect(await f.t.run(ctx => getLearnSession(ctx, f.graph.studySessionId))).toMatchObject({ status: 'ready', revision: 2 })
   } else {
     await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)
     oldPublication.mockRestore()
@@ -1969,4 +2032,32 @@ test.each([false, true])('strict descendants promote ancestor budget propagation
     await strict.db.get(f.graph.sourceSnapshotId)
     return await privacyRead(parent, userId, ['ancestor-budget'], null, () => strict.db.get(f.graph.sourceExcerptId))
   })).rejects.toThrow('Learn source validation budget exhausted')
+})
+
+test('legacy delayed overflow grants neither a Today route nor a lesson lock', async () => {
+  const f = await fixture()
+  const { today, before } = await openDelayedCheck(f, 7, false)
+  await f.t.run(async ctx => {
+    const ledger = (await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+    await ctx.db.patch(ledger._id, { entries: [] })
+    await ctx.db.patch(before._id, { todayAdmission: undefined })
+    const { _id, _creationTime, todayAdmission: _admission, ...legacy } = before
+    for (let index = 0; index < 75; index++) await ctx.db.insert('learnAssessmentOpportunities', {
+      ...legacy, delayedCheckId: `legacy-overflow-${index}`,
+    })
+  })
+  const projected = await f.owner.query(api.learnV2Today.getToday, {})
+  expect(projected).not.toHaveProperty('admittedChecks')
+  expect(await f.owner.query(api.learnV2Assessments.getAssessment, { version: LEARN_V2_PUBLIC_API_VERSION,
+    assessmentOpportunityId: before._id })).toMatchObject({ status: 'unavailable' })
+  const started = await f.owner.mutation(api.learnV2SessionContent.startStudySession, {
+    studySessionId: today.sessionId, expectedSessionRevision: today.sessionRevision, expectedContentRevision: today.content.revision,
+    idempotencyKey: 'legacy_check_denied_1234567890',
+  })
+  expect(started).toMatchObject({ status: 'assessment', assessment: { kind: 'blocked' }, deliveryGrant: null })
+  expect(await f.owner.mutation(api.learnV2SessionContent.startStudySession, f.request)).toMatchObject({ status: 'in_progress' })
+  const teaching = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+    studySessionId: f.graph.studySessionId, idempotencyKey: 'legacy_overflow_teaching_1234567890',
+  })
+  expect(JSON.stringify(teaching)).toContain('TEACHING-CANARY-explanation')
 })

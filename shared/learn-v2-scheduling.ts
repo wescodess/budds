@@ -99,6 +99,7 @@ export type StudySessionReflowInput = {
   version: 'learn-v2.session-reflow-input.v1'
   nowUtcMs: number
   schedulingInput: StudyPlanSchedulingInput
+  preserveAcceptedReviewTiming?: boolean
   sessions: Array<{
     id: string
     placementId: string
@@ -386,8 +387,10 @@ export function rescheduleStudySessions(input: StudySessionReflowInput): StudySe
       const intervalDays = intervalMatch ? Number(intervalMatch[1]) : Number.NaN
       const finalLearningId = finalLearningByObjective.get(session.objectiveId)
       const finalLearningCompletion = finalLearningId ? completionBySessionId.get(finalLearningId) : undefined
-      if (!Number.isSafeInteger(intervalDays) || intervalDays < 1 || finalLearningCompletion === undefined) throw new Error('Review placement is missing its calendar-day scheduling pin')
-      earliestLocalDate = addDays(localDateAt(finalLearningCompletion, schedulingInput.timezone), intervalDays)
+      if (finalLearningCompletion !== undefined && Number.isSafeInteger(intervalDays) && intervalDays >= 1)
+        earliestLocalDate = addDays(localDateAt(finalLearningCompletion, schedulingInput.timezone), intervalDays)
+      else if (input.preserveAcceptedReviewTiming) earliestLocalDate = localDateAt(session.scheduledStartAt, schedulingInput.timezone)
+      else throw new Error('Review placement is missing its calendar-day scheduling pin')
     }
     const placed = placeTask({
       id: session.placementId,
@@ -480,7 +483,7 @@ function smallestAlternatives(input: StudyPlanSchedulingInput, requiredMinutes: 
   return alternatives
 }
 
-function scheduleStudyPlanInternal(input: StudyPlanSchedulingInput, includeAlternatives: boolean): StudyPlanScheduleResult {
+export function validateStudyPlanSchedulingInput(input: StudyPlanSchedulingInput) {
   if (input.version !== 'learn-v2.schedule-input.v1') throw new Error('Unsupported scheduling input version')
   assertTimezone(input.timezone)
   if (!Number.isSafeInteger(input.nowUtcMs)) throw new Error('nowUtcMs must be an explicit UTC millisecond instant')
@@ -503,7 +506,11 @@ function scheduleStudyPlanInternal(input: StudyPlanSchedulingInput, includeAlter
   const startDate = parseDate(input.startLocalDate, 'Start date')
   const targetDate = input.targetLocalDate ? parseDate(input.targetLocalDate, 'Target date') : null
   if (targetDate && targetDate.compare(startDate) < 0) throw new Error('Target date must not precede the start date')
-  const horizonEnd = targetDate ?? startDate.add({ days: MAX_PLANNING_DAYS - 1 })
+  return { startDate, targetDate, horizonEnd: targetDate ?? startDate.add({ days: MAX_PLANNING_DAYS - 1 }) }
+}
+
+function scheduleStudyPlanInternal(input: StudyPlanSchedulingInput, includeAlternatives: boolean): StudyPlanScheduleResult {
+  const { startDate, targetDate, horizonEnd } = validateStudyPlanSchedulingInput(input)
   const { segments, buffers, totalAvailableMinutes, usableMinutesAfterBuffer } = planningSegments(input, horizonEnd)
   const objectives = sortedObjectives(input)
   const placements: StudyPlacement[] = []

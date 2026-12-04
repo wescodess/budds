@@ -3,6 +3,7 @@ import { ConvexError, v } from 'convex/values'
 import { hasLearnV2Access } from './learnV2Access'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
+import type { Doc } from '../_generated/dataModel'
 
 export type AdaptiveLearnFallbackRoute =
   | { name: 'app-learn', href: '/app/learn?legacy=v2', label: 'Open V2 learning plans' }
@@ -26,14 +27,14 @@ async function fallbackRoute(ctx: QueryCtx | MutationCtx, tokenIdentifier?: stri
     : CLASSIC_LEARN_FALLBACK_ROUTE
 }
 
-export async function hasAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string): Promise<boolean> {
-  if (hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-adaptive-access'], false,
+export async function hasAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string, observeOwner?: (owner: Doc<'users'> | null) => void): Promise<boolean> {
+  if (!observeOwner && hasMeasurementReadContext(ctx, tokenIdentifier)) return await privacyRead(ctx, tokenIdentifier, ['learn-adaptive-access'], false,
     async scoped => await currentAdaptiveExperienceAccess(scoped, tokenIdentifier))
-  return await currentAdaptiveExperienceAccess(ctx, tokenIdentifier)
+  return await currentAdaptiveExperienceAccess(ctx, tokenIdentifier, observeOwner)
 }
 
-async function currentAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string) {
-  if (!(await hasLearnV2Access(ctx, tokenIdentifier))) return false
+async function currentAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string, observeOwner?: (owner: Doc<'users'> | null) => void) {
+  if (!(await hasLearnV2Access(ctx, tokenIdentifier, observeOwner))) return false
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier)).unique()
   return user?.learnAdaptiveExperienceEntitlement?.enabled === true
 }
@@ -47,9 +48,10 @@ export async function getAdaptiveLearnPublicStatus(ctx: QueryCtx | MutationCtx):
     fallbackRoute: await fallbackRoute(ctx, identity?.tokenIdentifier) }
 }
 
-async function requireAdaptiveAccess(ctx: QueryCtx | MutationCtx): Promise<string> {
+async function requireAdaptiveAccess(ctx: QueryCtx | MutationCtx, observeOwner?: (owner: Doc<'users'> | null) => void): Promise<string> {
   const identity = await ctx.auth.getUserIdentity()
-  if (!identity || !(await hasAdaptiveExperienceAccess(ctx, identity.tokenIdentifier))) {
+  if (!identity || !(observeOwner ? await currentAdaptiveExperienceAccess(ctx, identity.tokenIdentifier, observeOwner)
+    : await hasAdaptiveExperienceAccess(ctx, identity.tokenIdentifier))) {
     throw new ConvexError({ code: 'adaptive_access_denied', message: 'Adaptive Learn access denied',
       fallbackRoute: await fallbackRoute(ctx, identity?.tokenIdentifier) })
   }
@@ -57,7 +59,7 @@ async function requireAdaptiveAccess(ctx: QueryCtx | MutationCtx): Promise<strin
 }
 
 export const requireAdaptiveQueryAccess = async (ctx: QueryCtx) => await requireAdaptiveAccess(ctx)
-export const requireAdaptiveMutationAccess = async (ctx: MutationCtx) => await requireAdaptiveAccess(ctx)
+export const requireAdaptiveMutationAccess = async (ctx: MutationCtx, observeOwner?: (owner: Doc<'users'> | null) => void) => await requireAdaptiveAccess(ctx, observeOwner)
 export const requireAdaptiveJobAdmission = async (ctx: MutationCtx) => await requireAdaptiveAccess(ctx)
 
 // Actions cannot read Convex state directly. This is the one internal adapter

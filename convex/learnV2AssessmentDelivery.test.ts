@@ -5,12 +5,12 @@ import { api } from './_generated/api'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { assessmentDeliveryFixture, deliveryIdentity, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 
-const policy = vi.hoisted(() => ({ responses: true, protocol: null as unknown }))
+const policy = vi.hoisted(() => ({ responses: true, delivery: false, protocol: null as unknown }))
 const measurement = (anyApi as unknown as ApiFromModules<{ learnV2Measurement: typeof import('./learnV2Measurement') }>).learnV2Measurement
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, enrollment: true,
-    get responses() { return policy.responses } } }
+    get responses() { return policy.responses }, get delivery() { return policy.delivery } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -19,7 +19,7 @@ vi.mock('./lib/learnV2MeasurementAssignment', async original => {
 
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(Date.parse('2027-03-07T15:00:00Z'))
-  policy.responses = true; policy.protocol = syntheticDeliveryProtocol()
+  policy.responses = true; policy.delivery = false; policy.protocol = syntheticDeliveryProtocol()
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
@@ -52,6 +52,20 @@ test('readiness is metadata-only; a lost grant and another tab recover exactly o
   const grants = await f.t.run(ctx => ctx.db.query('learnAssessmentExposures').withIndex('by_userId_and_assessmentOpportunityId', q => q.eq('userId', deliveryIdentity.tokenIdentifier).eq('assessmentOpportunityId', f.opportunity._id)).take(8))
   expect(grants).toHaveLength(1)
   expect(grants[0]).toMatchObject({ provenanceVersion: 'learn-v2.assessment-delivery.today.v1', status: 'granted' })
+})
+
+test.each([false, true])('granting a pre-pin cold check uses delivery pin authority enabled=%s', async enabled => {
+  policy.responses = false
+  const f = await fixture()
+  expect(f.opportunity.workPlanPinId).toBeUndefined()
+  policy.responses = true
+  policy.delivery = enabled
+  expect(await f.owner.mutation(api.learnV2Assessments.grantAssessmentDelivery, f.request)).toMatchObject({ status: 'granted' })
+  const row = (await f.t.run(ctx => ctx.db.get(f.opportunity._id)))!
+  if (enabled) {
+    expect(row.workPlanPinId).toBeDefined()
+    expect(await f.t.run(ctx => ctx.db.get(row.workPlanPinId!))).toMatchObject({ assessmentOpportunityId: row._id })
+  } else expect(row.workPlanPinId).toBeUndefined()
 })
 
 test('source revocation invalidates grant replay and redisclosure without restoring consumption', async () => {

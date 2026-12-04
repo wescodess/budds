@@ -172,10 +172,17 @@ describe('Learn V2 study-plan preview and acceptance', () => {
       await ctx.db.patch(rows[1]!._id, { status: 'in_progress', scheduledStartAt: 1, scheduledEndAt: 1 + 30 * 60_000 })
       await ctx.db.patch(rows[2]!._id, { status: 'planned', scheduledStartAt: Date.UTC(2030, 8, 17, 13), scheduledEndAt: Date.UTC(2030, 8, 17, 13, 30) })
     })
+    await setup.t.run(ctx => ctx.db.patch(rows[3]!._id, { status: 'ready', scheduledStartAt: 1, scheduledEndAt: 1 + 30 * 60_000 }))
+    const replayedExpiry = { studySessionId: rows[3]!._id, expectedSessionRevision: rows[3]!.revision,
+      idempotencyKey: 'expire-before-reflow' }
+    const expiry = await setup.owner.mutation(api.learnV2Plans.markStudySessionMissed, replayedExpiry)
+    expect(expiry).toMatchObject({ status: 'missed' })
+    expect(await setup.owner.mutation(api.learnV2Plans.markStudySessionMissed, replayedExpiry)).toEqual(expiry)
     const expired = await setup.owner.mutation(api.learnV2Plans.markExpiredSessionsMissed, { learningVoidId: setup.learningVoid._id, idempotencyKey: 'expire' })
     expect(expired.missedSessionIds).toContain(rows[0]!._id)
     expect(expired.missedSessionIds).not.toContain(rows[1]!._id)
     const reflow = await setup.owner.mutation(api.learnV2Plans.reflowFutureIncomplete, { studyPlanRevisionId: preview!._id as Id<'studyPlanRevisions'>, expectedPlanRecordRevision: 2, idempotencyKey: 'reflow' })
+    await expect(setup.owner.mutation(api.learnV2Plans.markStudySessionMissed, replayedExpiry)).rejects.toThrow(/not current/)
     expect(reflow.preservedSessionIds).toContain(rows[1]!._id)
     expect(reflow.changedSessionIds).toEqual(expect.arrayContaining([rows[0]!._id, rows[2]!._id]))
     expect(await setup.t.run(ctx => ctx.db.get(rows[2]!._id))).toMatchObject({ status: 'needs_reschedule', auditReasonCode: 'future_incomplete_reflow' })

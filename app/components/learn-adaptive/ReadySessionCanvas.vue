@@ -5,6 +5,7 @@ import { useAdaptiveResponseDraft } from '~/composables/useAdaptiveResponseDraft
 import { useAdaptiveComparisonDraft } from '~/composables/useAdaptiveComparisonDraft'
 import { useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/composables/useCanvasCheck'
 import { canvasCheckBinding, type CanvasCheckProjection } from '~/utils/learn-canvas-check'
+import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
 import { adaptiveActivityFallbackForReason, type AdaptiveActivityValidationReason, type ValidatedAdaptiveActivityPrimitive } from '~~/shared/learn-adaptive-activity-registry'
 import { resolveAdaptiveActivityRenderer } from '~~/shared/learn-adaptive-renderer-contract'
@@ -247,7 +248,8 @@ async function recordWorkedExampleGuidance() {
   exampleRevealPending.value = true
   error.value = null
   try {
-    const result = await assistanceMutation.mutate({ studySessionId: props.canvas.session.studySessionId as never, expectedSessionRevision: sessionRevision.value, kind: 'answer_reveal' }) as { revision: number }
+    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(props.canvas.session.studySessionId, sessionRevision.value,
+      'answer_reveal', props.canvas.assessment?.assessmentOpportunityId)) as { revision: number }
     sessionRevision.value = Math.max(sessionRevision.value, result.revision)
     exampleRevealed.value = true
     notice.value = 'Worked example revealed and recorded as guided support, not an independent attempt.'
@@ -362,7 +364,8 @@ async function assistance(kind: 'substantive_hint' | 'answer_reveal') {
   if (!isOnline.value || busy.value || !started.value || staged.value) return
   busy.value = true; error.value = null
   try {
-    const result = await assistanceMutation.mutate({ studySessionId: props.canvas.session.studySessionId as never, expectedSessionRevision: sessionRevision.value, kind }) as { revision: number, assistance: { content: string } }
+    const result = await assistanceMutation.mutate(studySessionAssistanceArgs(props.canvas.session.studySessionId, sessionRevision.value,
+      kind, props.canvas.assessment?.assessmentOpportunityId)) as { revision: number, assistance: { content: string } }
     sessionRevision.value = Math.max(sessionRevision.value, result.revision)
     assistanceText.value = result.assistance.content
     notice.value = kind === 'substantive_hint' ? 'Hint added.' : 'Worked example revealed.'
@@ -384,6 +387,7 @@ async function score(snapshot = authoritativeSavedResponse.value) {
       expectedPlanRecordRevision: props.canvas.session.planRecordRevision,
       expectedBlueprintRecordRevision: props.canvas.session.blueprintRecordRevision,
       response: scoringSnapshot.response, confidence: scoringSnapshot.confidence, idempotencyKey: scoreKey.value,
+      ...assessmentAddress(props.canvas.assessment?.assessmentOpportunityId),
     }) as { kind: string, status?: string, code?: string, retryable?: boolean }
     if (result.kind !== 'accepted') {
       if (result.code === 'provider_outcome_requires_reconciliation') {
@@ -419,6 +423,7 @@ async function submit() {
       studySessionId: props.canvas.session.studySessionId as never,
       expectedSessionRevision: sessionRevision.value, expectedRevision: threadRevision.value,
       response: submissionSnapshot.response, confidence: submissionSnapshot.confidence, idempotencyKey: stageKey.value,
+      ...assessmentAddress(props.canvas.assessment?.assessmentOpportunityId),
     }) as { kind: string, revision?: number } | undefined
     if (!result) throw new Error('Submission did not confirm')
     if (result.kind !== 'ok') {

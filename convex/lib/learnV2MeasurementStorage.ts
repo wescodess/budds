@@ -136,6 +136,7 @@ export const measurementFamilyFields = {
   validationId: v.optional(v.id('learnMeasurementValidations')), validationArtifactDigest: v.string(),
   status: v.union(v.literal('provisional_equivalent'), v.literal('empirically_supported'), v.literal('quarantined'), v.literal('retired')),
   reasonCode: v.string(),
+  hasTodayAuthorities: v.optional(v.literal(true)),
 }
 export const measurementItemFields = {
   ...base, ...capability, ...evidenceState, familyId: v.id('learnMeasurementFamilies'), familyRevision: v.number(),
@@ -234,10 +235,16 @@ const purpose = v.union(
 )
 export const assessmentOpportunityFields = {
   ...base, ...v2Scope, ...evidenceState, delayedCheckId: v.string(), purpose, assessmentPins, scoringBinding,
+  workPlanPinId: v.optional(v.id('learnPlanWorkPins')),
   assignmentId: v.optional(v.id('learnMeasurementAssignments')), horizonDays: v.optional(horizon),
   phase: v.union(v.literal('preparing'), v.literal('ready'), v.literal('test_open'), v.literal('submitted_sealed'), v.literal('scoring_pending'), v.literal('scored_pass'), v.literal('scored_fail'), v.literal('retryable_failure'), v.literal('reconciliation_required'), v.literal('invalid'), v.literal('cancelled'), v.literal('abandoned')),
   revision: v.number(), eligibilityPolicyVersion: v.string(), operationalEligibility: v.union(v.literal('pending'), v.literal('eligible'), v.literal('blocked')),
   dueAt: v.optional(v.number()), openAt: v.number(), closeAt: v.number(), eligibleAt: v.optional(v.number()), reasonCode: v.optional(v.string()),
+  todayAdmission: v.optional(v.union(v.literal('scheduled'), v.literal('queued'), v.literal('waiting'), v.literal('deferred'), v.literal('open'), v.literal('closed'))),
+  todayCapacityWaited: v.optional(v.literal(true)),
+  todaySystemRefusal: v.optional(v.object({ refusedAt: v.number(), reasonCode: v.string() })),
+  todayDeliveryInterruptedAt: v.optional(v.number()),
+  todayWindowOutcome: v.optional(v.object({ closedAt: v.number(), reasonCode: v.string() })),
   deliveryGrantId: v.optional(v.id('learnAssessmentExposures')), submissionId: v.optional(v.id('learnResponses')),
   scoringJobId: v.optional(v.id('learnJobs')), authoritativeAttemptId: v.optional(v.id('masteryAttempts')),
   replacesOpportunityId: v.optional(v.id('learnAssessmentOpportunities')), replacementReason: v.optional(v.string()),
@@ -246,6 +253,53 @@ export const assessmentOpportunityFields = {
   firstSlotEpoch: v.optional(v.string()),
   deliveryPins: v.optional(v.object({ version: v.literal(LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION), confidenceRequested: v.boolean() })),
 }
+
+export const todayAdmissionLedgerFields = {
+  ...base, revision: v.number(),
+  capacityVerification: v.optional(v.object({
+    ledgerRevision: v.number(), authorityDigest: v.string(), afterRevision: v.number(), startedAt: v.number(),
+  })),
+  entries: v.array(v.object({
+    opportunityId: v.id('learnAssessmentOpportunities'), assignmentId: v.id('learnMeasurementAssignments'),
+    authorityId: v.id('learnMeasurementTodayAuthorities'), authorityRevision: v.number(), revision: v.number(),
+    availabilityGenerationId: v.optional(v.id('learnMeasurementTodayAvailability')),
+    learningVoidId: v.id('learningVoids'), objectiveId: v.id('learnObjectives'),
+    studySessionId: v.id('studySessions'), sessionContentId: v.id('sessionContent'), sessionRevision: v.number(),
+    surface: v.union(v.literal('today'), v.literal('canvas')), bindingDigest: v.string(),
+    openAt: v.number(), closeAt: v.number(), admittedAt: v.number(), minimumPlayableMs: v.number(),
+    protocolDigest: v.string(), playableUntil: v.number(), canvasGateDigest: v.optional(v.string()), canvasSubject: v.optional(v.string()),
+    canvasThreadId: v.optional(v.id('learningThreads')),
+    grantId: v.optional(v.id('learnAssessmentExposures')), presentedAt: v.optional(v.number()),
+    presentationAfterRevision: v.optional(v.number()),
+  })),
+}
+
+export const todayAuthorityFields = {
+  ...base, learningVoidId: v.id('learningVoids'), opportunityId: v.id('learnAssessmentOpportunities'),
+  revision: v.number(), dependencyKeys: v.array(v.string()), invalidatedAt: v.optional(v.number()),
+  studyPlanId: v.id('studyPlans'), activePlanRevisionId: v.id('studyPlanRevisions'), planDistance: v.number(),
+  originPlanRevisionId: v.optional(v.id('studyPlanRevisions')), originPlanRecordRevision: v.optional(v.number()),
+  activePlanRecordRevision: v.optional(v.number()), headSupersededAt: v.optional(v.number()),
+  deadlineEvidenceDigest: v.optional(v.string()), evidenceWithdrawnAt: v.optional(v.number()), voidArchivedAt: v.optional(v.number()),
+  teachingScope: v.optional(v.object({ folders: v.array(v.string()), ancestors: v.array(v.string()), sourceDigests: v.array(v.string()) })),
+}
+
+const todayWindowEventFields = {
+  ...base, learningVoidId: v.id('learningVoids'), opportunityId: v.id('learnAssessmentOpportunities'), effectiveAt: v.number(),
+  eventKey: v.optional(v.string()),
+}
+export const todayWindowEventValidator = v.union(
+  v.object({ ...todayWindowEventFields, kind: v.literal('admitted'), openAt: v.number(), closeAt: v.number(), minimumPlayableMs: v.number(),
+    bindingDigest: v.string(), lineageDigest: v.string(), evidenceDigest: v.string(),
+    indexingDocumentIds: v.array(v.id('documents')),
+    availabilityGenerationId: v.id('learnMeasurementTodayAvailability'), generationStartedAt: v.number(), resumedAfterShutdown: v.boolean(),
+    surface: v.union(v.literal('today'), v.literal('canvas')), protocolDigest: v.string(), canvasGateDigest: v.optional(v.string()),
+    canvasSubject: v.optional(v.string()), playableUntil: v.number() }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('presented'), bindingDigest: v.string() }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('lineage'), lineageDigest: v.string() }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('interrupted'), cause: v.union(v.literal('authority'), v.literal('delivery'), v.literal('indexing'), v.literal('binding')) }),
+  v.object({ ...todayWindowEventFields, kind: v.literal('refused') }),
+)
 export const assessmentExposureFields = {
   ...base, caseId: v.optional(v.id('learnAssessmentCases')), itemId: v.optional(v.id('learnMeasurementItems')),
   itemRevision: v.optional(v.number()), familyId: v.optional(v.id('learnMeasurementFamilies')), formLabel: v.optional(v.string()),
@@ -386,6 +440,7 @@ export const reportWatermarkFields = {
   ...base, sequence: v.number(), sourceVersion: v.literal(LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION),
   dueWorkThrough: v.union(v.number(), v.null()), historyCoverage: v.union(v.literal('complete'), v.literal('unknown')), updatedAt: v.number(),
   reportRevokedAt: v.optional(v.number()),
+  todayLedgerId: v.optional(v.id('learnMeasurementTodayLedgers')),
 }
 export const reportRunFields = {
   ...base, cohortVersion: v.string(), epoch: v.string(), protocolVersion: v.string(), baselineSha: v.string(),

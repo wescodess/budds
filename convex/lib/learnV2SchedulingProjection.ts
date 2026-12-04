@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { StudyPlanSchedulingInput, StudyPlanScheduleResult, StudyPlacement, StudySessionReflowResult } from '../../shared/learn-v2-scheduling'
+import { validateStudyPlanSchedulingInput } from '../../shared/learn-v2-scheduling'
 
 // Writers validate scheduling policy. Readers allowlist its data without adding policy limits.
 export const schedulingPreferences = z.object({
@@ -10,12 +11,35 @@ export const schedulingPreferences = z.object({
   blackoutDates: z.array(z.string()), reviewIntervalsDays: z.array(z.number()),
 }) satisfies z.ZodType<Omit<StudyPlanSchedulingInput, 'nowUtcMs' | 'objectives' | 'retainedReviews'>>
 
+const schedulingNowUtcMs = z.number()
+const schedulingObjectives = z.array(z.object({ id: z.string(), order: z.number(), estimatedMinutes: z.number(), prerequisiteIds: z.array(z.string()),
+  priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']) }))
+const schedulingRetainedReviews = z.array(z.object({ objectiveId: z.string(), independentLocalDate: z.string(), durationMinutes: z.number().optional() }))
+
+const completeSchedulingInput = schedulingPreferences.extend({
+  nowUtcMs: schedulingNowUtcMs,
+  objectives: schedulingObjectives,
+  retainedReviews: schedulingRetainedReviews,
+}) satisfies z.ZodType<StudyPlanSchedulingInput>
+
 const schedulingInput = schedulingPreferences.extend({
-  nowUtcMs: z.number().optional().catch(undefined),
-  objectives: z.array(z.object({ id: z.string(), order: z.number(), estimatedMinutes: z.number(), prerequisiteIds: z.array(z.string()),
-    priority: z.enum(['prerequisite_remediation', 'new_learning', 'optional_enrichment']) })).optional().catch(undefined),
-  retainedReviews: z.array(z.object({ objectiveId: z.string(), independentLocalDate: z.string(), durationMinutes: z.number().optional() })).optional().catch(undefined),
-}) satisfies z.ZodType<Omit<StudyPlanSchedulingInput, 'nowUtcMs' | 'objectives' | 'retainedReviews'> & Partial<StudyPlanSchedulingInput>>
+  nowUtcMs: schedulingNowUtcMs.optional().catch(undefined),
+  objectives: schedulingObjectives.optional().catch(undefined),
+  retainedReviews: schedulingRetainedReviews.optional().catch(undefined),
+})
+
+export function readReflowSchedulingSnapshot(value: string | undefined) {
+  if (!value) return null
+  try {
+    const input: unknown = JSON.parse(value)
+    const parsed = completeSchedulingInput.safeParse(input)
+    if (!parsed.success) return null
+    validateStudyPlanSchedulingInput(parsed.data)
+    return storedOrder(input, parsed.data) as StudyPlanSchedulingInput
+  } catch {
+    return null
+  }
+}
 
 const placement = z.object({
   id: z.string(), kind: z.enum(['learning', 'review', 'retained_review']), objectiveId: z.string(),
@@ -43,6 +67,17 @@ const schedulingResult = schedulingResultSummary.extend({
 }) satisfies z.ZodType<StudyPlanScheduleResult>
 const reflowResult = z.object({ version: z.literal('learn-v2.session-reflow.v1'), replacements: z.array(placement),
   replacedSessionIds: z.array(z.string()), preservedSessionIds: z.array(z.string()) }) satisfies z.ZodType<StudySessionReflowResult>
+const preservedReflowSessions = reflowResult.pick({ version: true, preservedSessionIds: true })
+
+export function readPreservedReflowSessionIds(snapshot: string | undefined) {
+  if (!snapshot) return undefined
+  try {
+    return preservedReflowSessions.safeParse(JSON.parse(snapshot)).data?.preservedSessionIds
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    return undefined
+  }
+}
 
 function storedOrder(raw: unknown, safe: unknown): unknown {
   if (Array.isArray(raw) && Array.isArray(safe)) return safe.map((value, index) => storedOrder(raw[index], value))

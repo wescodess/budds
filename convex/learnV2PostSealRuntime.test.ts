@@ -4,6 +4,7 @@ import { api, internal } from './_generated/api'
 import { getFunctionName, makeFunctionReference } from 'convex/server'
 import type { Doc } from './_generated/dataModel'
 import { assessmentDeliveryFixture, deliveryIdentity, publishDeliveryTeaching, syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { runLearnDueCron } from '../tests/fixtures/learn-v2-due-cron'
 import { prepareAndRegisterInstructionalArtifactsForOwner, instructionalReservationSemanticAdapter } from './lib/learnV2ArtifactLineage'
 import * as responsePrivacy from './lib/learnV2ResponsePrivacy'
 import * as helpAdmission from './lib/learnV2HelpAdmission'
@@ -343,16 +344,15 @@ test('a second open check on the same assignment blocks read, help, preparation 
   const f = await fixture({ score: true })
   await f.publish()
   expect(await f.help()).toMatchObject({ status: 'authorized' })
-  const secondId = await f.t.run(async ctx => {
-    const other = (await ctx.db.query('learnAssessmentOpportunities').take(8)).find(row => row._id !== f.opportunity._id)!
-    await ctx.db.patch(other._id, { phase: 'ready', openAt: Date.now(), closeAt: Date.now() + 1000 })
-    return other._id
-  })
+  const second = await f.t.run(async ctx => (await ctx.db.query('learnAssessmentOpportunities').take(8)).find(row => row.horizonDays === 7)!)
+  vi.setSystemTime(second.openAt)
+  await f.t.mutation(makeFunctionReference<'mutation', { userId: string, through: number }>('learnV2MeasurementDueWork:materializeDelayedCheckEligibility'),
+    { userId: deliveryIdentity.tokenIdentifier, through: Date.now() })
   expect(await f.read()).toEqual({ version, status: 'unavailable', reasonCode: 'test_open' })
   expect(await f.help()).toEqual({ version, status: 'denied', reasonCode: 'test_open' })
   expect(await f.help('fresh_key_while_open_123')).toMatchObject({ status: 'denied', reasonCode: 'test_open' })
   expect(await f.prepare()).toMatchObject({ status: 'unavailable', reasonCode: 'test_open' })
-  await f.t.run(ctx => ctx.db.patch(secondId, { phase: 'cancelled' }))
+  await f.t.run(ctx => ctx.db.patch(second._id, { phase: 'cancelled' }))
   expect(await f.help()).toMatchObject({ status: 'authorized' })
   expect(await f.t.run(ctx => ctx.db.query('learnPostSealHelpReceipts').take(8))).toHaveLength(1)
 })
@@ -497,14 +497,14 @@ test('account deletion drains runtime content, bindings, receipts, source links 
   }
 })
 
-test('entitlement revocation schedules bounded redaction and regrant cannot restore the withdrawn copies', async () => {
+test('entitlement revocation queues bounded redaction and regrant cannot restore the withdrawn copies', async () => {
   const f = await fixture({ score: true })
   await f.publish(); await f.help()
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: false })
   await expect(f.read()).rejects.toThrow(/access denied/)
   await expect(f.help()).rejects.toThrow(/access denied/)
   await f.t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: deliveryIdentity.tokenIdentifier, enabled: true })
-  await f.t.finishAllScheduledFunctions(() => vi.runAllTimers())
+  await runLearnDueCron(f.t)
   for (const table of ['learnPostSealTeachingSources', 'learnPostSealPracticeBindings', 'learnPostSealHelpReceipts'] as const) {
     for (const row of await f.t.run(ctx => ctx.db.query(table).take(8))) expect(row).toMatchObject({ evidenceStatus: 'evidence_unavailable', content: { status: 'purged' } })
   }
@@ -560,15 +560,15 @@ test.each(['same_case', 'reserved', 'unknown_lineage', 'foreign_slot', 'duplicat
   expect(await f.t.run(ctx => ctx.db.query('learnPostSealHelpReceipts').take(2))).toHaveLength(0)
 })
 
-test('unknown or overflowing relevant-check inventory withholds content and receipt replay', async () => {
+test('overflowing unadmitted Today checks do not withhold content or saved help', async () => {
   const f = await fixture()
   await f.help()
   await f.t.run(async ctx => {
     const original = (await ctx.db.query('learnAssessmentOpportunities').take(8)).find(row => row._id !== f.opportunity._id)!
     for (let i = 0; i < 9; i++) await ctx.db.insert('learnAssessmentOpportunities', { ...postSealApplicationFields(original), openAt: Date.now(), closeAt: Date.now() + 1000 })
   })
-  expect(await f.read()).toMatchObject({ status: 'unavailable', reasonCode: 'disclosure_unknown' })
-  expect(await f.help()).toMatchObject({ status: 'denied', reasonCode: 'disclosure_unknown' })
+  expect(await f.read()).toMatchObject({ status: 'available' })
+  expect(await f.help()).toMatchObject({ status: 'authorized' })
 })
 
 test.each(['preparing', 'ready'] as const)('future %s and expired check windows do not exhaust teaching, help or practice acceptance', async phase => {

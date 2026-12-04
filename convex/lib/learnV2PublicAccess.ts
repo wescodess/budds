@@ -1,3 +1,4 @@
+import { getLearnSession } from './learnV2SessionStates'
 import { LearnAccessError } from '../../shared/learn-v2-errors'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx, MutationCtx } from '../_generated/server'
@@ -31,7 +32,7 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
     if (!plan || plan.userId !== userId || plan.learningVoidId !== learningVoid._id
       || !revision || revision.userId !== userId || revision.studyPlanId !== plan._id || revision.learningVoidId !== learningVoid._id) deny()
     if (pins.kind === 'session') {
-      const [session, content] = await Promise.all([ctx.db.get(pins.studySessionId), ctx.db.get(pins.sessionContentId)])
+      const [session, content] = await Promise.all([getLearnSession(ctx, pins.studySessionId), ctx.db.get(pins.sessionContentId)])
       if (!session || session.userId !== userId || session.studyPlanRevisionId !== revision._id
         || !content || content.userId !== userId || content.studySessionId !== session._id
         || content.blueprintRevisionId !== blueprint._id) deny()
@@ -45,11 +46,13 @@ async function requireResponseScope(ctx: ReadContext, userId: string, row: Respo
   }
 }
 
-export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget) {
+export async function requireOwnedResponseTarget(ctx: ReadContext, userId: string, target: LearnResponseTarget,
+  onOwnedTarget?: (row: Doc<'learnAssessmentOpportunities'> | Doc<'learnResponseSlots'>) => void) {
   if (await requireAuth(ctx) !== userId) deny()
   const row = 'assessmentOpportunityId' in target
     ? await ctx.db.get(target.assessmentOpportunityId) : await ctx.db.get(target.responseSlotId)
-  if (!row) deny()
+  if (!row || row.userId !== userId) deny()
+  onOwnedTarget?.(row)
   await requireResponseScope(ctx, userId, row)
   return row
 }
@@ -60,7 +63,8 @@ export async function requireOwnedSubmission(ctx: ReadContext, submissionId: Id<
   if (!submission || submission.userId !== userId || !('assessmentOpportunityId' in submission)) deny()
   await requireResponseScope(ctx, userId, submission)
   const target = await requireOwnedResponseTarget(ctx, userId, { assessmentOpportunityId: submission.assessmentOpportunityId })
-  if (target.submissionId !== submission._id) deny()
+  if ('stage' in target || target.submissionId !== submission._id) deny()
+  return { userId, submission, opportunity: target }
 }
 
 function activeReportGrant(grant: Doc<'learnMeasurementReportViewerGrants'>, userId: string) {

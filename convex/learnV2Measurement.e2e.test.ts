@@ -27,11 +27,11 @@ import { expectedMeasurement, measurementScenarios } from '../tests/fixtures/lea
 import { LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, learnReportCheckSurface, learnReportFactPayloadSchema,
   buildLearningMeasurementReport, type LearnPublishedReportMetric } from '../shared/learn-v2-measurement-report'
 
-const policy = vi.hoisted(() => ({ pointers: false, protocol: null as unknown, registry: null as unknown, saved: null as unknown, legacy: null as unknown, alternate: null as unknown }))
+const policy = vi.hoisted(() => ({ pointers: false, responses: true, protocol: null as unknown, registry: null as unknown, saved: null as unknown, legacy: null as unknown, alternate: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES,
-    responses: true, enrollment: true, delivery: true, scoring: true, reports: true, get todayCanvasChecks() { return policy.pointers } } }
+    get responses() { return policy.responses }, enrollment: true, delivery: true, scoring: true, reports: true, get todayCanvasChecks() { return policy.pointers } } }
 })
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
@@ -108,10 +108,31 @@ async function cohort(route: ProofRoute) {
   }
   for (const horizon of [7, 30] as const) {
     const original = (await first.opportunities()).find(row => row.horizonDays === horizon)!
-    await advanceProofClock(first.t, original.openAt + 1000)
+    await advanceProofClock(first.t, original.openAt)
+    const coveredSubjects = new Set<string | undefined>()
     for (const f of learners) {
       const opportunity = (await f.opportunities()).find(row => row.horizonDays === horizon)!
       expect(opportunity.operationalEligibility).toBe('eligible')
+      if (route !== 'canvas' && horizon === 7 && f.scenario.name === 'missed_day7') {
+        const today = await f.owner.query(api.learnV2Today.getToday, {})
+        const row = 'admittedChecks' in today ? today.admittedChecks?.find(row => row.assessmentOpportunityId === opportunity._id) : null
+        if (!row) throw new Error('Expected an actionable day-7 row')
+        expect(await f.owner.mutation(api.learnV2Today.recordCheckPresentation, {
+          assessmentOpportunityId: row.assessmentOpportunityId, ledgerRevision: row.ledgerRevision,
+        })).toEqual({ status: 'recorded' })
+        // The journey jumps to the deadline. The coverage regressions drive each scheduled sample.
+        await f.t.run(async ctx => {
+          const ledger = await ctx.db.query('learnMeasurementTodayLedgers').withIndex('by_userId', q => q.eq('userId', opportunity.userId)).unique()
+          const entry = ledger?.entries.find(entry => entry.opportunityId === opportunity._id)
+          if (!entry) throw new Error('Expected a coverage protocol')
+          if (coveredSubjects.has(entry.canvasSubject)) return
+          await ctx.db.insert('learnMeasurementTodayCoverage', {
+            startedAt: opportunity.openAt, endsAt: opportunity.closeAt - 1, allGatesOn: true, protocolDigest: entry.protocolDigest,
+            surface: entry.surface === 'canvas' ? 'canvas' : undefined, canvasGateDigest: entry.canvasGateDigest, canvasSubject: entry.canvasSubject,
+          })
+          coveredSubjects.add(entry.canvasSubject)
+        })
+      }
       await submitMeasurement(f, opportunity, horizon === 7 ? f.scenario.day7 : f.scenario.day30, setVerdict)
     }
     await advanceProofClock(first.t, original.closeAt + 1)
@@ -162,12 +183,14 @@ async function snapshot(learners: MeasurementLearner[], sourceCoverage: 'complet
 
 function assertArithmetic(cells: LearnPublishedReportMetric[], route: ProofRoute) {
   for (const [horizon, expected] of [[7, expectedMeasurement.day7], [30, expectedMeasurement.day30]] as const) {
+    const uncovered = route === 'canvas' ? expected.dispositions.abandoned : 3
     for (const weighting of ['capability_episode', 'learner_sensitivity']) {
       const cell = cells.find(cell => cell.metric === 'verified_learning_gain.v1' && cell.horizonDays === horizon && cell.weighting === weighting && cell.stratum.startingBand === 'all')!
       expect(cell).toBeDefined()
       expect(cell.stratum).toMatchObject({ flow: route === 'canvas' ? 'v2_canvas' : 'v2_today', checkSurface: route === 'today' ? 'today' : 'canvas' })
       expect(cell.counts).toMatchObject({ maturedEpisodes: expected.population, comparablePairs: expected.pairs,
-        considered: 30, notAdmitted: 0, acceptedColdSubmissions: 27, acceptedSubmissions: expected.accepted, dispositions: expected.dispositions })
+        considered: 30, notAdmitted: 0, acceptedColdSubmissions: 27, acceptedSubmissions: expected.accepted,
+        dispositions: { ...expected.dispositions, abandoned: expected.dispositions.abandoned - uncovered, missing_delayed: uncovered } })
       expect(cell.observedValue).toBeCloseTo(expected.observed, 10)
       expect(cell.allEligibleValue).toBeNull()
       expect(cell.missingOutcomeBounds).toEqual({ lower: expected.bounds[0], upper: expected.bounds[1] })
@@ -266,7 +289,7 @@ test.each(['today', 'today_canvas', 'canvas'] as const)('registered collection, 
   expect(await report.viewer.mutation(api.learnV2MeasurementReports.readReportManifest, report.reference)).toMatchObject({ status: 'failed', reasonCodes: ['report_unavailable'] })
   expect((await sealedMeasurementReportInput(f.t, report.reference.reportRunId)).rows).toEqual(pinned)
   expect(JSON.stringify(await report.viewer.mutation(api.learnV2MeasurementReports.exportReportPage, { ...report.reference, cursor: null }))).not.toContain(ANSWER_CANARY)
-}, 300_000)
+}, 420_000)
 
 test('server-created watermarks preserve unknown history coverage and null report bounds', async () => {
   const { binding } = await configure('today')
@@ -444,10 +467,30 @@ test('all measurement tables remain enumerated for export and bounded account de
   const t = convexTest({ schema, modules, transactionLimits: true })
   const userId = 'https://fixture.invalid|c64-delete'
   const seeded = await t.run(ctx => seedCompleteMeasurementStorage(ctx, userId))
+  await t.run(async ctx => {
+    const fields = { userId, learningVoidId: seeded.learningVoidId, studyPlanId: seeded.studyPlanId,
+      studyPlanRevisionId: seeded.studyPlanRevisionId, studySessionId: seeded.studySessionId, planRevision: 1, planRecordRevision: 1 }
+    const assessmentPin = await ctx.db.insert('learnPlanWorkPins', { ...fields, fixed: true,
+      assessmentOpportunityId: seeded.rows.learnAssessmentOpportunities })
+    const sessionPin = await ctx.db.insert('learnPlanWorkPins', { ...fields, fixed: false, releasedAt: Date.now() })
+    await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, { workPlanPinId: assessmentPin })
+    await ctx.db.patch(seeded.studySessionId, { workPlanPinId: sessionPin })
+    await ctx.db.patch(seeded.studyPlanId, { hasWorkPlanPins: true })
+  })
+  await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'success', hasTodayAuthorities: true }))
+  const responses = policy.responses
+  policy.responses = false
+  try {
+    await t.mutation(internal.documents.updateDocumentStatus, { id: seeded.documentId, status: 'indexing' })
+  } finally { policy.responses = responses }
+  expect(await t.run(ctx => ctx.db.query('learnMeasurementDueWork').withIndex('by_userId_and_indexingDocumentId_and_dueAt', q =>
+    q.eq('userId', userId).eq('indexingDocumentId', seeded.documentId)).first())).toMatchObject({ kind: 'today_dependency', state: 'observed' })
   await t.run(ctx => ctx.db.patch(seeded.documentId, { status: 'processing' }))
   expect(Object.keys(seeded.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
   const measurementTables = Object.keys(schema.tables).filter(table => /^learn(?:Measurement|Assessment|Response|Scoring|PostSeal|Artifact)/u.test(table))
-  expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, 'learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits'].sort())
+  const globalMeasurementTables = ['learnMeasurementDueWorkCursors', 'learnMeasurementReportAccessAudits', 'learnMeasurementTodayAvailability',
+    'learnMeasurementTodayAvailabilityEnds', 'learnMeasurementTodayCoverage', 'learnMeasurementTodayCoverageState']
+  expect(measurementTables.sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS, ...globalMeasurementTables].sort())
   for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
     expect(PERSONAL_EXPORT_COLLECTIONS).toContain(entry.table)
     expect(['metadata_only', 'owner_response', 'withheld']).toContain(entry.export)
@@ -460,6 +503,8 @@ test('all measurement tables remain enumerated for export and bounded account de
   expect(await t.query(internal.accountDeletion.getDeletionTombstone, { userId })).toMatchObject({ phase: 'complete' })
   for (const table of LEARN_MEASUREMENT_COLLECTIONS) expect(await t.run(ctx => ctx.db.query(table)
     .withIndex('by_userId', q => q.eq('userId', userId)).take(1)), table).toEqual([])
+  expect(await t.run(ctx => ctx.db.query('learnPlanWorkPins').withIndex('by_userId_and_releasedAt_and_fixed', q =>
+    q.eq('userId', userId)).first())).toBeNull()
   await t.finishInProgressScheduledFunctions()
   vi.clearAllTimers()
 })

@@ -213,6 +213,7 @@ export const learnResponseReceiptSchema = z.discriminatedUnion('kind', [
     submissionId: learnIdSchema<'learnResponses'>(), acceptedAt: learnTimestampSchema, revision: learnRevisionSchema,
     phase: z.enum(['accepted', 'submitted_sealed']), bodyAvailability: z.literal('available') }),
   z.strictObject({ kind: z.literal('rejected'), version: z.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION), reasonCode: z.enum(LEARN_V2_RESPONSE_REJECTION_CODES) }),
+  z.strictObject({ kind: z.literal('retryable'), version: z.literal(LEARN_V2_RESPONSE_CONTRACT_VERSION), reasonCode: z.literal('verification_incomplete') }),
 ])
 export const learnResponseBodyStateSchema = z.discriminatedUnion('bodyAvailability', [
   z.strictObject({ bodyAvailability: z.literal('available'), payload: learnResponsePayloadSchema }),
