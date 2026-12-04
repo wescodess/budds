@@ -1,4 +1,4 @@
-import { startPilotRetirement } from './learnV2PilotRetirement'
+import { startPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, pilotMarker } from './lib/learnV2PilotBoundary'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'

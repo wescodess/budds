@@ -1,5 +1,5 @@
 import { hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, pilotMarker, pilotMarkerForOwner, revokePilotEvidence, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
-import { startPilotRetirement } from './learnV2PilotRetirement'
+import { startPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { deleteMeasurementVoidBatch, invalidateMeasurementSourceBatch, invalidateMeasurementReportRowsBatch, readMeasurementSourceDescendants, readMeasurementVoidDescendants, scheduleReportCacheInvalidation, type measurementSourceValidator } from './lib/learnV2MeasurementRetention'
 import { v } from 'convex/values'
 import { pilotInternalMutation as internalMutation, type MutationCtx } from './lib/pilotSpaceFunctions'

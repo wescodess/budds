@@ -4,6 +4,7 @@ import { api } from '../../../../convex/_generated/api'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK, environment } from '../../environment'
 import type { Input } from '../../model'
+import { ordinaryAudioFixture } from './audio'
 import { learner, ordinaryCanvasGraph, ordinaryCourse, ordinarySpace, ordinaryUser, userId } from './fixtures'
 
 function searchScopeHash(value: string) {
@@ -222,6 +223,75 @@ async function seedCourseScopedQuiz(t: Backend) {
       ],
     },
   } satisfies Input
+}
+
+async function seedDueReviewItem(t: Backend) {
+  const { folderId } = await ordinarySpace(t)
+  const { courseId, sectionId } = await ordinaryCourse(t, folderId)
+  await t.run(async ctx => {
+    await ctx.db.insert('reviewItems', {
+      userId,
+      courseId,
+      sectionId,
+      prompt: 'What pulls apples toward Earth?',
+      answer: 'Gravity',
+      easeFactor: 2.5,
+      interval: 1,
+      repetitions: 1,
+      nextReviewDate: '2026-10-01',
+      flagged: false,
+      createdAt: CLOCK - 86_400_000,
+    })
+  })
+}
+
+async function seedFailedDocumentRemoval(t: Backend): Promise<Input> {
+  const { folderId } = await ordinarySpace(t)
+  const docId = await t.run(ctx => ctx.db.insert('documents', {
+    userId,
+    folderId,
+    filename: 'failed.txt',
+    status: 'failed',
+    fileSize: 12,
+    failureReason: 'Synthetic ingestion failure',
+  }))
+  return { args: { id: docId } }
+}
+
+async function seedIngestDocumentNoFile(t: Backend): Promise<Input> {
+  const { folderId } = await ordinarySpace(t)
+  const { documentId, taskId } = await t.run(async ctx => {
+    const taskId = await ctx.db.insert('tasks', {
+      userId,
+      folderId,
+      type: 'document-ingestion',
+      status: 'pending',
+      title: 'Ingesting missing.txt',
+      progress: 'Preparing…',
+      createdAt: CLOCK,
+      updatedAt: CLOCK,
+    })
+    const documentId = await ctx.db.insert('documents', {
+      userId,
+      folderId,
+      filename: 'missing.txt',
+      status: 'processing',
+      fileSize: 0,
+      sourceType: 'file',
+      taskId,
+    })
+    return { documentId, taskId }
+  })
+  return {
+    args: {
+      documentId,
+      userId,
+      folderId,
+      filename: 'missing.txt',
+      sourceType: 'file',
+      taskId,
+    },
+  }
 }
 
 export const workspaceAndCronsSetup = {
@@ -757,4 +827,147 @@ export const workspaceAndCronsSetup = {
     })
     return {}
   },
+  // Remaining tasks
+  async 'tasks-list-by-folder'(t) {
+    const { folderId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return { identity: learner, args: { folderId } }
+  },
+  async 'tasks-get'(t) {
+    const { taskId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return { identity: learner, args: { taskId } }
+  },
+  async 'tasks-cancel'(t) {
+    const { taskId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return { identity: learner, args: { taskId } }
+  },
+  async 'tasks-fail-audio-overview-generation'(t) {
+    const { taskId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return { identity: learner, args: { taskId, error: 'Synthetic audio task failure' } }
+  },
+  // Remaining messages
+  async 'messages-replay-by-conversation'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const conversationId = await t.run(async ctx => {
+      const id = await ctx.db.insert('conversations', {
+        userId,
+        folderId,
+        title: 'Ordinary replay conversation',
+      })
+      await ctx.db.insert('messages', {
+        conversationId: id,
+        userId,
+        role: 'assistant',
+        content: 'Gravity attracts masses together.',
+      })
+      return id
+    })
+    return {
+      identity: learner,
+      args: { conversationId, idempotencyKey: 'parity_replay_convo_01' },
+    }
+  },
+  // Remaining courses & courseSections
+  async 'courses-list-by-user'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await ordinaryCourse(t, folderId)
+    return { identity: learner, args: {} }
+  },
+  async 'courses-list-by-user-delivery'(t) {
+    const { folderId } = await ordinarySpace(t)
+    await ordinaryCourse(t, folderId)
+    return { args: { idempotencyKey: 'parity_courses_list_del_01' } }
+  },
+  async 'courses-start-course'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { courseId, sectionId } = await ordinaryCourse(t, folderId)
+    await t.run(ctx => ctx.db.patch(sectionId, { status: 'locked' }))
+    return { identity: learner, args: { courseId } }
+  },
+  async 'course-sections-complete-section'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { sectionId } = await ordinaryCourse(t, folderId)
+    await t.run(ctx => ctx.db.patch(sectionId, { status: 'ready' }))
+    return {
+      identity: learner,
+      args: { sectionId, practiceScore: 90, quizCorrect: 4, quizTotal: 5 },
+    }
+  },
+  async 'course-sections-trigger-prefetch'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const { courseId, sectionIds } = await ordinaryCourse(t, folderId, userId, 2)
+    await t.run(ctx => ctx.db.patch(sectionIds[1]!, { status: 'locked', contentBlocks: [] }))
+    return { identity: learner, args: { courseId, currentOrder: 0 } }
+  },
+  // Remaining reviewItems
+  async 'review-items-list-due-for-user'(t) {
+    await seedDueReviewItem(t)
+    return { identity: learner, args: {} }
+  },
+  async 'review-items-list-due-for-user-delivery'(t) {
+    await seedDueReviewItem(t)
+    return { args: { idempotencyKey: 'parity_review_due_del_01' } }
+  },
+  async 'review-items-list-due-with-context'(t) {
+    await seedDueReviewItem(t)
+    return { identity: learner, args: { mode: 'full' } }
+  },
+  async 'review-items-list-due-with-context-delivery'(t) {
+    await seedDueReviewItem(t)
+    return { args: { mode: 'full', idempotencyKey: 'parity_review_ctx_del_01' } }
+  },
+  // Remaining documents, documentImports, documentActions
+  async 'documents-create-document'(t) {
+    const { folderId } = await ordinarySpace(t)
+    const fileId = await t.run(ctx => ctx.storage.store(new Blob(['Ordinary notes'], { type: 'text/plain' })))
+    return {
+      identity: learner,
+      args: { folderId, filename: 'uploaded.txt', fileId, fileSize: 14 },
+    }
+  },
+  async 'documents-create-document-from-source'(t) {
+    const { folderId } = await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: {
+        folderId,
+        filename: 'YouTube - parityvideo1',
+        sourceType: 'youtube',
+        sourceUrl: 'https://youtube.com/watch?v=parityvideo1',
+      },
+    }
+  },
+  async 'documents-create-document-from-text'(t) {
+    const { folderId } = await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: { folderId, filename: 'pasted.md', text: 'Ordinary pasted notes about gravity.' },
+    }
+  },
+  'documents-remove-failed-document': seedFailedDocumentRemoval,
+  'scheduled-documents-remove-failed-document': seedFailedDocumentRemoval,
+  async 'document-imports-import-from-url'(t) {
+    const { folderId } = await ordinarySpace(t)
+    return {
+      identity: learner,
+      args: { folderId, url: 'https://youtube.com/watch?v=parityvideo1' },
+    }
+  },
+  'document-actions-ingest-document': seedIngestDocumentNoFile,
+  'scheduled-document-actions-ingest-document': seedIngestDocumentNoFile,
 } satisfies Record<string, (t: Backend) => Promise<Input>>

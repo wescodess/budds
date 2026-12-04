@@ -1,7 +1,7 @@
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { Input } from '../../model'
-import { ordinaryUser, userId } from './fixtures'
+import { learner, ordinaryUser, userId } from './fixtures'
 
 const STALE = 16 * 60_000
 const MAX_ATTEMPTS = 10
@@ -25,6 +25,26 @@ async function storageCleanup(t: Backend): Promise<Input> {
   return { args: { id: await storageCleanupRow(t) } }
 }
 
+async function userArgs(t: Backend): Promise<Input> {
+  await ordinaryUser(t)
+  return { args: { userId } }
+}
+
+async function drainPendingCleanupInput(t: Backend): Promise<Input> {
+  await storageCleanupRow(t)
+  return { args: { userId } }
+}
+
+async function staleDeletionArgs(t: Backend): Promise<Input> {
+  await deletionJob(t, 'waitingExternal', CLOCK - STALE)
+  return { args: {} }
+}
+
+async function dueSweepArgs(t: Backend): Promise<Input> {
+  await storageCleanupRow(t, true)
+  return { args: {} }
+}
+
 export const accountDeletionSetup = {
   'deletion-worker-deletes-user-row': t => deletionJob(t, 'user'),
   'scheduled-deletion-worker-completes': t => deletionJob(t, 'waitingExternal'),
@@ -33,6 +53,26 @@ export const accountDeletionSetup = {
   'scheduled-convex-storage-cleanup': storageCleanup,
   'retry-convex-storage-cleanup': storageCleanup,
   'scheduled-retry-convex-storage-cleanup': storageCleanup,
+  'deletion-begin-for-auth-user': userArgs,
+  'scheduled-deletion-begin-for-auth-user': userArgs,
+  'deletion-account-cascade': userArgs,
+  'scheduled-deletion-account-cascade': userArgs,
+  async 'deletion-delete-current-user'(t) {
+    await ordinaryUser(t)
+    return { identity: learner, args: {} }
+  },
+  async 'scheduled-deletion-delete-current-user'(t) {
+    await ordinaryUser(t)
+    return { args: {} }
+  },
+  'deletion-drain-pending-cleanup': drainPendingCleanupInput,
+  'scheduled-deletion-drain-pending-cleanup': drainPendingCleanupInput,
+  'deletion-remove-pending-cleanup': storageCleanup,
+  'scheduled-deletion-remove-pending-cleanup': storageCleanup,
+  'deletion-resume-stale-jobs': staleDeletionArgs,
+  'scheduled-deletion-resume-stale-jobs': staleDeletionArgs,
+  'deletion-sweep-pending-cleanup': dueSweepArgs,
+  'scheduled-deletion-sweep-pending-cleanup': dueSweepArgs,
   async 'cron-rescues-due-storage-cleanup'(t) {
     await storageCleanupRow(t, true)
     return {}

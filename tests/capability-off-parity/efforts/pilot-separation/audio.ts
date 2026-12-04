@@ -1,6 +1,6 @@
 import { createHash, createHmac } from 'node:crypto'
 import type { Id } from '../../../../convex/_generated/dataModel'
-import { interjectionUtteranceVerificationId } from '../../../../shared/audio-overview-grounding'
+import { interjectionUtteranceVerificationId, mainUtteranceVerificationId } from '../../../../shared/audio-overview-grounding'
 import { AUDIO_OVERVIEW_PROFILE_CURRENT } from '../../../../shared/audio-overview-profile'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK, environment, SITE } from '../../environment'
@@ -27,7 +27,7 @@ function workerOrchestrationToken(): string {
   return token
 }
 
-async function ordinaryAudioFixture(
+export async function ordinaryAudioFixture(
   t: Backend,
   options: {
     ownerId?: string
@@ -228,7 +228,7 @@ async function ordinaryAudioFixture(
       jobId,
       episodeId,
       sourceManifestId: manifestId,
-      idempotencyKey: 'ordinary_interjection_0001',
+      idempotencyKey: 'interject-000001',
       insertedAfterTurnIndex: 0,
       question: 'My ordinary question',
       model: profile.model,
@@ -409,6 +409,73 @@ async function expiredUploadClaimSetup(t: Backend): Promise<Input> {
     })
   })
   return {}
+}
+
+async function verifiedTurnUploadArgs(t: Backend): Promise<Input> {
+  const full = await verifiedTurnSetup(t)
+  const { durationMs: _, ...args } = full.args as Record<string, unknown>
+  return { args: args as Input['args'] }
+}
+
+async function deleteUserOverviewsSetup(t: Backend): Promise<Input> {
+  await ordinaryAudioFixture(t)
+  return { args: { userId, cursor: null } }
+}
+
+async function deleteEpisodeBatchSetup(t: Backend): Promise<Input> {
+  const { overviewId, episodeId } = await ordinaryAudioFixture(t)
+  await t.run(async ctx => {
+    await ctx.db.patch(overviewId, { status: 'deleting', shareToken: undefined, publishedAt: undefined })
+    const artifacts = await ctx.db
+      .query('audioOverviewAudioArtifacts')
+      .withIndex('by_episodeId_and_kind', q => q.eq('episodeId', episodeId))
+      .collect()
+    for (const artifact of artifacts) await ctx.db.patch(artifact._id, { status: 'deleted' })
+  })
+  return { args: { overviewId, userId } }
+}
+
+async function shareTokenArgs(t: Backend, idempotencyKey?: string): Promise<Input> {
+  await ordinaryAudioFixture(t)
+  return {
+    args: {
+      token: HASH.slice(0, 32),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    },
+  }
+}
+
+async function seededPendingAlignment(t: Backend, withSegment: boolean) {
+  const fixture = await ordinaryAudioFixture(t)
+  const alignmentId = await t.run(async ctx => {
+    const id = await ctx.db.insert('audioOverviewAlignments', {
+      userId,
+      jobId: fixture.jobId,
+      artifactId: fixture.finalArtifactId,
+      episodeId: fixture.episodeId,
+      status: 'pending',
+      segmentCount: withSegment ? 1 : 0,
+      createdAt: CLOCK,
+      updatedAt: CLOCK,
+    })
+    if (withSegment) {
+      await ctx.db.insert('audioOverviewAlignmentSegments', {
+        userId,
+        alignmentId: id,
+        episodeId: fixture.episodeId,
+        utteranceId: fixture.utteranceId,
+        sceneId: fixture.sceneId,
+        jobId: fixture.jobId,
+        wordIndex: 0,
+        word: 'Ordinary',
+        startMs: 0,
+        endMs: 500,
+        createdAt: CLOCK,
+      })
+    }
+    return id
+  })
+  return { ...fixture, alignmentId }
 }
 
 export const audioSetup = {
@@ -707,6 +774,299 @@ export const audioSetup = {
           'x-budds-job-capability': CAPABILITY,
         },
         body: JSON.stringify({ jobId: jobId as Id<'audioOverviewJobs'>, stage: 'fail', error: 'Synthetic worker failure' }),
+      },
+    }
+  },
+  // Remaining audioOverviewJobs
+  'audio-job-discard-verified-turn': verifiedTurnUploadArgs,
+  'scheduled-audio-job-discard-verified-turn': verifiedTurnUploadArgs,
+  'audio-job-get-turn-upload-context': verifiedTurnUploadArgs,
+  async 'audio-job-get-alignment-context'(t) {
+    const { jobId, taskId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'synthesizing',
+      taskStatus: 'running',
+    })
+    await t.run(async ctx => {
+      const audioFileId = await ctx.storage.store(new Blob(['ready turn audio'], { type: 'audio/wav' }))
+      await ctx.db.insert('audioOverviewJobTurns', {
+        jobId,
+        taskId,
+        userId,
+        order: 0,
+        speaker: 'host_a',
+        text: 'Ready turn text.',
+        status: 'ready',
+        audioFileId,
+        durationMs: 1_000,
+        updatedAt: CLOCK,
+      })
+    })
+    return { args: { jobId, capability: CAPABILITY, turnOrder: 0 } }
+  },
+  async 'audio-job-fail'(t) {
+    const { jobId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return { args: { jobId, capability: CAPABILITY, error: 'Synthetic job failure' } }
+  },
+  async 'audio-job-release-script-generation'(t) {
+    const { jobId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    await t.run(ctx => ctx.db.patch(jobId, { scriptAttemptId: 'parity-script-attempt-1', scriptAttemptStartedAt: CLOCK }))
+    return { args: { jobId, capability: CAPABILITY, attemptId: 'parity-script-attempt-1' } }
+  },
+  async 'audio-job-set-progress'(t) {
+    const { jobId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'preparing',
+      taskStatus: 'running',
+    })
+    return { args: { jobId, capability: CAPABILITY, progress: 'Synthesizing turns…', stage: 'synthesizing' } }
+  },
+  // Remaining audioOverviews
+  'audio-overview-delete-user': deleteUserOverviewsSetup,
+  'scheduled-audio-overview-delete-user': deleteUserOverviewsSetup,
+  'audio-overview-get-by-share-token': t => shareTokenArgs(t),
+  'audio-overview-get-by-share-token-delivery': t => shareTokenArgs(t, 'parity_share_overview_01'),
+  'audio-overview-get-turn-urls-by-share-token': t => shareTokenArgs(t),
+  'audio-overview-get-turn-urls-by-share-token-delivery': t => shareTokenArgs(t, 'parity_share_turns_01'),
+  // Remaining audioOverviewInterjectionsV2
+  async 'audio-interjection-cancel-or-delete'(t) {
+    const { interjectionV2Id } = await ordinaryAudioFixture(t, { interjectionStatus: 'reserved' })
+    return { identity: learner, args: { interjectionId: interjectionV2Id } }
+  },
+  // Remaining audioOverviewV2
+  'audio-v2-get-playback-by-share-token': t => shareTokenArgs(t),
+  async 'audio-v2-get-playback-by-share-token-delivery'(t) {
+    await ordinaryAudioFixture(t)
+    return { args: { token: 'b'.repeat(32), idempotencyKey: 'parity_v2_share_playback_01' } }
+  },
+  'audio-v2-resolve-media-by-share-token': t => shareTokenArgs(t),
+  async 'audio-v2-resolve-media-by-share-token-delivery'(t) {
+    await ordinaryAudioFixture(t)
+    return { args: { token: 'b'.repeat(32), idempotencyKey: 'parity_v2_share_media_del_01' } }
+  },
+  async 'audio-v2-resolve-media-by-share-token-preparation'(t) {
+    await ordinaryAudioFixture(t)
+    return { args: { token: 'b'.repeat(32), idempotencyKey: 'parity_v2_share_media_prep_01' } }
+  },
+  'audio-v2-delete-episode-batch': deleteEpisodeBatchSetup,
+  'scheduled-audio-v2-delete-episode-batch': deleteEpisodeBatchSetup,
+  async 'audio-v2-complete-alignment'(t) {
+    const { jobId, alignmentId } = await seededPendingAlignment(t, true)
+    return { args: { jobId, capability: CAPABILITY, alignmentId } }
+  },
+  async 'audio-v2-fail-alignment'(t) {
+    const { jobId, alignmentId } = await seededPendingAlignment(t, false)
+    return { args: { jobId, capability: CAPABILITY, alignmentId, error: 'Synthetic alignment error' } }
+  },
+  async 'audio-v2-list-alignment-segments'(t) {
+    const { jobId, alignmentId } = await seededPendingAlignment(t, true)
+    return { args: { jobId, capability: CAPABILITY, alignmentId, paginationOpts: { numItems: 25, cursor: null } } }
+  },
+  async 'audio-v2-create-plan'(t) {
+    const { folderId, documentId } = await ordinarySpace(t)
+    const profile = AUDIO_OVERVIEW_PROFILE_CURRENT
+    const jobId = await t.run(async ctx => {
+      await ctx.db.patch(documentId, { contentHash: HASH, sourceRevision: `sha256:${HASH}` })
+      const taskId = await ctx.db.insert('tasks', {
+        userId,
+        folderId,
+        type: 'audio-overview-generation',
+        title: 'Fresh audio plan',
+        status: 'running',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+        audioOverviewRequest: {
+          scope: { mode: 'explicit', documentIds: [documentId] },
+          documents: [{
+            documentId,
+            folderId,
+            filename: 'notes.txt',
+            r2Key: 'fixture/source',
+            contentHash: HASH,
+            sourceRevision: `sha256:${HASH}`,
+          }],
+          preferences: { lengthMinutes: 5, complexity: 'beginner' },
+          voiceProfile: { hostA: 'asteria', hostB: 'orion' },
+          quotaDate: '2026-10-01',
+        },
+      })
+      return await ctx.db.insert('audioOverviewJobs', {
+        userId,
+        folderId,
+        taskId,
+        idempotencyKey: 'ordinary_audio_plan_job_01',
+        capabilityHash: CAPABILITY_HASH,
+        status: 'running',
+        stage: 'preparing',
+        completedTurns: 0,
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+    })
+    return {
+      args: {
+        jobId,
+        capability: CAPABILITY,
+        planFingerprint: HASH,
+        title: 'Ordinary planned audio',
+        model: profile.model,
+        audioProfile: {
+          id: profile.id,
+          version: String(profile.version),
+          renderer: profile.renderer,
+          hostAVoice: profile.hostA.voiceName,
+          hostBVoice: profile.hostB.voiceName,
+        },
+        manifest: {
+          revision: 'manifest.r1',
+          contentHash: HASH,
+          entries: [{
+            sourceId: 'source',
+            documentId,
+            revision: `sha256:${HASH}`,
+            contentHash: HASH,
+            displayReference: 'notes.txt',
+            objectKey: 'fixture/source',
+          }],
+        },
+        outline: {
+          narrativeArc: 'Explain gravity from frozen source notes.',
+          learningObjectives: ['Understand gravitational attraction.'],
+          plannedSourceIds: ['source'],
+        },
+        claims: [{
+          claimId: 'claim_0',
+          text: 'Gravity attracts masses together.',
+          status: 'supported',
+          sourceEntryOrders: [0],
+          verification: {
+            version: 'claim-entailment.v1',
+            model: 'google/gemini-2.5-flash',
+            decision: 'entailed',
+            reason: 'Directly supported by the frozen source.',
+          },
+        }],
+        scenes: [{
+          sceneId: 'scene_0',
+          title: 'Scene 0',
+          narrativePurpose: 'Introduce gravity.',
+          targetDurationMs: 1_000,
+          utterances: [{
+            speaker: 'host_a',
+            text: 'Gravity pulls masses together.',
+            emotionalIntent: 'calm',
+            deliveryIntent: 'clear',
+            sourceEntryOrders: [0],
+            claimIds: ['claim_0'],
+            verification: {
+              version: 'claim-entailment.v1',
+              utteranceId: mainUtteranceVerificationId('scene_0', 0, 0),
+              model: 'google/gemini-2.5-flash',
+              decision: 'entailed',
+              reason: 'Supported by claim_0.',
+            },
+          }],
+        }],
+      },
+    }
+  },
+  async 'audio-v2-record-scene-evaluation'(t) {
+    const { jobId, sceneId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'synthesizing',
+      taskStatus: 'running',
+    })
+    await t.run(ctx => ctx.db.patch(sceneId, { status: 'pending', currentAttempt: 0 }))
+    return {
+      args: {
+        jobId,
+        capability: CAPABILITY,
+        sceneId,
+        attempt: 1,
+        passed: true,
+        artifact: {
+          objectKey: `audio-overviews/jobs/${jobId}/scenes/scene-0-attempt-1.pcm`,
+          checksumSha256: HASH,
+          byteLength: 48_000,
+          contentType: 'audio/pcm',
+          container: 'pcm',
+          sampleRateHz: 24_000,
+          channelCount: 1,
+          bitsPerSample: 16,
+          durationMs: 1_000,
+        },
+        checks: {
+          claimsSupported: true,
+          scriptedSpeakerPairValid: true,
+          audioProfileMatches: true,
+          speakerCountEvidence: 'not_measured',
+          speakerConsistencyEvidence: 'not_measured',
+          durationWithinTolerance: true,
+          silenceWithinTolerance: true,
+          clippingWithinTolerance: true,
+          truncationFree: true,
+          tempoWithinTolerance: true,
+          directionsNotSpoken: true,
+        },
+      },
+    }
+  },
+  async 'audio-v2-publish-final-artifact'(t) {
+    const { jobId, episodeId, sceneId, finalArtifactId, overviewId } = await ordinaryAudioFixture(t, {
+      jobStatus: 'running',
+      jobStage: 'finalizing',
+      taskStatus: 'running',
+    })
+    await t.run(async ctx => {
+      await ctx.db.delete(finalArtifactId)
+      await ctx.db.delete(overviewId)
+      const sceneArtifactId = await ctx.db.insert('audioOverviewAudioArtifacts', {
+        userId,
+        jobId,
+        episodeId,
+        sceneId,
+        kind: 'scene',
+        status: 'published',
+        storageProvider: 'r2',
+        objectKey: `audio-overviews/jobs/${jobId}/scenes/scene-0-final.pcm`,
+        checksumSha256: HASH,
+        byteLength: 48_000,
+        contentType: 'audio/pcm',
+        container: 'pcm',
+        sampleRateHz: 24_000,
+        channelCount: 1,
+        bitsPerSample: 16,
+        durationMs: 1_000,
+        createdAt: CLOCK,
+        publishedAt: CLOCK,
+      })
+      await ctx.db.patch(sceneId, { status: 'ready', audioArtifactId: sceneArtifactId, durationMs: 1_000 })
+      await ctx.db.patch(episodeId, { status: 'rendering', finalArtifactId: undefined, compatibilityOverviewId: undefined })
+    })
+    return {
+      args: {
+        jobId,
+        capability: CAPABILITY,
+        artifact: {
+          objectKey: `audio-overviews/jobs/${jobId}/final/published-episode.wav`,
+          checksumSha256: HASH,
+          byteLength: 48_044,
+          contentType: 'audio/wav',
+          container: 'wav',
+          sampleRateHz: 24_000,
+          channelCount: 1,
+          bitsPerSample: 16,
+          durationMs: 1_000,
+        },
+        alignment: { aligner: 'parity-aligner', alignerVersion: '1.0' },
       },
     }
   },

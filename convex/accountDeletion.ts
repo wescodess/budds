@@ -1,4 +1,4 @@
-import { drainPilotInventoryWalk, startNextAccountPilotRetirement } from './learnV2PilotRetirement'
+import { drainPilotInventoryWalk, startNextAccountPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { v } from 'convex/values'
 import {
   internalAction,

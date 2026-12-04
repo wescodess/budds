@@ -6,6 +6,7 @@ import { audioSetup } from './audio'
 import { exportAndAuthSetup } from './export-and-auth'
 import { inertWritersSetup } from './inert-writers'
 import { learnV2PlansAndSessionsSetup } from './learn-v2-plans-and-sessions'
+import { measurementPlaneSetup } from './measurement-plane'
 import { nitroRoutesSetup } from './nitro-routes'
 import { pilotOnlySetup } from './pilot-only'
 import { workspaceAndCronsSetup } from './workspace-and-crons'
@@ -18,6 +19,7 @@ export const setup = {
   ...learnV2PlansAndSessionsSetup,
   ...adaptiveAndRetentionSetup,
   ...inertWritersSetup,
+  ...measurementPlaneSetup,
   ...workspaceAndCronsSetup,
   ...nitroRoutesSetup,
 } satisfies Record<string, (t: Backend) => Promise<Input>>

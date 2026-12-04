@@ -5,17 +5,20 @@ import { internal } from './_generated/api'
 import type { Doc, Id, TableNames } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import schema from './schema'
-import { assertPilotCleanupAuthority, clearPilotReportRetirement, forgetOwnerPilotMarker, hasStoredPilotScope, pilotMarkerForOwner, recordPilotEvidenceChange, taggableLegacyPilotTables } from './lib/learnV2PilotBoundary'
+import { assertPilotCleanupAuthority, clearPilotReportRetirement, hasStoredPilotScope, pilotMarkerForOwner, taggableLegacyPilotTables } from './lib/learnV2PilotBoundary'
+import { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement } from './lib/learnV2PilotRetirementStart'
 import { isPilotScopedTable, pendingCleanupReference, retirementReferences, referenceTargets, scopeFields } from './lib/learnV2PilotReferences'
 import { requireAuth } from './lib/auth'
 import { privateAdaptiveArtifactR2Key } from './lib/learnAdaptiveArtifacts'
 import { interjectionAudioObjectKey } from './lib/audioOverviewPolicy'
-import { invalidateMeasurementReportRun, scheduleReportCacheInvalidation } from './lib/learnV2MeasurementRetention'
+import { invalidateMeasurementReportRun } from './lib/learnV2MeasurementRetention'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { retainPilotStimulusExposure } from './lib/learnV2PilotStimulusExposure'
 import { retireLearnReportFact } from './lib/learnV2MeasurementFacts'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasPilotExportTag } from './lib/learnV2PersonalExportCollections'
+
+export { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement }
 
 type Marker = Doc<'learnPilotFolderTombstones'>
 type Retirement = NonNullable<Marker['retirement']>
@@ -343,16 +346,6 @@ function inventoryResolver(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombs
   return { follow, checkpoint, enrollmentAnchorsMatch, spilledOwners, get walk() { return walk }, get ancestorFilter() { return ancestorFilter?.buffer } }
 }
 
-export async function drainPilotInventoryWalk(ctx: MutationCtx, markerId: Id<'learnPilotFolderTombstones'>, walkId: string) {
-  const frames = await ctx.db.query('learnPilotInventoryFrontiers').withIndex('by_markerId_and_walkId_and_depth', q =>
-    q.eq('markerId', markerId).eq('walkId', walkId)).take(128)
-  for (const frame of frames) await ctx.db.delete(frame._id)
-  if (frames.length === 128) return false
-  const owners = await inventoryOwners(ctx, markerId, walkId).take(128)
-  for (const owner of owners) await ctx.db.delete(owner._id)
-  return owners.length < 128
-}
-
 export const clearInventoryFrontier = internalMutation({
   args: { markerId: v.id('learnPilotFolderTombstones'), walkId: v.string() },
   returns: v.null(),
@@ -545,25 +538,6 @@ export const readActivationInventoryPage = internalMutation({
 
 async function schedule(ctx: MutationCtx, marker: OwnedMarker, delay = 0) {
   await ctx.scheduler.runAfter(delay, internal.learnV2PilotRetirement.runBatch, { markerId: marker._id, userId: marker.userId })
-}
-
-export async function startPilotRetirement(ctx: MutationCtx, marker: Marker, userId: string, reportRevokedAt?: number) {
-  if (marker.userId !== userId) throw new Error('Pilot cleanup authority unavailable')
-  if (marker.retirement) return
-  await recordPilotEvidenceChange(ctx, userId, true)
-  await scheduleReportCacheInvalidation(ctx, userId, reportRevokedAt)
-  await ctx.db.patch(marker._id, { retirement: initial, retirementUpdatedAt: Date.now() })
-  const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-  if (user) await ctx.db.patch(user._id, { hasRetiringPilot: true, hasPilotCanvasChecks: undefined })
-  forgetOwnerPilotMarker(ctx, userId)
-  await schedule(ctx, { ...marker, userId })
-}
-
-export async function startNextAccountPilotRetirement(ctx: MutationCtx, userId: string) {
-  const marker = await ctx.db.query('learnPilotFolderTombstones')
-    .withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).first()
-  if (marker) await startPilotRetirement(ctx, marker, userId)
-  return !!marker
 }
 
 async function stage(ctx: MutationCtx, marker: OwnedMarker, table: TableNames, rowId: string) {

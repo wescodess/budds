@@ -1,8 +1,10 @@
 import { createHmac } from 'node:crypto'
+import { interjectionUtteranceVerificationId } from '../../../../shared/audio-overview-grounding'
 import { encryptCalendarToken } from '../../../../shared/calendar-token-encryption'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK, environment, SITE } from '../../environment'
 import type { Input } from '../../model'
+import { ordinaryAudioFixture } from './audio'
 import { missingId, ordinaryCourse, signedBetterAuthSession } from './fixtures'
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
@@ -10,12 +12,19 @@ const GOOGLE_TIMEZONE_URL = 'https://www.googleapis.com/calendar/v3/users/me/set
 const AI_GATEWAY_URL = `https://gateway.ai.cloudflare.com/v1/${environment.CF_ACCOUNT_ID}/${environment.CLOUDFLARE_AI_GATEWAY_ID}/openrouter/v1/chat/completions`
 const AI_SEARCH_URL = `https://api.cloudflare.com/client/v4/accounts/${environment.CF_ACCOUNT_ID}/autorag/rags/${environment.CLOUDFLARE_AI_SEARCH_INSTANCE}/search`
 const AUDIO_WORKER_START_URL = 'https://audio-overview-worker.internal/start'
+const AUDIO_WORKER_INTERJECT_URL = 'https://audio-overview-worker.internal/interjections/render'
 const SYNTHETIC_HASH = 'a'.repeat(64)
 
-function aiCompletionResponder(content: string, model = 'google/gemini-2.5-flash') {
+function aiCompletionResponder(
+  content: string,
+  model = 'google/gemini-2.5-flash',
+  options: { once?: boolean, bodyIncludes?: string } = {},
+) {
   return {
     method: 'POST',
     url: AI_GATEWAY_URL,
+    ...(options.once !== undefined ? { once: options.once } : {}),
+    ...(options.bodyIncludes !== undefined ? { bodyIncludes: options.bodyIncludes } : {}),
     status: 200,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -626,6 +635,110 @@ export const nitroRoutesSetup = {
           status: 202,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ started: true }),
+        },
+      ],
+    }
+  },
+  async 'nitro-audio-overview-interject'(t) {
+    const { cookie, identity, userId } = await signedBetterAuthSession(t)
+    const { folderId, documentId, jobId, overviewId, interjectionV2Id } = await ordinaryAudioFixture(t, {
+      ownerId: userId,
+      identity,
+      interjectionStatus: 'reserved',
+    })
+    const idempotencyKey = 'interject-000001'
+    const quoteText = 'Orbital velocity balances gravitational attraction and inertia.'
+    const objectKey = `audio-overviews/jobs/${jobId}/interjections/${interjectionV2Id}.wav`
+    return {
+      identity,
+      request: {
+        method: 'POST',
+        path: '/api/audio-overview/interject',
+        headers: {
+          cookie,
+          origin: SITE,
+          'content-type': 'application/json',
+          'idempotency-key': idempotencyKey,
+        },
+        body: JSON.stringify({
+          overviewId,
+          insertedAfterTurnIndex: 0,
+          question: 'My ordinary question',
+        }),
+      },
+      outbound: [
+        aiSearchResponder(userId, String(folderId), String(documentId)),
+        aiCompletionResponder(JSON.stringify({
+          utterances: [
+            {
+              speaker: 'host_a',
+              text: 'Orbital velocity balances gravitational attraction and inertia.',
+              claimId: 'claim_1',
+              claimText: 'Orbital velocity balances gravitational attraction and inertia.',
+              sourceIds: ['source'],
+              evidenceQuotes: [{ sourceId: 'source', quote: quoteText }],
+              emotionalIntent: 'calm',
+              deliveryIntent: 'clear',
+            },
+            {
+              speaker: 'host_b',
+              text: 'That balance between attraction and inertia keeps an orbit steady.',
+              claimId: 'claim_2',
+              claimText: 'Gravitational attraction balances inertia in orbital velocity.',
+              sourceIds: ['source'],
+              evidenceQuotes: [{ sourceId: 'source', quote: quoteText }],
+              emotionalIntent: 'curious',
+              deliveryIntent: 'steady',
+            },
+          ],
+        }), 'google/gemini-2.5-flash', { once: true, bodyIncludes: 'Write a brief listener Interjection' }),
+        aiCompletionResponder(JSON.stringify({
+          version: 'claim-entailment.v1',
+          decisions: [
+            {
+              utteranceId: interjectionUtteranceVerificationId(String(interjectionV2Id), 0),
+              claimIds: ['claim_1'],
+              decision: 'entailed',
+              reason: 'Directly supported by the frozen quote.',
+            },
+            {
+              utteranceId: interjectionUtteranceVerificationId(String(interjectionV2Id), 1),
+              claimIds: ['claim_2'],
+              decision: 'entailed',
+              reason: 'Directly supported by the frozen quote.',
+            },
+          ],
+        }), 'google/gemini-2.5-flash', { once: true, bodyIncludes: 'claim-entailment.v1' }),
+        {
+          method: 'POST',
+          url: AUDIO_WORKER_INTERJECT_URL,
+          once: true,
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            artifact: {
+              objectKey,
+              etag: '"parity-interject-etag"',
+              checksumSha256: SYNTHETIC_HASH,
+              byteLength: 48_044,
+              contentType: 'audio/wav',
+              durationMs: 1_000,
+            },
+          }),
+        },
+        {
+          method: 'HEAD',
+          urlPrefix: 'https://r2.parity.invalid/',
+          status: 200,
+          headers: {
+            'content-length': '48044',
+            'content-type': 'audio/wav',
+            etag: '"parity-interject-etag"',
+            'x-amz-meta-durationms': '1000',
+            'x-amz-meta-checksumsha256': SYNTHETIC_HASH,
+            'x-amz-meta-interjectionid': String(interjectionV2Id),
+            'x-amz-meta-idempotencykey': idempotencyKey,
+          },
         },
       ],
     }

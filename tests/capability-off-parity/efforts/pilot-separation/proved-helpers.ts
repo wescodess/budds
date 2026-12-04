@@ -6,6 +6,7 @@ import { teachingReadScope } from '../../../../convex/lib/learnV2TeachingReadSco
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { ProvedModule } from '../../proved'
+import { ordinaryAudioFixture } from './audio'
 import { missingId, ordinaryCanvasGraph, ordinaryCourse, ordinarySpace } from './fixtures'
 
 const IDENTITY = { name: 'Ordinary learner', tokenIdentifier: 'https://fixture.invalid|proved-helper' }
@@ -1496,6 +1497,225 @@ export const helperProvedModules: ProvedModule[] = [
           if (!thread || !activity) throw new Error('Missing thread or activity')
           return await target(ctx, thread, activity)
         },
+      },
+    ],
+  },
+  {
+    module: 'shared/learn-v2-contract.ts',
+    cases: [
+      {
+        id: 'transition-allowed-void',
+        export: 'isLearnV2TransitionAllowed',
+        kind: 'query',
+        handler: async (_ctx: QueryCtx, _args: unknown, target: (machine: string, from: string, to: string) => boolean) => ({
+          allowed: target('learningVoid', 'draft', 'sourcing'),
+          denied: target('learningVoid', 'draft', 'completed'),
+        }),
+      },
+    ],
+  },
+  {
+    module: 'convex/lib/learnV2ArtifactLineage.ts',
+    cases: [
+      {
+        id: 'classify-personal-work-document',
+        export: 'classifyPersonalWorkDocumentForRecord',
+        kind: 'query',
+        setup: seedHelperSpace,
+        args: { folderId: v.id('folders'), learningVoidId: v.id('learningVoids'), documentId: v.id('documents') },
+        handler: async (
+          ctx: QueryCtx,
+          args: { documentId: Id<'documents'> },
+          target: (ctx: QueryCtx, record: { kind: 'document', id: Id<'documents'> }) => Promise<unknown>,
+        ) => await target(ctx, { kind: 'document', id: args.documentId }),
+      },
+    ],
+  },
+  {
+    module: 'convex/learnAdaptiveCommands.ts',
+    cases: [
+      {
+        id: 'execute-adaptive-thread-command',
+        export: 'executeAdaptiveThreadCommand',
+        kind: 'mutation',
+        setup: seedOrdinaryThread,
+        args: { folderId: v.id('folders'), documentId: v.id('documents'), threadId: v.id('learningThreads'), activityId: v.id('learningThreadActivities') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { threadId: Id<'learningThreads'> },
+          target: (ctx: MutationCtx, input: {
+            threadId: Id<'learningThreads'>
+            expectedRevision: number
+            idempotencyKey: string
+            commandName: string
+            payload: Record<string, unknown>
+            apply: (ctx: MutationCtx, thread: Doc<'learningThreads'>) => Promise<{ value: { ok: true }, revision: number }>
+          }) => Promise<unknown>,
+        ) => {
+          const thread = await ctx.db.get(args.threadId)
+          if (!thread) throw new Error('Missing thread')
+          return await target(ctx, {
+            threadId: args.threadId,
+            expectedRevision: thread.revision,
+            idempotencyKey: 'proved-cmd-01',
+            commandName: 'proved.noop',
+            payload: { ok: true },
+            apply: async (mutationCtx, current) => {
+              const nextRevision = current.revision + 1
+              await mutationCtx.db.patch(current._id, { revision: nextRevision, updatedAt: CLOCK })
+              return { value: { ok: true }, revision: nextRevision }
+            },
+          })
+        },
+      },
+    ],
+  },
+  {
+    module: 'convex/audioOverviews.ts',
+    extraRead: { component: '', source: 'learnPilotFolderTombstones.by_folderId' },
+    cases: [
+      {
+        id: 'schedule-audio-overview-deletion',
+        export: 'scheduleAudioOverviewDeletion',
+        kind: 'mutation',
+        setup: async (t) => {
+          const { overviewId } = await ordinaryAudioFixture(t, { ownerId: USER_ID, identity: IDENTITY })
+          return { identity: IDENTITY, args: { overviewId: String(overviewId) } }
+        },
+        args: { overviewId: v.id('audioOverviews') },
+        handler: async (
+          ctx: MutationCtx,
+          args: { overviewId: Id<'audioOverviews'> },
+          target: (ctx: MutationCtx, id: Id<'audioOverviews'>, userId: string) => Promise<void>,
+        ) => {
+          await target(ctx, args.overviewId, USER_ID)
+          return true
+        },
+      },
+    ],
+  },
+  {
+    module: 'convex/lib/learnV2MeasurementRetention.ts',
+    cases: [
+      {
+        id: 'read-measurement-void-descendants',
+        export: 'readMeasurementVoidDescendants',
+        kind: 'query',
+        setup: seedHelperSpace,
+        args: { folderId: v.id('folders'), learningVoidId: v.id('learningVoids'), documentId: v.id('documents') },
+        handler: async (
+          ctx: QueryCtx,
+          args: { learningVoidId: Id<'learningVoids'> },
+          target: (ctx: QueryCtx, userId: string, learningVoidId: Id<'learningVoids'>, table: 'learnMeasurementReportRows') => Promise<unknown>,
+        ) => await target(ctx, USER_ID, args.learningVoidId, 'learnMeasurementReportRows'),
+      },
+      {
+        id: 'invalidate-measurement-report-rows-batch',
+        export: 'invalidateMeasurementReportRowsBatch',
+        kind: 'mutation',
+        setup: seedHelperSpace,
+        args: { folderId: v.id('folders'), learningVoidId: v.id('learningVoids'), documentId: v.id('documents') },
+        handler: async (
+          ctx: MutationCtx,
+          _args: Record<string, never>,
+          target: (ctx: MutationCtx, userId: string, revokedAt?: number) => Promise<unknown>,
+        ) => await target(ctx, USER_ID, CLOCK),
+      },
+    ],
+  },
+  {
+    module: 'convex/learnV2Responses.ts',
+    cases: [
+      {
+        id: 'accept-response-for-owner-missing',
+        export: 'acceptResponseForOwner',
+        kind: 'mutation',
+        setup: SIGNED_IN,
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, tokenIdentifier: string, input: {
+            version: 'learn-v2.responses.v1'
+            idempotencyKey: string
+            response: {
+              target: { responseSlotId: Id<'learnResponseSlots'> }
+              expectedRevision: number
+              payload: { kind: 'text', text: string }
+            }
+          }) => Promise<unknown>,
+        ) => await target(ctx, USER_ID, {
+          version: 'learn-v2.responses.v1',
+          idempotencyKey: 'proved-accept-response-01',
+          response: {
+            target: { responseSlotId: missingId('learnResponseSlots') as Id<'learnResponseSlots'> },
+            expectedRevision: 1,
+            payload: { kind: 'text', text: 'Ordinary response' },
+          },
+        }),
+      },
+    ],
+  },
+  {
+    module: 'convex/lib/learnV2MeasurementFacts.ts',
+    cases: [
+      {
+        id: 'append-learn-measurement-fact-missing',
+        export: 'appendLearnMeasurementFact',
+        kind: 'mutation',
+        setup: SIGNED_IN,
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, userId: string, input: unknown) => Promise<unknown>,
+        ) => await target(ctx, USER_ID, {
+          epoch: 'learn-v2.epoch.v1',
+          occurredAt: CLOCK,
+          fact: {
+            kind: 'opportunity',
+            assessmentOpportunityId: missingId('learnAssessmentOpportunities') as Id<'learnAssessmentOpportunities'>,
+            recordRevision: 1,
+            status: 'preparing',
+            dueAt: null,
+            closeAt: CLOCK + 60_000,
+            clock: null,
+            originalSlot: false,
+          },
+        }),
+      },
+      {
+        id: 'write-response-acceptance-fact-missing',
+        export: 'writeLearnResponseAcceptanceFact',
+        kind: 'mutation',
+        setup: SIGNED_IN,
+        handler: async (
+          ctx: MutationCtx,
+          _args: unknown,
+          target: (ctx: MutationCtx, userId: string, response: unknown, epoch: string) => Promise<unknown>,
+        ) => await target(ctx, USER_ID, {
+          _id: missingId('learnResponses') as Id<'learnResponses'>,
+          scopeKind: 'standalone',
+          acceptedAt: CLOCK,
+          assistanceSnapshot: {
+            policyVersion: 'learn-v2.assistance.v1',
+            state: 'unassisted',
+            assistanceRevision: 0,
+            substantiveHintUsedAt: null,
+            answerRevealedAt: null,
+            priorExposure: 'unknown',
+            outsideHelp: 'unknown',
+            pasteObserved: false,
+            focusLossObserved: false,
+            instrumentationVersion: 'learn-v2.instrumentation.v1',
+            instrumentationProvenance: 'client_event',
+          },
+          validitySnapshot: {
+            policyVersion: 'learn-v2.validity.v1',
+            status: 'valid',
+            measurementEligible: true,
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+        }, 'learn-v2.epoch.v1'),
       },
     ],
   },

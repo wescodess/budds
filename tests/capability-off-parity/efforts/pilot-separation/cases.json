@@ -2389,5 +2389,1249 @@
     "allowReadSavings": {
       "reason": "Audio overview generation skips capability-off admitHelp RPCs and reuses task documents from reserveAudioOverviewTask"
     }
+  },
+  {
+    "id": "nitro-audio-overview-interject",
+    "entry": "nitro:POST /api/audio-overview/interject",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId",
+        "maxExtra": 16
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 16
+      }
+    ],
+    "allowReadSavings": {
+      "reason": "Audio overview interjection skips redundant capability-off admitHelp RPCs"
+    }
+  },
+  {
+    "id": "search-public-web",
+    "entry": "convex:learnV2SearchActions:searchPublicWeb",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+        "maxExtra": 4
+      }
+    ]
+  },
+  {
+    "id": "reports-request-report",
+    "entry": "convex:learnV2MeasurementReports:requestReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report viewer grants are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-discover-reports",
+    "entry": "convex:learnV2MeasurementReports:discoverReports",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Report discovery returns the disabled envelope while reports are off"
+    }
+  },
+  {
+    "id": "reports-begin-snapshot",
+    "entry": "convex:learnV2MeasurementReports:beginReportSnapshot",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report viewer grants are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-begin-snapshot",
+    "entry": "scheduled:convex:learnV2MeasurementReports:beginReportSnapshot",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report viewer grants are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-daily-refresh",
+    "entry": "convex:learnV2MeasurementReports:dailyRefresh",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report viewer grants are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-daily-refresh",
+    "entry": "scheduled:convex:learnV2MeasurementReports:dailyRefresh",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report viewer grants are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-pin-owners",
+    "entry": "convex:learnV2MeasurementReports:pinReportOwners",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-pin-owners",
+    "entry": "scheduled:convex:learnV2MeasurementReports:pinReportOwners",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-read-build-state",
+    "entry": "convex:learnV2MeasurementReports:readBuildState",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-read-inventory-page",
+    "entry": "convex:learnV2MeasurementReports:readInventoryPage",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-read-evidence-link-page",
+    "entry": "convex:learnV2MeasurementReports:readEvidenceLinkPage",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-validate-evidence-batch",
+    "entry": "convex:learnV2MeasurementReports:validateEvidenceBatch",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-save-source-page",
+    "entry": "convex:learnV2MeasurementReports:saveSourcePage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-save-source-page",
+    "entry": "scheduled:convex:learnV2MeasurementReports:saveSourcePage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-commit-build-batch",
+    "entry": "convex:learnV2MeasurementReports:commitBuildBatch",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-commit-build-batch",
+    "entry": "scheduled:convex:learnV2MeasurementReports:commitBuildBatch",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-prepare-computed",
+    "entry": "convex:learnV2MeasurementReports:prepareComputedReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-prepare-computed",
+    "entry": "scheduled:convex:learnV2MeasurementReports:prepareComputedReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-save-cell-page",
+    "entry": "convex:learnV2MeasurementReports:saveCellPage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-save-cell-page",
+    "entry": "scheduled:convex:learnV2MeasurementReports:saveCellPage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-seal-report",
+    "entry": "convex:learnV2MeasurementReports:sealReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-seal-report",
+    "entry": "scheduled:convex:learnV2MeasurementReports:sealReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-finalize-report",
+    "entry": "convex:learnV2MeasurementReports:finalizeReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "scheduled-reports-finalize-report",
+    "entry": "scheduled:convex:learnV2MeasurementReports:finalizeReport",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-get-report",
+    "entry": "convex:learnV2MeasurementReports:getReport",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-get-report-cells",
+    "entry": "convex:learnV2MeasurementReports:getReportCells",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-export-aggregate",
+    "entry": "convex:learnV2MeasurementReports:exportAggregateReport",
+    "mode": "refusal"
+  },
+  {
+    "id": "reports-read-manifest",
+    "entry": "convex:learnV2MeasurementReports:readReportManifest",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-read-view",
+    "entry": "convex:learnV2MeasurementReports:readReportView",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Report view returns the disabled status without writes while reports are off"
+    }
+  },
+  {
+    "id": "reports-read-cells",
+    "entry": "convex:learnV2MeasurementReports:readReportCells",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-export-page",
+    "entry": "convex:learnV2MeasurementReports:exportReportPage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "reports-download-page",
+    "entry": "convex:learnV2MeasurementReports:downloadReportPage",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Report runs are measurement-plane records that cannot exist while reports are off"
+    }
+  },
+  {
+    "id": "measurement-items-get-validated-family",
+    "entry": "convex:learnV2MeasurementItems:getValidatedFamily",
+    "mode": "refusal"
+  },
+  {
+    "id": "measurement-items-get-unused-reserve",
+    "entry": "convex:learnV2MeasurementItems:getUnusedReserve",
+    "mode": "refusal"
+  },
+  {
+    "id": "due-work-list-faults",
+    "entry": "convex:learnV2MeasurementDueWork:listDelayedCheckFaults",
+    "mode": "success"
+  },
+  {
+    "id": "due-work-sweep",
+    "entry": "convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check sweep returns the disabled envelope while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "scheduled-due-work-sweep",
+    "entry": "scheduled:convex:learnV2MeasurementDueWork:sweepDelayedCheckEligibility",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Delayed-check sweep returns the disabled envelope while measurement capabilities are off"
+    }
+  },
+  {
+    "id": "assessments-get-assessment",
+    "entry": "convex:learnV2Assessments:getAssessment",
+    "mode": "refusal"
+  },
+  {
+    "id": "assessments-get-assessment-state",
+    "entry": "convex:learnV2Assessments:getAssessmentState",
+    "mode": "refusal"
+  },
+  {
+    "id": "assessments-grant-delivery",
+    "entry": "convex:learnV2Assessments:grantAssessmentDelivery",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Assessment opportunities are measurement-plane records that cannot exist while delivery is off"
+    }
+  },
+  {
+    "id": "assessments-get-post-seal-teaching",
+    "entry": "convex:learnV2Assessments:getPostSealTeaching",
+    "mode": "refusal"
+  },
+  {
+    "id": "responses-accept-response",
+    "entry": "convex:learnV2Responses:acceptResponse",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Every response target union branch requires a measurement-plane ID that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "responses-get-state",
+    "entry": "convex:learnV2Responses:getResponseState",
+    "mode": "refusal"
+  },
+  {
+    "id": "responses-terminalize",
+    "entry": "convex:learnV2Responses:terminalizeResponse",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Every response target union branch requires a measurement-plane ID that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "post-seal-get-citation-source",
+    "entry": "convex:learnV2PostSealTeaching:getPostSealCitationSource",
+    "mode": "success"
+  },
+  {
+    "id": "post-seal-open-practice",
+    "entry": "convex:learnV2PostSealTeaching:openPractice",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Assessment opportunities are measurement-plane records that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "post-seal-publish-feedback",
+    "entry": "convex:learnV2PostSealTeaching:publishFeedback",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Assessment opportunities are measurement-plane records that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "post-seal-publish-teaching",
+    "entry": "convex:learnV2PostSealTeaching:publishTeaching",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Learn responses are measurement-plane records that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "scheduled-post-seal-publish-teaching",
+    "entry": "scheduled:convex:learnV2PostSealTeaching:publishTeaching",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Learn responses are measurement-plane records that cannot exist while responses are off"
+    }
+  },
+  {
+    "id": "artifact-lineage-resolve",
+    "entry": "convex:learnV2ArtifactLineage:resolve",
+    "mode": "success"
+  },
+  {
+    "id": "artifact-lineage-resolve-for-record",
+    "entry": "convex:learnV2ArtifactLineage:resolveForRecord",
+    "mode": "success"
+  },
+  {
+    "id": "deletion-begin-for-auth-user",
+    "entry": "convex:accountDeletion:beginAccountDeletionForAuthUser",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    }
+  },
+  {
+    "id": "scheduled-deletion-begin-for-auth-user",
+    "entry": "scheduled:convex:accountDeletion:beginAccountDeletionForAuthUser",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    }
+  },
+  {
+    "id": "deletion-account-cascade",
+    "entry": "convex:accountDeletion:deleteAccountCascade",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    }
+  },
+  {
+    "id": "scheduled-deletion-account-cascade",
+    "entry": "scheduled:convex:accountDeletion:deleteAccountCascade",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    }
+  },
+  {
+    "id": "deletion-delete-current-user",
+    "entry": "convex:accountDeletion:deleteCurrentUser",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_creationKey"
+    }
+  },
+  {
+    "id": "scheduled-deletion-delete-current-user",
+    "entry": "scheduled:convex:accountDeletion:deleteCurrentUser",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Scheduled execution runs without an authenticated learner identity and fails before any read or write"
+    }
+  },
+  {
+    "id": "deletion-drain-pending-cleanup",
+    "entry": "convex:accountDeletion:drainPendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-deletion-drain-pending-cleanup",
+    "entry": "scheduled:convex:accountDeletion:drainPendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "deletion-remove-pending-cleanup",
+    "entry": "convex:accountDeletion:removePendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-deletion-remove-pending-cleanup",
+    "entry": "scheduled:convex:accountDeletion:removePendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "deletion-resume-stale-jobs",
+    "entry": "convex:accountDeletion:resumeStaleDeletionJobs",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-deletion-resume-stale-jobs",
+    "entry": "scheduled:convex:accountDeletion:resumeStaleDeletionJobs",
+    "mode": "success"
+  },
+  {
+    "id": "deletion-sweep-pending-cleanup",
+    "entry": "convex:accountDeletion:sweepPendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-deletion-sweep-pending-cleanup",
+    "entry": "scheduled:convex:accountDeletion:sweepPendingCleanup",
+    "mode": "success"
+  },
+  {
+    "id": "audio-job-discard-verified-turn",
+    "entry": "convex:audioOverviewJobs:discardVerifiedTurnUpload",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId",
+        "maxExtra": 2
+      }
+    ]
+  },
+  {
+    "id": "scheduled-audio-job-discard-verified-turn",
+    "entry": "scheduled:convex:audioOverviewJobs:discardVerifiedTurnUpload",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId",
+        "maxExtra": 2
+      }
+    ]
+  },
+  {
+    "id": "audio-job-get-turn-upload-context",
+    "entry": "convex:audioOverviewJobs:getTurnUploadContext",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId",
+        "maxExtra": 2
+      }
+    ]
+  },
+  {
+    "id": "audio-job-get-alignment-context",
+    "entry": "convex:audioOverviewJobs:getAlignmentContext",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-job-fail",
+    "entry": "convex:audioOverviewJobs:fail",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-job-release-script-generation",
+    "entry": "convex:audioOverviewJobs:releaseScriptGeneration",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-job-set-progress",
+    "entry": "convex:audioOverviewJobs:setProgress",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-overview-delete-user",
+    "entry": "convex:audioOverviews:deleteUserOverviews",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    }
+  },
+  {
+    "id": "scheduled-audio-overview-delete-user",
+    "entry": "scheduled:convex:audioOverviews:deleteUserOverviews",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_folderId"
+    }
+  },
+  {
+    "id": "audio-overview-get-by-share-token",
+    "entry": "convex:audioOverviews:getByShareToken",
+    "mode": "success"
+  },
+  {
+    "id": "audio-overview-get-by-share-token-delivery",
+    "entry": "convex:audioOverviews:getByShareTokenDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Shared audio overview teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-overview-get-turn-urls-by-share-token",
+    "entry": "convex:audioOverviews:getTurnUrlsByShareToken",
+    "mode": "success"
+  },
+  {
+    "id": "audio-overview-get-turn-urls-by-share-token-delivery",
+    "entry": "convex:audioOverviews:getTurnUrlsByShareTokenDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Shared audio overview turn URL teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-interjection-cancel-or-delete",
+    "entry": "convex:audioOverviewInterjectionsV2:cancelOrDelete",
+    "mode": "success"
+  },
+  {
+    "id": "audio-v2-get-playback-by-share-token",
+    "entry": "convex:audioOverviewV2:getPlaybackByShareToken",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-get-playback-by-share-token-delivery",
+    "entry": "convex:audioOverviewV2:getPlaybackByShareTokenDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Shared audio v2 playback teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-v2-resolve-media-by-share-token",
+    "entry": "convex:audioOverviewV2:resolveMediaByShareToken",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-resolve-media-by-share-token-delivery",
+    "entry": "convex:audioOverviewV2:resolveMediaByShareTokenDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Shared audio v2 media teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-v2-resolve-media-by-share-token-preparation",
+    "entry": "convex:audioOverviewV2:resolveMediaByShareTokenPreparation",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Shared audio v2 media preparation returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "audio-v2-delete-episode-batch",
+    "entry": "convex:audioOverviewV2:deleteEpisodeBatch",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-audio-v2-delete-episode-batch",
+    "entry": "scheduled:convex:audioOverviewV2:deleteEpisodeBatch",
+    "mode": "success"
+  },
+  {
+    "id": "audio-v2-complete-alignment",
+    "entry": "convex:audioOverviewV2:completeAlignment",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-fail-alignment",
+    "entry": "convex:audioOverviewV2:failAlignment",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-list-alignment-segments",
+    "entry": "convex:audioOverviewV2:listAlignmentSegments",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-create-plan",
+    "entry": "convex:audioOverviewV2:createPlan",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-record-scene-evaluation",
+    "entry": "convex:audioOverviewV2:recordSceneEvaluation",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "audio-v2-publish-final-artifact",
+    "entry": "convex:audioOverviewV2:publishFinalArtifact",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "tasks-cancel",
+    "entry": "convex:tasks:cancel",
+    "mode": "success"
+  },
+  {
+    "id": "tasks-fail-audio-overview-generation",
+    "entry": "convex:tasks:failAudioOverviewGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "messages-replay-by-conversation",
+    "entry": "convex:messages:replayByConversation",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Message replay returns early without writes while responses capability is off"
+    }
+  },
+  {
+    "id": "courses-list-by-user",
+    "entry": "convex:courses:listByUser",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "courses.by_userId", "to": "courses.by_userId_and_pilotScoped" }
+    ]
+  },
+  {
+    "id": "courses-list-by-user-delivery",
+    "entry": "convex:courses:listByUserDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Course list teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "courses-start-course",
+    "entry": "convex:courses:startCourse",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      }
+    ]
+  },
+  {
+    "id": "course-sections-complete-section",
+    "entry": "convex:courseSections:completeSection",
+    "mode": "success"
+  },
+  {
+    "id": "course-sections-trigger-prefetch",
+    "entry": "convex:courseSections:triggerPreFetch",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      }
+    ]
+  },
+  {
+    "id": "review-items-list-due-for-user",
+    "entry": "convex:reviewItems:listDueForUser",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "reviewItems.by_userId_and_nextReviewDate", "to": "reviewItems.by_userId_and_pilotScoped_and_nextReviewDate" }
+    ]
+  },
+  {
+    "id": "review-items-list-due-for-user-delivery",
+    "entry": "convex:reviewItems:listDueForUserDelivery",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Due review items teaching delivery is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "review-items-list-due-with-context",
+    "entry": "convex:reviewItems:listDueWithContext",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "reviewItems.by_userId_and_nextReviewDate", "to": "reviewItems.by_userId_and_pilotScoped_and_nextReviewDate" }
+    ]
+  },
+  {
+    "id": "review-items-list-due-with-context-delivery",
+    "entry": "convex:reviewItems:listDueWithContextDelivery",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Due review items with context teaching delivery is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "documents-create-document",
+    "entry": "convex:documents:createDocument",
+    "mode": "success"
+  },
+  {
+    "id": "documents-create-document-from-source",
+    "entry": "convex:documents:createDocumentFromSource",
+    "mode": "success"
+  },
+  {
+    "id": "documents-create-document-from-text",
+    "entry": "convex:documents:createDocumentFromText",
+    "mode": "success"
+  },
+  {
+    "id": "documents-remove-failed-document",
+    "entry": "convex:documents:removeFailedDocument",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-documents-remove-failed-document",
+    "entry": "scheduled:convex:documents:removeFailedDocument",
+    "mode": "success"
+  },
+  {
+    "id": "document-imports-import-from-url",
+    "entry": "convex:documentImports:importDocumentFromUrl",
+    "mode": "success"
+  },
+  {
+    "id": "document-actions-ingest-document",
+    "entry": "convex:documentActions:ingestDocument",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "scheduled-document-actions-ingest-document",
+    "entry": "scheduled:convex:documentActions:ingestDocument",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotRetirementRows.by_rowId"
+      }
+    ]
+  },
+  {
+    "id": "learn-v2-reflow-future-incomplete",
+    "entry": "convex:learnV2Plans:reflowFutureIncomplete",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-begin-generation",
+    "entry": "convex:learnV2SessionContent:beginSessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-begin-generation",
+    "entry": "scheduled:convex:learnV2SessionContent:beginSessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-mark-dispatch-started",
+    "entry": "convex:learnV2SessionContent:markSessionContentDispatchStarted",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-mark-dispatch-started",
+    "entry": "scheduled:convex:learnV2SessionContent:markSessionContentDispatchStarted",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-mark-verifier-dispatch-started",
+    "entry": "convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-mark-verifier-dispatch-started",
+    "entry": "scheduled:convex:learnV2SessionContent:markSessionContentVerifierDispatchStarted",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-record-provider-response",
+    "entry": "convex:learnV2SessionContent:recordSessionContentProviderResponse",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-record-provider-response",
+    "entry": "scheduled:convex:learnV2SessionContent:recordSessionContentProviderResponse",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-terminalize-generation",
+    "entry": "convex:learnV2SessionContent:terminalizeSessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-session-terminalize-generation",
+    "entry": "scheduled:convex:learnV2SessionContent:terminalizeSessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-session-retry-generation",
+    "entry": "convex:learnV2SessionContent:retrySessionContentGeneration",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-calendar-maintain-connections",
+    "entry": "convex:learnV2CalendarReconciliation:maintainConnections",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-calendar-maintain-connections",
+    "entry": "scheduled:convex:learnV2CalendarReconciliation:maintainConnections",
+    "mode": "success"
+  },
+  {
+    "id": "learn-v2-calendar-sync-connection",
+    "entry": "convex:learnV2CalendarReconciliation:syncConnection",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-learn-v2-calendar-sync-connection",
+    "entry": "scheduled:convex:learnV2CalendarReconciliation:syncConnection",
+    "mode": "success"
+  },
+  {
+    "id": "calendar-events-sync-calendar",
+    "entry": "convex:calendarEvents:syncCalendar",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "reviewItems.by_userId_and_nextReviewDate", "to": "reviewItems.by_userId_and_pilotScoped_and_nextReviewDate" }
+    ],
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+      "maxExtra": 2
+    }
+  },
+  {
+    "id": "calendar-events-continue-sync-calendar",
+    "entry": "convex:calendarEvents:continueSyncCalendar",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+      "maxExtra": 2
+    }
+  },
+  {
+    "id": "scheduled-calendar-events-continue-sync-calendar",
+    "entry": "scheduled:convex:calendarEvents:continueSyncCalendar",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+      "maxExtra": 2
+    }
+  },
+  {
+    "id": "retention-purge-folder-document-sources",
+    "entry": "convex:learnV2Retention:purgeFolderDocumentSources",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "scheduled-retention-purge-folder-document-sources",
+    "entry": "scheduled:convex:learnV2Retention:purgeFolderDocumentSources",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "retention-purge-folder-manifest-folder",
+    "entry": "convex:learnV2Retention:purgeFolderManifestFolder",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      }
+    ]
+  },
+  {
+    "id": "scheduled-retention-purge-folder-manifest-folder",
+    "entry": "scheduled:convex:learnV2Retention:purgeFolderManifestFolder",
+    "mode": "success",
+    "compactRange": [
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+      },
+      {
+        "component": "",
+        "source": "learnPilotFolderTombstones.by_folderId"
+      }
+    ]
+  },
+  {
+    "id": "sources-accept-source",
+    "entry": "convex:learnV2Sources:acceptSource",
+    "mode": "success"
+  },
+  {
+    "id": "sources-reject-source",
+    "entry": "convex:learnV2Sources:rejectSource",
+    "mode": "success"
+  },
+  {
+    "id": "sources-mark-unavailable",
+    "entry": "convex:learnV2Sources:markUnavailable",
+    "mode": "success"
+  },
+  {
+    "id": "source-actions-fetch-source",
+    "entry": "convex:learnV2SourceActions:fetchSource",
+    "mode": "success"
+  },
+  {
+    "id": "source-actions-fetch-and-prepare",
+    "entry": "convex:learnV2SourceActions:fetchAndPrepareSourceForReview",
+    "mode": "success"
+  },
+  {
+    "id": "journey-get-current-mission",
+    "entry": "convex:learnV2Journey:getCurrentMission",
+    "mode": "success",
+    "allowIndexSubstitution": [
+      { "from": "learningVoids.by_userId", "to": "learningVoids.by_owner_pilot" }
+    ]
+  },
+  {
+    "id": "journey-get-current-mission-delivery",
+    "entry": "convex:learnV2Journey:getCurrentMissionDelivery",
+    "mode": "refusal",
+    "inertWhileOff": {
+      "reason": "Current mission teaching delivery is statically read-only while responses are off"
+    }
+  },
+  {
+    "id": "journey-get-mission",
+    "entry": "convex:learnV2Journey:getMission",
+    "mode": "success"
+  },
+  {
+    "id": "journey-get-mission-delivery",
+    "entry": "convex:learnV2Journey:getMissionDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Mission teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "adaptive-get-thread",
+    "entry": "convex:learnAdaptive:getThread",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-get-memory",
+    "entry": "convex:learnAdaptive:getMemory",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-apply-override",
+    "entry": "convex:learnAdaptive:applyOverride",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-convert-contribution",
+    "entry": "convex:learnAdaptive:convertContributionToActivity",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-delete-artifact",
+    "entry": "convex:learnAdaptive:deleteArtifact",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-evidence-get-activity",
+    "entry": "convex:learnAdaptiveEvidence:getActivityEvidence",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "adaptive-evidence-get-thread-activity",
+    "entry": "convex:learnAdaptiveEvidence:getThreadActivityEvidence",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-evidence-get-thread-activity-delivery",
+    "entry": "convex:learnAdaptiveEvidence:getThreadActivityEvidenceDelivery",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Thread activity evidence teaching delivery returns the ordinary teaching delivery envelope while responses are off"
+    }
+  },
+  {
+    "id": "adaptive-canvas-report-render-failure",
+    "entry": "convex:learnAdaptiveCanvas:reportRenderFailure",
+    "mode": "success"
+  },
+  {
+    "id": "adaptive-routing-decide-next",
+    "entry": "convex:learnAdaptiveRouting:decideNextActivity",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-begin-scoring",
+    "entry": "convex:learnV2Mastery:beginMasteryScoring",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-begin-scoring",
+    "entry": "scheduled:convex:learnV2Mastery:beginMasteryScoring",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-get-scoring-input",
+    "entry": "convex:learnV2Mastery:getMasteryScoringInput",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-mark-dispatched",
+    "entry": "convex:learnV2Mastery:markMasteryScoringDispatched",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-mark-dispatched",
+    "entry": "scheduled:convex:learnV2Mastery:markMasteryScoringDispatched",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-finish-failure",
+    "entry": "convex:learnV2Mastery:finishMasteryScoringFailure",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-finish-failure",
+    "entry": "scheduled:convex:learnV2Mastery:finishMasteryScoringFailure",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-record-attempt",
+    "entry": "convex:learnV2Mastery:recordMasteryAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "scheduled-mastery-record-attempt",
+    "entry": "scheduled:convex:learnV2Mastery:recordMasteryAttempt",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-submit-attempt",
+    "entry": "convex:learnV2Mastery:submitMasteryAttempt",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly"
+    }
+  },
+  {
+    "id": "tasks-list-by-folder",
+    "entry": "convex:tasks:listByFolder",
+    "mode": "success"
+  },
+  {
+    "id": "tasks-get",
+    "entry": "convex:tasks:get",
+    "mode": "success"
+  },
+  {
+    "id": "mastery-authorize-scoring-io",
+    "entry": "convex:learnV2Mastery:authorizeMasteryScoringIo",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Adaptive mastery I/O authorization returns pilot_manifest_not_approved without writes while the adaptive pilot manifest is unapproved"
+    }
+  },
+  {
+    "id": "scheduled-mastery-authorize-scoring-io",
+    "entry": "scheduled:convex:learnV2Mastery:authorizeMasteryScoringIo",
+    "mode": "success",
+    "inertWhileOff": {
+      "reason": "Scheduled adaptive mastery I/O authorization returns pilot_manifest_not_approved without writes while the adaptive pilot manifest is unapproved"
+    }
+  },
+  {
+    "id": "calibration-submit-attempt",
+    "entry": "convex:learnV2MapCalibration:submitCalibrationAttempt",
+    "mode": "success",
+    "compactRange": {
+      "component": "",
+      "source": "learnPilotFolderTombstones.by_userId_and_provisionedOnly",
+      "maxExtra": 2
+    }
   }
 ]

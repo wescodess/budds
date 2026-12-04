@@ -20,7 +20,7 @@ import { reserveAudioOverviewTask } from './tasks'
 import { rejectLegacyAudioOverviewWrite } from './lib/audioOverviewLegacyBoundary'
 import { rejectAccountDeletion } from './lib/accountDeletionTombstone'
 import { assertNoPilotMembership, assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, PILOT_SCOPE_READ_LIMIT, type PilotTarget } from './lib/learnV2PilotBoundary'
-import { readAudioOverviewWorkflow } from './audioOverviewV2'
+import { readAudioOverviewWorkflow } from './lib/audioOverviewWorkflow'
 
 const voiceValidator = v.union(
   v.literal('asteria'), v.literal('luna'), v.literal('stella'),

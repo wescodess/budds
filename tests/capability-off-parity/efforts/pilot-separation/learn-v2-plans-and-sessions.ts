@@ -1,10 +1,11 @@
 import { api, internal } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../../../../shared/learn-v2-session-content'
+import { encryptCalendarToken } from '../../../../shared/calendar-token-encryption'
 import type { Backend } from '../../convex-test-adapter'
-import { CLOCK } from '../../environment'
+import { CLOCK, environment } from '../../environment'
 import type { Input } from '../../model'
-import { learner, ordinaryCanvasGraph, ordinaryUser, userId } from './fixtures'
+import { learner, ordinaryCanvasGraph, ordinaryCourse, ordinarySpace, ordinaryUser, userId } from './fixtures'
 
 const RUBRIC = {
   version: 'learn-v2.assessment.v1' as const,
@@ -224,6 +225,130 @@ async function queuedSessionJobSetup(t: Backend): Promise<Input> {
   return { args: { tokenIdentifier: userId, jobId, expectedRevision: 1 } }
 }
 
+async function leasedSessionJobSetup(t: Backend): Promise<Input> {
+  const { jobId } = await seedAcceptedPlanWithJob(t)
+  const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+    tokenIdentifier: userId,
+    jobId,
+    expectedRevision: 1,
+  })
+  if (lease.kind !== 'leased') throw new Error('Expected session-content job to lease')
+  return { args: { tokenIdentifier: userId, jobId, leaseToken: lease.leaseToken, expectedRevision: lease.revision } }
+}
+
+async function runningSessionJobSetup(t: Backend): Promise<Input> {
+  const { jobId, leaseToken, expectedRevision } = await seedRunningSessionContentJob(t)
+  return { args: { tokenIdentifier: userId, jobId, leaseToken, expectedRevision } }
+}
+
+async function runningSessionProviderResponseSetup(t: Backend): Promise<Input> {
+  const { jobId, leaseToken, expectedRevision } = await seedRunningSessionContentJob(t)
+  return {
+    args: {
+      tokenIdentifier: userId,
+      jobId,
+      leaseToken,
+      expectedRevision,
+      providerResponseId: 'resp-parity-1',
+      providerResponseModel: 'google/gemini-2.5-flash',
+    },
+  }
+}
+
+async function runningSessionTerminalizeSetup(t: Backend): Promise<Input> {
+  const { jobId, leaseToken, expectedRevision } = await seedRunningSessionContentJob(t)
+  return {
+    args: {
+      tokenIdentifier: userId,
+      jobId,
+      leaseToken,
+      expectedRevision,
+      reason: 'Synthetic generation failure',
+      sessionStatus: 'generation_failed',
+    },
+  }
+}
+
+async function seedCalendarSyncFixture(t: Backend, courseCount: number) {
+  const { folderId } = await ordinarySpace(t, userId, learner)
+  const owner = t.withIdentity(learner)
+  const key = environment.CALENDAR_TOKEN_ENCRYPTION_KEY!
+  const accessToken = await encryptCalendarToken('fixture-token', key)
+  const refreshToken = await encryptCalendarToken('fixture-refresh', key)
+  const calendarConnectionId = await owner.mutation(api.calendarConnections.upsertConnection, {
+    provider: 'google',
+    timezone: 'UTC',
+    accessToken,
+    refreshToken,
+    expiresAt: CLOCK + 3_600_000,
+  })
+  await t.run(async ctx => {
+    await ctx.db.patch(calendarConnectionId, {
+      preferences: {
+        preferredDays: ['mon', 'tue', 'wed', 'thu', 'fri'],
+        morningStart: '09:00',
+        eveningEnd: '17:00',
+        sessionMinutes: 30,
+      },
+    })
+  })
+  for (let i = 0; i < courseCount; i++) {
+    const { courseId } = await ordinaryCourse(t, folderId, userId, 1)
+    await t.run(ctx => ctx.db.patch(courseId, { completedSectionCount: 0, totalSectionCount: 1 }))
+  }
+  return { calendarConnectionId }
+}
+
+const googleCalendarCreateResponder = [
+  {
+    method: 'POST',
+    url: 'https://www.googleapis.com/calendar/v3/calendars/primary/events',
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'gcal-sync-parity-1' }),
+  },
+]
+
+async function maintainConnectionsSetup(t: Backend): Promise<Input> {
+  await seedCalendarConnectionWithProjection(t)
+  return { args: { cursor: null } }
+}
+
+async function syncConnectionSetup(t: Backend): Promise<Input> {
+  const { calendarConnectionId } = await seedCalendarConnectionWithProjection(t)
+  const key = environment.CALENDAR_TOKEN_ENCRYPTION_KEY!
+  const accessToken = await encryptCalendarToken('fixture-token', key)
+  const refreshToken = await encryptCalendarToken('fixture-refresh', key)
+  await t.run(ctx => ctx.db.patch(calendarConnectionId, { accessToken, refreshToken }))
+  return {
+    args: { userId, calendarConnectionId },
+    outbound: [
+      {
+        method: 'GET',
+        urlPrefix: 'https://www.googleapis.com/calendar/v3/calendars/primary/events',
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ items: [], nextSyncToken: 'parity-sync-token-1' }),
+      },
+    ],
+  }
+}
+
+async function continueSyncCalendarSetup(t: Backend): Promise<Input> {
+  await seedCalendarSyncFixture(t, 26)
+  const page = await t.query(internal.courses.getCalendarSyncPage, { userId, cursor: null })
+  if (page.isDone || !page.continueCursor) throw new Error('Expected non-terminal calendar sync cursor')
+  return {
+    args: {
+      userId,
+      cursor: page.continueCursor,
+      hasDueReviews: false,
+      nextSlotAfter: CLOCK,
+    },
+    outbound: googleCalendarCreateResponder,
+  }
+}
+
 async function seedCalendarConnectionWithProjection(t: Backend) {
   const owner = t.withIdentity(learner)
   await owner.mutation(api.users.upsertUser, {})
@@ -430,4 +555,139 @@ export const learnV2PlansAndSessionsSetup = {
   },
   'learn-v2-access-set-cohort-entitlement': setCohortEntitlementSetup,
   'scheduled-learn-v2-access-set-cohort-entitlement': setCohortEntitlementSetup,
+  async 'search-public-web'(t) {
+    const owner = t.withIdentity(learner)
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: userId, enabled: true })
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Search sources' })
+    const learningVoid = (await owner.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId,
+      title: 'Search topic',
+      idempotencyKey: 'ordinary-search-void',
+    }))!
+    const blueprint = (await owner.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+      learningVoidId: learningVoid._id,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'ordinary-search-blueprint',
+    }))!
+    const { voidRevision, blueprintRecordRevision } = await t.run(async (ctx) => {
+      const currentVoid = await ctx.db.get(learningVoid._id)
+      const currentBlueprint = await ctx.db.get(blueprint._id)
+      if (!currentVoid || !currentBlueprint) throw new Error('Expected seeded learning void and blueprint')
+      return { voidRevision: currentVoid.revision, blueprintRecordRevision: currentBlueprint.recordRevision }
+    })
+    return {
+      identity: learner,
+      args: {
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: blueprint._id,
+        expectedVoidRevision: voidRevision,
+        expectedBlueprintRecordRevision: blueprintRecordRevision,
+        query: 'Newton universal gravitation',
+        idempotencyKey: 'ordinary-search-01',
+      },
+      outbound: [
+        {
+          method: 'GET',
+          url: 'https://api.tavily.com/usage',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            key: { usage: 1, limit: 800 },
+            account: {
+              current_plan: 'Researcher',
+              plan_usage: 1,
+              plan_limit: 1000,
+              paygo_usage: 0,
+              paygo_limit: 0,
+            },
+          }),
+        },
+        {
+          method: 'POST',
+          url: 'https://api.tavily.com/search',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            request_id: 'tavily-req-parity-01',
+            usage: { credits: 1 },
+            results: [
+              {
+                title: 'Universal Gravitation Notes',
+                url: 'https://example.org/gravitation',
+                content: 'Gravity attracts masses proportional to their mass.',
+                score: 0.91,
+              },
+            ],
+          }),
+        },
+      ],
+    }
+  },
+  async 'learn-v2-reflow-future-incomplete'(t) {
+    const { studyPlanRevisionId } = await seedAcceptedPlanWithJob(t)
+    const expectedPlanRecordRevision = await t.run(async ctx => {
+      const plan = await ctx.db.get(studyPlanRevisionId)
+      if (!plan || plan.recordRevision === undefined) throw new Error('Expected accepted study plan revision')
+      return plan.recordRevision
+    })
+    return {
+      identity: learner,
+      args: {
+        studyPlanRevisionId,
+        expectedPlanRecordRevision,
+        idempotencyKey: 'ordinary-reflow-01',
+      },
+    }
+  },
+  'learn-v2-session-begin-generation': leasedSessionJobSetup,
+  'scheduled-learn-v2-session-begin-generation': leasedSessionJobSetup,
+  'learn-v2-session-mark-dispatch-started': runningSessionJobSetup,
+  'scheduled-learn-v2-session-mark-dispatch-started': runningSessionJobSetup,
+  'learn-v2-session-mark-verifier-dispatch-started': runningSessionJobSetup,
+  'scheduled-learn-v2-session-mark-verifier-dispatch-started': runningSessionJobSetup,
+  'learn-v2-session-record-provider-response': runningSessionProviderResponseSetup,
+  'scheduled-learn-v2-session-record-provider-response': runningSessionProviderResponseSetup,
+  'learn-v2-session-terminalize-generation': runningSessionTerminalizeSetup,
+  'scheduled-learn-v2-session-terminalize-generation': runningSessionTerminalizeSetup,
+  async 'learn-v2-session-retry-generation'(t) {
+    const { jobId, leaseToken, expectedRevision } = await seedRunningSessionContentJob(t)
+    await t.mutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+      tokenIdentifier: userId,
+      jobId,
+      leaseToken,
+      expectedRevision,
+      reason: 'Synthetic generation failure',
+      sessionStatus: 'generation_failed',
+    })
+    const { studySessionId, sessionRevision } = await t.run(async ctx => {
+      const job = await ctx.db.get(jobId)
+      if (!job?.studySessionId) throw new Error('Expected session id on terminalized job')
+      const session = await ctx.db.get(job.studySessionId)
+      if (!session) throw new Error('Expected terminalized study session')
+      return { studySessionId: session._id, sessionRevision: session.revision }
+    })
+    return {
+      identity: learner,
+      args: {
+        studySessionId,
+        expectedSessionRevision: sessionRevision,
+        idempotencyKey: 'ordinary-retry-sc-01',
+      },
+    }
+  },
+  'learn-v2-calendar-maintain-connections': maintainConnectionsSetup,
+  'scheduled-learn-v2-calendar-maintain-connections': maintainConnectionsSetup,
+  'learn-v2-calendar-sync-connection': syncConnectionSetup,
+  'scheduled-learn-v2-calendar-sync-connection': syncConnectionSetup,
+  async 'calendar-events-sync-calendar'(t) {
+    await seedCalendarSyncFixture(t, 1)
+    return {
+      identity: learner,
+      args: {},
+      outbound: googleCalendarCreateResponder,
+    }
+  },
+  'calendar-events-continue-sync-calendar': continueSyncCalendarSetup,
+  'scheduled-calendar-events-continue-sync-calendar': continueSyncCalendarSetup,
 } satisfies Record<string, (t: Backend) => Promise<Input>>

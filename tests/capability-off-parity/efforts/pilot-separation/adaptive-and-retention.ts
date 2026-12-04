@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
-import { api } from '../../../../convex/_generated/api'
+import { api, internal } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
+import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../../../shared/adaptive-v2-pilot-policy'
+import { LEARN_V2_MASTERY_SCORER_VERSION } from '../../../../shared/learn-v2-mastery'
 import type { Backend } from '../../convex-test-adapter'
 import { CLOCK } from '../../environment'
 import type { Input } from '../../model'
@@ -178,6 +180,267 @@ async function seedExpiredMasteryScoringJob(t: Backend) {
     })
   })
   return { args: {} } satisfies Input
+}
+
+async function seedRecordedDocumentContribution(t: Backend) {
+  const attached = await attachedAdaptiveCanvas(t)
+  const documentId = await t.run(async ctx => await ctx.db.insert('documents', {
+    userId,
+    folderId: attached.folderId,
+    filename: 'gravity-notes.txt',
+    status: 'success',
+    fileSize: 64,
+  }))
+  const inspected = await t.withIdentity(learner).query(api.learnAdaptive.inspectContributionSource, {
+    source: { feature: 'documents', id: documentId },
+  })
+  if (inspected.status !== 'available' || !inspected.revision) {
+    throw new Error('Expected ordinary contribution source to be available')
+  }
+  const recorded = await t.withIdentity(learner).mutation(api.learnAdaptive.recordContribution, {
+    threadId: attached.threadId,
+    source: { feature: 'documents', id: String(documentId), revision: inspected.revision },
+    contributionKind: 'context',
+    classification: 'synthesis',
+    metadata: { role: 'background' },
+    expectedRevision: 2,
+    idempotencyKey: 'parity_seed_contrib_01',
+  })
+  if (recorded.kind !== 'recorded') throw new Error('Expected recorded contribution in fixture')
+  return { ...attached, documentId, contributionId: recorded.contributionId, threadRevision: recorded.revision }
+}
+
+async function seedPurgeFolderDocumentSources(t: Backend): Promise<Input> {
+  const { documentId } = await seedRecordedDocumentContribution(t)
+  return { args: { userId, documentId } }
+}
+
+async function seedPurgeFolderManifestFolder(t: Backend): Promise<Input> {
+  const graph = await entitledAdaptiveCanvas(t)
+  await t.run(async ctx => {
+    const manifestId = await ctx.db.insert('learnFolderSourceManifests', {
+      userId,
+      learningVoidId: graph.learningVoidId,
+      blueprintRevisionId: graph.blueprintRevisionId,
+      rootFolderId: graph.folderId,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 3,
+      recordRevision: 1,
+      status: 'frozen',
+      coverage: 'complete',
+      idempotencyKey: 'parity_manifest_01',
+      requestFingerprint: `sha256:${'b'.repeat(64)}`,
+      explicitDocumentIds: [],
+      explicitDocumentCursor: 0,
+      nextFolderOrder: 1,
+      nextEntryOrder: 0,
+      entryCount: 0,
+      availableCount: 0,
+      unavailableCount: 0,
+      createdAt: CLOCK - 10_000,
+      frozenAt: CLOCK - 5_000,
+    })
+    await ctx.db.insert('learnFolderSourceManifestFolders', {
+      userId,
+      manifestId,
+      folderId: graph.folderId,
+      name: 'Canvas sources',
+      folderRevision: 'rev-1',
+      depth: 0,
+      order: 0,
+      stage: 'complete',
+      documentCount: 0,
+    })
+  })
+  return { args: { userId, folderId: graph.folderId } }
+}
+
+async function seedSourceForReview(t: Backend, status: 'evaluated' | 'candidate', url = 'https://source.parity.invalid/review') {
+  await ordinaryUser(t, learner)
+  await t.run(async ctx => {
+    const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    if (!user) throw new Error('Ordinary user missing')
+    await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: true, updatedAt: CLOCK } })
+  })
+  return await t.run(async ctx => {
+    const folderId = await ctx.db.insert('folders', { userId, name: 'Source review folder', documentCount: 0 })
+    const learningVoidId = await ctx.db.insert('learningVoids', {
+      userId,
+      folderId,
+      title: 'Review Sources',
+      status: 'source_review',
+      revision: 2,
+      createdAt: CLOCK,
+      updatedAt: CLOCK,
+    })
+    const blueprintId = await ctx.db.insert('learnBlueprints', { userId, learningVoidId, revision: 1, createdAt: CLOCK })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId,
+      blueprintId,
+      learningVoidId,
+      revision: 1,
+      recordRevision: 1,
+      status: 'source_review',
+      createdAt: CLOCK,
+      updatedAt: CLOCK,
+    })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+      userId,
+      learningVoidId,
+      origin: 'user_url',
+      externalKey: 'parity-review-source-key',
+      canonicalUrl: url,
+      publicLocator: `${new URL(url).origin}/`,
+      privateLocator: url,
+    })
+    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+      userId,
+      sourceIdentityId,
+      learningVoidId,
+      blueprintRevisionId,
+      revision: 1,
+      recordRevision: 1,
+      status,
+      effectiveStatus: status,
+      publicLocator: `${new URL(url).origin}/`,
+      privateLocator: url,
+      ...(status === 'evaluated'
+        ? { rightsStatus: 'permitted' as const, conflictStatus: 'clear' as const, fetchedAt: CLOCK - 5_000, evaluatedAt: CLOCK - 2_000 }
+        : {}),
+      createdAt: CLOCK - 10_000,
+      updatedAt: CLOCK - 2_000,
+    })
+    if (status === 'evaluated') {
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId,
+        sourceSnapshotId,
+        locator: `${new URL(url).origin}/`,
+        excerpt: 'Gravity attracts masses proportional to their mass.',
+        rightsStatus: 'permitted',
+      })
+    }
+    return { folderId, learningVoidId, blueprintRevisionId, sourceIdentityId, sourceSnapshotId }
+  })
+}
+
+const MASTERY_RESPONSE = 'Gravity pulls the apple toward Earth.'
+
+async function seedBeginMasteryScoring(t: Backend): Promise<Input> {
+  const started = await startedAdaptiveCanvas(t)
+  return {
+    args: {
+      tokenIdentifier: userId,
+      studySessionId: started.studySessionId,
+      expectedSessionRevision: 3,
+      expectedContentRevision: 1,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: MASTERY_RESPONSE,
+      confidence: 4,
+      idempotencyKey: 'parity_begin_mastery_01',
+    },
+  }
+}
+
+async function seedLeasedMasteryScoringJob(t: Backend) {
+  const started = await startedAdaptiveCanvas(t)
+  const request = {
+    tokenIdentifier: userId,
+    studySessionId: started.studySessionId,
+    expectedSessionRevision: 3,
+    expectedContentRevision: 1,
+    expectedPlanRecordRevision: 5,
+    expectedBlueprintRecordRevision: 3,
+    response: MASTERY_RESPONSE,
+    confidence: 4,
+    idempotencyKey: 'parity_mastery_job_01',
+  }
+  const acquired = await t.mutation(internal.learnV2Mastery.beginMasteryScoring, request)
+  if (acquired.kind !== 'acquired') throw new Error(`Expected mastery scoring job to acquire, got ${acquired.kind}`)
+  return { started, request, jobId: acquired.jobId, leaseToken: acquired.leaseToken }
+}
+
+async function seedMarkMasteryScoringDispatched(t: Backend): Promise<Input> {
+  const { jobId, leaseToken } = await seedLeasedMasteryScoringJob(t)
+  return { args: { tokenIdentifier: userId, jobId, leaseToken } }
+}
+
+async function seedFinishMasteryScoringFailure(t: Backend): Promise<Input> {
+  const { jobId, leaseToken } = await seedLeasedMasteryScoringJob(t)
+  return { args: { tokenIdentifier: userId, jobId, leaseToken, outcome: 'not_dispatched' } }
+}
+
+async function seedRecordMasteryAttempt(t: Backend): Promise<Input> {
+  const { request, jobId, leaseToken } = await seedLeasedMasteryScoringJob(t)
+  const input = await t.query(internal.learnV2Mastery.getMasteryScoringInput, request)
+  if (input.kind !== 'score') throw new Error(`Expected mastery scoring input, got ${input.kind}`)
+  await t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+    tokenIdentifier: userId,
+    jobId,
+    leaseToken,
+  })
+  return {
+    args: {
+      ...request,
+      scoringJobId: jobId,
+      scoringLeaseToken: leaseToken,
+      providerResponseId: 'gen-mastery-parity-1',
+      scoredSourceSnapshotIds: input.sourceSnapshotIds,
+      scoredContentRevisionPins: input.contentRevisionPins,
+      scorerVerdict: {
+        scorerVersion: LEARN_V2_MASTERY_SCORER_VERSION,
+        criterionResults: [{ key: 'accuracy', awarded: true }],
+        misconceptionTags: [],
+        verifierVersions: input.verifierVersions,
+      },
+    },
+  }
+}
+
+async function seedAuthorizeMasteryScoringIo(t: Backend): Promise<Input> {
+  const started = await startedAdaptiveCanvas(t)
+  const manifestVersion = ADAPTIVE_V2_PILOT_MANIFEST.version
+  const leaseToken = 'parity-authorize-io-lease'
+  const jobId = await t.run(async ctx => {
+    const activity = await ctx.db.query('learningThreadActivities')
+      .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', started.activityId))
+      .unique()
+    if (!activity) throw new Error('Expected adaptive activity for authorizeMasteryScoringIo fixture')
+    const id = await ctx.db.insert('learnJobs', {
+      userId,
+      learningVoidId: started.learningVoidId,
+      blueprintRevisionId: started.blueprintRevisionId,
+      studyPlanRevisionId: started.studyPlanRevisionId,
+      studySessionId: started.studySessionId,
+      adaptiveThreadId: started.threadId,
+      adaptiveActivityId: activity._id,
+      type: 'mastery_scoring',
+      status: 'leased',
+      revision: 1,
+      idempotencyKey: 'parity_authorize_mastery_io_01',
+      leaseToken,
+      leaseExpiresAt: CLOCK + 60_000,
+      providerPilotManifestVersion: manifestVersion,
+      attempts: 0,
+      createdAt: CLOCK,
+      updatedAt: CLOCK,
+    })
+    await ctx.db.patch(activity._id, { status: 'scoring', scoringJobId: id, updatedAt: CLOCK })
+    return id
+  })
+  return {
+    args: {
+      tokenIdentifier: userId,
+      jobId,
+      leaseToken,
+      stage: 'provider_dispatch',
+      adaptiveAdmission: {
+        threadId: started.threadId,
+        activityId: started.activityId,
+        manifestVersion,
+      },
+    },
+  }
 }
 
 export const adaptiveAndRetentionSetup = {
@@ -463,6 +726,290 @@ export const adaptiveAndRetentionSetup = {
         ownerIndex: 0,
         factId: missingId('learnMeasurementReportFacts') as Id<'learnMeasurementReportFacts'>,
       },
+    }
+  },
+  // Remaining retention
+  'retention-purge-folder-document-sources': seedPurgeFolderDocumentSources,
+  'scheduled-retention-purge-folder-document-sources': seedPurgeFolderDocumentSources,
+  'retention-purge-folder-manifest-folder': seedPurgeFolderManifestFolder,
+  'scheduled-retention-purge-folder-manifest-folder': seedPurgeFolderManifestFolder,
+  // Remaining learnV2Sources & learnV2SourceActions
+  async 'sources-accept-source'(t) {
+    const { sourceSnapshotId } = await seedSourceForReview(t, 'evaluated')
+    return {
+      identity: learner,
+      args: { sourceSnapshotId, expectedRevision: 1, idempotencyKey: 'parity_accept_source_01' },
+    }
+  },
+  async 'sources-reject-source'(t) {
+    const { sourceSnapshotId } = await seedSourceForReview(t, 'evaluated')
+    return {
+      identity: learner,
+      args: { sourceSnapshotId, expectedRevision: 1, idempotencyKey: 'parity_reject_source_01' },
+    }
+  },
+  async 'sources-mark-unavailable'(t) {
+    const { sourceSnapshotId } = await seedSourceForReview(t, 'evaluated')
+    return {
+      identity: learner,
+      args: {
+        sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: 'unavail-00000001',
+        reason: 'source_deleted',
+      },
+    }
+  },
+  async 'source-actions-fetch-source'(t) {
+    const { sourceSnapshotId } = await seedSourceForReview(t, 'candidate', 'http://insecure.parity.invalid/doc')
+    return {
+      identity: learner,
+      args: { sourceSnapshotId, expectedRevision: 1, idempotencyKey: 'parity_fetch_source_01' },
+    }
+  },
+  async 'source-actions-fetch-and-prepare'(t) {
+    const { sourceSnapshotId } = await seedSourceForReview(t, 'candidate', 'http://insecure.parity.invalid/doc')
+    return {
+      identity: learner,
+      args: { sourceSnapshotId, expectedRevision: 1, idempotencyKey: 'prepare-00000001' },
+    }
+  },
+  // Remaining learnV2Journey
+  async 'journey-get-current-mission'(t) {
+    await entitledAdaptiveCanvas(t)
+    return { identity: learner, args: {} }
+  },
+  async 'journey-get-current-mission-delivery'(t) {
+    await entitledAdaptiveCanvas(t)
+    return { args: { idempotencyKey: 'parity_current_mission_del_01' } }
+  },
+  async 'journey-get-mission'(t) {
+    const { learningVoidId } = await entitledAdaptiveCanvas(t)
+    return { identity: learner, args: { learningVoidId } }
+  },
+  async 'journey-get-mission-delivery'(t) {
+    const { learningVoidId } = await entitledAdaptiveCanvas(t)
+    return {
+      identity: learner,
+      args: { learningVoidId, idempotencyKey: 'parity_get_mission_del_01' },
+    }
+  },
+  // Remaining learnAdaptive, learnAdaptiveEvidence, learnAdaptiveCanvas, learnAdaptiveRouting
+  async 'adaptive-get-thread'(t) {
+    const { threadId } = await attachedAdaptiveCanvas(t)
+    return { identity: learner, args: { threadId } }
+  },
+  async 'adaptive-get-memory'(t) {
+    const { threadId } = await attachedAdaptiveCanvas(t)
+    return { identity: learner, args: { threadId } }
+  },
+  async 'adaptive-apply-override'(t) {
+    const { threadId, activityId } = await attachedAdaptiveCanvas(t)
+    const expectedRevision = await t.run(async ctx => {
+      const thread = await ctx.db.get(threadId)
+      if (!thread) throw new Error('Expected adaptive thread')
+      return thread.revision
+    })
+    return {
+      identity: learner,
+      args: {
+        threadId,
+        activityId,
+        option: 'explain_differently',
+        expectedRevision,
+        idempotencyKey: 'parity_apply_override_01',
+      },
+    }
+  },
+  async 'adaptive-convert-contribution'(t) {
+    const { threadId, contributionId, threadRevision } = await seedRecordedDocumentContribution(t)
+    return {
+      identity: learner,
+      args: {
+        threadId,
+        contributionId,
+        expectedRevision: threadRevision,
+        idempotencyKey: 'parity_convert_contrib_01',
+      },
+    }
+  },
+  async 'adaptive-delete-artifact'(t) {
+    const { threadId, activityId } = await attachedAdaptiveCanvas(t)
+    const { artifactId, expectedRevision } = await t.run(async ctx => {
+      const thread = await ctx.db.get(threadId)
+      const activity = await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', activityId))
+        .unique()
+      if (!thread || !activity) throw new Error('Expected adaptive thread and activity')
+      const artifactId = await ctx.db.insert('learningThreadArtifacts', {
+        userId,
+        threadId,
+        activityId: activity._id,
+        artifactKind: 'note',
+        revision: 1,
+        title: 'Gravity notes',
+        summary: 'Mass attracts mass.',
+        status: 'draft',
+        createdAt: CLOCK,
+        updatedAt: CLOCK,
+      })
+      return { artifactId, expectedRevision: thread.revision }
+    })
+    return {
+      identity: learner,
+      args: {
+        threadId,
+        artifactId,
+        expectedRevision,
+        idempotencyKey: 'parity_delete_artifact_01',
+      },
+    }
+  },
+  async 'adaptive-evidence-get-activity'(t) {
+    const { activityId } = await attachedAdaptiveCanvas(t)
+    return { identity: learner, args: { activityId } }
+  },
+  async 'adaptive-evidence-get-thread-activity'(t) {
+    const { threadId, activityId } = await attachedAdaptiveCanvas(t)
+    return { identity: learner, args: { threadId, activityId } }
+  },
+  async 'adaptive-evidence-get-thread-activity-delivery'(t) {
+    const { threadId, activityId } = await attachedAdaptiveCanvas(t)
+    return {
+      identity: learner,
+      args: { threadId, activityId, idempotencyKey: 'parity_thread_evidence_del_01' },
+    }
+  },
+  async 'adaptive-canvas-report-render-failure'(t) {
+    const { threadId, activityId } = await attachedAdaptiveCanvas(t)
+    const expectedPlanRevision = await t.run(async ctx => {
+      const activity = await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', activityId))
+        .unique()
+      if (!activity) throw new Error('Expected adaptive activity')
+      return activity.planRevision
+    })
+    return {
+      identity: learner,
+      args: {
+        threadId,
+        activityId,
+        expectedPlanRevision,
+        reasonCode: 'invalid_props',
+      },
+    }
+  },
+  async 'adaptive-routing-decide-next'(t) {
+    const { threadId } = await attachedAdaptiveCanvas(t)
+    const expectedRevision = await t.run(async ctx => {
+      const thread = await ctx.db.get(threadId)
+      if (!thread) throw new Error('Expected adaptive thread')
+      return thread.revision
+    })
+    return {
+      identity: learner,
+      args: {
+        threadId,
+        expectedRevision,
+        idempotencyKey: 'parity_route_next_01',
+      },
+    }
+  },
+  // Remaining learnV2Mastery & learnV2MapCalibration
+  'mastery-begin-scoring': seedBeginMasteryScoring,
+  'scheduled-mastery-begin-scoring': seedBeginMasteryScoring,
+  'mastery-get-scoring-input': seedBeginMasteryScoring,
+  'mastery-mark-dispatched': seedMarkMasteryScoringDispatched,
+  'scheduled-mastery-mark-dispatched': seedMarkMasteryScoringDispatched,
+  'mastery-finish-failure': seedFinishMasteryScoringFailure,
+  'scheduled-mastery-finish-failure': seedFinishMasteryScoringFailure,
+  'mastery-record-attempt': seedRecordMasteryAttempt,
+  'scheduled-mastery-record-attempt': seedRecordMasteryAttempt,
+  async 'mastery-submit-attempt'(t) {
+    const started = await startedAdaptiveCanvas(t)
+    return {
+      identity: learner,
+      args: {
+        studySessionId: started.studySessionId,
+        expectedSessionRevision: 3,
+        expectedContentRevision: 1,
+        expectedPlanRecordRevision: 5,
+        expectedBlueprintRecordRevision: 3,
+        response: MASTERY_RESPONSE,
+        confidence: 4,
+        idempotencyKey: 'parity_submit_mastery_01',
+      },
+      outbound: [
+        {
+          method: 'POST',
+          url: 'https://gateway.ai.cloudflare.com/v1/ci-only-cf-account-000000000000/ci-only-ai-gateway/openrouter/v1/chat/completions',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: 'gen-mastery-parity-1',
+            model: 'test/mastery-model',
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    criterionResults: [{ key: 'accuracy', awarded: true }],
+                    misconceptionTags: [],
+                  }),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          }),
+        },
+      ],
+    }
+  },
+  'mastery-authorize-scoring-io': seedAuthorizeMasteryScoringIo,
+  'scheduled-mastery-authorize-scoring-io': seedAuthorizeMasteryScoringIo,
+  async 'calibration-submit-attempt'(t) {
+    const graph = await entitledAdaptiveCanvas(t)
+    await t.run(async ctx => {
+      await ctx.db.patch(graph.learningVoidId, { status: 'calibration' })
+    })
+    return {
+      identity: learner,
+      args: {
+        blueprintRevisionId: graph.blueprintRevisionId,
+        objectiveId: graph.objectiveId,
+        expectedBlueprintRecordRevision: 3,
+        expectedVoidRevision: 1,
+        response: MASTERY_RESPONSE,
+        confidence: 4,
+        idempotencyKey: 'parity_submit_calibration_01',
+      },
+      outbound: [
+        {
+          method: 'POST',
+          url: 'https://gateway.ai.cloudflare.com/v1/ci-only-cf-account-000000000000/ci-only-ai-gateway/openrouter/v1/chat/completions',
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: 'gen-calibration-parity-1',
+            model: 'ci-only-calibration-model',
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    criterionResults: [{ key: 'accuracy', awarded: true, rationale: 'Matches evidence.' }],
+                  }),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          }),
+        },
+      ],
     }
   },
 } satisfies Record<string, (t: Backend) => Promise<Input>>
